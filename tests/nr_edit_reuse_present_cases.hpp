@@ -848,6 +848,71 @@ int RunNrEditReusePresentContracts(const char* project_id_path, bool diagnostic_
             "the late callback runs ordinary Present exactly once for FORWARD");
       addon::fg::native_options::internal::decisions_ready.store(observations);
       native::OnFinishPresent(&output.queue, &output);
+
+      namespace sdk = addon::fg::xefg::internal;
+      auto receiver = std::make_shared<sdk::Context>();
+      receiver->queue = gpu.queue;
+      Check(SUCCEEDED(gpu.device.As(&receiver->device_identity)), "stock Off uses the actual WARP device");
+      receiver->proxy_identity = native_swapchain;
+      receiver->bridge_context_ready = receiver->bridge_proxy_ready = true;
+      receiver->ordinary_off_epoch = receiver->epoch;
+      receiver->output_identity = rate::RegisterXeFGOutput(native_swapchain,
+          reinterpret_cast<uintptr_t>(receiver->device_identity.Get()), reinterpret_cast<uintptr_t>(receiver.get()), 0);
+      auto stock = std::make_shared<sdk::BridgeSourceSwapchain>();
+      stock->owner = key;
+      stock->identity = native_swapchain;
+      stock->stock_host = output.swapchain.Get();
+      {
+        std::unique_lock lock(sdk::state.mutex);
+        sdk::state.contexts.emplace(receiver.get(), receiver);
+        sdk::state.bridge_swapchains.emplace(key, stock);
+      }
+      const auto requested = sdk::requested.exchange(+[]() noexcept { return true; });
+      RECT full{0, 0, static_cast<LONG>(size), static_cast<LONG>(size)};
+      RECT local{0, 0, full.right - 1, full.bottom};
+      POINT delta{1, 0};
+      const DXGI_PRESENT_PARAMETERS full_update{.DirtyRectsCount = 1, .pDirtyRects = &full};
+      const DXGI_PRESENT_PARAMETERS local_update{.DirtyRectsCount = 1, .pDirtyRects = &local};
+      const DXGI_PRESENT_PARAMETERS scroll_update{.DirtyRectsCount = 1, .pDirtyRects = &full,
+          .pScrollRect = &local, .pScrollOffset = &delta};
+      const reshade::api::rect whole{0, 0, full.right, full.bottom};
+      const reshade::api::rect partial{0, 0, local.right, local.bottom};
+      const auto host_turn = [&](const DXGI_PRESENT_PARAMETERS* update, const reshade::api::rect* rect, bool late) {
+        sdk::BridgeSourcePresent source(output.swapchain.Get(), 0);
+        if (update != nullptr) {
+          source.update = {.present1 = true, .parameters = update};
+        }
+        source.stock_host_turn = 1;
+        const auto before = native::present_frames_seen.load();
+        native::OnPresent(&output.queue, &output, nullptr, nullptr, rect != nullptr ? 1 : 0, rect);
+        const auto current = native::CurrentOrdinaryPresentAttempt(&output);
+        Check(static_cast<bool>(current) && (native::ordinary_present_attempts.at(&output).stock_host_turn != 0) == late,
+              "the current public event retains only certified full stock geometry");
+        Check((native::dx12_host_color_turns.size() == 1) == late,
+              "a stock full Off event waits beyond the remaining public Present scene producers");
+        if (late) {
+          Check(native::present_frames_seen.load() == before,
+                "no stock ordinary NR turn starts in the early public Present callback");
+          native::OnHostOverlayWithPresentColor(&host);
+          native::OnHostOverlayWithPresentColor(&host);
+          Check(native::present_frames_seen.load() == before + 1 && native::dx12_host_color_turns.empty(),
+                "the matching pre-overlay consumes the stock Off attempt once");
+        }
+        native::OnFinishPresent(&output.queue, &output);
+        source.Finish(S_OK);
+      };
+      host_turn(nullptr, nullptr, true);
+      host_turn(&full_update, &whole, true);
+      host_turn(&local_update, &partial, false);
+      host_turn(&scroll_update, &whole, false);
+      sdk::requested.store(requested);
+      {
+        std::unique_lock lock(sdk::state.mutex);
+        sdk::state.contexts.erase(receiver.get());
+        sdk::state.bridge_swapchains.erase(key);
+      }
+      rate::ReleaseXeFGOutput(receiver->output_identity);
+      std::cout << "PRESENT_STOCK_XEFG_OFF after_public_producers=1 full_plain=1 full_present1=1 local_scroll_held=1\n";
       native::effect_runtime_generations.erase(&host);
       native::live_effect_runtimes.pop_back();
       addon::output_framerate::DestroyPresentOutput(key);

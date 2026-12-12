@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('all','update','update-lifecycle','report','branding','ui','dev-control','presets','unicode-input','native','lastgasp','sdr-policy','hdr-policy','scope','config','constants','control-mask','control-mask-execution','vulkan-control-mask','vulkan-look-accumulation','foveated-nr','fg-xefg','fg-native','look-motion-ring','lifecycle','bridge-motion','stage-plan','edit-reuse-policy','present-frame-policy','capability-policy','adaptive-resolution','copy-slots','temporal-guides','standalone-camera','standalone-xefg','standalone-vfg','standalone-depth-dx11','host-gui-dx12','temporal-submission','temporal-media','temporal-opti-ffx','temporal-ffx-vulkan')]
+    [ValidateSet('all','update','update-lifecycle','report','branding','ui','dev-control','presets','unicode-input','native','lastgasp','sdr-policy','hdr-policy','scope','config','constants','control-mask','control-mask-execution','vulkan-control-mask','vulkan-look-accumulation','foveated-nr','fg-xefg','fg-native','look-motion-ring','lifecycle','bridge-motion','dx11-present-native','stage-plan','edit-reuse-policy','present-frame-policy','capability-policy','adaptive-resolution','copy-slots','temporal-guides','standalone-camera','standalone-xefg','standalone-vfg','standalone-depth-dx11','host-gui-dx12','temporal-submission','temporal-media','temporal-opti-ffx','temporal-ffx-vulkan')]
     [string[]]$Suite = @('all'),
     [string]$SourceRoot = (Split-Path $PSScriptRoot -Parent),
     [string]$HostRoot = (Join-Path (Split-Path $PSScriptRoot -Parent) '.local/renodx'),
@@ -23,6 +23,7 @@ param(
     [string]$NativeNgxProjectIdPath,
     [string]$NativeNgxSdkLibraryDirectory,
     [string]$NativeXeFgSdkRoot,
+    [string]$NativeReShadeHostPath,
     [string]$HostGuiShaderDirectory,
     [string]$FidelityFxIncludeDirectory = (Join-Path (Split-Path $PSScriptRoot -Parent) '.local/temporal/fidelityfx-v1.1.4/ffx-api/include'),
     [string]$NativeNgxRuntimePath = $(if ($env:NR_NEXUS_NGX_RUNTIME_DIR) { Join-Path $env:NR_NEXUS_NGX_RUNTIME_DIR 'nvngx_dlssnr.dll' }),
@@ -67,6 +68,7 @@ $sources = [ordered]@{
     'fg-xefg'='fg_xefg_tests'; 'fg-native'='fg_native_tests'
     'look-motion-ring'='look_motion_ring_tests'
     lifecycle='fg_lifecycle_tests'; 'bridge-motion'='d3d11_bridge_motion_tests'
+    'dx11-present-native'='d3d11_late_present_tests'
     'stage-plan'='stage_plan_tests'
     'edit-reuse-policy'='edit_reuse_policy_tests'
     'present-frame-policy'='present_frame_policy_tests'
@@ -86,9 +88,9 @@ $sources = [ordered]@{
 }
 $executionPolicySuites = @('edit-reuse-policy','present-frame-policy','capability-policy')
 $dependencyCheckedSuites = $executionPolicySuites + @('adaptive-resolution')
-$macroSuites = @('fg-native','look-motion-ring','bridge-motion','adaptive-resolution','vulkan-control-mask','update','update-lifecycle','lastgasp','temporal-guides','temporal-submission','standalone-camera','standalone-xefg','standalone-vfg','temporal-media','temporal-opti-ffx','temporal-ffx-vulkan')
+$macroSuites = @('fg-native','look-motion-ring','bridge-motion','dx11-present-native','adaptive-resolution','vulkan-control-mask','update','update-lifecycle','lastgasp','temporal-guides','temporal-submission','standalone-camera','standalone-xefg','standalone-vfg','temporal-media','temporal-opti-ffx','temporal-ffx-vulkan')
 if ($Suite -contains 'all') {
-    $Suite = @($sources.Keys | Where-Object { $_ -ne 'vulkan-look-accumulation' -or $Suite -contains $_ })
+    $Suite = @($sources.Keys | Where-Object { $_ -notin @('vulkan-look-accumulation','dx11-present-native') -or $Suite -contains $_ })
 }
 if ($DevControlMode -ne 'Auto') {
     if (-not @($Suite | Where-Object { $_ -in $macroSuites }).Count) {
@@ -133,7 +135,10 @@ if (@($NativeCase | Where-Object {
 if ($VulkanCase -and $Suite -notcontains 'vulkan-control-mask') { throw '-VulkanCase requires -Suite vulkan-control-mask (or all).' }
 if ($VulkanNativeNgx -and $Suite -notcontains 'vulkan-control-mask') { throw '-VulkanNativeNgx requires -Suite vulkan-control-mask (or all).' }
 if ($VulkanNativeNgx -and $SoftwareOnly) { throw '-VulkanNativeNgx requires a native Vulkan GPU.' }
-$bridgeNativeNgx = @($BridgeCase | Where-Object { $_ -in @('adaptive-native-ngx','adaptive-native-snippet') }).Count -gt 0
+$bridgeCases = if ($BridgeCase.Count) { $BridgeCase }
+    elseif ($SoftwareOnly) { @('', 'ordinary-present-prequeue') }
+    else { @('') }
+$bridgeNativeNgx = @($bridgeCases | Where-Object { $_ -in @('adaptive-native-ngx','adaptive-native-snippet') }).Count -gt 0
 if ($SoftwareOnly -and @($BridgeCase | Where-Object { $_ -in @('adaptive-hardware','adaptive-native-ngx','adaptive-native-snippet') }).Count) {
     throw 'Explicit Bridge hardware cases conflict with -SoftwareOnly; no hardware or WARP fallback is permitted.'
 }
@@ -141,8 +146,16 @@ $nativeNgxCases = @('control-mask-native-ngx','control-mask-native-ngx-toggle','
     'control-mask-native-ngx-cost','control-mask-native-ngx-motion','control-mask-native-ngx-resize','control-mask-native-ngx-fg','temporal-guides-native','bridge-xefg-private-provider','bridge-xefg-original-warm','original-proxy-warm','present-original-handoff',
     'look-chain-exit-replay','nr-edit-reuse-history','nr-edit-reuse-cache','nr-edit-reuse-cost','nr-edit-reuse-jitter','nr-edit-reuse-present-native',
     'adaptive-resource-strategy-native','foveated-nr-native','foveated-nr-roi-native','foveated-nr-budget-native','foveated-nr-budget-paired-native','foveated-nr-global-coexist-native','foveated-nr-host-cost-native','foveated-nr-host-cost-v6-relative-native')
-$usesNativeNgx = $bridgeNativeNgx -or $VulkanNativeNgx -or (@($NativeCase | Where-Object { $_ -in $nativeNgxCases }).Count -gt 0)
-if (@($Suite | Where-Object { $_ -in @('fg-native','vulkan-control-mask','bridge-motion') }).Count -gt 0 -and ($usesNativeNgx -or $NativeNgxSdkLibraryDirectory)) {
+$dx11PresentNative = $Suite -contains 'dx11-present-native'
+if ($dx11PresentNative) {
+    if ($SoftwareOnly) { throw 'DX11 Present color requires a hardware GPU, the NGX Runtime and a full ReShade Add-on host.' }
+    if (-not $NativeReShadeHostPath -or -not (Test-Path -LiteralPath $NativeReShadeHostPath -PathType Leaf)) {
+        throw 'DX11 Present color requires -NativeReShadeHostPath to a project-owned full ReShade Add-on DLL.'
+    }
+    $NativeReShadeHostPath = (Resolve-Path -LiteralPath $NativeReShadeHostPath).Path
+}
+$usesNativeNgx = $dx11PresentNative -or $bridgeNativeNgx -or $VulkanNativeNgx -or (@($NativeCase | Where-Object { $_ -in $nativeNgxCases }).Count -gt 0)
+if (@($Suite | Where-Object { $_ -in @('fg-native','vulkan-control-mask','bridge-motion','dx11-present-native') }).Count -gt 0 -and ($usesNativeNgx -or $NativeNgxSdkLibraryDirectory)) {
     if (-not $NativeNgxSdkLibraryDirectory -or
         -not (Test-Path -LiteralPath (Join-Path $NativeNgxSdkLibraryDirectory 'nvsdk_ngx_s.lib') -PathType Leaf)) {
         throw 'Native NGX support requires -NativeNgxSdkLibraryDirectory containing nvsdk_ngx_s.lib; omit it for WARP+MOCK cases.'
@@ -175,7 +188,7 @@ if ($usesNativeNgx) {
     }
 }
 if ($BridgeCase -and $Suite -notcontains 'bridge-motion') { throw '-BridgeCase requires -Suite bridge-motion (or all).' }
-$productionHeaderSuites = @('vulkan-control-mask','fg-native','bridge-motion','look-motion-ring')
+$productionHeaderSuites = @('vulkan-control-mask','fg-native','bridge-motion','dx11-present-native','look-motion-ring')
 if (@($Suite | Where-Object { $_ -in $productionHeaderSuites }).Count -gt 0) {
     # These fixtures compile the actual add-on header, including Intel SDK
     # types and generated Vulkan bytecode even when SDK operations are mocked.
@@ -327,7 +340,7 @@ foreach ($item in $Suite) {
         if ($item -eq 'vulkan-control-mask') { $arguments += "/I$VulkanIncludeDirectory" }
         $link += @('user32.lib','gdi32.lib','ole32.lib','psapi.lib','d3dcompiler.lib')
         $ngxLink = $productionNgx
-        if (($item -in @('fg-native','vulkan-control-mask') -or ($item -eq 'bridge-motion' -and $bridgeNativeNgx)) -and $NativeNgxSdkLibraryDirectory) {
+        if (($item -in @('fg-native','vulkan-control-mask','dx11-present-native') -or ($item -eq 'bridge-motion' -and $bridgeNativeNgx)) -and $NativeNgxSdkLibraryDirectory) {
             $arguments += '/DNR_NEXUS_TEST_NATIVE_NGX'
             $ngxLink = Join-Path $NativeNgxSdkLibraryDirectory 'nvsdk_ngx_s.lib'
         }
@@ -347,6 +360,7 @@ foreach ($item in $Suite) {
             $arguments += '/DNR_NEXUS_TEST_FOVEATED_NR_NATIVE'
         }
         $link += 'mfuuid.lib'
+        if ($item -eq 'dx11-present-native') { $link += 'shell32.lib' }
     }
     if ($explicitMode -and $DevControlMode -eq 'On') { $arguments += '/DNR_NEXUS_DEV_CONTROL' }
     if ($explicitMode -and $DevControlMode -eq 'Off') { $arguments += '/UNR_NEXUS_DEV_CONTROL' }
@@ -395,7 +409,7 @@ foreach ($item in $Suite) {
         $inputPaths += $fixtureSource
         $inputPaths += @((Get-Content -LiteralPath $fixtureDependencies -Raw | ConvertFrom-Json).Data.Includes)
     }
-    if ($item -eq 'bridge-motion' -and $BridgeCase -contains 'ordinary-present-prequeue') {
+    if ($item -eq 'bridge-motion' -and $bridgeCases -contains 'ordinary-present-prequeue') {
         # Separate real loader identity for the two mocked model Providers.
         # Its name is intentionally not a vendor runtime discovery name.
         $fixtureSource = Join-Path $testRoot 'native_runtime_fixture.cpp'
@@ -432,9 +446,14 @@ foreach ($item in $Suite) {
     if ($skipVulkanRun) {
         Write-Host "$item compiled; execution skipped under -SoftwareOnly because it requires a native Vulkan GPU and loader."
     }
+    if ($item -eq 'dx11-present-native') {
+        @($NativeReShadeHostPath, $NativeNgxRuntimePath) | ForEach-Object {
+            @{path=$_; sha256=(Get-FileHash -LiteralPath $_).Hash}
+        } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $directory 'native-runtime-inputs.json') -Encoding utf8
+    }
     if (-not $BuildOnly -and -not $skipVulkanRun) {
         if ($item -eq 'bridge-motion') {
-            $bridgeCases = if ($BridgeCase.Count) { $BridgeCase } else { @('') }
+
             foreach ($case in $bridgeCases) {
                 $bridgeArguments = @()
                 $suffix = ''
@@ -485,6 +504,30 @@ foreach ($item in $Suite) {
                 }
                 if (-not $SoftwareOnly) { Invoke-TestProcess $exe $directory "hardware$suffix" $bridgeArguments }
                 Invoke-TestProcess $exe $directory "warp$suffix" (@('--warp') + $bridgeArguments)
+            }
+        } elseif ($item -eq 'dx11-present-native') {
+            foreach ($case in @('neutral','guided')) {
+                $runDirectory = Initialize-TestOutput (Join-Path $directory $case)
+                try {
+                    $hostLink = Join-Path $runDirectory 'ReShade64.dll'
+                    Add-TestReadOnlyInputLink -Directory $runDirectory -Source $NativeReShadeHostPath -Destination $hostLink
+                    $runtimeLink = Join-Path $runDirectory 'nvngx_dlssnr.dll'
+                    $runtimeAsset = @{
+                        Directory=$runDirectory; Source=$NativeNgxRuntimePath; Destination=$runtimeLink
+                        SharedFixtureRoot=(Get-TestSharedNgxDepot)
+                    }
+                    Add-TestReadOnlyInputLink @runtimeAsset
+                    foreach ($generated in @('ReShade.ini','Preset.ini','Witness.fx')) {
+                        Register-TestDisposable -Directory $runDirectory -Path (Join-Path $runDirectory $generated) -Kind 'fixture-source'
+                    }
+                    $fixtureArguments = @($hostLink, $NativeNgxProjectIdPath, $runDirectory) | ForEach-Object { '"' + $_ + '"' }
+                    if ($case -eq 'guided') { $fixtureArguments += '--guided' }
+                    Invoke-TestProcess $exe $runDirectory 'same-buffer' $fixtureArguments -TimeoutMilliseconds 65000
+                } catch {
+                    Complete-TestOutput $runDirectory -Outcome Failed
+                    throw
+                }
+                Complete-TestOutput $runDirectory
             }
         } elseif ($item -eq 'fg-native' -and $NativeCase.Count) {
             foreach ($case in $NativeCase) {
@@ -758,7 +801,8 @@ foreach ($item in $Suite) {
                 if ($NativeCase.Count) { $NativeCase }
                 else { 'test', 'f5-mixed', 'control-mask', 'adaptive-fg-service', 'adaptive-inline', 'present-guide-models', 'late-bridge-ownership' }
             }
-            'bridge-motion' { $BridgeCase }
+            'bridge-motion' { $bridgeCases }
+            'dx11-present-native' { 'neutral', 'guided' }
             default { 'test' }
         }
         $result['buildIdentity'] = [ordered]@{
@@ -780,6 +824,9 @@ foreach ($item in $Suite) {
         $result['providerFixture'] = @{ name = [IO.Path]::GetFileName($providerFixture); sha256 = $providerFixtureHash }
     }
     if ($skipVulkanRun) { $result.skip_reason = 'software_only_native_gpu_required' }
+    if ($item -eq 'dx11-present-native' -and $result.run -eq 'passed') {
+        $result.evidence = 'NATIVE_NGX'
+    }
     if ($item -eq 'temporal-ffx-vulkan' -and $result.run -eq 'passed') {
         $receipt = @(Get-Content -LiteralPath (Join-Path $directory 'test.stdout.log') |
             Where-Object { $_ -cmatch '^PASS ffx Vulkan output limit evidence=MOCK calls=[1-9][0-9]* owned_i=[1-9][0-9]*$' })

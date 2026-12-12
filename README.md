@@ -206,7 +206,11 @@ Run software regressions with `pwsh ./tools/run-tests.ps1 -Suite all -SoftwareOn
 Vulkan tests prepare pinned, SHA-256-checked public headers under `.local/`.
 `SoftwareOnly` compiles this native GPU case without running it; omit that switch
 to execute it. Software tests need no NGX SDK library; explicit native NGX cases
-require the SDK library and runtime paths.
+require the SDK library and runtime paths. For the D3D11 final Present color
+regression, use the opt-in suite `dx11-present-native` with
+`-NativeReShadeHostPath`, `-NativeNgxSdkLibraryDirectory`, `-NativeNgxRuntimePath` and
+`-NativeNgxProjectIdPath`. Use a separate, project-owned full ReShade Add-on
+DLL, not a game installation.
 
 For an offscreen view of the production menu, run `pwsh ./tools/preview-ui.ps1`
 with a Python containing NumPy/Pillow (`-PythonExecutable <python.exe>`).
@@ -461,7 +465,10 @@ pwsh ./tools/package.ps1
 软件回归入口为 `pwsh ./tools/run-tests.ps1 -Suite all -SoftwareOnly`。
 Vulkan 测试会在 `.local/` 准备固定且校验 SHA-256 的公开头文件；`SoftwareOnly`
 只编译该原生 GPU 用例，省略此开关才能运行。软件测试不需要 NGX SDK 库，
-显式原生 NGX 用例才需要指定 SDK 库及 Runtime。
+显式原生 NGX 用例才需要指定 SDK 库及 Runtime。D3D11 最终 Present 画面回归用例
+`dx11-present-native` 需显式选择，并指定 `-NativeReShadeHostPath`、
+`-NativeNgxSdkLibraryDirectory`、`-NativeNgxRuntimePath` 和 `-NativeNgxProjectIdPath`；
+请使用项目内独立的 ReShade 完整 Add-on DLL，不直接使用游戏内安装文件。
 
 开发时可用 `pwsh ./tools/preview-ui.ps1` 离屏查看生产菜单，Python 需 NumPy／Pillow
 （可传 `-PythonExecutable <python.exe>`）。直接打开 `artifacts/ui-snapshots/latest/index.html`。

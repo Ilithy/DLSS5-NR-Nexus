@@ -430,6 +430,9 @@ std::vector<unsigned char> Read12(ID3D12Resource* texture, UINT pixel_bytes,
 }
 #include "d3d11_present_stage_resolution_cases.hpp"
 #include "d3d11_bridge_adaptive_cases.hpp"
+#define NR_NEXUS_TEST_OUTPUT_RUNTIME_ONLY
+#include "adaptive_ui_cases.hpp"
+#undef NR_NEXUS_TEST_OUTPUT_RUNTIME_ONLY
 int main(int argc, char** argv) {
   try {
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -1600,6 +1603,84 @@ int main(int argc, char** argv) {
           native::bridge_force_snippet.store(old_snippet);
         }
         Check(native::bridge_timeouts.load() == timeouts_before, "all short gates released before the watchdog");
+        {
+          struct Runtime final : OutputRuntimeFixture {
+            explicit Runtime(host::Swapchain* owner) : OutputRuntimeFixture(false), owner(owner) {}
+            uint64_t get_native() const override { return owner->get_native(); }
+            void* get_hwnd() const override { return owner->get_hwnd(); }
+            reshade::api::device* get_device() override { return owner->get_device(); }
+            reshade::api::command_queue* get_command_queue() override { return &owner->queue; }
+            uint32_t get_back_buffer_count() const override { return owner->get_back_buffer_count(); }
+            reshade::api::resource get_back_buffer(uint32_t index) override { return owner->get_back_buffer(index); }
+
+            host::Swapchain* const owner;
+          } runtime(&application);
+          application.queue.native = context.Get();
+          native::present_guides = native::kPresentGuidesOptional;
+          native::present_frames = 0;
+          native::independent_fg_enabled = 0;
+          native::OnInitEffectRuntime(&runtime);
+
+          // Match an actual on-this-output disabled consumer, rather than
+          // accidentally passing a case with no SDK owner at all.
+          const auto off_handle = reinterpret_cast<void*>(uintptr_t{0x8460});
+          auto sdk_off = std::make_shared<xefg::internal::Context>();
+          sdk_off->application_swapchain_identity = application.get_native();
+          sdk_off->epoch = sdk_off->ordinary_off_epoch = 11;
+          sdk_off->bridge_context_ready = sdk_off->bridge_proxy_ready = true;
+          xefg::internal::state.contexts.emplace(off_handle, sdk_off);
+          const auto access = xefg::QueryOrdinaryPresent(application.get_native(), buffer, identity);
+          Check(access.context == reinterpret_cast<uintptr_t>(off_handle) && xefg::OrdinarySdkInactive(access),
+                "guided late Present owns a verified inactive consumer on this output");
+
+          // Two distinct scene colors and the existing real D3D11 readback
+          // force the regression past mere successful model/submit counters.
+          const auto early = first_source;
+          auto late = early;
+          for (size_t pixel = 0; pixel < late.size(); pixel += 4) late[pixel] = 0x3900;
+          const auto raw_late = [&] {
+            const auto* first = reinterpret_cast<const uint8_t*>(late.data());
+            return std::vector<uint8_t>(first, first + late.size() * sizeof(uint16_t));
+          }();
+          const auto* guide_source = reinterpret_cast<const NVSDK_NGX_Handle*>(&runtime);
+          bool complete = false;
+          for (unsigned attempt = 0; !complete && attempt < 8; ++attempt) {
+            const auto model_count = model_observations.size();
+            const auto copies = copy_backs;
+            const auto guided = native::present_guides_real.load();
+            ++native::present_generation;
+            raw_context->UpdateSubresource(backbuffer, 0, nullptr, early.data(), adaptive_output_width * 8, 0);
+            params::OwnedParameters game;
+            game.Set(NVSDK_NGX_Parameter_Color, backbuffer);
+            game.Set(NVSDK_NGX_Parameter_Output, backbuffer);
+            game.Set(NVSDK_NGX_Parameter_MotionVectors, present_motion.Get());
+            game.Set(NVSDK_NGX_Parameter_Depth, present_depth.Get());
+            native::CapturePresentGuides11(context.Get(), guide_source, &game);
+            native::RunPresentPath(&application.queue, &application);
+            Check(native::late_bridge_presents.size() == 1 && native::late_bridge_presents.back().guide_serial != 0
+                      && model_observations.size() == model_count && copies == copy_backs,
+                  "guided ordinary Present must leave the sole color write to the late turn");
+            native::OnOrdinaryBeginEffects(&runtime, nullptr, {reinterpret_cast<uintptr_t>(backbuffer)}, {});
+            Check(native::late_bridge_presents.size() == 1 && model_observations.size() == model_count,
+                  "a same-backbuffer manual FX callback cannot consume the late turn");
+            raw_context->UpdateSubresource(backbuffer, 0, nullptr, late.data(), adaptive_output_width * 8, 0);
+            native::OnLateBridgeOverlay(&runtime);
+            Check(native::late_bridge_presents.empty(), "runtime overlay consumes the guided ticket once");
+            native::OnLateBridgeOverlay(&runtime);
+            if (native::present_guides_real.load() == guided + 1) {
+              const auto edited = consume();
+              Check(copy_backs == copies + 1 && model_observations.size() == model_count + 2
+                        && edited != raw_late,
+                    "the actual final consumer reads the whole two-Pass guided edit, not the late producer's RAW");
+              complete = true;
+            }
+          }
+          Check(complete, "guided late WARP Present reaches a real edited backbuffer");
+          xefg::internal::state.contexts.erase(off_handle);
+          native::OnDestroyEffectRuntime(&runtime);
+          std::cout << "BRIDGE_GUIDED_LATE_PRESENT guides=native owner=off external_fx=before_producer "
+                       "ordinary_writes=0 overlay_writes=1 final_color=nr passes=2\n";
+        }
         native::RetirePresentStream(&application);
         host::Dispatch<reshade::addon_event::destroy_swapchain>(&application, false);
         native::ReleaseBridge();

@@ -25,6 +25,9 @@ struct Device final : nr::test::vk::DeviceApiStubs {
   ID3D11Device* native = nullptr;
   uint64_t get_native() const override { return reinterpret_cast<uintptr_t>(native); }
   reshade::api::device_api get_api() const override { return reshade::api::device_api::d3d11; }
+  reshade::api::resource get_resource_from_view(reshade::api::resource_view view) const override {
+    return {view.handle};
+  }
 };
 
 struct Queue final : reshade::api::command_queue {

@@ -6,7 +6,7 @@
 // CPU ReShade interfaces for owner matching.
 namespace fixture_rate = renodx::addons::dlss5::output_framerate;
 namespace fixture_runtime = renodx::addons::dlss5::internal;
-struct OutputRuntimeFixture final : reshade::api::effect_runtime {
+struct OutputRuntimeFixture : reshade::api::effect_runtime {
   struct Device final : reshade::api::device, IUnknown {
     reshade::api::resource_desc description{};
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** output) override {

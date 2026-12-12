@@ -18,10 +18,14 @@
 #include <fg_native_options.hpp>
 
 std::string interval_diagnostic;
+size_t sdk_present_diagnostics = 0;
 #ifndef FG_XEFG_TEST_CUSTOM_LOGGER
 extern "C" __declspec(dllexport) void ReShadeLogMessage(void*, int, const char* message) {
   if (std::strstr(message, "DLSS5 FG interval ") != nullptr) {
     interval_diagnostic = message;
+  }
+  if (std::strstr(message, "present_handoff event=sdk_present_return") != nullptr) {
+    ++sdk_present_diagnostics;
   }
 }
 #endif
@@ -417,6 +421,143 @@ struct Session {
     Check(SUCCEEDED(adapter::ProxyHooks<0>::Present(proxy.Get(), 0, flags)), "proxy present forwarding");
   }
 };
+
+
+void TestStockOffSourceTurn(Gpu* gpu, const Session& session) {
+  namespace outputs = renodx::addons::dlss5::output_framerate;
+  struct HostSwapchain : ReceiptSwapchain {
+    explicit HostSwapchain(IUnknown* color) : ReceiptSwapchain(nullptr) { current_back_buffer = color; }
+    HRESULT STDMETHODCALLTYPE GetSourceSize(UINT* width, UINT* height) override {
+      *width = 8;
+      *height = 8;
+      return S_OK;
+    }
+  };
+  const auto buffer = adapter::CurrentPresentColor(session.proxy.Get());
+  const auto color = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(buffer.Get()));
+  const auto queue = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(gpu->queue.Get()));
+  auto& context = *session.context;
+  ComPtr<HostSwapchain> host;
+  host.Attach(new HostSwapchain(buffer.Get()));
+  const auto owner = reinterpret_cast<uintptr_t>(&session);
+  outputs::RegisterPresentOutput(owner, reinterpret_cast<uintptr_t>(context.device_identity.Get()),
+      context.proxy_identity, std::array{color});
+  auto source = std::make_shared<adapter::BridgeSourceSwapchain>();
+  source->owner = owner;
+  source->identity = context.proxy_identity;
+  source->stock_host = host.Get();
+  adapter::state.bridge_swapchains.emplace(owner, source);
+  const auto output = outputs::MatchPresentOutput(owner, color);
+  const auto physical = outputs::MatchPresentColorOwner(output, color);
+  Check(output.swapchain == context.proxy_identity && physical.swapchain == owner
+          && output != physical, "distinct SDK receiver view and original stock host owner");
+  const auto native = xefg::QueryOrdinaryPresent(context.proxy_identity, color, output);
+  const auto writer = xefg::QueryOrdinaryPresent(owner, color, output);
+  Check(native.allowed && writer.allowed && writer.requires_off_turn, "stock guarded path exercises the real SDK ownership requirement");
+  const auto check = [&](adapter::PresentUpdate update, uint64_t token, bool allow) {
+    adapter::BridgeSourcePresent entry(host.Get(), 0);
+    entry.update = update;
+    entry.stock_host_turn = token;
+    Check((xefg::StockOffSourceTurn(native, queue) != 0) == allow
+            && (xefg::StockOffSourceTurn(writer, queue) != 0) == allow,
+          "stock callback and actual producer alias agree on full-source geometry");
+    bool written = false;
+    if (allow) {
+      Check(xefg::WithOrdinaryPresentCommit(writer, [&] { written = true; }, true, {}, token) && written,
+            "one validated stock source executes under the existing final ownership lock");
+      written = false;
+      context.fresh_id = true;
+      Check(!xefg::WithOrdinaryPresentCommit(writer, [&] { written = true; }, true, {}, token) && !written,
+            "a concurrently tagged SDK color invalidates the stock write at the final lock");
+      context.fresh_id = false;
+    }
+  };
+  RECT part{0, 0, 7, 8};
+  RECT full{0, 0, 8, 8};
+  POINT offset{1, 0};
+  DXGI_PRESENT_PARAMETERS known_full{.DirtyRectsCount = 1, .pDirtyRects = &full};
+  DXGI_PRESENT_PARAMETERS known_local{.DirtyRectsCount = 1, .pDirtyRects = &part};
+  DXGI_PRESENT_PARAMETERS known_scroll{.pScrollRect = &part, .pScrollOffset = &offset};
+  check({}, 1, true);
+  check({.present1 = true, .parameters = &known_full}, 2, true);
+  check({.present1 = true, .parameters = &known_local}, 3, false);
+  check({.present1 = true, .parameters = &known_scroll}, 4, false);
+  {
+    adapter::BridgeSourcePresent outer(host.Get(), 0);
+    outer.update = {.present1 = true, .parameters = &known_scroll};
+    check({}, 5, false);
+  }
+  check({}, 0, false);
+  outputs::DestroyPresentOutput(owner);
+  xefg::ForgetBridgeSourceSwapchain(owner);
+  std::cout << "PASS stock XeFG Off writer uses actual full source and SDK owner aliases\n";
+}
+
+void TestColdOrdinaryOffReceipt(Gpu* gpu) {
+  Session session(gpu);
+  auto& context = *session.context;
+  context.enabled = false;
+  context.bridge_proxy_ready = true;
+  // Real Intel can return a D3D12 object to GetDevice(ID3D11Device).
+  const auto device = reinterpret_cast<uintptr_t>(gpu->device.Get());
+  context.bridge_proxy_observation = {.device11_result = S_OK, .device12_result = S_OK,
+      .returned_device_identity = device, .device11_interface_result = E_NOINTERFACE,
+      .device12_interface_result = S_OK, .device12_interface_identity = device, .returned_device_request = 11};
+  context.ui_composition = false;
+  context.get_status = +[](void*, xefg::abi::PresentStatus* result) -> int32_t {
+    *result = {.frames_presented = 1};
+    return 0;
+  };
+  const auto finish = [&](UINT flags, HRESULT result) {
+    auto frame = adapter::BeginPresent(session.proxy.Get(), flags);
+    Check(frame.context == session.context, "cold Off samples come from the exact SDK proxy");
+    adapter::EndPresent(&frame, result);
+  };
+  Check(context.ordinary_off_epoch == 0, "cold SDK proxy has no explicit Disable receipt");
+  finish(DXGI_PRESENT_TEST, S_OK);
+  finish(0, DXGI_STATUS_OCCLUDED);
+  Check(context.ordinary_off_epoch == 0, "TEST and occlusion cannot establish Off");
+
+  auto older = adapter::BeginPresent(session.proxy.Get(), 0);
+  auto newer = adapter::BeginPresent(session.proxy.Get(), 0);
+  adapter::EndPresent(&older, S_OK);
+  adapter::EndPresent(&newer, S_OK);
+  Check(context.ordinary_off_epoch == 0, "overlapping presents cannot certify an exact SDK receipt");
+
+  context.bridge_proxy_observation.device11_interface_result = S_OK;
+  finish(0, S_OK);
+  Check(context.ordinary_off_epoch == 0, "a genuine D3D11 interface must not enter the native cold route");
+  context.bridge_proxy_observation.device11_interface_result = E_NOINTERFACE;
+  finish(0, S_OK);
+  Check(context.ordinary_off_epoch == context.epoch, "exact cold base-only present establishes SDK Off without SetEnabled");
+  TestStockOffSourceTurn(gpu, session);
+#ifndef FG_XEFG_TEST_CUSTOM_LOGGER
+  const auto log_off = [&](HRESULT status) {
+    auto frame = adapter::BeginPresent(session.proxy.Get(), 0);
+    auto early = frame.ordinary_off.access;
+    early.call = 0;
+    xefg::ObserveOrdinaryPresentSubmission(early, {.reason = "submitted", .recording = {1, 1}});
+    frame.trace_handoff = false;
+    frame.ordinary_claim = xefg::OrdinaryPresentClaim::COVERED;
+    const auto count = sdk_present_diagnostics;
+    adapter::EndPresent(&frame, status);
+    return sdk_present_diagnostics - count;
+  };
+  Check(log_off(DXGI_STATUS_OCCLUDED) == 1 && context.ordinary_off_logged_epoch == 0,
+        "an occluded SDK return remains logged but cannot use the first successful Off sample");
+  Check(log_off(S_OK) == 1 && context.ordinary_off_logged_epoch == context.epoch,
+        "early ordinary writes cannot hide the first actually accepted Off return");
+  Check(log_off(S_OK) == 0 && log_off(E_FAIL) == 1, "steady Off suppresses success repeats, retaining SDK failures");
+#endif
+  context.ordinary_off_epoch = 0;
+  context.get_status = +[](void*, xefg::abi::PresentStatus* result) -> int32_t {
+    *result = {.frames_presented = 2, .enabled = 1};
+    return 0;
+  };
+  finish(0, S_OK);
+  Check(context.ordinary_off_epoch == 0 && context.bridge_present_fg_on, "actually enabled receipt cannot establish Off");
+  std::cout << "PASS exact cold D3D12 SDK Off receipt\n";
+}
 
 void TestRouteDiagnostics(Gpu* gpu) {
   Session session(gpu);
@@ -1704,6 +1845,7 @@ int main(int argc, char** argv) {
     adapter::proxies[0].real[1] = reinterpret_cast<void*>(&FakePresent1);
     xefg::Configure(&Service, &Prepare, nullptr, &Requested);
     Gpu gpu;
+    TestColdOrdinaryOffReceipt(&gpu);
     TestRouteDiagnostics(&gpu);
     xefg::Configure(&Service, &Prepare, nullptr, &Requested, false, false);
     Check(!adapter::sdk_detours_enabled.load(), "XeFG SDK detour diagnostic switch did not latch");

@@ -32234,12 +32234,20 @@ inline void CancelDx12HostColor(reshade::api::swapchain* swapchain) {
 
 // True means this exact callback already belongs to native FG, or its
 // ordinary colour will run later at the matching host overlay.
-inline bool ResolveDx12HostColorTurn(reshade::api::command_queue* queue, reshade::api::swapchain* swapchain, bool auto_fallback) {
+inline bool ResolveDx12HostColorTurn(reshade::api::command_queue* queue, reshade::api::swapchain* swapchain,
+    bool auto_fallback, bool implicit_full_update = true) {
   if (queue == nullptr || swapchain == nullptr || queue->get_device() == nullptr
       || queue->get_device()->get_api() != reshade::api::device_api::d3d12
       || swapchain->get_back_buffer_count() == 0) return false;
   const auto attempt = CurrentOrdinaryPresentAttempt(swapchain);
   if (!attempt) return false;
+  if (!implicit_full_update) {
+    // Only the stock source contract can certify a full explicit update and rule out scroll.
+    RuntimeLock lock(runtime_mutex);
+    const auto entry = ordinary_present_attempts.find(swapchain);
+    if (entry == ordinary_present_attempts.end() || entry->second.attempt != attempt
+        || entry->second.stock_host_turn == 0) return false;
+  }
   const auto native = swapchain->get_native();
   const auto color = swapchain->get_current_back_buffer();
   const auto output = output_framerate::MatchPresentOutput(reinterpret_cast<uintptr_t>(swapchain), color.handle);
@@ -32268,6 +32276,8 @@ inline bool ResolveDx12HostColorTurn(reshade::api::command_queue* queue, reshade
     }
   }
   if (OtherFgOwnsTemporalOutput(output)) return false;
+  // A stock SDK-Off turn also stays live through the matching overlay.
+  // Writing in the public Present event would leave later scene producers free to replace it.
   Microsoft::WRL::ComPtr<IDXGISwapChain1> chain;
   if (FAILED(reinterpret_cast<IUnknown*>(native)->QueryInterface(IID_PPV_ARGS(&chain)))) return false;
   // An ordinary DX12 Present can have host or add-on producers even without
@@ -32689,8 +32699,11 @@ inline void OnPresent(
       after_producers = true;
     });
   }
-  if (!after_producers && !observe_dx11_temporal && source == nullptr && destination == nullptr && dirty_rect_count == 0) {
-    GuardHook([&] { after_producers = ResolveDx12HostColorTurn(queue, swapchain, fg_fallback); });
+  if (!after_producers && !observe_dx11_temporal) {
+    GuardHook([&] {
+      after_producers = ResolveDx12HostColorTurn(queue, swapchain, fg_fallback,
+          source == nullptr && destination == nullptr && dirty_rect_count == 0);
+    });
   }
   if (!after_producers) {
     if (observe_dx11_temporal) {
@@ -42488,10 +42501,7 @@ inline void RegisterReShadeCallbacks() {
   reshade::register_event<reshade::addon_event::destroy_swapchain>(internal::OnDestroySwapchain);
   reshade::register_event<reshade::addon_event::present>(internal::OnPresent);
   reshade::register_event<reshade::addon_event::finish_present>(internal::OnFinishPresent);
-  reshade::register_event<reshade::addon_event::reshade_begin_effects>(
-      +[](reshade::api::effect_runtime* runtime, reshade::api::command_list*, reshade::api::resource_view, reshade::api::resource_view) {
-        internal::GuardHook([&] { internal::ObserveOrdinaryPresentEffects(runtime, true); });
-      });
+  reshade::register_event<reshade::addon_event::reshade_begin_effects>(internal::OnOrdinaryBeginEffects);
   reshade::register_event<reshade::addon_event::init_effect_runtime>(internal::OnInitEffectRuntime);
   reshade::register_event<reshade::addon_event::init_effect_runtime>(internal::OnUpdateInit);
   reshade::register_event<reshade::addon_event::reshade_present>(internal::OnUpdatePresent);

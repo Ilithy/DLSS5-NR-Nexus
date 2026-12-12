@@ -860,6 +860,7 @@ struct OrdinaryPresentOwnerState {
   fg::xefg::OrdinaryPresentAccess event_access;
   uintptr_t sdk_owner = 0;
   uint64_t sdk_call = 0;
+  uint64_t stock_host_turn = 0;
   bool pre_effects_full_color = false;
   bool off_recording = false;
   bool producer_conflict = false;
@@ -930,7 +931,8 @@ inline void InvalidateOrdinaryPresentAttemptsLocked(uintptr_t swapchain = 0, boo
 }
 
 inline bool OrdinaryOffSettlementPending(const OrdinaryPresentOwnerState& state) {
-  if (state.sdk_call == 0 || !state.receipt.executed || state.off_recording || state.receipt.call != state.sdk_call) {
+  if (state.sdk_call == 0 || !state.receipt.executed || state.off_recording
+      || (state.receipt.call != state.sdk_call && state.stock_host_turn == 0)) {
     return false;
   }
   const auto current = fg::xefg::QueryOrdinaryPresent(state.swapchain, state.backbuffer, state.output);
@@ -1009,6 +1011,7 @@ inline fg::xefg::OrdinaryPresentAttempt BeginOrdinaryPresentAttempt(
       .output = output, .swapchain = native_swapchain, .backbuffer = native_backbuffer, .queue = native_queue,
       .event_access = access,
       .sdk_owner = (scoped_off ? turn->access.owner : 0), .sdk_call = (scoped_off ? turn->access.call : 0),
+      .stock_host_turn = (full_pre_effects && !scoped_off ? fg::xefg::StockOffSourceTurn(access, native_queue) : 0),
       .pre_effects_full_color = full_pre_effects, .off_recording = scoped_off && full_pre_effects};
   std::erase_if(ordinary_present_event_attempts, [&](const auto& previous) {
     const auto found = ordinary_present_attempts.find(reinterpret_cast<const void*>(previous.owner));
@@ -4432,7 +4435,14 @@ inline void ClaimOrdinaryOffPresentColour(const fg::xefg::OrdinaryOffPresent& tu
         || CurrentOrdinaryPresentAttempt(owner) != attempt || attempt.owner != turn.physical_output.swapchain
         || found->second.backbuffer != turn.access.backbuffer) return;
     auto& state = found->second;
-    if (turn.input_rejection != nullptr || state.sdk_call != turn.access.call || state.sdk_owner != turn.access.owner) return;
+    if (turn.input_rejection != nullptr) return;
+    const bool stock_source = state.stock_host_turn != 0 && state.sdk_call == 0
+        && state.stock_host_turn == fg::xefg::StockHostPresentTurn(attempt.owner);
+    if (stock_source) {
+      if (!fg::xefg::BindOrdinaryOffPresentAttempt(turn, attempt, "off_stock_host_attempt")) return;
+    } else if (state.sdk_call != turn.access.call || state.sdk_owner != turn.access.owner) {
+      return;
+    }
     state.off_recording = false;
     if (!state.receipt.executed) return;
     RefreshOrdinaryPresentCompletionLocked();
@@ -4449,6 +4459,10 @@ inline void ClaimOrdinaryOffPresentColour(const fg::xefg::OrdinaryOffPresent& tu
     if (rejection == nullptr) {
       rejection = (state.queue == 0 || receipt.submission.queue != state.queue ? "off_ordinary_producer_queue_unconfirmed"
           : OrdinaryPresentReceiptRejection(&state, turn.queue, turn.access.output, 0, 0, turn.width, turn.height));
+    }
+    if (stock_source) {
+      state.sdk_call = turn.access.call;
+      state.sdk_owner = turn.access.owner;
     }
     fg::xefg::AcceptOrdinaryOffPresentReceipt(turn, receipt, rejection == nullptr ? Claim::COVERED : Claim::CONFLICT,
         rejection != nullptr ? rejection : "off_ordinary_owner_receipt");
@@ -4608,6 +4622,7 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
   }
   const bool mixed = target.stage_execution_plan != nullptr;
   fg::xefg::OrdinaryPresentAttempt off_attempt;
+  uint64_t stock_host_turn = 0;
   if (target.ordinary_attempt) {
     const auto owner = ordinary_present_attempts.find(reinterpret_cast<const void*>(target.ordinary_attempt.owner));
     if (owner == ordinary_present_attempts.end() || owner->second.attempt != target.ordinary_attempt
@@ -4615,8 +4630,11 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
     if (owner->second.off_recording) {
       off_attempt = target.ordinary_attempt;
     }
+    stock_host_turn = owner->second.stock_host_turn;
   }
-  if (!mixed && target.domain == present_restore_scope::Domain::FINAL_PRESENT && write_access.requires_off_turn) {
+  const bool stock_off = stock_host_turn != 0 && stock_host_turn == fg::xefg::StockOffSourceTurn(
+      write_access, reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(native_queue)));
+  if (!stock_off && !mixed && target.domain == present_restore_scope::Domain::FINAL_PRESENT && write_access.requires_off_turn) {
     const auto* turn = fg::xefg::CurrentOrdinaryOffPresent();
     if (!off_attempt || turn == nullptr || turn->input_rejection != nullptr
         || !fg::xefg::MatchesOrdinaryOffAccess(*turn, write_access) || !fg::xefg::OrdinarySdkInactive(write_access)) {
@@ -5255,8 +5273,11 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
     execute_owned(list);
     return true;
   };
-  const bool write_permitted = fg::xefg::WithOrdinaryPresentCommit(
-      write_access, execute_color, static_cast<bool>(off_attempt), off_attempt);
+  const bool write_permitted = (!stock_off || stock_host_turn == fg::xefg::StockOffSourceTurn(
+      write_access, reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(native_queue))))
+      && fg::xefg::WithOrdinaryPresentCommit(
+          write_access, execute_color, stock_off || static_cast<bool>(off_attempt), off_attempt,
+          (stock_off ? stock_host_turn : 0));
   if (!write_permitted) {
     fg::xefg::ObserveOrdinaryPresentSubmission(write_access,
         {.reason = (handoff_wait_failed ? "handoff_queue_wait_failed" : "write_permission_revoked"),
@@ -6641,6 +6662,7 @@ struct LateBridgePresent {
   uint64_t native_swapchain = 0;
   reshade::api::resource backbuffer;
   uint32_t buffer_index = 0;
+  uint64_t guide_serial = 0;
   reshade::api::color_space color_space = reshade::api::color_space::unknown;
   output_framerate::OutputIdentity output;
   fg::xefg::OrdinaryPresentAccess access;
@@ -6673,7 +6695,8 @@ inline void RejectNativeFgFinalComparison() {
 inline void RunPresentPath(
     reshade::api::command_queue* queue, reshade::api::swapchain* swapchain,
     bool auto_fallback = false, OrdinaryPresentColorTurn color_turn = OrdinaryPresentColorTurn::PRESENT,
-    bool* late_gap_named = nullptr, Dx11PreEffectsFallback* dx11_pre_effects = nullptr) {
+    bool* late_gap_named = nullptr, Dx11PreEffectsFallback* dx11_pre_effects = nullptr,
+    uint64_t late_bridge_guide_serial = 0) {
   const bool late_bridge = (color_turn == OrdinaryPresentColorTurn::PRE_OVERLAY);
   const bool deferred = late_bridge || color_turn == OrdinaryPresentColorTurn::SDK_FORWARD;
   const auto monitor_attempt = CurrentOrdinaryPresentAttempt(swapchain);
@@ -6696,7 +6719,15 @@ inline void RunPresentPath(
   const auto ordinary_access = fg::xefg::QueryOrdinaryPresent(swapchain_identity, backbuffer_identity, output);
   const bool scoped_off = off_turn != nullptr && swapchain != nullptr && (ordinary_access.owner == off_turn->access.owner
       || (off_turn->access.backbuffer != 0 && off_turn->access.backbuffer == backbuffer_identity));
-  if (d3d12_output && ordinary_access.allowed && !scoped_off && ordinary_access.requires_off_turn) {
+  const auto stock = (owner_attempt && !scoped_off && ordinary_access.requires_off_turn
+      ? fg::xefg::StockHostPresentTurn(owner_attempt.owner) : 0);
+  const bool stock_off = stock != 0 && [&] {
+    RuntimeLock lock(runtime_mutex);
+    const auto owner = ordinary_present_attempts.find(swapchain);
+    return owner != ordinary_present_attempts.end() && owner->second.attempt == owner_attempt
+        && owner->second.stock_host_turn == stock;
+  }();
+  if (d3d12_output && ordinary_access.allowed && !scoped_off && !stock_off && ordinary_access.requires_off_turn) {
     fg::xefg::ObserveOrdinaryPresentSubmission(ordinary_access, {.reason = "ordinary_sdk_consumer_parameters_unavailable"});
     CountNrDecline(NrDeclineReason::kPresentPreFg);
     return;
@@ -7727,12 +7758,16 @@ inline void RunPresentPath(
     }
   }
 
-  if (late_bridge && (!d3d11 || guides != nullptr || guides_mode != kPresentGuidesOptional || !fg::xefg::OrdinarySdkInactive(ordinary_access) || auto_fallback)) {
+  const auto guide_serial = (guides != nullptr ? guides->serial : 0);
+  if (late_bridge && (!d3d11 || guide_serial != late_bridge_guide_serial
+      || guides_mode != kPresentGuidesOptional || !fg::xefg::OrdinarySdkInactive(ordinary_access) || auto_fallback)) {
     CountNrDecline(NrDeclineReason::kPresentBusy);
     return;
   }
-  if (!stream.temporal_fg_owner && color_turn == OrdinaryPresentColorTurn::PRESENT && d3d11 && guides == nullptr
-      && guides_mode == kPresentGuidesOptional && !auto_fallback
+  const bool direct_host_color = back_format != DXGI_FORMAT_B8G8R8X8_UNORM
+      && back_format != DXGI_FORMAT_B8G8R8X8_UNORM_SRGB && back_format != DXGI_FORMAT_B8G8R8X8_TYPELESS;
+  if (!stream.temporal_fg_owner && color_turn == OrdinaryPresentColorTurn::PRESENT && d3d11
+      && (guide_serial == 0 || direct_host_color) && guides_mode == kPresentGuidesOptional && !auto_fallback
       && hook_point.load(std::memory_order_relaxed) == kHookPresent
       && fg::xefg::OrdinarySdkInactive(ordinary_access) && output && !screenshot::HasPending()) {
     std::scoped_lock phase_lock(overlay_listener_mutex);
@@ -7747,7 +7782,11 @@ inline void RunPresentPath(
           && runtime->get_current_back_buffer_index() == swapchain->get_current_back_buffer_index()
           && runtime->get_current_back_buffer() == backbuffer
           && output_framerate::IsCurrentOutput(output)) {
-        late_bridge_presents.push_back({.queue = queue, .swapchain = swapchain, .runtime = runtime, .runtime_generation = generation->second, .configuration = configuration_generation.load(), .native_swapchain = swapchain->get_native(), .backbuffer = backbuffer, .buffer_index = swapchain->get_current_back_buffer_index(), .color_space = color_space, .output = output, .access = ordinary_access, .had_nr = stream.nr_presents != 0});
+        late_bridge_presents.push_back({.queue = queue, .swapchain = swapchain, .runtime = runtime,
+            .runtime_generation = generation->second, .configuration = configuration_generation.load(),
+            .native_swapchain = swapchain->get_native(), .backbuffer = backbuffer,
+            .buffer_index = swapchain->get_current_back_buffer_index(), .guide_serial = guide_serial,
+            .color_space = color_space, .output = output, .access = ordinary_access, .had_nr = stream.nr_presents != 0});
         gap.ran = true;
         return;
       }
@@ -8113,11 +8152,20 @@ inline void OnLateBridgeOverlay(reshade::api::effect_runtime* runtime) {
   }
   bool gap_named = false;
   if (valid) {
-    // This callback precedes ImGui's GPU draw, including when Techniques is
-    // empty. Re-enter only the NR transaction, not the Present lifecycle.
-    GuardHook([&] { RunPresentPath(pending.queue, pending.swapchain, false, OrdinaryPresentColorTurn::PRE_OVERLAY, &gap_named); });
+    // ReShade's overlay is after public Present callbacks and effects, before UI drawing.
+    GuardHook([&] {
+      RunPresentPath(pending.queue, pending.swapchain, false, OrdinaryPresentColorTurn::PRE_OVERLAY,
+                     &gap_named, nullptr, pending.guide_serial);
+    });
   }
   if (!gap_named && pending.had_nr) present_gaps.fetch_add(1, std::memory_order_relaxed);
+}
+
+inline void OnOrdinaryBeginEffects(reshade::api::effect_runtime* runtime, reshade::api::command_list*,
+                                   reshade::api::resource_view, reshade::api::resource_view) {
+  // An add-on can render effects into the current backbuffer from its own
+  // public Present callback. This notification does not grant the late color turn.
+  GuardHook([&] { ObserveOrdinaryPresentEffects(runtime, true); });
 }
 
 inline void OnNativePresentObserved(IDXGISwapChain* swapchain, UINT flags,

@@ -953,10 +953,10 @@
       "state": "ready",
       "intent": [],
       "commands": [],
-      "producer": "The ordinary D3D11 Present selects actual Optional neutral input and records the sole matched runtime, current BB and completed SDK Off ownership.",
-      "consumer": "OnLateBridgeOverlay consumes the same Present ticket before overlay GPU drawing and reuses RunPresentPath and the existing bridge.",
-      "success": "The current composed color reaches every requested pass, is copied back once only after the full group, and remains before overlay rendering.",
-      "refusal": "Real guides, Required, FG On/unknown, other runtimes/outputs and revoked generations retain their existing paths.",
+      "producer": "Ordinary D3D11 Present with Optional guides records the sole matched runtime, current backbuffer and guide serial, where SDK ownership is absent or authoritatively Off.",
+      "consumer": "OnLateBridgeOverlay consumes the same Present ticket after public color producers and effects, before drawing the overlay. A manual effects call cannot consume it.",
+      "success": "Current composed color and the same actual native or neutral guides reach the complete NR group; the one copyback survives to the original Present.",
+      "refusal": "Required guides, guided indirect backbuffers, FG On/unknown, other runtimes/outputs and revoked guide or configuration generations retain their established paths.",
       "fallback": "A revoked late ticket is cancelled once; it is never replayed on a later Present.",
       "sources": [
         [
@@ -1292,8 +1292,9 @@
         { "suite": "bridge-motion", "name": "ordinary-present-prequeue", "log": "warp-ordinary-present-prequeue",
           "receipt": "^PASS case=ordinary-present-prequeue evidence=WARP\\+MOCK dev={dev} two_actual_first_readers=1 adjacent_pending=1 real_ngx=NOT_TESTED$",
           "existingTrace": true,
-          "scenarios": ["held-two-frames", "actual-first-readers", "late-owner-rejected", "wait-failed", "cold-original-provider", "same-provider"],
+          "scenarios": ["held-two-frames", "actual-first-readers", "late-owner-rejected", "wait-failed", "cold-original-provider", "same-provider", "guided-final-present"],
           "expect": {
+            "guided-final-present": "^BRIDGE_GUIDED_LATE_PRESENT guides=native owner=off external_fx=before_producer ordinary_writes=0 overlay_writes=1 final_color=nr passes=2$",
             "held-two-frames": "^BRIDGE_ORDINARY_PREQUEUE_HELD first=[0-9]+ second=[0-9]+ out=[0-9]+ done=[0-9]+ consumers_done=[0-9]+ (?<trace>passes=2,2 copies=1,1 cpu_waits=0 distinct_slots=1)$",
             "actual-first-readers": "^BRIDGE_ORDINARY_PREQUEUE_READERS frames=2 passes=2,2 gpu_pass_signatures=4 first_current=1 second_current=1 old_frame=0 originals=0$",
             "late-owner-rejected": "^BRIDGE_ORDINARY_PREQUEUE_REJECT kind=owner_epoch wait_calls=0 rejected_copies=0 committed=0 original_reader=1 first_reset=1,1 next_reset=0,0 recovered_copies=1,1$",

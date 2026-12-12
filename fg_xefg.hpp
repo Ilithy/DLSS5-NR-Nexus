@@ -632,6 +632,7 @@ struct Context {
   uint64_t bridge_declaration = 0;
   uint64_t bridge_off_epoch = 0;
   uint64_t ordinary_off_epoch = 0;
+  uint64_t ordinary_off_logged_epoch = 0;
   bool game_reset_high = false;
   uint64_t bridge_write_epoch = 0;
   output_framerate::OutputIdentity bridge_off_output;
@@ -707,6 +708,7 @@ struct BridgeSourceSwapchain {
   ComPtr<IUnknown> device11;
   uint64_t generation = 0;
   bool hook_ready = false;
+  IDXGISwapChain* stock_host = nullptr;  // Borrowed from this owner; never retained beyond its present.
   std::weak_ptr<Context> context;
   uintptr_t proxy = 0;
   const char* reason = "source_present_unobserved";
@@ -1665,6 +1667,7 @@ struct BridgeSourcePresent : BridgeSourcePresentMapping {
   BridgeSourcePresent* previous = current;
   BridgeSourcePresent* root = this;
   PresentUpdate update;
+  uint64_t stock_host_turn = 0;
   IDXGISwapChain* borrowed_swapchain = nullptr;
   D3D12ProxyPresentObservation* outer_proxy = nullptr;
   uint32_t proxy_calls = 0;
@@ -2026,8 +2029,10 @@ struct SourcePresentSlot {
   std::array<detour_guard::Record, 2> records;
   bool installed = false;
   bool complete = false;
+  bool stock_host = false;
 };
 inline std::array<SourcePresentSlot, 4> source_present_slots;
+inline std::atomic<uint64_t> next_stock_host_turn{1};
 
 template <size_t Index>
 struct SourcePresentHooks {
@@ -2046,6 +2051,9 @@ struct SourcePresentHooks {
             .thread_id = GetCurrentThreadId(), .proxy_entry_depth = proxy_entry_depth, .interval = interval, .flags = flags}
 #endif
     );
+    if (source_present_slots[Index].stock_host && (flags & (DXGI_PRESENT_TEST | DXGI_PRESENT_DO_NOT_SEQUENCE)) == 0) {
+      present.stock_host_turn = next_stock_host_turn.fetch_add(1, std::memory_order_relaxed);
+    }
     present.FeedTemporal(flags);
     const auto status = reinterpret_cast<PresentFn>(source_present_slots[Index].real[0])(swapchain, interval, flags);
     present.Finish(status);
@@ -2077,6 +2085,9 @@ struct SourcePresentHooks {
 #endif
     );
     present.update = update;
+    if (source_present_slots[Index].stock_host && (flags & (DXGI_PRESENT_TEST | DXGI_PRESENT_DO_NOT_SEQUENCE)) == 0) {
+      present.stock_host_turn = next_stock_host_turn.fetch_add(1, std::memory_order_relaxed);
+    }
     present.FeedTemporal(flags, parameters);
     const auto status = reinterpret_cast<Present1Fn>(source_present_slots[Index].real[1])(swapchain, interval, flags, parameters);
     present.Finish(status);
@@ -2097,7 +2108,7 @@ inline std::array<void*, 2> SourcePresentDetours() {
   return {reinterpret_cast<void*>(&SourcePresentHooks<Index>::Present), reinterpret_cast<void*>(&SourcePresentHooks<Index>::Present1)};
 }
 
-enum class SourcePresentTarget { BRIDGE, TEMPORAL_FORWARDER, SYSTEM_DXGI };
+enum class SourcePresentTarget { BRIDGE, TEMPORAL_FORWARDER, SYSTEM_DXGI, STOCK_RESHADE };
 
 inline bool InstallSourcePresent(IDXGISwapChain* swapchain, SourcePresentTarget target_kind) {
   const bool system_only = (target_kind == SourcePresentTarget::SYSTEM_DXGI);
@@ -2137,6 +2148,7 @@ inline bool InstallSourcePresent(IDXGISwapChain* swapchain, SourcePresentTarget 
     }
     slot.real = targets;
     slot.targets = targets;
+    slot.stock_host = (target_kind == SourcePresentTarget::STOCK_RESHADE);
     const auto detours = (index == 0 ? SourcePresentDetours<0>() : index == 1 ? SourcePresentDetours<1>()
         : index == 2 ? SourcePresentDetours<2>() : SourcePresentDetours<3>());
     std::array<detour_guard::Hook, 2> hooks;
@@ -2698,13 +2710,27 @@ inline void EndPresent(PresentFrame* present, HRESULT present_result = E_FAIL,
     const bool same_declaration = context.bridge_declaration == present->bridge_link.declaration
         && context.bridge_enable_inflight == 0;
     const bool fg_consumed = delivered && (submitted || ordinary_submitted) && present->serial > context.status_ambiguous_through;
-    if (((status_current && status.enabled != 0) || fg_consumed) && same_declaration && present->bridge_link.declaration != 0
-        && BridgeLinkVersionLocked(context) == present->bridge_link) {
+    const bool receiver_current = same_declaration && present->bridge_link.declaration != 0
+        && BridgeLinkVersionLocked(context) == present->bridge_link;
+    if (((status_current && status.enabled != 0) || fg_consumed) && receiver_current) {
       // SDK enable state is independent of interpolation success or the FPS window.
       if (!context.bridge_present_fg_on) ++context.bridge_write_epoch;
       context.bridge_present_fg_on = true;
       context.bridge_off_observed = false;
       context.bridge_off_reason = (fg_consumed ? "sdk_present_consumed" : "sdk_present_enabled");
+    } else if (status_current && receiver_current && context.bridge_context_ready && context.bridge_proxy_ready
+        && context.bridge_proxy_observation.device11_interface_result == E_NOINTERFACE
+        && SUCCEEDED(context.bridge_proxy_observation.device12_interface_result)
+        && context.bridge_proxy_observation.returned_device_identity != 0
+        && context.bridge_proxy_observation.device12_interface_identity == context.bridge_proxy_observation.returned_device_identity
+        && context.bridge_application_device11 == nullptr && context.bridge_proxy_device11 == nullptr
+        && !context.enabled && !context.bridge_present_fg_on && !context.bridge_enable_ambiguous
+        && context.presents_in_flight == 0 && status.enabled == 0 && status.frames_presented == 1
+        && status.frame_gen_result >= 0) {
+      // A cold-start proxy need not receive SetEnabled(false). Its own successful
+      // base-only Present can certify Off for subsequent calls in this epoch.
+      // Same-call source/consumer geometry and pre-effects write authority still apply.
+      context.ordinary_off_epoch = context.epoch;
     }
     // Intel updates LastPresentStatus on each proxy Present. A separate
     // successful call can therefore report output for a repeated Present ID.
@@ -2748,6 +2774,14 @@ inline void EndPresent(PresentFrame* present, HRESULT present_result = E_FAIL,
       .sdk_result_available = true, .service_submission = present->service_submission,
       .ordinary_submission = colors.ordinary_submission,
       .ordinary_claim = present->ordinary_claim, .ordinary_receipt = present->ordinary_receipt};
+  // Stock Off is now an ordinary steady-state route. Keep its first receipt
+  // per epoch, the existing transition samples, and the periodic route summary.
+  const bool first_ordinary_off = ordinary_off_submitted && delivered && same_output
+      && context.ordinary_off_logged_epoch != handoff.epoch;
+  if (first_ordinary_off) {
+    context.ordinary_off_logged_epoch = handoff.epoch;
+  }
+  const bool failed_ordinary_off = ordinary_off_submitted && !delivered;
   if (same_output && present->serial >= context.last_handoff_write.call
       && (handoff.color_executed || handoff.ordinary_executed)) {
     context.last_handoff_write = handoff;
@@ -2842,7 +2876,7 @@ inline void EndPresent(PresentFrame* present, HRESULT present_result = E_FAIL,
     reshade::log::message(reshade::log::level::info, message);
   }
   if (lock.owns_lock()) lock.unlock();
-  if (present->trace_handoff || present->game_reset_edge || ordinary_off_submitted
+  if (present->trace_handoff || present->game_reset_edge || first_ordinary_off || failed_ordinary_off
       || present->ordinary_claim == OrdinaryPresentClaim::CONFLICT
       || ordinary_submitted
       || (!same_output && (present->service_owned || present->color_executed))) {
@@ -4390,7 +4424,40 @@ inline bool RegisterSourceSwapchain(uintptr_t owner, IDXGISwapChain* swapchain, 
     source->hook_ready = InstallSourcePresent(swapchain,
         temporal_owner ? SourcePresentTarget::TEMPORAL_FORWARDER : SourcePresentTarget::BRIDGE);
     source->reason = (source->hook_ready ? "source_present_unobserved" : "source_hook_unavailable");
-    const bool ready = source->hook_ready;
+    if (native12) {
+      bool sdk_proxy = false;
+      {
+        std::shared_lock lock(state.mutex);
+        sdk_proxy = UniqueProxyLocked(source->identity);
+      }
+      // Stock ReShade publishes its original DXGI wrapper on the downstream
+      // chain. Observe its actual Present method before the public callback.
+      if (sdk_proxy) {
+        constexpr GUID wrapper_id{0x1f445f9f, 0x9887, 0x4c4c, {0x90, 0x55, 0x4e, 0x3b, 0xad, 0xaf, 0xcc, 0xa8}};
+        const auto host = reshade::internal::get_reshade_module_handle();
+        IDXGISwapChain* wrapper = nullptr;
+        UINT size = sizeof(wrapper);
+        void** table = nullptr;
+        std::array<void*, 23> methods{};
+        const auto belongs_to_host = [&](const void* call) {
+          HMODULE image = nullptr;
+          return GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+              reinterpret_cast<LPCWSTR>(call), &image) && image == host;
+        };
+        if (host != nullptr && swapchain->GetPrivateData(wrapper_id, &size, &wrapper) == S_OK
+            && size == sizeof(wrapper) && wrapper != nullptr && wrapper != swapchain
+            && detour_guard::ReadCode(wrapper, &table, sizeof(table))
+            && detour_guard::ReadCode(table, methods.data(), sizeof(methods))
+            && belongs_to_host(methods[0]) && belongs_to_host(methods[8]) && belongs_to_host(methods[22])) {
+          auto* downstream = wrapper;
+          if (renodx::utils::directx::NativeFromReShadeProxy(&downstream) && Identity(downstream) == source->identity
+              && InstallSourcePresent(wrapper, SourcePresentTarget::STOCK_RESHADE)) {
+            source->stock_host = wrapper;
+          }
+        }
+      }
+    }
+    const bool ready = (source->hook_ready || source->stock_host != nullptr);
     std::shared_ptr<BridgeSourceSwapchain> replaced;
     std::shared_ptr<Context> replaced_context;
     {
@@ -4619,6 +4686,61 @@ inline bool OrdinarySdkInactive(const OrdinaryPresentAccess& access) {
          && internal::OrdinarySdkInactiveLocked(access);
 }
 
+// The callback exposes dirty rectangles but omits scroll and Present vs Present1.
+inline uint64_t StockHostPresentTurn(uintptr_t owner) {
+  const auto* source_turn = internal::BridgeSourcePresent::current;
+  if (source_turn == nullptr || source_turn->stock_host_turn == 0) return 0;
+  std::shared_lock lock(internal::state.mutex);
+  const auto found = internal::state.bridge_swapchains.find(owner);
+  return (found != internal::state.bridge_swapchains.end()
+          && found->second->stock_host == source_turn->borrowed_swapchain ? source_turn->stock_host_turn : 0);
+}
+
+inline bool StockOffSourceCurrentLocked(const OrdinaryPresentAccess& access, uint64_t turn) {
+  const auto* source = internal::BridgeSourcePresent::current;
+  if (source == nullptr || turn == 0 || source->stock_host_turn != turn || access.call != 0
+      || !internal::OrdinarySdkInactiveLocked(access)) return false;
+  const auto physical = output_framerate::MatchPresentColorOwner(access.output, access.backbuffer);
+  if (!physical) return false;
+  const auto registered = internal::state.bridge_swapchains.find(physical.swapchain);
+  const auto context = internal::state.contexts.find(reinterpret_cast<void*>(access.context));
+  if (registered == internal::state.bridge_swapchains.end() || registered->second->stock_host != source->borrowed_swapchain
+      || context == internal::state.contexts.end()) return false;
+  const auto& current = *context->second;
+  // The ordinary writer can name the ReShade API owner rather than the Intel
+  // object. That alias is bound by the physical output's live source record.
+  return registered->second->identity == current.proxy_identity
+      && (access.swapchain == current.proxy_identity || access.swapchain == physical.swapchain)
+      && !current.fresh_id && !current.ui_composition && current.presents_in_flight == 0
+      && current.output_identity == access.output;
+}
+
+inline uint64_t StockOffSourceTurn(const OrdinaryPresentAccess& access, uintptr_t native_queue) {
+  if (!access.requires_off_turn || !access.allowed || access.call != 0 || access.owner == 0
+      || native_queue == 0 || !access.output || access.backbuffer == 0) return 0;
+  const auto physical = output_framerate::MatchPresentColorOwner(access.output, access.backbuffer);
+  if (!physical) return 0;
+  const auto turn = StockHostPresentTurn(physical.swapchain);
+  if (turn == 0) return 0;
+  const auto* source = internal::BridgeSourcePresent::current;
+  Microsoft::WRL::ComPtr<IDXGISwapChain3> chain;
+  if (FAILED(source->borrowed_swapchain->QueryInterface(IID_PPV_ARGS(&chain)))) return 0;
+  const auto color = internal::CurrentPresentColor(chain.Get());
+  if (color == nullptr
+      || reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(color.Get())) != access.backbuffer) return 0;
+  const auto desc = color->GetDesc();
+  if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.DepthOrArraySize != 1
+      || desc.MipLevels != 1 || desc.SampleDesc.Count != 1 || !source->update.Covers(desc.Width, desc.Height)
+      || !internal::FullSourceSize(chain.Get(), desc.Width, desc.Height)
+      || !internal::EnclosingSourceCovers(access.backbuffer, desc.Width, desc.Height)) return 0;
+  std::shared_lock lock(internal::state.mutex);
+  if (internal::QueryOrdinaryPresentLocked(access.swapchain, access.backbuffer, access.output) != access
+      || !StockOffSourceCurrentLocked(access, turn)
+      || reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(
+          internal::state.contexts.at(reinterpret_cast<void*>(access.context))->queue.Get())) != native_queue) return 0;
+  return turn;
+}
+
 inline OrdinaryPresentAccess QueryOrdinaryPresent(uintptr_t swapchain, uintptr_t backbuffer,
     const output_framerate::OutputIdentity& output) {
   std::shared_lock lock(internal::state.mutex);
@@ -4678,11 +4800,13 @@ enum class OrdinaryPresentRecordResult { kOwnerRejected, kRecordFailed, kRecorde
 template <typename Record>
 inline OrdinaryPresentRecordResult TryRecordOrdinaryPresentDelivery(const OrdinaryPresentAccess& access, Record&& record,
                                                                     bool require_sdk_inactive = false,
-                                                                    OrdinaryPresentAttempt off_attempt = {}) {
+                                                                    OrdinaryPresentAttempt off_attempt = {},
+                                                                    uint64_t stock_host_turn = 0) {
   if (!access.allowed) return OrdinaryPresentRecordResult::kOwnerRejected;
   std::unique_lock lock(internal::state.mutex);
   if (internal::QueryOrdinaryPresentLocked(access.swapchain, access.backbuffer, access.output) != access
-      || (require_sdk_inactive && !internal::OrdinarySdkInactiveLocked(access))) {
+      || (require_sdk_inactive && !internal::OrdinarySdkInactiveLocked(access))
+      || (stock_host_turn != 0 && !StockOffSourceCurrentLocked(access, stock_host_turn))) {
     return OrdinaryPresentRecordResult::kOwnerRejected;
   }
   if (off_attempt && (!require_sdk_inactive || internal::ordinary_off_present == nullptr
@@ -4712,8 +4836,9 @@ inline OrdinaryPresentRecordResult TryRecordOrdinaryPresentDelivery(const Ordina
 
 template <typename Publish>
 inline bool WithOrdinaryPresentCommit(const OrdinaryPresentAccess& access, Publish&& publish,
-    bool require_sdk_inactive = false, OrdinaryPresentAttempt off_attempt = {}) {
-  return TryRecordOrdinaryPresentDelivery(access, std::forward<Publish>(publish), require_sdk_inactive, off_attempt)
+    bool require_sdk_inactive = false, OrdinaryPresentAttempt off_attempt = {}, uint64_t stock_host_turn = 0) {
+  return TryRecordOrdinaryPresentDelivery(access, std::forward<Publish>(publish),
+             require_sdk_inactive, off_attempt, stock_host_turn)
          == OrdinaryPresentRecordResult::kRecorded;
 }
 

@@ -1258,7 +1258,7 @@
         ["present_path.hpp", "fg::xefg::CurrentOrdinaryOffPresent()"],
         ["present_path.hpp", "fg::xefg::MatchesOrdinaryOffAccess(*turn, write_access)"],
         ["present_path.hpp", "fg::xefg::WithOrdinaryPresentCommit("],
-        ["present_path.hpp", "write_access, execute_color, static_cast<bool>(off_attempt), off_attempt)"],
+        ["present_path.hpp", "write_access, execute_color, stock_off || static_cast<bool>(off_attempt), off_attempt,"],
         ["fg_xefg.hpp", "inline HRESULT PresentWithOrdinaryOffTurn("],
         ["fg_xefg.hpp", "!internal::OrdinaryOffCurrentLocked(*internal::ordinary_off_present)"],
         ["fg_xefg.hpp", "bool Covers(UINT64 width, UINT height) const"],

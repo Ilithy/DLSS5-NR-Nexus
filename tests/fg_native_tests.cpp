@@ -659,6 +659,46 @@ int RunNativeRequiredMenuTest() {
               && native::native_fg_submitted_frames.load() == submitted,
           "Required valid MFG neither reevaluates nor counts another application submission");
     std::cout << "PASS Required real-guide normal MFG reuse\n";
+    {
+      namespace rate = renodx::addons::dlss5::output_framerate;
+      const auto device_id = reinterpret_cast<uintptr_t>(owner.device_identity);
+      const auto application_key = reinterpret_cast<uintptr_t>(&owner);
+      const auto sdk_key = reinterpret_cast<uintptr_t>(&stream);
+      const std::array base_buffers{reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(backbuffer.Get()))};
+      const std::array sdk_buffers{reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(ui.Get()))};
+      rate::RegisterPresentOutput(application_key, device_id, application_key, base_buffers);
+      rate::RegisterPresentOutput(sdk_key, device_id, sdk_key, sdk_buffers);
+      owner.output = rate::MatchPresentOutput(application_key, base_buffers[0]);
+      const auto sdk_output = rate::MatchPresentOutput(sdk_key, sdk_buffers[0]);
+      Check(owner.output && sdk_output && owner.output != sdk_output && owner.native_output_identity == nullptr,
+            "application color and unrelated SDK output have separate generations; no SDK Present callback");
+      // An existing adaptive session still gets the current output even while adaptive is off.
+      stream.adaptive_session = std::make_shared<renodx::addons::dlss5::adaptive_resolution::Session>();
+      record_base(false);
+      Check(stream.adaptive_session->status.display_output_generation == owner.output.generation,
+            "native NR uses the recorded backbuffer's output without SDK Present ownership");
+
+      owner.native_output_identity = reinterpret_cast<const void*>(sdk_key);
+      record_base(false);
+      Check(stream.adaptive_session->status.display_output_generation == owner.output.generation,
+            "a different SDK swapchain cannot override exact application color ownership");
+
+      rate::DestroyPresentOutput(application_key);
+      owner.output = sdk_output;
+      record_base(false);
+      Check(stream.adaptive_session->status.display_output_generation == sdk_output.generation,
+            "the legacy SDK route still works when the application color has no registered output");
+
+      owner.native_output_identity = nullptr;
+      owner.output = {};
+      record_base(false);
+      Check(stream.adaptive_session->status.display_output_generation == 0,
+            "an unregistered color is not assigned to a different output on the same device");
+
+      rate::DestroyPresentOutput(sdk_key);
+      stream.adaptive_session.reset();
+      std::cout << "PASS native NR output follows recorded color, with legacy SDK fallback\n";
+    }
     parameters.Set(NVSDK_NGX_DLSSG_Parameter_Depth, static_cast<ID3D12Resource*>(nullptr));
     reject_mfg("Real -> missing current depth MFG");
     parameters.Set(NVSDK_NGX_DLSSG_Parameter_Depth, depth.Get());
@@ -7618,7 +7658,32 @@ int RunNativePresentDecisionTest() {
         Check(sdk_request(44, 3) && !sdk_request(44, 3)
                   && !rate::ConsumeNativeBaseOnlySource(output, canonical, 44, false, 3),
               "a repeated SDK frame token does not authorize either delivery");
-        Check(sdk_request(45, 3), "observe the last request before SDK input retirement");
+        const bool old_chi_ready = options::internal::chi_delivery.ready.exchange(true);
+        const auto colour_serial = [] { return options::internal::pre_colour_serial.load(); };
+        renodx::addons::dlss5::bridge::OwnedParameters parameters;
+        parameters.Set(NVSDK_NGX_DLSSG_Parameter_NotRenderingGameFrames, 1u);
+        Check(sdk_request(45, colour_serial()), "record the SDK's paused source request");
+        native::RunNativePreFg(nullptr, &parameters);
+        Check(rate::ConsumeNativeBaseOnlySource(output, canonical, 45, false, colour_serial())
+                  && !rate::ConsumeNativeBaseOnlySource(output, canonical, 45, false, colour_serial()),
+              "the no-game-frame Evaluate leaves precisely one ordinary base colour turn");
+        Check(sdk_request(46, colour_serial()), "record the next paused source request");
+        native::RunNativePreFg(nullptr, &parameters);
+        Check(!rate::ConsumeNativeBaseOnlySource(output, canonical, 46, true, colour_serial())
+                  && !rate::ConsumeNativeBaseOnlySource(output, canonical, 46, false, colour_serial()),
+              "a generated sibling still defeats a paused source's ordinary turn");
+        parameters.Set(NVSDK_NGX_DLSSG_Parameter_NotRenderingGameFrames, 0u);
+        Check(sdk_request(47, colour_serial()), "record the resumed game source request");
+        native::RunNativePreFg(nullptr, &parameters);
+        Check(!rate::ConsumeNativeBaseOnlySource(output, canonical, 47, false, colour_serial()),
+              "potential upstream NR still blocks the ordinary turn when the game resumes");
+        parameters.Reset();
+        Check(sdk_request(48, colour_serial()), "record a request without a paused declaration");
+        native::RunNativePreFg(nullptr, &parameters);
+        Check(!rate::ConsumeNativeBaseOnlySource(output, canonical, 48, false, colour_serial()),
+              "an unknown SDK frame declaration cannot pass as a paused source");
+        options::internal::chi_delivery.ready.store(old_chi_ready);
+        Check(sdk_request(49, colour_serial()), "observe the last request before SDK input retirement");
       }
       {
         const options::internal::PresentDecisionScope request(swapchain.Get(), 0);
@@ -7626,7 +7691,8 @@ int RunNativePresentDecisionTest() {
         rate::BindNativeOutput(output, viewport);
         rate::ReleaseNativeViewport(viewport);
         Check(rate::NativeBindingGeneration(output) != request.binding_generation
-                  && !rate::ConsumeNativeBaseOnlySource(output, canonical, 45, false, 3),
+                  && !rate::ConsumeNativeBaseOnlySource(output, canonical, 49, false,
+                      options::internal::pre_colour_serial.load()),
               "SDK teardown replaces its input binding and retires older colour requests");
         request.Publish(S_OK, false);
         Check(native::TakeNativePassthrough(identity, nullptr)

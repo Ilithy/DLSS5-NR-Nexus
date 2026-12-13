@@ -26324,7 +26324,6 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureSlot(
         && InstallCommandListStateHooks(command_list)) {
       evaluate_chain.prefg_ran = true;
       prefg_owner = true;
-      fg::native_options::BeginNativePreColour();
       prefg_hudless = RunNativePreFg(command_list, parameters, handle, &prefg_backbuffer_replaced, &prefg_bindings);
     } else if (native_may_own && !evaluate_chain.prefg_ran) {
       native_fg_marker.store(nullptr, std::memory_order_release);
@@ -26716,7 +26715,6 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureCSlot(
         && InstallCommandListStateHooks(command_list)) {
       evaluate_chain.prefg_ran = true;
       prefg_owner = true;
-      fg::native_options::BeginNativePreColour();
       prefg_hudless = RunNativePreFg(command_list, parameters, handle, &prefg_backbuffer_replaced, &prefg_bindings);
     } else if (native_may_own && !evaluate_chain.prefg_ran) {
       native_fg_marker.store(nullptr, std::memory_order_release);

@@ -2797,6 +2797,16 @@ inline ID3D12Resource* RunNativePreFg(ID3D12GraphicsCommandList* list,
                                      const NVSDK_NGX_Parameter* parameters,
                                      const NVSDK_NGX_Handle* handle, bool* backbuffer_replaced,
                                      NativePreFgBindings* bindings) {
+  uint32_t no_game = 0;
+  const bool has_no_game = GetUIntIfPresent(parameters, NVSDK_NGX_DLSSG_Parameter_NotRenderingGameFrames, &no_game);
+  if (!has_no_game) {
+    no_game = 0;
+  }
+  // The SDK can enter Evaluate while presenting a menu without a new game
+  // frame. That call records no NR colour; do not consume its base-only turn.
+  if (no_game == 0) {
+    fg::native_options::BeginNativePreColour();
+  }
   // Observation only. Log the first unmet condition, rather than attributing
   // a downstream NOT_SERVED verdict to an input that was never inspected.
   struct ExperimentalDiagnostic {
@@ -3096,8 +3106,6 @@ inline ID3D12Resource* RunNativePreFg(ID3D12GraphicsCommandList* list,
   diagnostic.reason = "owner_missing";
   if (owner == nullptr) return nullptr;
   diagnostic.owner = owner;
-  uint32_t no_game = 0;
-  const bool has_no_game = GetUIntIfPresent(parameters, NVSDK_NGX_DLSSG_Parameter_NotRenderingGameFrames, &no_game);
   uint32_t declared_index = 0;
   const bool has_index = GetUIntIfPresent(parameters, NVSDK_NGX_DLSSG_Parameter_MultiFrameIndex, &declared_index);
   const uint32_t index = (has_index ? declared_index : 1u);
@@ -3737,7 +3745,9 @@ inline ID3D12Resource* RunNativePreFg(ID3D12GraphicsCommandList* list,
     }
     fg::FrameInput input;
     input.backbuffer = backbuffer;
-    input.output = output_framerate::MatchNativeSwapchain(reinterpret_cast<uintptr_t>(owner->native_output_identity));
+    // The recorded color already identified its output even when there is no SDK Present callback.
+    input.output = (proved_output ? proved_output
+                                  : output_framerate::MatchNativeSwapchain(reinterpret_cast<uintptr_t>(owner->native_output_identity)));
     input.hudless = hudless;
     input.backbuffer_state = input_state;
     input.hudless_state = input_state;

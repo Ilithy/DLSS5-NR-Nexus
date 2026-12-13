@@ -32500,8 +32500,11 @@ inline void OnPresent(
     const std::unique_ptr<std::remove_pointer_t<HMODULE>, decltype(&FreeLibrary)> interposer(module, FreeLibrary);
     const auto lookup = reinterpret_cast<PFun_slGetFeatureFunction*>(
         GetProcAddress(interposer.get(), "slGetFeatureFunction"));
-    return {.has_lookup = (lookup != nullptr),
-            .function = StreamlineFeatureLookupSeh(lookup, sl::kFeatureDLSS_G, "slDLSSGSetOptions")};
+    const auto options = StreamlineFeatureLookupSeh(lookup, sl::kFeatureDLSS_G, "slDLSSGSetOptions");
+    return {.has_lookup = lookup != nullptr,
+        .function = options,
+        .present = (options != nullptr ? StreamlineFeatureLookupSeh(lookup, sl::kFeatureDLSS_G, "slHookPresent") : nullptr),
+        .present1 = (options != nullptr ? StreamlineFeatureLookupSeh(lookup, sl::kFeatureDLSS_G, "slHookPresent1") : nullptr)};
   });
   // The foreign-session discriminator (P4 A1): the presenting queue's device
   // API.  Two relaxed loads and two stores on the present thread; the sticky

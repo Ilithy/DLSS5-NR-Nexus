@@ -45,6 +45,31 @@ extern "C" __declspec(dllexport) bool ReShadeGetBasePath(char*, size_t* size) {
   return false;
 }
 
+extern "C" __declspec(dllexport) void* slGetPluginFunction(const char* name) {
+  const std::string_view entry(name);
+  if (entry == "slDLSSGSetOptions") {
+    return reinterpret_cast<void*>(+[](const sl::ViewportHandle&, const sl::DLSSGOptions&) { return sl::Result::eOk; });
+  }
+  if (entry == "slDLSSGGetState") {
+    return reinterpret_cast<void*>(+[](const sl::ViewportHandle&, sl::DLSSGState&, const sl::DLSSGOptions*) {
+      return sl::Result::eOk;
+    });
+  }
+  if (entry == "slHookPresent") {
+    return reinterpret_cast<void*>(+[](IDXGISwapChain*, UINT, UINT, bool& skip) -> HRESULT {
+      skip = true;
+      return S_OK;
+    });
+  }
+  if (entry == "slHookPresent1") {
+    return reinterpret_cast<void*>(+[](IDXGISwapChain*, UINT, UINT, const DXGI_PRESENT_PARAMETERS*, bool& skip) -> HRESULT {
+      skip = false;
+      return S_OK;
+    });
+  }
+  return nullptr;
+}
+
 #include "fg_funnel_accounting_tests.hpp"
 
 namespace {
@@ -7172,6 +7197,32 @@ int RunNativePresentDecisionTest() {
     Check(options::ReferenceOptionsImage({.has_lookup = true, .function = &not_an_image}, L"kernel32.dll") == nullptr
               && options::ReferenceOptionsImage({.has_lookup = true}, L"kernel32.dll") == nullptr,
           "an initializing SDK and an invalid active address do not select a legacy image");
+    const auto wrapped_options = reinterpret_cast<const void*>(
+        GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetCurrentProcessId"));
+    const auto sdk_options = slGetPluginFunction("slDLSSGSetOptions");
+    const void* const sdk_present = slGetPluginFunction("slHookPresent");
+    const auto sdk_present1 = slGetPluginFunction("slHookPresent1");
+    const auto direct = options::internal::ResolveOptionsImage(
+        {.has_lookup = true, .function = sdk_options}, L"kernel32.dll");
+    Check(direct.module.get() == GetModuleHandleW(nullptr) && direct.options == sdk_options,
+          "direct options still discover the active SDK image");
+    options::ActiveOptions wrapped{.has_lookup = true, .function = wrapped_options,
+        .present = sdk_present, .present1 = sdk_present1};
+    const auto selected = options::internal::ResolveOptionsImage(wrapped, L"kernel32.dll");
+    Check(selected.module.get() == GetModuleHandleW(nullptr) && selected.options == sdk_options
+              && selected.state == slGetPluginFunction("slDLSSGGetState")
+              && selected.present == sdk_present && selected.present1 == sdk_present1,
+          "wrapped options do not hide the active SDK's own two Present entries");
+    for (const void* other : {static_cast<const void*>(nullptr), wrapped_options, sdk_present}) {
+      wrapped.present1 = other;
+      Check(!options::internal::ResolveOptionsImage(wrapped, L"kernel32.dll").module,
+            "a missing or mismatched host Present pair grants no route to a wrapped module");
+    }
+    wrapped.function = nullptr;
+    wrapped.present1 = sdk_present1;
+    Check(!options::internal::ResolveOptionsImage(wrapped, L"kernel32.dll").module,
+          "a host initializing DLSS-G cannot be mistaken for active wrapped options");
+
     Gpu gpu;
     HWND window = CreateWindowExW(0, L"STATIC", L"NR WARP routing", WS_OVERLAPPED,
         0, 0, 8, 8, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
@@ -7330,6 +7381,68 @@ int RunNativePresentDecisionTest() {
 
       sdk_result = S_OK;
       handled = true;
+      {
+        funnel_accounting_tests::Restore route_settings;
+        route_settings.Atomic(&native::enabled);
+        route_settings.Atomic(&native::hooks_enabled);
+        route_settings.Atomic(&native::queue_tracking_active);
+        route_settings.Atomic(&native::present_pre_fg);
+        route_settings.Atomic(&native::present_guides);
+        route_settings.Atomic(&options::internal::decisions_ready);
+        const auto output_key = reinterpret_cast<const void*>(local_key);
+        Check(!native::present_streams.contains(output_key), "the worker test creates a fresh NR owner");
+        route_settings.actions.emplace_back([output_key] { native::present_streams.erase(output_key); });
+        native::enabled = true;
+        native::hooks_enabled = true;
+        native::queue_tracking_active = true;
+        native::present_pre_fg = 1;
+        native::present_guides = native::kPresentGuidesRequired;
+        options::internal::decisions_ready = true;
+        auto& owner = native::present_streams[output_key];
+        owner.output = output;
+        owner.device_identity = reinterpret_cast<const void*>(device);
+        owner.native_output_identity = identity;
+        owner.backbuffer_width = owner.backbuffer_height = 8;
+        owner.backbuffer_format = desc.Format;
+        owner.prefg_target_valid = true;
+        auto private_backbuffer = gpu.Texture();
+        const auto* handle = reinterpret_cast<const NVSDK_NGX_Handle*>(feature);
+        renodx::addons::dlss5::bridge::OwnedParameters parameters;
+        parameters.Set(NVSDK_NGX_DLSSG_Parameter_Backbuffer, private_backbuffer.Get());
+        parameters.Set(NVSDK_NGX_DLSSG_Parameter_MultiFrameCount, 1u);
+        parameters.Set(NVSDK_NGX_DLSSG_Parameter_MultiFrameIndex, 1u);
+        parameters.Set(NVSDK_NGX_DLSSG_Parameter_NotRenderingGameFrames, 0u);
+
+        Check(present() == S_OK, "the SDK has handled the registered physical output");
+        const auto original_model_calls = model_calls;
+        const auto original_deliveries = native::native_fg_submitted_frames.load();
+        bool ticket_on_decline = false, no_failed_owner = false, only_sdk_owned = false;
+        std::thread worker([&] {
+          native::NativePreFgBindings bindings;
+          bool replaced = false;
+          {
+            renodx::addons::dlss5::RuntimeLock lock(native::runtime_mutex);
+            // The vendor still accepts FG with inputs that do not meet NR's
+            // separate guide/recording contract.
+            const auto* hudless = native::RunNativePreFg(gpu.list.Get(), &parameters, handle, &replaced, &bindings);
+            ticket_on_decline = hudless == nullptr && !replaced && bindings.serial == 0
+                && bindings.worker_evaluation.output == output;
+          }
+          const auto current = options::internal::CurrentNativeBackbuffer(swapchain.Get());
+          const auto yield = [&] {
+            return native::YieldPresentToNativeFg(owner,
+                rate::ConsumeNativeWorkerPresent(output, canonical, current, GetCurrentThreadId(), rate::NowNs()));
+          };
+          native::RestoreNativePreFg(gpu.list.Get(), &parameters, nullptr, false, handle, false, &bindings);
+          no_failed_owner = !yield();
+          native::RestoreNativePreFg(gpu.list.Get(), &parameters, nullptr, true, handle, false, &bindings);
+          only_sdk_owned = yield() && yield() && !yield();
+        });
+        worker.join();
+        Check(ticket_on_decline && no_failed_owner && only_sdk_owned && model_calls == original_model_calls
+                  && native::native_fg_submitted_frames.load() == original_deliveries,
+              "accepted 2x FG owns both physical Presents even if NR never claimed its work; it publishes no NR receipt");
+      }
       Check(present() == S_OK && run_worker(0).yielded == 0,
             "a handled SDK call cannot alone suppress arbitrary worker Presents");
       const auto batch = run_worker(3);

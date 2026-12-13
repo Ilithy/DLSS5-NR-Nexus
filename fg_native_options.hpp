@@ -462,6 +462,8 @@ struct ActiveOptions {
   // A live SDK whose feature is still initializing is not a legacy SDK.
   bool has_lookup = false;
   const void* function = nullptr;
+  const void* present = nullptr;
+  const void* present1 = nullptr;
 };
 
 // Hold the chosen image while checking its gateway and installing the hooks.
@@ -475,6 +477,73 @@ inline HMODULE ReferenceOptionsImage(ActiveOptions active, const wchar_t* legacy
   return GetModuleHandleExW(0, legacy_name, &module) ? module : nullptr;
 }
 
+namespace internal {
+using PluginGateway = void* (*)(const char*);
+using ImageReference = std::unique_ptr<std::remove_pointer_t<HMODULE>, decltype(&FreeLibrary)>;
+
+inline bool InPluginImage(HMODULE module, uint64_t size, const void* address) {
+  return address != nullptr && reinterpret_cast<uintptr_t>(address) - reinterpret_cast<uintptr_t>(module) < size;
+}
+
+inline void* ResolvePluginFunction(PluginGateway gateway, const char* name) {
+  // Keep SEH in a scope without C++ objects requiring unwinding (MSVC C2712).
+  ++lastgasp::expected_fault_depth;
+  __try {
+    __try {
+      return gateway(name);
+    } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION
+                    ? EXCEPTION_EXECUTE_HANDLER
+                    : EXCEPTION_CONTINUE_SEARCH) {
+      return nullptr;
+    }
+  } __finally {
+    --lastgasp::expected_fault_depth;
+  }
+}
+
+struct OptionsImage {
+  ImageReference module{nullptr, FreeLibrary};
+  void* options = nullptr;
+  void* state = nullptr;
+  void* present = nullptr;
+  void* present1 = nullptr;
+};
+
+inline OptionsImage ResolveOptionsImage(ActiveOptions active, const wchar_t* legacy_name) {
+  const auto resolve = [&](ImageReference module, bool from_present) -> OptionsImage {
+    const auto plugin = module.get();
+    if (plugin == nullptr) return {};
+    const auto size = detour_guard::ImageIdentity(plugin) & 0xFFFFFFFFu;
+    const auto gateway = reinterpret_cast<PluginGateway>(GetProcAddress(plugin, "slGetPluginFunction"));
+    if (!InPluginImage(plugin, size, reinterpret_cast<const void*>(gateway))) return {};
+    const auto options = ResolvePluginFunction(gateway, "slDLSSGSetOptions");
+    if (!InPluginImage(plugin, size, options)
+        || (active.has_lookup && !from_present && active.function != options)) return {};
+
+    const auto present = ResolvePluginFunction(gateway, "slHookPresent");
+    const auto present1 = ResolvePluginFunction(gateway, "slHookPresent1");
+    const bool own_present = InPluginImage(plugin, size, present);
+    const bool own_present1 = InPluginImage(plugin, size, present1);
+    if (from_present && (!own_present || !own_present1 || active.present != present || active.present1 != present1)) {
+      return {};
+    }
+    const auto state = ResolvePluginFunction(gateway, "slDLSSGGetState");
+    return {std::move(module), options, InPluginImage(plugin, size, state) ? state : nullptr,
+        own_present ? present : nullptr, own_present1 ? present1 : nullptr};
+  };
+
+  auto direct = resolve(ImageReference(ReferenceOptionsImage(active, legacy_name), FreeLibrary), false);
+  if (direct.module != nullptr || !active.has_lookup || active.function == nullptr
+      || active.present == nullptr || active.present1 == nullptr) return direct;
+
+  // A mod may wrap both public options functions while the active SDK still
+  // supplies Present and Present1 from the real plug-in. Verify both against
+  // that image's gateway rather than selecting a packaged or OTA DLL by name.
+  return resolve(ImageReference(ReferenceOptionsImage({.has_lookup = true, .function = active.present},
+                                      legacy_name), FreeLibrary), true);
+}
+}  // namespace internal
+
 // Call outside DllMain and without the host's runtime lock: discovery takes
 // the loader lock, and AttachAll owns the existing Detours transaction lock.
 // Only a real Present can choose a DLSS-G image after Streamline initialization.
@@ -483,49 +552,29 @@ inline void Poll(ActiveOptions (*active_options_lookup)() noexcept = nullptr) {
   if (internal::stopped.load(std::memory_order_acquire)
       || internal::options_changed.load(std::memory_order_acquire) == nullptr) return;
   // The borrowed reference can be released only after dropping state.mutex.
-  std::unique_ptr<std::remove_pointer_t<HMODULE>, decltype(&FreeLibrary)> active_image(nullptr, FreeLibrary);
+  internal::OptionsImage active_image;
   std::unique_lock lock(internal::state.mutex, std::try_to_lock);
   if (!lock.owns_lock() || (internal::state.installed && internal::reflex_marker.installed)
       || internal::stopped.load(std::memory_order_acquire)) return;
 
-  ActiveOptions active;
   if (!internal::state.installed && active_options_lookup != nullptr) {
     // The packaged image can coexist with a driver-selected OTA module. The
     // Streamline host identifies the image and must be called outside our lock.
     lock.unlock();
-    active = active_options_lookup();
-    active_image.reset(ReferenceOptionsImage(active, L"sl.dlss_g.dll"));
+    active_image = internal::ResolveOptionsImage(active_options_lookup(), L"sl.dlss_g.dll");
     if (!lock.try_lock() || internal::stopped.load(std::memory_order_acquire)) return;
   }
-  const HMODULE plugin = active_image.get();
-  using Gateway = void* (*)(const char*);
-
-  // Keep SEH in a scope without C++ objects requiring unwinding (MSVC C2712).
-  const auto resolve = [](Gateway entry, const char* name) -> void* {
-    ++lastgasp::expected_fault_depth;
-    __try {
-      __try {
-        return entry(name);
-      } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION
-                      ? EXCEPTION_EXECUTE_HANDLER
-                      : EXCEPTION_CONTINUE_SEARCH) {
-        return nullptr;
-      }
-    } __finally {
-      --lastgasp::expected_fault_depth;
-    }
-  };
+  const HMODULE plugin = active_image.module.get();
   if (!internal::reflex_marker.installed
       && (internal::state.installed || plugin != nullptr
           || (active_options_lookup == nullptr && GetModuleHandleW(L"sl.dlss_g.dll") != nullptr))) {
     HMODULE reflex = nullptr;
     if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN, L"sl.reflex.dll", &reflex)) {
       const auto reflex_size = detour_guard::ImageIdentity(reflex) & 0xFFFFFFFFu;
-      const auto reflex_gateway = reinterpret_cast<Gateway>(GetProcAddress(reflex, "slGetPluginFunction"));
-      if (reflex_size != 0 && reflex_gateway != nullptr
-          && reinterpret_cast<uintptr_t>(reflex_gateway) - reinterpret_cast<uintptr_t>(reflex) < reflex_size) {
-        void* const marker = resolve(reflex_gateway, "slReflexSetMarker");
-        if (marker != nullptr && reinterpret_cast<uintptr_t>(marker) - reinterpret_cast<uintptr_t>(reflex) < reflex_size
+      const auto reflex_gateway = reinterpret_cast<internal::PluginGateway>(GetProcAddress(reflex, "slGetPluginFunction"));
+      if (internal::InPluginImage(reflex, reflex_size, reinterpret_cast<const void*>(reflex_gateway))) {
+        void* const marker = internal::ResolvePluginFunction(reflex_gateway, "slReflexSetMarker");
+        if (internal::InPluginImage(reflex, reflex_size, marker)
             && !internal::stopped.load(std::memory_order_acquire)) {
           internal::reflex_marker.module = reflex;
           internal::reflex_marker.real = reinterpret_cast<frame_source::SetMarker>(marker);
@@ -546,40 +595,25 @@ inline void Poll(ActiveOptions (*active_options_lookup)() noexcept = nullptr) {
     }
   }
   if (internal::state.installed || plugin == nullptr) return;
-  const auto image_size = detour_guard::ImageIdentity(plugin) & 0xFFFFFFFFu;
-  if (image_size == 0) return;
-  const auto gateway = reinterpret_cast<Gateway>(GetProcAddress(plugin, "slGetPluginFunction"));
-  if (gateway == nullptr
-      || reinterpret_cast<uintptr_t>(gateway) - reinterpret_cast<uintptr_t>(plugin) >= image_size) return;
-  void* const target = resolve(gateway, "slDLSSGSetOptions");
-  if (target == nullptr || (active.has_lookup && target != active.function)
-      || reinterpret_cast<uintptr_t>(target) - reinterpret_cast<uintptr_t>(plugin) >= image_size) return;
   HMODULE pinned = nullptr;
   if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
-                          reinterpret_cast<LPCWSTR>(target), &pinned) || pinned != plugin) return;
+                          reinterpret_cast<LPCWSTR>(active_image.options), &pinned) || pinned != plugin) return;
 
   if (internal::stopped.load(std::memory_order_acquire)) return;
 
-  internal::state.real = reinterpret_cast<PFun_slDLSSGSetOptions*>(target);
-  void* const get_state = resolve(gateway, "slDLSSGGetState");
-  internal::state.get_state = (get_state != nullptr
-      && reinterpret_cast<uintptr_t>(get_state) - reinterpret_cast<uintptr_t>(plugin) < image_size
-          ? reinterpret_cast<PFun_slDLSSGGetState*>(get_state) : nullptr);
-  void* const present = resolve(gateway, "slHookPresent");
-  void* const present1 = resolve(gateway, "slHookPresent1");
+  internal::state.real = reinterpret_cast<PFun_slDLSSGSetOptions*>(active_image.options);
+  internal::state.get_state = reinterpret_cast<PFun_slDLSSGGetState*>(active_image.state);
 #if defined(NR_NEXUS_DEV_CONTROL)
-  if (present != nullptr && reinterpret_cast<uintptr_t>(present) - reinterpret_cast<uintptr_t>(plugin) < image_size) {
+  if (active_image.present != nullptr) {
     internal::frame_hooks.fetch_or(internal::PRESENT_RESOLVED, std::memory_order_release);
   }
-  if (present1 != nullptr && reinterpret_cast<uintptr_t>(present1) - reinterpret_cast<uintptr_t>(plugin) < image_size) {
+  if (active_image.present1 != nullptr) {
     internal::frame_hooks.fetch_or(internal::PRESENT1_RESOLVED, std::memory_order_release);
   }
 #endif
-  const bool has_decisions = present != nullptr && present1 != nullptr
-      && reinterpret_cast<uintptr_t>(present) - reinterpret_cast<uintptr_t>(plugin) < image_size
-      && reinterpret_cast<uintptr_t>(present1) - reinterpret_cast<uintptr_t>(plugin) < image_size;
-  internal::state.present = has_decisions ? reinterpret_cast<internal::Present>(present) : nullptr;
-  internal::state.present1 = has_decisions ? reinterpret_cast<internal::Present1>(present1) : nullptr;
+  const bool has_decisions = active_image.present != nullptr && active_image.present1 != nullptr;
+  internal::state.present = has_decisions ? reinterpret_cast<internal::Present>(active_image.present) : nullptr;
+  internal::state.present1 = has_decisions ? reinterpret_cast<internal::Present1>(active_image.present1) : nullptr;
   const detour_guard::Hook hooks[] = {{
       .name = "slDLSSGSetOptions",
       .real = reinterpret_cast<void**>(&internal::state.real),

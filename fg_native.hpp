@@ -3096,6 +3096,23 @@ inline ID3D12Resource* RunNativePreFg(ID3D12GraphicsCommandList* list,
   diagnostic.reason = "owner_missing";
   if (owner == nullptr) return nullptr;
   diagnostic.owner = owner;
+  uint32_t no_game = 0;
+  const bool has_no_game = GetUIntIfPresent(parameters, NVSDK_NGX_DLSSG_Parameter_NotRenderingGameFrames, &no_game);
+  uint32_t declared_index = 0;
+  const bool has_index = GetUIntIfPresent(parameters, NVSDK_NGX_DLSSG_Parameter_MultiFrameIndex, &declared_index);
+  const uint32_t index = (has_index ? declared_index : 1u);
+  output_framerate::NativeWorkerEvaluation worker_evaluation;
+  if (handle != nullptr && bindings != nullptr && has_no_game && no_game == 0 && index == 1
+      && !fg::native_options::InSdkPresent() && fg::native_options::ObservesPresentDecisions()) {
+    uint32_t generated = 0;
+    if (GetUIntIfPresent(parameters, NVSDK_NGX_DLSSG_Parameter_MultiFrameCount, &generated)) {
+      worker_evaluation = output_framerate::BeginNativeWorkerEvaluation(owner->output,
+          reinterpret_cast<uintptr_t>(owner->native_output_identity), GetCurrentThreadId(), generated, SteadyNowNs());
+      // Routing evidence survives an NR admission failure. It doesn't attest
+      // that this frame carried an enhanced image.
+      bindings->worker_evaluation = worker_evaluation;
+    }
+  }
   const uint32_t guide_mode = diagnostics::GuideMode(owner->prefg_target.diagnostic.guides,
       present_guides.load(std::memory_order_relaxed));
   const auto public_mode = output_framerate::NativeMode(proved_output);
@@ -3127,17 +3144,6 @@ inline ID3D12Resource* RunNativePreFg(ID3D12GraphicsCommandList* list,
     display_recording.preserve_current = true;
     return nullptr;
   }
-  uint32_t no_game = 0;
-  const bool has_no_game = GetUIntIfPresent(parameters, NVSDK_NGX_DLSSG_Parameter_NotRenderingGameFrames, &no_game);
-  output_framerate::NativeWorkerEvaluation worker_evaluation;
-  if (handle != nullptr && bindings != nullptr && has_no_game && no_game == 0
-      && !fg::native_options::InSdkPresent() && fg::native_options::ObservesPresentDecisions()) {
-    uint32_t generated = 0;
-    if (GetUIntIfPresent(parameters, NVSDK_NGX_DLSSG_Parameter_MultiFrameCount, &generated)) {
-      worker_evaluation = output_framerate::BeginNativeWorkerEvaluation(owner->output,
-          reinterpret_cast<uintptr_t>(owner->native_output_identity), GetCurrentThreadId(), generated, SteadyNowNs());
-    }
-  }
   if (proved_output && handle != nullptr && no_game == 0) {
     owner->native_fg_handle = handle;
   }
@@ -3155,9 +3161,6 @@ inline ID3D12Resource* RunNativePreFg(ID3D12GraphicsCommandList* list,
   const bool resolution_pair = experimental_native_prefg_resolution.load()
       && pair_plan.valid && !pair_plan.mixed && pair_plan.pass_count == 2
       && pair_plan.At(stage_plan::Stage::PRESENT).count == 2;
-  uint32_t declared_index = 0;
-  const bool has_index = GetUIntIfPresent(parameters, NVSDK_NGX_DLSSG_Parameter_MultiFrameIndex, &declared_index);
-  const uint32_t index = (has_index ? declared_index : 1u);
   unsigned long long frame_id = 0;
   if (NVSDK_NGX_FAILED(parameters->Get(NVSDK_NGX_DLSSG_Parameter_BackbufferFrameID, &frame_id))) frame_id = 0;
   const auto sdk_frame = fg::native_options::CurrentPresentFrame(owner->native_output_identity, backbuffer);
@@ -3951,12 +3954,31 @@ inline ID3D12Resource* RunNativePreFg(ID3D12GraphicsCommandList* list,
   return (hudless != backbuffer ? hudless : nullptr);
 }
 
+// This commits only the SDK's real evaluation and output turn, not NR's
+// model or GPU submission. Called under runtime_mutex by the outer wrapper.
+inline bool AcceptNativeFgWorkerRoute(const NativePreFgBindings* bindings, const NVSDK_NGX_Handle* feature,
+    bool succeeded, int64_t now) {
+  if (bindings == nullptr || feature == nullptr || !succeeded || bindings->redelivery) return false;
+  const auto& ticket = bindings->worker_evaluation;
+  if (!ticket.output || ticket.thread != GetCurrentThreadId()) return false;
+  const auto owner = present_streams.find(reinterpret_cast<const void*>(ticket.output.swapchain));
+  if (owner == present_streams.end() || owner->second.output != ticket.output) return false;
+  auto* const swapchain = static_cast<IUnknown*>(const_cast<void*>(owner->second.native_output_identity));
+  // The SDK application cursor is unrelated to the worker's current turn.
+  const auto worker_backbuffer = fg::native_options::internal::CurrentNativeBackbuffer(swapchain);
+  static uint64_t worker_serial = 0;
+  return output_framerate::AcceptNativeWorkerEvaluation(ticket, reinterpret_cast<uintptr_t>(feature),
+      ++worker_serial, worker_backbuffer, now);
+}
+
 inline void RestoreNativePreFg(ID3D12GraphicsCommandList* list,
                                const NVSDK_NGX_Parameter* parameters, ID3D12Resource* hudless, bool succeeded,
                                 const NVSDK_NGX_Handle* handle, bool backbuffer_replaced,
                                 const NativePreFgBindings* bindings) {
   if (InsideDirectCall() || parameters == nullptr) return;
   RuntimeLock lock(runtime_mutex);
+  const auto worker_now = (bindings != nullptr && bindings->worker_evaluation.output ? SteadyNowNs() : 0);
+  const bool worker_owns_present = AcceptNativeFgWorkerRoute(bindings, handle, succeeded, worker_now);
   auto context = reinterpret_cast<uintptr_t>(parameters);
   if (handle != nullptr) {
     const auto binding = fg_service::native_bindings.find(handle);
@@ -4034,19 +4056,10 @@ inline void RestoreNativePreFg(ID3D12GraphicsCommandList* list,
                                    bindings->serial, succeeded && restored, rollback_recorded);
   }
   if (succeeded && restored && (borrowed || backbuffer_replaced) && stream.cached != nullptr) {
-    if (handle != nullptr && wrapper_call && current_display && borrowed && bindings->recording != nullptr
-        && matched_replacement && !redelivery && bindings->worker_evaluation.thread == GetCurrentThreadId()) {
-      const auto now = SteadyNowNs();
+    if (worker_owns_present && wrapper_call && current_display && borrowed && bindings->recording != nullptr
+        && matched_replacement && !redelivery) {
       const auto& ticket = bindings->worker_evaluation;
-      const auto* owner = reinterpret_cast<const PresentStream*>(context);
-      // Read the physical cursor on the actual output worker in either SDK
-      // phase. The application thread's snapshot belongs to its own turn.
-      const auto worker_backbuffer = (ticket.output && owner != nullptr && owner->output == ticket.output
-          ? fg::native_options::internal::CurrentNativeBackbuffer(
-                static_cast<IUnknown*>(const_cast<void*>(owner->native_output_identity))) : 0);
-      const bool accepted = output_framerate::AcceptNativeWorkerEvaluation(ticket, reinterpret_cast<uintptr_t>(handle),
-          bindings->serial, worker_backbuffer, now);
-      if (accepted && !proved_consumption && backbuffer_replaced && stream.cached->base_frame_group.complete
+      if (!proved_consumption && backbuffer_replaced && stream.cached->base_frame_group.complete
           && stream.native_configuration == configuration_generation.load() && context != 0
           && stream.cached->color[0] != nullptr) {
         const auto& owner = *reinterpret_cast<const PresentStream*>(context);
@@ -4062,7 +4075,7 @@ inline void RestoreNativePreFg(ID3D12GraphicsCommandList* list,
                   .frame = {.kind = present_frame_policy::SourceKind::SDK_SCOPE, .source = ticket.output.swapchain,
                       .generation = ticket.output.generation, .sequence = bindings->serial, .output_epoch = ticket.output.generation,
                       .pass_begin = group.begin, .pass_count = group.count, .roles = stream.cached->base_frame_group.ready_roles},
-                  .accepted_ns = now, .consumer = MonitorConsumer::NATIVE_FG},
+                  .accepted_ns = worker_now, .consumer = MonitorConsumer::NATIVE_FG},
               // A committed worker can own a physical output without an
               // explicit viewport binding. Zero is meaningful for retirement,
               // not a substitute for its known output generation.

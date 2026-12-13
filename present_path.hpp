@@ -3448,6 +3448,32 @@ inline constexpr uint32_t kPreFgTwoPassHudShare = 4;
 inline constexpr uint32_t kPreFgUnmeasured = 8;
 inline constexpr uint32_t kPreFgComposeBusy = 32;
 
+inline std::optional<temporal_guides::Rect> NativeFgColourWindow(const NVSDK_NGX_Parameter* parameters,
+    const D3D12_RESOURCE_DESC& resource, const D3D12_RESOURCE_DESC& backbuffer,
+    const temporal_guides::Rect& backbuffer_window, const std::array<const char*, 4>& fields) {
+  if (resource.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+      || resource.DepthOrArraySize != 1 || resource.SampleDesc.Count != 1) return std::nullopt;
+  temporal_guides::Rect window{GetUInt(parameters, fields[0]), GetUInt(parameters, fields[1]),
+      GetUInt(parameters, fields[2]), GetUInt(parameters, fields[3])};
+  if (window == temporal_guides::Rect{}) {
+    if (resource.Width == backbuffer_window.width && resource.Height == backbuffer_window.height) {
+      window = {0, 0, backbuffer_window.width, backbuffer_window.height};
+    } else if (resource.Width == backbuffer.Width && resource.Height == backbuffer.Height) {
+      // An untagged full-size colour plane uses the same viewport as the backbuffer.
+      window = backbuffer_window;
+    }
+  }
+  if (window.width != backbuffer_window.width || window.height != backbuffer_window.height
+      || !SubrectFits(window.x, window.y, window.width, window.height, resource)) return std::nullopt;
+  return window;
+}
+
+struct NativeFgUiWindow {
+  ID3D12Resource* resource = nullptr;
+  temporal_guides::Rect region;
+  bool alpha = false;
+};
+
 // Under runtime_mutex, after NR's pass on the HUD-less stand-in (at rest in
 // the selected input state, NR(HUDLess)): the one-pass HUD composite
 // (shaders/prefg_compose.cs_5_1.hlsl).  Records the composite and its HUD
@@ -3459,7 +3485,8 @@ inline uint32_t ComposePresentPreFg(ID3D12GraphicsCommandList* command_list,
                                     ID3D12Resource* backbuffer, ID3D12Resource* hudless,
                                     const D3D12_RESOURCE_DESC& back_desc,
                                     D3D12_RESOURCE_STATES input_state,
-                                    ID3D12Resource* enhanced_hudless = nullptr) {
+                                    ID3D12Resource* enhanced_hudless = nullptr,
+                                    const NativeFgUiWindow* native_ui_window = nullptr) {
   const bool exact_only = enhanced_hudless != nullptr;
   if (enhanced_hudless == nullptr) enhanced_hudless = present_prefg_hudless;
   const uint32_t pre_fg_mode = present_pre_fg.load(std::memory_order_relaxed);
@@ -3586,19 +3613,26 @@ inline uint32_t ComposePresentPreFg(ID3D12GraphicsCommandList* command_list,
   // DLSS-G title's UI buffers have been logged; the probe line names them).
   ID3D12Resource* ui = nullptr;
   DXGI_FORMAT ui_format = DXGI_FORMAT_UNKNOWN;
+  uint32_t ui_x = 0, ui_y = 0;
   uint32_t mode = 2;
   for (const bool alpha : {true, false}) {
     ID3D12Resource* const resource = PreFgResource(
         parameters, alpha ? NVSDK_NGX_DLSSG_Parameter_UIAlpha : NVSDK_NGX_DLSSG_Parameter_UI);
-    if (resource == nullptr) continue;
+    if (resource == nullptr
+        || (native_ui_window != nullptr
+            && (resource != native_ui_window->resource || alpha != native_ui_window->alpha))) continue;
     const D3D12_RESOURCE_DESC desc = resource->GetDesc();
     D3D12_FEATURE_DATA_FORMAT_SUPPORT support{CodecViewFormat(ConcreteResourceFormat(desc.Format))};
-    if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.Width != back_desc.Width
-        || desc.Height != back_desc.Height || desc.DepthOrArraySize != 1
-        || desc.SampleDesc.Count != 1
-        || FAILED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support,
-                                              sizeof(support)))
+    if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.DepthOrArraySize != 1
+        || desc.SampleDesc.Count != 1 || (desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0
+        || FAILED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support)))
         || (support.Support1 & D3D12_FORMAT_SUPPORT1_SHADER_LOAD) == 0) {
+      continue;
+    }
+    if (native_ui_window != nullptr) {
+      ui_x = native_ui_window->region.x;
+      ui_y = native_ui_window->region.y;
+    } else if (desc.Width != back_desc.Width || desc.Height != back_desc.Height) {
       continue;
     }
     ui = resource;
@@ -3768,24 +3802,24 @@ inline uint32_t ComposePresentPreFg(ID3D12GraphicsCommandList* command_list,
       4, DescriptorHeapSlot(gpu_start, kPresentPreFgComposeMotionNullSrv, compose.descriptor_size));
   command_list->SetComputeRootDescriptorTable(
       5, DescriptorHeapSlot(gpu_start, kPresentPreFgComposeDepthProofNullCbv, compose.descriptor_size));
-  // The shader's ComposeConstants (9 of the codec signature's 28 dwords).
+  // The shader's ComposeConstants (11 of the codec signature's 28 dwords).
   // Difference-mask mode needs stage 0's current-frame count before stage 1;
   // exact UI-alpha modes have no statistics dependency and run stage 1 once.
   struct {
     uint32_t width, height, mode, stats_offset, serial;
     float epsilon;
-    uint32_t pass, hud_limit, residual;
+    uint32_t pass, hud_limit, residual, ui_x, ui_y;
   } constants{static_cast<uint32_t>(back_desc.Width), back_desc.Height, mode,
               static_cast<uint32_t>(stats_offset), serial, kPresentPreFgEpsilon, 0u,
               static_cast<uint32_t>(kPresentPreFgHudShare * static_cast<float>(back_desc.Width)
                                     * static_cast<float>(back_desc.Height)),
-              residual ? 1u : 0u};
-  static_assert(sizeof(constants) == 9 * sizeof(uint32_t));
+              residual ? 1u : 0u, ui_x, ui_y};
+  static_assert(sizeof(constants) == 11 * sizeof(uint32_t));
   const uint32_t pass_count = (mode == 2 ? 2u : 1u);
   for (uint32_t pass_index = 0; pass_index < pass_count; ++pass_index) {
     const uint32_t pass = (mode == 2 ? pass_index : 1u);
     constants.pass = pass;
-    command_list->SetComputeRoot32BitConstants(2, 9, &constants, 0);
+    command_list->SetComputeRoot32BitConstants(2, 11, &constants, 0);
     command_list->Dispatch((static_cast<uint32_t>(back_desc.Width) + 15) / 16,
                            (back_desc.Height + 15) / 16, 1);
     if (mode == 2 && pass == 0) UavBarrier(command_list, compose.stats);

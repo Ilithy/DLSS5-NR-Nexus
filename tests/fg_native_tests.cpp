@@ -3090,6 +3090,126 @@ int main(int argc, char** argv) {
     gpu.Submit();
     std::cout << "PASS unused HUDLess snapshot omitted; possible UI consumer preserves original pixels\n";
     {
+      // Like the camcorder route: an ROI within the output with an independent
+      // HUD-less origin and dedicated UI. No setting or title identity routes it.
+      funnel_accounting_tests::Restore config;
+      config.Atomic(&native::stack_passes);
+      config.Atomic(&native::present_pre_fg);
+      native::stack_passes = 2;
+      native::present_pre_fg = 1;
+      auto regional_backbuffer = gpu.Texture();
+      auto regional_hudless = gpu.Texture();
+      auto regional_ui = gpu.Texture();
+      auto clear_ui = gpu.Texture(4, 3);
+      gpu.Write(regional_backbuffer.Get(), 64);
+      gpu.Write(regional_hudless.Get(), 96);
+      gpu.Write(regional_ui.Get(), 255);
+      gpu.Write(clear_ui.Get(), 0);
+      for (auto* region : {regional_backbuffer.Get(), regional_hudless.Get(), regional_ui.Get(), clear_ui.Get()}) {
+        gpu.Transition(region, D3D12_RESOURCE_STATE_COMMON, NATIVE_INPUT_STATE);
+      }
+      native::fg_service::CopyColor(gpu.list.Get(), regional_ui.Get(), NATIVE_INPUT_STATE,
+          clear_ui.Get(), NATIVE_INPUT_STATE, 0, 0, 3, 4, 2, 3);
+      gpu.Submit();
+      renodx::addons::dlss5::bridge::OwnedParameters region;
+      region.Set(NVSDK_NGX_DLSSG_Parameter_Backbuffer, regional_backbuffer.Get());
+      region.Set(NVSDK_NGX_DLSSG_Parameter_HUDLess, regional_hudless.Get());
+      region.Set(NVSDK_NGX_DLSSG_Parameter_UI, regional_ui.Get());
+      region.Set(NVSDK_NGX_DLSSG_Parameter_UserInterfaceRecompositionEnabled, 1u);
+      region.Set(NVSDK_NGX_DLSSG_Parameter_NotRenderingGameFrames, 0u);
+      region.Set(NVSDK_NGX_DLSSG_Parameter_MultiFrameIndex, 1u);
+      region.Set(NVSDK_NGX_DLSSG_Parameter_BackbufferFrameID, 80ull);
+      for (const auto& [key, value] : {std::pair{NVSDK_NGX_DLSSG_Parameter_InputBackbufferSubrectBaseX, 2u},
+               {NVSDK_NGX_DLSSG_Parameter_InputBackbufferSubrectBaseY, 1u},
+               {NVSDK_NGX_DLSSG_Parameter_InputBackbufferSubrectWidth, 4u},
+               {NVSDK_NGX_DLSSG_Parameter_InputBackbufferSubrectHeight, 3u},
+               {NVSDK_NGX_DLSSG_Parameter_HUDLessSubrectBaseX, 1u}, {NVSDK_NGX_DLSSG_Parameter_HUDLessSubrectBaseY, 3u},
+               {NVSDK_NGX_DLSSG_Parameter_HUDLessSubrectWidth, 4u}, {NVSDK_NGX_DLSSG_Parameter_HUDLessSubrectHeight, 3u},
+               {NVSDK_NGX_DLSSG_Parameter_UISubrectBaseX, 3u}, {NVSDK_NGX_DLSSG_Parameter_UISubrectBaseY, 4u},
+               {NVSDK_NGX_DLSSG_Parameter_UISubrectWidth, 4u}, {NVSDK_NGX_DLSSG_Parameter_UISubrectHeight, 3u}}) {
+        region.Set(key, value);
+      }
+      const auto* feature = reinterpret_cast<const NVSDK_NGX_Handle*>(uintptr_t{0xF013});
+      native::RegisterCreatedFeatureLocked(feature, NVSDK_NGX_Feature_FrameGeneration, &region);
+      native::NativePreFgBindings bindings;
+      bool replaced = false;
+      ID3D12Resource* original = nullptr;
+      uint32_t two_pass_calls = 0;
+      for (uint32_t attempt = 0; attempt < 5 && !replaced; ++attempt) {
+        // SDK model preparation advances on submitted, distinct source frames.
+        region.Set(NVSDK_NGX_DLSSG_Parameter_BackbufferFrameID, 70ull + attempt);
+        const auto before = model_calls;
+        original = native::RunNativePreFg(gpu.list.Get(), &region, feature, &replaced, &bindings);
+        two_pass_calls = model_calls - before;
+        if (!replaced) submit_native();
+      }
+      Check(replaced && original == regional_hudless.Get() && two_pass_calls == 2,
+          "the native ROI runs two NR passes once and does not launch a second model group");
+      ComPtr<ID3D12Resource> served = native::PreFgResource(&region, NVSDK_NGX_DLSSG_Parameter_HUDLess);
+      Check(served.Get() != original && served->GetDesc().Width == 8 && served->GetDesc().Height == 8,
+          "SDK HUD-less replacement retains the original allocation and its independent ROI");
+      Check(native::PreFgResource(&region, NVSDK_NGX_DLSSG_Parameter_UI) == regional_ui.Get(),
+          "regional UI stays the genuine caller resource");
+      native::RestoreNativePreFg(gpu.list.Get(), &region, original, true, feature, true, &bindings);
+      Check(native::PreFgResource(&region, NVSDK_NGX_DLSSG_Parameter_HUDLess) == original,
+          "SDK success restores the original H binding");
+      const auto result = pixels(regional_backbuffer.Get(), NATIVE_INPUT_STATE);
+      const auto served_hudless = pixels(served.Get(), NATIVE_INPUT_STATE);
+      for (uint32_t y = 0; y < 8; ++y) {
+        for (uint32_t x = 0; x < 8; ++x) {
+          const size_t at = (y * 8 + x) * 4;
+          Check((result[at] != 64) == (x >= 2 && x < 4 && y >= 1 && y < 4) && result[at + 3] == 64,
+              "SDK UI offset protects opaque pixels and the backbuffer outside the camcorder viewport");
+          Check((served_hudless[at] != 96) == (x >= 1 && x < 5 && y >= 3 && y < 6),
+              "enhanced HUD-less pixels land only in their own declared crop");
+        }
+      }
+      Check(pixels(regional_hudless.Get(), NATIVE_INPUT_STATE) == std::vector<uint8_t>(256, 96),
+          "the caller's HUD-less texture was never changed");
+      const auto before_repeat = model_calls;
+      region.Set(NVSDK_NGX_DLSSG_Parameter_MultiFrameIndex, 2u);
+      region.Set(NVSDK_NGX_DLSSG_Parameter_UISubrectBaseX, 4u);
+      Check(native::RunNativePreFg(gpu.list.Get(), &region, feature, &replaced, &bindings) == nullptr
+              && !replaced && model_calls == before_repeat,
+          "the same SDK frame cannot reuse a composite from a changed UI window on the same resource");
+      region.Set(NVSDK_NGX_DLSSG_Parameter_UISubrectBaseX, 3u);
+      Check(native::RunNativePreFg(gpu.list.Get(), &region, feature, &replaced, &bindings) == original
+              && replaced && model_calls == before_repeat
+              && native::PreFgResource(&region, NVSDK_NGX_DLSSG_Parameter_HUDLess) == served.Get(),
+          "the same native generation reuses the ROI and does not evaluate NR again");
+      native::RestoreNativePreFg(gpu.list.Get(), &region, original, true, feature, true, &bindings);
+      gpu.Submit();
+
+      gpu.Transition(regional_backbuffer.Get(), NATIVE_INPUT_STATE, D3D12_RESOURCE_STATE_COMMON);
+      gpu.Write(regional_backbuffer.Get(), 72);
+      gpu.Transition(regional_backbuffer.Get(), D3D12_RESOURCE_STATE_COMMON, NATIVE_INPUT_STATE);
+      region.Set(NVSDK_NGX_DLSSG_Parameter_MultiFrameIndex, 1u);
+      region.Set(NVSDK_NGX_DLSSG_Parameter_BackbufferFrameID, 81ull);
+      for (auto& slot : native::present_prefg_compose.slot_mode) {
+        submission::TrackUse(gpu.list.Get(), &slot);
+      }
+      const auto before_busy = model_calls;
+      Check(native::RunNativePreFg(gpu.list.Get(), &region, feature, &replaced, &bindings) == nullptr
+              && !replaced && model_calls == before_busy + 2,
+          "a busy native region compositor never retries a second two-pass NR group on BB");
+      Check(pixels(regional_backbuffer.Get(), NATIVE_INPUT_STATE) == std::vector<uint8_t>(256, 72),
+          "an uncomposable ROI does not publish a half-updated output");
+      const auto before_same_source = model_calls;
+      Check(native::RunNativePreFg(gpu.list.Get(), &region, feature, &replaced, &bindings) == nullptr
+              && !replaced && model_calls == before_same_source,
+          "re-entering the same SDK source after failed composition cannot evaluate NR again");
+      region.Set(NVSDK_NGX_DLSSG_Parameter_BackbufferFrameID, 82ull);
+      const auto before_failed = model_calls;
+      Check(native::RunNativePreFg(gpu.list.Get(), &region, feature, &replaced, &bindings) == original
+              && replaced && model_calls == before_failed + 2, "next ROI is independently rendered");
+      native::RestoreNativePreFg(gpu.list.Get(), &region, original, false, feature, true, &bindings);
+      Check(pixels(regional_backbuffer.Get(), NATIVE_INPUT_STATE) == std::vector<uint8_t>(256, 72)
+                && native::PreFgResource(&region, NVSDK_NGX_DLSSG_Parameter_HUDLess) == original,
+          "failed SDK Eval rolls back exactly the original viewport without changing outside colour");
+      native::ForgetSourceHandleLocked(feature);
+      std::cout << "PASS native colour window: independent SDK rectangles, 2 NR passes, untouched HUD/bar pixels and ROI rollback\n";
+    }
+    {
       // Explicit opaque UI reduces the SDK's color relation to B.rgb=U.rgb,
       // independently of the feature's UIR creation option.
       auto opaque_ui = gpu.Texture();

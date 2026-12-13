@@ -65,6 +65,8 @@ cbuffer ComposeConstants : register(b0) {
   uint Stage;
   uint HudLimit;
   uint Residual;
+  uint UiBaseX;
+  uint UiBaseY;
 };
 
 // Grain-sized, in the encoded domain (relative above 1, as Epsilon): 16
@@ -104,7 +106,7 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
         result = hud ? back : float4(enhanced.rgb, back.a);
       }
     } else {
-      const float4 ui = Ui.Load(int3(pixel, 0));
+      const float4 ui = Ui.Load(int3(pixel + uint2(UiBaseX, UiBaseY), 0));
       const float alpha = saturate(Mode == 0 ? ui.r : ui.a);
       hud = alpha > 0.0;
       result = alpha >= 1.0

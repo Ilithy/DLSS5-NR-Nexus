@@ -23055,6 +23055,7 @@ struct NativePreFgBindings {
   };
   Microsoft::WRL::ComPtr<ID3D12Resource> backbuffer;
   Microsoft::WRL::ComPtr<ID3D12Resource> original_backbuffer;
+  temporal_guides::Rect backbuffer_region;
   Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> list;
   std::shared_ptr<submission::RecordingStatus> recording;
   std::array<ColorBinding, 2> inputs;

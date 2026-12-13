@@ -4,7 +4,7 @@
 
 ## English
 
-This guide covers **v1.3.0**. Start with installation, profiles and picture comparisons, then combine up to four NR passes, independent sizes and result edits as needed. **Experimental** marks trial paths with special conditions. **Not supported yet** marks unavailable combinations. [v1.3.0 downloads and release details](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v1.3.0)
+Start with installation, profiles and picture comparisons, then combine up to four NR passes, independent sizes and result edits as needed. **Experimental** marks trial paths with special conditions. **Not supported yet** marks unavailable combinations. [Latest stable downloads and release details](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest)
 
 Images are reviewed offscreen previews with example states and numbers. See each feature's text for supported paths and usage.
 
@@ -21,14 +21,14 @@ Images are reviewed offscreen previews with example states and numbers. See each
 <a id="en-install"></a>
 ### Install, upgrade and uninstall
 
-Use Windows x64 and check the [GPU and driver requirements](../README.md#en-gpu). The v1.3.0 ZIP includes source-built ReShade 6.8.0 with full Add-on support for x64, the Nexus add-on, the `nexus-temporal/` dependencies (including the NVIDIA VFG runtime and model), and the DLSS SR file for Nexus DLAA. The full Add-on build and injection can trigger anti-cheat. Use them only in single-player environments that permit modifications.
+Use Windows x64 and check the [GPU and driver requirements](../README.md#en-gpu). The Windows x64 main ZIP includes source-built ReShade 6.8.0 with full Add-on support for x64, the Nexus add-on, the `nexus-temporal/` dependencies (including the NVIDIA VFG runtime and model), and the DLSS SR file for Nexus DLAA. The full Add-on build and injection can trigger anti-cheat. Use them only in single-player environments that permit modifications.
 
 #### Install ReShade and NR Nexus
 
-1. Close the game, back up existing add-ons, ReShade settings and DLLs, and download the [v1.3.0 Windows x64 main ZIP](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v1.3.0#release-assets). Find the actual game EXE; it may be under `Binaries/Win64`.
+1. Close the game, back up existing add-ons, ReShade settings and DLLs, and download the [latest stable Windows x64 main ZIP](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest#release-assets). Find the actual game EXE; it may be under `Binaries/Win64`.
 2. For a fresh **DX11 or DX12** setup, put the bundled **`dxgi.dll`** beside that EXE if no proxy is present. Keep its name. Retain existing proxy, ReShade or OptiScaler setups and check full Add-on support compatible with API 18. Avoid loading ReShade twice. For **Vulkan**, keep the compatible setup or select Vulkan in the [official full Add-on installer](https://reshade.me/). Renaming the bundled DLL does not configure the layer.
 3. Copy `renodx-dlss5.addon64` and the entire `nexus-temporal/` folder into the active ReShade Add-on directory. Follow `AddonPath` if set; otherwise use the actual EXE directory. Keep the bundled licenses.
-4. **For Neural Rendering:** If you do not have a compatible NR runtime, download [`DLSSNR-DLL-310.9.16.0-20xx-50xx.zip`](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/download/v1.3.0/DLSSNR-DLL-310.9.16.0-20xx-50xx.zip) separately. Keep the name `nvngx_dlssnr.dll` and put it beside the add-on or game EXE. The main ZIP does not include this community runtime for RTX 20–50 series.
+4. **For Neural Rendering:** If you do not have a compatible NR runtime, download [the separate DLSS NR runtime ZIP from the same release](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest#release-assets). Keep the name `nvngx_dlssnr.dll` and put it beside the add-on or game EXE. The main ZIP does not include this community runtime for RTX 20–50 series.
 5. **For Nexus optical-flow DLAA:** Keep a compatible `nvngx_dlss.dll` beside the add-on, or put the bundled DLL there if absent. Keep the game's existing SR DLL. This is not `nvngx_dlssnr.dll`.
 6. Open **Home → Add-ons → NR Nexus**. To use Nexus estimates, independent AMD FSR or Intel XeSS-FG, or optical-flow DLAA, turn on **Optical flow estimation**. **Version & about/Diagnostics** lists the loaded version and runtime. **F11** shows active NR and FG status. [Quick start](#en-start)
 
@@ -711,7 +711,7 @@ Full reset retains support policies EnableHooks/DX11Source/ForeignNr, exception 
 
 ## 简体中文
 
-本指南对应 **v1.3.0**。从安装、选方案和比较画面开始，再按需组合最多四层 NR、独立尺寸和结果编辑。**实验性**表示有特殊条件的试用路径，**暂不支持**表示不可用组合。[v1.3.0 下载及版本说明](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v1.3.0)
+从安装、选方案和比较画面开始，再按需组合最多四层 NR、独立尺寸和结果编辑。**实验性**表示有特殊条件的试用路径，**暂不支持**表示不可用组合。[最新正式版下载及版本说明](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest)
 
 配图来自已审核的开发界面离屏预览，状态和数字为界面示例；各功能的安装包支持范围见正文。
 
@@ -728,14 +728,14 @@ Full reset retains support policies EnableHooks/DX11Source/ForeignNr, exception 
 <a id="zh-install"></a>
 ### 安装、升级与卸载
 
-需要 Windows x64。请核对[显卡与驱动要求](../README.md#zh-gpu)。v1.3.0 安装包包含从源码构建的 x64 ReShade 6.8.0 完整 Add-on 版、Nexus 插件、`nexus-temporal/` 依赖（含 NVIDIA VFG 运行库和模型）及 Nexus DLAA 所用的 DLSS SR DLL。完整 Add-on 和注入可能触发反作弊，仅用于允许修改的单机环境。
+需要 Windows x64。请核对[显卡与驱动要求](../README.md#zh-gpu)。Windows x64 主包包含从源码构建的 x64 ReShade 6.8.0 完整 Add-on 版、Nexus 插件、`nexus-temporal/` 依赖（含 NVIDIA VFG 运行库和模型）及 Nexus DLAA 所用的 DLSS SR DLL。完整 Add-on 和注入可能触发反作弊，仅用于允许修改的单机环境。
 
 #### 安装 ReShade 和 NR Nexus
 
-1. 关闭游戏，备份已有插件、ReShade 配置和 DLL。下载 [v1.3.0 Windows x64 主包](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v1.3.0#release-assets)，找到游戏实际运行的 EXE，可能在 `Binaries/Win64` 等子目录。
+1. 关闭游戏，备份已有插件、ReShade 配置和 DLL。下载 [最新正式版 Windows x64 主包](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest#release-assets)，找到游戏实际运行的 EXE，可能在 `Binaries/Win64` 等子目录。
 2. **DX11 或 DX12** 首次安装、且没有图形代理时，将包内 **`dxgi.dll`** 放在实际 EXE 旁，保留文件名。已有代理、ReShade 或 OptiScaler 则保留原装法，核对兼容 API 18 的完整 Add-on 支持和实际路径，避免重复加载。**Vulkan** 沿用兼容安装，或用[官方完整 Add-on 安装程序](https://reshade.me/)选择 Vulkan；不能改名套用包内 DLL。
 3. 将 `renodx-dlss5.addon64` 和整个 `nexus-temporal/` 放到 ReShade 实际加载的 Add-on 目录。已配置 `AddonPath` 时用该路径，否则用实际 EXE 目录。保留随包许可文件。
-4. **用于神经渲染：** 没有兼容 NR runtime 时，另行下载 [`DLSSNR-DLL-310.9.16.0-20xx-50xx.zip`](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/download/v1.3.0/DLSSNR-DLL-310.9.16.0-20xx-50xx.zip)。将 `nvngx_dlssnr.dll` 保留原名放到插件旁或游戏 EXE 旁。主包不含此面向 RTX 20–50 系列的社区 runtime。
+4. **用于神经渲染：** 没有兼容 NR runtime 时，另行下载 [同一版本的独立 DLSS NR 运行库 ZIP](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest#release-assets)。将 `nvngx_dlssnr.dll` 保留原名放到插件旁或游戏 EXE 旁。主包不含此面向 RTX 20–50 系列的社区 runtime。
 5. **用于 Nexus 光流 DLAA：** 使用插件旁已有兼容的 `nvngx_dlss.dll`；没有时可放入包内文件，保留游戏自带 SR DLL。它不是 `nvngx_dlssnr.dll`。
 6. 按 **Home → Add-ons → NR Nexus** 打开菜单。需要 Nexus 估算、独立 AMD FSR 或 Intel XeSS-FG 补帧、光流 DLAA 时，开启**光流估算**。到**版本与关于／诊断**核对版本及 Runtime，按 **F11** 查看 NR 和补帧状态。[快速上手](#zh-start)
 

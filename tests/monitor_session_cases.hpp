@@ -493,6 +493,14 @@ __declspec(noinline) void RunOrdinaryMonitorDeliveryCases(const Check& check,
   cadence.SamplePacingOwner(30, 1, 0, PacingOwner::NVIDIA_DRIVER, t + 254'000'000);
   check(cadence.pacing.frontend == 30 && cadence.pacing.owner == PacingOwner::NVIDIA_DRIVER,
         "F11 uses the newly selected frontend's report");
+  cadence.SamplePacingOwner(30, 1, 0, PacingOwner::UNCONFIRMED, t + 268'000'000);
+  cadence.SamplePacingOwner(30, 1, 0, PacingOwner::UNCONFIRMED, t + 284'000'000);
+  check(cadence.pacing.owner == PacingOwner::UNCONFIRMED, "F11 still clears ownership during a same-generation base-only run");
+  cadence.SamplePacingOwner(30, 1, 0, PacingOwner::NVIDIA_DRIVER, t + 304'000'000);
+  check(cadence.pacing.owner == PacingOwner::NVIDIA_DRIVER,
+        "the first valid NVIDIA receipt restores F11 immediately after a same-generation base-only handoff");
+  cadence.SamplePacingOwner(30, 1, 0, PacingOwner::NEXUS, t + 308'000'000);
+  check(cadence.pacing.owner == PacingOwner::NVIDIA_DRIVER, "confirmed-to-confirmed attribution remains debounced");
   namespace worker = backend::standalone_xefg_output;
   worker::PacingAttribution attribution;
   const auto managed_output = std::make_shared<worker::PhysicalOutput>(true);

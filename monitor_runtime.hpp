@@ -114,8 +114,11 @@ struct MonitorCadence {
 
   void SamplePacingOwner(uintptr_t frontend, uint64_t generation, uint64_t reset,
                          temporal_backend::PacingOwner observed, int64_t now) {
+    // Only switches between confirmed owners need the display debounce.
+    // After invalidation the next valid receipt can restore attribution immediately.
+    const auto unknown = temporal_backend::PacingOwner::UNCONFIRMED;
     if (pacing.frontend != frontend || pacing.generation != generation || pacing.reset != reset
-        || observed == temporal_backend::PacingOwner::UNCONFIRMED
+        || observed == unknown || pacing.owner == unknown
         || now < pacing.sampled_ns || now - pacing.sampled_ns >= kIndependentHeadlineRefreshNs) {
       pacing = {frontend, generation, reset, now, observed};
     }

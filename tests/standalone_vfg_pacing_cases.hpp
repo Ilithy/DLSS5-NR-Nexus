@@ -1204,6 +1204,94 @@ inline void CheckDriverGrants() {
     Check(wait.action == Action::WAIT && wait.wake_at && *wait.wake_at <= 15., "wait overran B's actual copy budget");
   }
   {
+    // DX12 native trace #1661: CUDA had submitted I before B was committed.
+    // Its live ETA had expired; the export became readable shortly after.
+    constexpr double observed_publication = 29.124;
+    const Group original{.source = src, .base_at = 44.153, .step_ms = 11.155, .multiplier = 2};
+    Opportunity slot{22.191, 27.8527};
+    Phase gpu{.index = 1, .state = PhaseState::IN_FLIGHT, .evaluation_started = true};
+    DriverReturnBudget receipt{.period_ms = p, .last_return = 20.5563, .image = work, .base = work, .wake_tail_ms = .12};
+    receipt.base.after_receipt_ms = 2.277;
+    Observation frame{.source = src, .now = slot.writable_at, .opportunities = {&slot, 1}, .phases = {&gpu, 1},
+                      .base_ready = true, .driver_output = receipt};
+    Check(Choose(original, frame).action == Action::BASE, "an unsubmitted SDK call bought time without an ETA");
+    gpu.export_submitted = true;
+    const auto pick = Choose(original, frame);
+    Check(pick.action == Action::WAIT && pick.wake_at && *pick.wake_at > observed_publication
+              && *pick.wake_at < original.base_at - p,
+          "a submitted CUDA export lost a feasible I + B when its ETA expired");
+    frame.base_retry = true;
+    Check(Choose(original, frame).action == Action::RETRY_BASE, "an uncertain export displaced a retrying B");
+    frame.base_retry = false;
+    frame.successor_base_at = 45.;
+    Check(Choose(original, frame).action == Action::BASE, "a live export borrowed the ready successor's grant");
+    frame.successor_base_at.reset();
+    frame.now = slot.writable_at = *pick.wake_at;
+    Check(Choose(original, frame).action == Action::BASE, "waiting for a live export moved the original B bound");
+    gpu.state = PhaseState::READABLE;
+    gpu.readable_at = observed_publication;
+    frame.now = slot.writable_at = observed_publication;
+    Check(Choose(original, frame).action == Action::IMAGE, "the actual export cannot use the retained driver opportunity");
+  }
+  {
+    // Both CPU Present calls fit D=35, but on the shared GPU queue I's
+    // copy finishes at 31.1 and B cannot finish its own copy until 42.1.
+    Group bounded{.source = src, .base_at = 35., .step_ms = 8., .multiplier = 2};
+    Opportunity slot{20., 20.};
+    Phase phase{.index = 1, .state = PhaseState::IN_FLIGHT, .evaluation_started = true, .export_submitted = true};
+    const PresentationWork copying{.record_ms = .1, .gpu_copy_ms = 11., .submit_ms = .1};
+    const DriverReturnBudget meter{.period_ms = p, .last_return = 10., .image = copying, .base = copying};
+    Observation frame{.source = src, .now = slot.writable_at, .opportunities = {&slot, 1}, .phases = {&phase, 1},
+                      .base_ready = true, .driver_output = meter};
+    Check(Choose(bounded, frame).action == Action::BASE, "a pending image waited on time owed by two serial GPU copies");
+    phase.state = PhaseState::READABLE;
+    phase.readable_at = 20.;
+    Check(Choose(bounded, frame).action == Action::BASE, "CPU acceptance was treated as release of the physical copy queue");
+    phase.copy_enqueued = phase.copy_retired = true;
+    Check(Choose(bounded, frame).action == Action::IMAGE, "an already retired image copy was charged again");
+    phase.copy_enqueued = phase.copy_retired = false;
+    phase.state = PhaseState::IN_FLIGHT;
+    phase.readable_at.reset();
+    bounded.base_at = 44.;
+    const auto wait = Choose(bounded, frame);
+    Check(wait.action == Action::WAIT && wait.wake_at && std::abs(*wait.wake_at - 21.9) < 1e-8,
+          "the last legal recording time omitted the serial GPU tail");
+    phase.state = PhaseState::READABLE;
+    phase.readable_at = frame.now = slot.writable_at = 21.8;
+    Check(Choose(bounded, frame).action == Action::IMAGE, "two serial copies that fit the B deadline were refused");
+    phase.readable_at = frame.now = slot.writable_at = 22.;
+    Check(Choose(bounded, frame).action == Action::BASE, "a late image consumed the reserved B deadline");
+
+    // A previous B that returned at 10 or an already staged current B can
+    // own the physical copy queue until 27. I + B finishes at 49, not 42.1.
+    bounded.base_at = 45.;
+    phase.readable_at = frame.now = slot.writable_at = 20.;
+    Check(Choose(bounded, frame).action == Action::IMAGE, "a retired predecessor copy was charged again");
+    frame.driver_output->queued_base_copy_ready_at = 27.;
+    Check(Choose(bounded, frame).action == Action::BASE, "a previous B's live GPU copy was priced as retired");
+    bounded.base_at = 51.;
+    Check(Choose(bounded, frame).action == Action::IMAGE, "a projected live predecessor left a usable I + B grant");
+    frame.driver_output->queued_base_copy_ready_at = std::numeric_limits<double>::infinity();
+    Check(Choose(bounded, frame).action == Action::BASE, "a pending predecessor with no live estimate offered optional GPU time");
+    // A B recorded at 19 follows an unretired B recorded at 16. The
+    // second retires at 38, not 30, so adding I plus another B needs 60.
+    bounded.base_at = 55.;
+    frame.driver_output->queued_base_copy_ready_at = copying.CopyReadyAt(19., copying.CopyReadyAt(16.));
+    Check(Choose(bounded, frame).action == Action::BASE, "staged and accepted B copies overlapped on the same queue");
+    bounded.base_at = 61.;
+    Check(Choose(bounded, frame).action == Action::IMAGE, "the remaining queued work was counted twice");
+    frame.driver_output->queued_base_copy_ready_at.reset();
+
+    // The offer prices one I + B, not an in-progress multi-image batch.
+    bounded.multiplier = 3;
+    frame.last_phase = 1;
+    frame.now = slot.writable_at = 20.;
+    phase.index = 2;
+    phase.state = PhaseState::IN_FLIGHT;
+    phase.readable_at.reset();
+    Check(Choose(bounded, frame).action == Action::BASE, "the 2x live-export offer changed an existing higher-tier grant");
+  }
+  {
     // Stray #2209: the driver had not accepted the next picture when I2
     // published. Holding a staged B is revocable; an early DXGI B is not.
     Group salvage{.source = src, .base_at = 45.906, .step_ms = p, .multiplier = 3};

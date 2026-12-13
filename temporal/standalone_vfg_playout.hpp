@@ -133,6 +133,7 @@ struct Phase {
   double paid_call_floor = 0.;
   double physical_submit_ms = 0.;
   bool evaluation_started = false;
+  bool export_submitted = false;
 };
 
 struct SourceBudgetLease {
@@ -200,6 +201,7 @@ struct PresentationWork {
 
   struct Projection {
     double submit_at, accepted_at, display_at;
+    double gpu_ready_at = 0.;
   };
 
   PresentationWork WithCopyProgress(bool enqueued, bool retired) const noexcept {
@@ -209,15 +211,19 @@ struct PresentationWork {
     return work;
   }
 
+  double CopyReadyAt(double queued, std::optional<double> preceding = std::nullopt) const noexcept {
+    return std::max(queued, preceding.value_or(queued)) + gpu_copy_ms;
+  }
+
   Projection Project(double start, double submit_permitted_at) const noexcept {
     const auto recorded_at = start + record_ms;
     const auto submit_at = std::max(recorded_at, submit_permitted_at);
     const auto accepted_at = submit_at + submit_ms;
     // A backbuffer copy already queued on the physical owner's queue can
     // retire while the cap is waiting for the next Present call.
-    const auto display_at = std::max(std::max(recorded_at + gpu_copy_ms, accepted_at) + display_ms,
-                                     accepted_at + after_receipt_ms);
-    return {submit_at, accepted_at, display_at};
+    const auto gpu_ready = CopyReadyAt(recorded_at);
+    const auto display_at = std::max(std::max(gpu_ready, accepted_at) + display_ms, accepted_at + after_receipt_ms);
+    return {submit_at, accepted_at, display_at, gpu_ready};
   }
 };
 
@@ -279,6 +285,7 @@ struct DriverReturnBudget {
   double local_call_floor = 0., following_local_floor = 0., wake_tail_ms = 0., grant_lateness_ms = 0.;
   bool pacing_source_return = false;
   double full_scan_ms = 0., first_scan_at = 0.;
+  std::optional<double> queued_base_copy_ready_at;
 
   double EntryFloor(const PresentationWork& work, double requested, double preceding_return) const noexcept {
     // Leave the driver enough time to show that it still owns this cadence;
@@ -289,15 +296,18 @@ struct DriverReturnBudget {
 
   PresentationWork::Projection Project(const PresentationWork& work, double start,
                                        double call_floor, double preceding_return,
-                                       std::optional<double> preceding_display = {}) const noexcept {
+                                       std::optional<double> preceding_display = {},
+                                        std::optional<double> preceding_copy_ready = {}) const noexcept {
     const auto recorded = start + work.record_ms;
     const auto called = EntryFloor(work, std::max(recorded, call_floor), preceding_return);
     const auto returned = std::max(called + work.submit_ms, preceding_return + period_ms);
-    auto displayed = std::max(recorded + work.gpu_copy_ms, returned) + work.after_receipt_ms;
+    // Present can return while its backbuffer copy still owns this GPU queue.
+    const auto gpu_ready = work.CopyReadyAt(recorded, preceding_copy_ready);
+    auto displayed = std::max(gpu_ready, returned) + work.after_receipt_ms;
     if (full_scan_ms > 0.) {
       displayed = std::max(displayed, preceding_display ? *preceding_display + full_scan_ms : first_scan_at);
     }
-    return {called, returned, displayed};
+    return {called, returned, displayed, gpu_ready};
   }
 };
 
@@ -662,9 +672,15 @@ inline Choice ChooseDriverGroup(const Group& group, const Observation& in, const
   const auto writable = std::max(in.now, in.opportunities.front().writable_at);
   double wake = std::numeric_limits<double>::infinity();
   double revocable_until = writable;
+  const bool single_image = group.multiplier == 2;
+  const auto project_image = [&](const PresentationWork& work, double start, double floor) {
+    return meter.Project(work, start, floor, meter.last_return, {},
+                         single_image ? meter.queued_base_copy_ready_at : std::nullopt);
+  };
   const auto project_base = [&](const PresentationWork::Projection& preceding) {
     return meter.Project(meter.base, preceding.accepted_at, meter.following_local_floor,
-                         preceding.accepted_at, preceding.display_at);
+                         preceding.accepted_at, preceding.display_at,
+                         single_image ? std::optional(preceding.gpu_ready_at) : std::nullopt);
   };
   for (const auto& phase : in.phases) {
     if (phase.index <= in.last_phase || phase.index >= group.multiplier || phase.state == PhaseState::UNAVAILABLE
@@ -674,15 +690,19 @@ inline Choice ChooseDriverGroup(const Group& group, const Observation& in, const
       // The driver will hold an early DXGI call without allowing us to change
       // the image. Keep B staged instead, but only inside that same grant and
       // only if an actual publication could still buy I plus the following B.
-      const auto image = meter.Project(work, writable, meter.local_call_floor, meter.last_return);
+      const auto image = project_image(work, writable, meter.local_call_floor);
       const auto base = project_base(image);
       if (image.display_at < due && base.display_at <= due) {
         const auto lead = std::max(meter.base.submit_ms, work.record_ms + work.submit_ms) + meter.wake_tail_ms;
         revocable_until = std::max(revocable_until, next - lead);
       }
     }
-    if (!phase.readable_at || !std::isfinite(*phase.readable_at)) continue;
-    const auto start = std::max(writable, *phase.readable_at);
+    // An exhausted forecast has no ETA. A real export already on the CUDA
+    // stream may still signal before the last legal I + B handoff.
+    const bool pending_export = single_image && phase.state == PhaseState::IN_FLIGHT && phase.export_submitted && !in.base_retry;
+    if (!phase.readable_at && !pending_export) continue;
+    if (phase.readable_at && !std::isfinite(*phase.readable_at)) continue;
+    const auto start = std::max(writable, phase.readable_at.value_or(writable));
     if (in.base_retry && (phase.state != PhaseState::READABLE || start > in.now)) continue;
     // A slow source can leave more space than the driver needs between pictures.
     auto call_floor = std::max(start, meter.local_call_floor);
@@ -690,7 +710,7 @@ inline Choice ChooseDriverGroup(const Group& group, const Observation& in, const
       const auto target = group.PhaseAt(phase.index, in.previous_base_output_at) - work.after_receipt_ms;
       if (target > next) call_floor = std::max(call_floor, target - work.submit_ms);
     }
-    auto image = meter.Project(work, start, call_floor, meter.last_return);
+    auto image = project_image(work, start, call_floor);
     auto base = project_base(image);
     const auto earliest_floor = std::max(start, meter.local_call_floor);
     if (call_floor > earliest_floor) {
@@ -720,7 +740,7 @@ inline Choice ChooseDriverGroup(const Group& group, const Observation& in, const
         }
         return count;
       };
-      const auto early = meter.Project(work, start, earliest_floor, meter.last_return);
+      const auto early = project_image(work, start, earliest_floor);
       if (base.display_at > due || (early.accepted_at < image.accepted_at
           && remaining_images(early) > remaining_images(image))) {
         call_floor = earliest_floor;
@@ -733,11 +753,16 @@ inline Choice ChooseDriverGroup(const Group& group, const Observation& in, const
     if (phase.state == PhaseState::READABLE && start <= in.now) {
       return {.action = Action::IMAGE, .phase = phase.index, .display_at = image.display_at, .call_at = entry};
     }
-    // Wait only for evidence of this reachable I, never consume the grant
-    // needed for B after it. Publication also wakes the physical owner.
-    const auto latest = due - meter.base.after_receipt_ms
+    auto latest = due - meter.base.after_receipt_ms
         - std::max(output_spacing, meter.base.record_ms + std::max(meter.base.submit_ms, meter.base.gpu_copy_ms))
         - work.record_ms - work.submit_ms;
+    if (single_image) {
+      // At 2x a single I owns all GPU work before B in this offer. Fixed
+      // grant floors fit before D; starting at D isolates the I + B tail.
+      const auto late_image = project_image(work, due, meter.local_call_floor);
+      const auto late_base = project_base(late_image);
+      latest = due - (std::max(late_image.display_at, late_base.display_at) - due);
+    }
     if (in.now < latest) wake = std::min(wake, start > in.now ? std::min(start, latest) : latest);
   }
   if (std::isfinite(wake)) return {.wake_at = wake};

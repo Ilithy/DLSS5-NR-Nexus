@@ -30,7 +30,25 @@ inline constexpr unsigned int BLOCKING_EVENT_SYNC = 1;
 inline constexpr unsigned int DISABLE_EVENT_TIMING = 2;
 inline constexpr int COMPUTE_CAPABILITY_MAJOR = 75;
 inline constexpr int COMPUTE_CAPABILITY_MINOR = 76;
+inline constexpr int D3D12_CIG_SUPPORTED = 135;
+inline constexpr int CIG_D3D12_COMMAND_QUEUE = 1;
+inline constexpr int CIG_ENABLED = 8;
 inline constexpr int CUDA_CONTEXT_IS_DESTROYED = 709;
+inline constexpr int CUDA_NOT_SUPPORTED = 801;
+
+struct GraphicsContextShare {
+  int type;
+  void* queue;
+};
+
+struct GraphicsContextParams {
+  void* affinity;
+  int affinity_count;
+  GraphicsContextShare* graphics;
+};
+
+static_assert(sizeof(GraphicsContextShare) == 16 && offsetof(GraphicsContextShare, queue) == 8);
+static_assert(sizeof(GraphicsContextParams) == 24 && offsetof(GraphicsContextParams, graphics) == 16);
 
 struct Win32Import {
   HANDLE handle;
@@ -92,6 +110,8 @@ struct CudaApi {
   int (WINAPI* device_luid)(char*, unsigned int*, int) = nullptr;
   int (WINAPI* device_attribute)(int*, int, int) = nullptr;
   int (WINAPI* create_context)(CudaContext*, unsigned int, int) = nullptr;
+  int (WINAPI* create_graphics_context)(CudaContext*, GraphicsContextParams*, unsigned int, int) = nullptr;
+  int (WINAPI* context_limit)(std::size_t*, int) = nullptr;
   int (WINAPI* destroy_context)(CudaContext) = nullptr;
   int (WINAPI* push_context)(CudaContext) = nullptr;
   int (WINAPI* pop_context)(CudaContext*) = nullptr;

@@ -70,6 +70,8 @@ struct CreateInfo {
   uint32_t model = 1;
   // Absolute root of a trusted NVIDIA SDK or official nvidia-vfx installation.
   std::filesystem::path sdk_root;
+  // The native single-node device behind the DX12 producer. Null keeps CUDA separate.
+  ID3D12Device* graphics_context_device = nullptr;
 };
 
 struct SlotView {
@@ -202,6 +204,8 @@ struct Resources {
   int pixel_format = 0;
   int component_type = 0;
   unsigned char image_layout = 0;
+  // The dedicated compute queue must outlive the CUDA context using it.
+  ComPtr<ID3D12CommandQueue> graphics_context_queue;
   std::array<Slot, INPUT_SLOT_COUNT> inputs{};
   std::array<Slot, OUTPUT_SLOT_COUNT> outputs{};
   CudaContext context = nullptr;
@@ -295,17 +299,37 @@ class Generator {
     }
   }
 
-  [[nodiscard]] static std::unique_ptr<Generator> Create(const CreateInfo& info, Error* error = nullptr) {
-    using namespace internal;
-    const auto fail = [&](Error failure) -> std::unique_ptr<Generator> {
-      if (error != nullptr) {
-        *error = failure;
+  [[nodiscard]] static std::unique_ptr<Generator> Create(const CreateInfo& info, Error* error = nullptr,
+                                                         bool* attached_graphics = nullptr) {
+    auto generator = std::unique_ptr<Generator>(new Generator());
+    auto status = generator->Initialize(info);
+    if (!status.Ok() && generator->resources_->graphics_context_queue != nullptr) {
+      // No caller owns these images yet. Retry only after the first
+      // context, its queue, and all SDK mappings have released ownership.
+      if (const auto closed = generator->Close(); !closed.Ok()) {
+        (void)generator->resources_.release();
+        status = closed;
+      } else {
+        auto independent = info;
+        independent.graphics_context_device = nullptr;
+        generator.reset(new Generator());
+        status = generator->Initialize(independent);
       }
-      return {};
-    };
-    if (error != nullptr) {
-      *error = {};
     }
+    if (error != nullptr) {
+      *error = status;
+    }
+    if (attached_graphics != nullptr) {
+      *attached_graphics = status.Ok() && generator->resources_->graphics_context_queue != nullptr;
+    }
+    if (!status.Ok()) return nullptr;
+    return generator;
+  }
+
+ private:
+  [[nodiscard]] Error Initialize(const CreateInfo& info) {
+    using namespace internal;
+    const auto fail = [](Error failure) { return failure; };
     if (info.device == nullptr || info.width == 0 || info.height == 0
         || info.width > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION || info.height > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION
         || info.model > 2 || (info.format != DXGI_FORMAT_R8G8B8A8_UNORM && info.format != DXGI_FORMAT_B8G8R8A8_UNORM
@@ -318,8 +342,7 @@ class Generator {
       return fail({Status::DEVICE_REMOVED, "GetDeviceRemovedReason", hr});
     }
 
-    auto generator = std::unique_ptr<Generator>(new Generator());
-    auto& resources = *generator->resources_;
+    auto& resources = *resources_;
     resources.device = info.device;
     const auto root = info.sdk_root.lexically_normal();
     auto core_bin = root / L"bin";
@@ -506,10 +529,34 @@ class Generator {
     }
     if (sdk_version != VFX_VERSION) return fail({Status::SDK_VERSION_MISMATCH, "NvVFX_GetVersion", sdk_version});
 
-    // An isolated context keeps cleanup and launch faults away from an
-    // unrelated user of the device's primary CUDA context.
-    if (const int result = cuda.create_context(&resources.context, BLOCKING_CONTEXT_SYNC, cuda_device); result != 0) {
-      return fail({Status::CUDA_FAILED, "cuCtxCreate_v2", result});
+    if (info.graphics_context_device != nullptr && info.graphics_context_device->GetNodeCount() == 1) {
+      const auto graphics_luid = info.graphics_context_device->GetAdapterLuid();
+      int supported = 0;
+      if (std::memcmp(&luid, &graphics_luid, sizeof(luid)) == 0
+          && cuda.device_attribute(&supported, D3D12_CIG_SUPPORTED, cuda_device) == 0 && supported != 0
+          && bind(driver, "cuCtxCreate_v4", &cuda.create_graphics_context)
+          && bind(driver, "cuCtxGetLimit", &cuda.context_limit)) {
+        // Share the D3D12 hardware scheduler, not the game's graphics command
+        // order. CUDA retains its own private context and imported fences.
+        const D3D12_COMMAND_QUEUE_DESC desc{.Type = D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                                           .Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL};
+        ComPtr<ID3D12CommandQueue> queue;
+        if (SUCCEEDED(info.graphics_context_device->CreateCommandQueue(&desc, IID_PPV_ARGS(&queue)))) {
+          GraphicsContextShare share{.type = CIG_D3D12_COMMAND_QUEUE, .queue = queue.Get()};
+          GraphicsContextParams params{.affinity = nullptr, .affinity_count = 0, .graphics = &share};
+          CudaContext context = nullptr;
+          if (cuda.create_graphics_context(&context, &params, BLOCKING_CONTEXT_SYNC, cuda_device) == 0 && context != nullptr) {
+            resources.context = context;
+            resources.graphics_context_queue = std::move(queue);
+          }
+        }
+      }
+    }
+    if (resources.context == nullptr) {
+      // Keep cleanup and launch faults away from users of the primary context.
+      if (const int result = cuda.create_context(&resources.context, BLOCKING_CONTEXT_SYNC, cuda_device); result != 0) {
+        return fail({Status::CUDA_FAILED, "cuCtxCreate_v2", result});
+      }
     }
     CudaContext created = nullptr;
     if (const int result = cuda.pop_context(&created); result != 0) {
@@ -517,6 +564,13 @@ class Generator {
     }
     CurrentContext current(cuda, resources.context);
     if (current.status != 0) return fail({Status::CUDA_FAILED, "cuCtxPushCurrent_v2", current.status});
+    if (resources.graphics_context_queue != nullptr) {
+      std::size_t enabled = 0;
+      const auto result = cuda.context_limit(&enabled, CIG_ENABLED);
+      if (result != 0 || enabled == 0) {
+        return fail({Status::CUDA_FAILED, "cuCtxGetLimit(CIG_ENABLED)", result != 0 ? result : CUDA_NOT_SUPPORTED});
+      }
+    }
     if (const int result = cuda.create_stream(&resources.stream, NON_BLOCKING_STREAM); result != 0) {
       return fail({Status::CUDA_FAILED, "cuStreamCreate", result});
     }
@@ -601,9 +655,10 @@ class Generator {
       return fail({Status::MODEL_LOAD_FAILED, "NvVFX_Load", result});
     }
     if (auto result = resources.Drain(); !result.Ok()) return fail(result);
-    return generator;
+    return {};
   }
 
+ public:
   [[nodiscard]] SlotView InputSlot(uint32_t slot) const noexcept {
     if (!resources_ || slot >= INPUT_SLOT_COUNT) return {};
     return {resources_->inputs[slot].buffer.Get(), resources_->footprint};
@@ -778,6 +833,7 @@ class Generator {
             TraceLoggingUInt64(trace->reference_color_version, "ReferenceColorVersion"),
             TraceLoggingUInt64(trace->source_sequence, "SourceSequence"),
             TraceLoggingUInt64(trace->color_version, "ColorVersion"),
+            TraceLoggingBool(resources.graphics_context_queue != nullptr, "CudaGraphicsContext"),
             TraceLoggingUInt32(phase, "Phase"), TraceLoggingUInt64(run_begin, "RunBeginQpc"),
             TraceLoggingUInt64(run_end, "RunEndQpc"), TraceLoggingInt32(run_result, "SdkResult"));
       }

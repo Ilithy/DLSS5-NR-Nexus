@@ -94,6 +94,7 @@ int main(int argc, char** argv) {
       d3d12_test::Check(hidden != nullptr, "VFG ordered-input hidden HWND");
       using namespace standalone_vfg_window_cases;
       if (fixed_window_only || argc == 1) {
+        vfg::WindowPacingFixture::CheckFixedNativeGraphicsContext(&gpu);
         using Scenario = vfg::WindowPacingFixture::Scenario;
         vfg::WindowPacingFixture::Run(&gpu, hidden.get(), Scenario::LONG_BASE_COPY);
         vfg::WindowPacingFixture::Run(&gpu, hidden.get(), Scenario::PENDING_BASE_COPY);

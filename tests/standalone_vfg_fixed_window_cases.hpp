@@ -38,6 +38,73 @@ struct WindowPacingFixture {
     return S_OK;
   }
 
+  static void CheckFixedNativeGraphicsContext(d3d12_test::Gpu* gpu) {
+    using d3d12_test::Check;
+    Window window(nullptr);
+    window.worker_ = std::make_shared<Worker>();
+    const auto detach = [&window](void*) { window.worker_.reset(); };
+    const std::unique_ptr<void, decltype(detach)> reset(&window, detach);
+    window.surface_ = {.width = 3840, .height = 2160, .format = DXGI_FORMAT_R10G10B10A2_UNORM,
+                       .space = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020};
+    const auto& request = window.worker_->request;
+    Settings chosen{.enabled = true, .multiplier = 2, .output_fps = 116};
+    window.ApplyModelSettings(chosen);
+    Check(request.enabled && !request.graphics_context, "DX11 Bridge kept independent CUDA");
+    window.worker_->graphics_context_device = gpu->device;
+    window.ApplyModelSettings(chosen);
+    Check(request.graphics_context, "native DX12 fixed2 requested the graphics-context route");
+    const auto native_revision = request.revision;
+    chosen.output_fps = 0;
+    window.ApplyModelSettings(chosen);
+    Check(request.graphics_context && request.revision == native_revision, "an output cap edit rebuilt the generator context");
+    auto after_fixed = chosen;
+    after_fixed.dynamic.enabled = true;
+    const SourceRun admitted_fixed{.admission = 17, .fixed_two_at_admission = true};
+    Check(window.ApplyModelSettings(after_fixed, admitted_fixed) && request.graphics_context
+              && request.revision == native_revision,
+          "a later Auto edit changed an accepted fixed source before model preparation");
+
+    auto prior = std::make_shared<Batch>();
+    // Finished model work can still owe the old source an accepted I and B.
+    prior->finished.store(true, std::memory_order_release);
+    window.worker_->active_batch = prior;
+    chosen.dynamic.enabled = true;
+    const SourceRun automatic_two{.multiplier = 2, .dynamic = true, .admission = 18};
+    Check(!window.ApplyModelSettings(chosen, automatic_two) && request.graphics_context && request.revision == native_revision
+              && !prior->cancelled.load(std::memory_order_acquire),
+          "the next source's soft Auto edit cancelled a still-presentable old source");
+    window.worker_->active_batch.reset();
+    window.worker_->jobs.push_back(prior);
+    Check(!window.ApplyModelSettings(chosen, automatic_two) && !prior->cancelled.load(std::memory_order_acquire),
+          "switching context discarded a current queued source");
+    window.worker_->jobs.clear();
+    window.worker_->active_batch = prior;
+    prior->output_closed.store(true, std::memory_order_release);
+    Check(window.ApplyModelSettings(chosen, automatic_two), "a closed old source delayed the new generator context");
+    Check(!request.graphics_context && request.revision == native_revision + 1,
+          "Auto should use the existing context across its multipliers");
+    const auto auto_revision = request.revision;
+    auto after_auto = chosen;
+    after_auto.dynamic.enabled = false;
+    Check(window.ApplyModelSettings(after_auto, automatic_two) && !request.graphics_context && request.revision == auto_revision,
+          "a later fixed edit moved an accepted Auto source to CiG");
+    chosen.multiplier = 4;
+    window.ApplyModelSettings(chosen, {.multiplier = 4, .dynamic = true});
+    Check(!request.graphics_context && request.revision == auto_revision, "an Auto tier rebuilt the generator context");
+    chosen.dynamic.enabled = false;
+    window.ApplyModelSettings(chosen);
+    Check(!request.graphics_context && request.revision == auto_revision, "higher fixed tiers switched CUDA contexts");
+    chosen.multiplier = 2;
+    window.ApplyModelSettings(chosen);
+    Check(request.graphics_context && request.revision == auto_revision + 1, "returning to native fixed2 did not restore CiG");
+    window.worker_->request.graphics_context = false;
+    window.worker_->graphics_context_unavailable = true;
+    const auto fallback_revision = request.revision;
+    window.ApplyModelSettings(chosen);
+    Check(!request.graphics_context && request.revision == fallback_revision,
+          "a driver or SDK fallback restarted the independent context");
+  }
+
   static void CheckReusableSourceSnapshots(d3d12_test::Gpu* gpu) {
     using d3d12_test::Check;
     using standalone_vfg_window_cases::Upload;

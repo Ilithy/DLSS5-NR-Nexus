@@ -78,6 +78,7 @@ struct SourceRun {
   bool dynamic = false;
   uint64_t intent = 0, admission = 0, nr_workload = 0;
   bool nr_size_pending = false;
+  bool fixed_two_at_admission = false;
 
   uint32_t Multiplier(const Settings& settings) const noexcept {
     return (multiplier != 0 ? multiplier : settings.multiplier);
@@ -384,6 +385,7 @@ struct GeneratorRequest {
   Surface surface;
   uint32_t model = 1;
   bool enabled = false;
+  bool graphics_context = false;
   bool operator==(const GeneratorRequest&) const = default;
 };
 
@@ -393,11 +395,12 @@ struct Worker {
   std::unique_ptr<void, decltype(&CloseHandle)> input_arrived{nullptr, &CloseHandle};
   std::unique_ptr<void, decltype(&CloseHandle)> input_cancelled{nullptr, &CloseHandle};
   std::unique_ptr<void, decltype(&CloseHandle)> output_changed{nullptr, &CloseHandle};
-  ComPtr<ID3D12Device> device;
+  ComPtr<ID3D12Device> device, graphics_context_device;
   ComPtr<ID3D12Fence> d3d_done, display_tail, model_done, packed_model_done;
   std::filesystem::path sdk_directory;
   GeneratorRequest request;
   bool stopping = false;
+  bool graphics_context_unavailable = false;
   std::shared_ptr<Images> images;
   std::deque<std::shared_ptr<Batch>> jobs;
   std::shared_ptr<Batch> active_batch;
@@ -763,7 +766,7 @@ class Window {
   HRESULT Initialize(ID3D12CommandQueue* queue, IDXGISwapChain4* chain, DXGI_COLOR_SPACE_TYPE space,
                      const wchar_t* sdk_directory, void (*run_worker)(Worker&) = nullptr,
                      ID3D12CommandQueue* input_queue = nullptr, ID3D12Fence* display_tail = nullptr,
-                      ID3D12CommandQueue* meter_queue = nullptr);
+                     ID3D12CommandQueue* meter_queue = nullptr, ID3D12Device* graphics_context_device = nullptr);
   ~Window();
 
   PreparedModel PrepareModel(const WindowFrameDx12& frame, std::shared_ptr<const SourceTextures> textures,
@@ -934,7 +937,7 @@ class Window {
 
   void ResetHistory() noexcept;
   void ApplySettings(Settings settings, bool ordered_run = false) noexcept;
-  void ApplyModelSettings(Settings settings, bool ordered_run = false) noexcept;
+  bool ApplyModelSettings(Settings settings, const SourceRun& run = {}) noexcept;
   void PublishStatus() noexcept;
   void CloseInterpolation(Pending& pending, InterpolationEnd reason) noexcept;
   void WaitForTarget(Clock::time_point target, const Backpressure* backpressure) noexcept;
@@ -1356,9 +1359,12 @@ inline void RunGeneratorWorker(Worker& worker) {
       // remain owned by this thread even if a model reload invalidates the view.
       images = std::make_shared<Images>();
       vfg::Error error;
-      generator = vfg::Generator::Create({.device = worker.device.Get(), .width = request.surface.width,
+      const auto create = vfg::CreateInfo{.device = worker.device.Get(), .width = request.surface.width,
           .height = request.surface.height, .format = request.surface.GeneratorFormat(),
-          .model = request.model, .sdk_root = worker.sdk_directory}, &error);
+          .model = request.model, .sdk_root = worker.sdk_directory,
+          .graphics_context_device = request.graphics_context ? worker.graphics_context_device.Get() : nullptr};
+      bool attached_graphics = false;
+      generator = vfg::Generator::Create(create, &error, &attached_graphics);
       auto availability = VfgAvailability::MODEL_LOAD_FAILED;
       if (generator != nullptr && request.surface.IsScRgb()) {
         const auto initialized = images->sc_rgb.emplace().Initialize(worker.device.Get(), request.surface.width, request.surface.height);
@@ -1388,6 +1394,10 @@ inline void RunGeneratorWorker(Worker& worker) {
       }
       lock.lock();
       if (!worker.stopping && worker.request.revision == revision) {
+        if (generator != nullptr && request.graphics_context && !attached_graphics) {
+          worker.graphics_context_unavailable = true;
+          worker.request.graphics_context = false;
+        }
         worker.availability = availability;
         worker.runtime_result = static_cast<int32_t>(error.native_code);
         if (generator != nullptr) worker.images = images;
@@ -1582,7 +1592,7 @@ inline HRESULT RecordingPool::Initialize(ID3D12Device* device, ID3D12CommandQueu
 inline HRESULT Window::Initialize(ID3D12CommandQueue* queue, IDXGISwapChain4* chain, DXGI_COLOR_SPACE_TYPE space,
                                   const wchar_t* sdk_directory, void (*run_worker)(Worker&),
                                    ID3D12CommandQueue* input_queue, ID3D12Fence* display_tail,
-                                   ID3D12CommandQueue* meter_queue) {
+                                  ID3D12CommandQueue* meter_queue, ID3D12Device* graphics_context_device) {
   if (queue == nullptr || chain == nullptr || settings_ == nullptr) return E_INVALIDARG;
   auto worker = std::make_shared<Worker>();
   worker->input_arrived.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
@@ -1593,6 +1603,7 @@ inline HRESULT Window::Initialize(ID3D12CommandQueue* queue, IDXGISwapChain4* ch
   if (worker->output_changed == nullptr) return HRESULT_FROM_WIN32(GetLastError());
   auto result = queue->GetDevice(IID_PPV_ARGS(&worker->device));
   if (FAILED(result)) return result;
+  worker->graphics_context_device = graphics_context_device;
   result = display_recordings_.Initialize(worker->device.Get(), queue, display_tail);
   if (FAILED(result)) return result;
   worker->d3d_done = display_recordings_.Fence();
@@ -2026,16 +2037,32 @@ inline void Window::ApplySettings(Settings settings, bool ordered_run) noexcept 
   current_settings_ = settings;
 }
 
-inline void Window::ApplyModelSettings(Settings settings, bool ordered_run) noexcept {
+inline bool Window::ApplyModelSettings(Settings settings, const SourceRun& run) noexcept {
+  const bool fixed_two = (run.admission != 0 ? run.fixed_two_at_admission && run.Multiplier(settings) == vfg::MIN_MULTIPLIER
+                                              : !settings.dynamic.enabled && settings.multiplier == vfg::MIN_MULTIPLIER);
   settings.output_fps = 0;
   settings.prefer_driver_pacing = false;
   settings.dynamic = {};
   const bool changed = model_settings_.enabled != settings.enabled || model_settings_.model != settings.model
-      || (!ordered_run && model_settings_.multiplier != settings.multiplier);
+      || (run.multiplier == 0 && model_settings_.multiplier != settings.multiplier);
   const bool admit = settings.enabled && surface_.SupportsInterpolation();
   std::unique_lock lock(worker_->mutex);
-  const bool request_changed = (worker_->request.enabled != admit || (admit && (worker_->request.surface != surface_
-                               || worker_->request.model != settings.model)));
+  const bool graphics_context = admit && fixed_two && worker_->graphics_context_device != nullptr
+      && !worker_->graphics_context_unavailable;
+  const bool same_model = (admit && worker_->request.enabled && worker_->request.surface == surface_
+                           && worker_->request.model == settings.model);
+  const bool context_change = same_model && worker_->request.graphics_context != graphics_context;
+  if (context_change) {
+    const auto has_unclosed_output = [](const auto& batch) {
+      return batch != nullptr && !batch->output_closed.load(std::memory_order_acquire)
+          && !batch->cancelled.load(std::memory_order_acquire);
+    };
+    // Changing CUDA scheduling leaves the active pair's accepted source and
+    // model contract intact. Keep its old revision until those pictures close.
+    if (has_unclosed_output(worker_->active_batch)
+        || std::ranges::any_of(worker_->jobs, has_unclosed_output)) return false;
+  }
+  const bool request_changed = (worker_->request.enabled != admit || (admit && (!same_model || context_change)));
   if (changed) {
     worker_->CancelBatches();
     model_history_.reset();
@@ -2050,7 +2077,7 @@ inline void Window::ApplyModelSettings(Settings settings, bool ordered_run) noex
     model_history_.reset();
     worker_->refused_dynamic_multipliers = 0;
     worker_->request = {.revision = worker_->request.revision + 1, .surface = surface_,
-                        .model = settings.model, .enabled = admit};
+                        .model = settings.model, .enabled = admit, .graphics_context = graphics_context};
     worker_->availability = (admit ? VfgAvailability::WARMING : VfgAvailability::DISABLED);
     worker_->runtime_result = 0;
     worker_->images.reset();
@@ -2058,6 +2085,7 @@ inline void Window::ApplyModelSettings(Settings settings, bool ordered_run) noex
   if (changed || worker_->availability == VfgAvailability::WARMING) {
     worker_->wake.notify_all();
   }
+  return true;
 }
 
 inline void Window::PublishStatus() noexcept {
@@ -2585,7 +2613,7 @@ inline Window::PreparedModel Window::PrepareModel(
   if (cancelled != nullptr && cancelled->load(std::memory_order_acquire)) return {};
   const auto settings = OutputSettings();
   const auto multiplier = run.Multiplier(settings);
-  ApplyModelSettings(settings, run.multiplier != 0);
+  const bool model_configured = ApplyModelSettings(settings, run);
   PreparedModel prepared{.generation = model_generation_};
   if (!settings.enabled || !frame.enabled) {
     model_history_.reset();
@@ -2620,6 +2648,10 @@ inline Window::PreparedModel Window::PrepareModel(
       .scene_state = frame.color_state, .nr_edited = frame.nr_edited,
       .identified_media = frame.media.identified, .premultiplied_ui = frame.premultiplied_ui,
   });
+  if (!model_configured) {
+    prepared.result = WindowResult::WARMING;
+    return prepared;
+  }
   std::shared_ptr<Images> images;
   uint32_t borrowed_inputs = 0;
   {
@@ -3510,11 +3542,41 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       const auto local_floor = std::max(rolling_due, vrr_cap ? physical_presents_.DisplayCallFloor(cap, {}) : Clock::time_point{});
       const auto after_image = std::max(physical_presents_.Earliest(cap, sampled),
           vrr_cap ? physical_presents_.DisplayCallFloor(cap, {}, sampled) : Clock::time_point{});
+      std::optional<double> queued_base_copy_ready;
+      if (multiplier == vfg::MIN_MULTIPLIER) {
+        std::array<const BaseReadiness*, 3> queued{};
+        size_t count = 0;
+        for (const auto& prior : accepted_base_readiness_) {
+          if (prior.display_copy != 0 && prior.display_ready == Clock::time_point{}) queued[count++] = &prior;
+        }
+        if (staged_copy_pending) queued[count++] = &base_copy;
+        if (count != 0) {
+          const auto done = worker_->d3d_done->GetCompletedValue();
+          std::sort(queued.begin(), queued.begin() + count, [](const auto* x, const auto* y) {
+            return x->display_copy < y->display_copy;
+          });
+          for (size_t i = 0; i < count; ++i) {
+            const auto& copy = *queued[i];
+            if (done != UINT64_MAX && done >= copy.display_copy) continue;
+            const auto copy_start = std::max(copy.display_submitted, copy.observed_ready);
+            // Fence order is the physical queue order. Later Bs pay their
+            // own copy after the remaining work of each unretired predecessor.
+            const auto expected = base.CopyReadyAt(Milliseconds(copy_start), queued_base_copy_ready);
+            if (done == UINT64_MAX || copy.Pending() || copy.completed == UINT64_MAX
+                || copy_start == Clock::time_point{} || expected <= now) {
+              queued_base_copy_ready = std::numeric_limits<double>::infinity();
+              break;
+            }
+            queued_base_copy_ready = expected;
+          }
+        }
+      }
       driver_output.emplace(playout::DriverReturnBudget{
           .period_ms = driver_period, .last_return = Milliseconds(last_output_submitted_), .image = image, .base = base,
           .local_call_floor = Milliseconds(local_floor), .following_local_floor = Milliseconds(after_image), .wake_tail_ms = timer_tail,
           .grant_lateness_ms = Milliseconds(physical_return_clock_.ObservedGrantLateness()), .pacing_source_return = driver_paces_source,
-          .full_scan_ms = full_scan_ms, .first_scan_at = earliest_distinct_scan});
+          .full_scan_ms = full_scan_ms, .first_scan_at = earliest_distinct_scan,
+          .queued_base_copy_ready_at = queued_base_copy_ready});
     }
     const bool external_tearing = driver_output && cap == 0 && sync == 0 && allow_tearing;
     const bool observe_early_snapshot = external_tearing && prefer_driver_pacing && flip_target_;
@@ -3696,8 +3758,9 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
           const bool copy_retired = staged && pending.generated_copy->read_done != 0
               && completed_copy >= pending.generated_copy->read_done && completed_copy != UINT64_MAX;
           const auto work = image_work.WithCopyProgress(staged, copy_retired);
-          const auto evaluation_begin = batch->phases[i - 1].entered[static_cast<size_t>(ModelStage::SUBMITTING)]
-              .load(std::memory_order_acquire);
+          const auto& stages = batch->phases[i - 1].entered;
+          const auto evaluation_begin = stages[static_cast<size_t>(ModelStage::SUBMITTING)].load(std::memory_order_acquire);
+          const auto export_submitted = stages[static_cast<size_t>(ModelStage::CUDA)].load(std::memory_order_acquire);
           const double phase_call_tail = (driver_group ? Milliseconds(submit_cost_ + post_driver_return_[1]) : prepare_continuous
               ? Milliseconds(call_to_scan_[i] > Clock::duration{} ? call_to_scan_[i] : submit_cost_ + display_cost_)
               : call_tail(i));
@@ -3713,7 +3776,8 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
                                       : std::nullopt),
                                    .copy_enqueued = staged, .copy_retired = copy_retired, .call_to_scan_ms = phase_call_tail,
                                    .physical_submit_ms = work.submit_ms,
-                                   .evaluation_started = evaluation_begin != Clock::time_point{} && evaluation_begin <= sampled};
+                                   .evaluation_started = evaluation_begin != Clock::time_point{} && evaluation_begin <= sampled,
+                                   .export_submitted = export_submitted != Clock::time_point{} && export_submitted <= sampled};
           if (source_credit) {
             phases[phase_count - 1].paid_call_floor = std::max(rolling_floor, source_credit->budget.Earliest(multiplier - 1));
           } else if (vrr_cap && physical_budget) {

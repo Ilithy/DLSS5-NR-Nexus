@@ -23,7 +23,7 @@ class AsyncWindow {
 
   HRESULT Initialize(ID3D12CommandQueue* producer, ID3D12CommandQueue* output, IDXGISwapChain4* chain,
                      DXGI_COLOR_SPACE_TYPE space, const wchar_t* sdk_directory, void (*run_worker)(Worker&) = nullptr,
-                     ID3D12CommandQueue* meter_queue = nullptr);
+                     ID3D12CommandQueue* meter_queue = nullptr, ID3D12Device* graphics_context_device = nullptr);
   WindowResult Prepare(const WindowFrameDx12& frame, WindowReceiptDx12* receipt);
   HRESULT Present(UINT sync, UINT flags, WindowReceiptDx12* receipt) noexcept;
   void Disable() noexcept;
@@ -196,7 +196,8 @@ class AsyncWindow {
 
 inline HRESULT AsyncWindow::Initialize(ID3D12CommandQueue* producer, ID3D12CommandQueue* output, IDXGISwapChain4* chain,
                                        DXGI_COLOR_SPACE_TYPE space, const wchar_t* sdk_directory,
-                                       void (*run_worker)(Worker&), ID3D12CommandQueue* meter_queue) {
+                                       void (*run_worker)(Worker&), ID3D12CommandQueue* meter_queue,
+                                       ID3D12Device* graphics_context_device) {
   producer_ = producer;
   physical_ = output;
   chain_ = chain;
@@ -221,7 +222,8 @@ inline HRESULT AsyncWindow::Initialize(ID3D12CommandQueue* producer, ID3D12Comma
   model_desc.Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
   device_->CreateCommandQueue(&model_desc, IID_PPV_ARGS(&model_queue));
   result = output_.Initialize(output, chain, space, sdk_directory, run_worker,
-                              (model_queue != nullptr ? model_queue.Get() : producer), displayed_reads_.Get(), meter_queue);
+                              (model_queue != nullptr ? model_queue.Get() : producer), displayed_reads_.Get(), meter_queue,
+                              graphics_context_device);
   if (FAILED(result)) return result;
   UpdateSourceSurface(space);
   source_timer_.reset(CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
@@ -678,6 +680,8 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
   previous_run_ = run;
   const auto admission = ++intake_count_;
   slot.run.admission = admission;
+  // The model worker may start after a UI change. Keep this source's CUDA intent.
+  slot.run.fixed_two_at_admission = !run.dynamic && multiplier == vfg::MIN_MULTIPLIER;
   slot.source_budget_due = deadline;
   slot.source_driver_clock = driver_clock;
   // Withdrawal stops imposing a source wait. A source that already spent

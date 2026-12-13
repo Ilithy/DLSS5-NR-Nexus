@@ -557,9 +557,13 @@ int Run(bool hardware) {
         && native::fg_service::streams.at({true, reinterpret_cast<uintptr_t>(&owner)}).native_pair_attempt_frame
             == attempt_before_zero, "index zero cannot run NR or consume the real-frame attempt");
     parameters.Set(NVSDK_NGX_DLSSG_Parameter_MultiFrameIndex, 1u);
-    Check(record(false), "same new FrameID can start its first actual attempt at index one"); submit();
-    Check(model_calls == zero_index_calls + 2, "index one records exactly one pair after declined index zero");
-    std::cout << "PASS current-index index0=declined index1=one_pair\n";
+    native::present_pre_fg.store(native::kPresentPreFgOff);
+    Check(record(false), "the old per-Present option still runs two NR passes on the actual FG input");
+    submit();
+    Check(model_calls == zero_index_calls + 2 && pair::evaluations.size() == 2,
+          "index one records one pre-FG pair after declined index zero without relying on the Auto option");
+    native::present_pre_fg.store(1);
+    std::cout << "PASS current-index index0=declined index1=one_pair legacy_prefg_off=pre_fg_pair\n";
 
     Check(record(), "disable boundary starts with complete producer");
     submit(false);

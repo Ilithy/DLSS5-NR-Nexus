@@ -23063,6 +23063,7 @@ struct NativePreFgBindings {
   uint64_t decision = 0;
   bool redelivery = false;
   output_framerate::NativeWorkerEvaluation worker_evaluation;
+  uint64_t worker_source_serial = 0;
 };
 
 // Wrappers precede the present helpers they invoke; this dependency requires a declaration.
@@ -23263,6 +23264,7 @@ inline void RegisterCreatedFeatureLocked(const NVSDK_NGX_Handle* handle,
   }
   created_feature_ids[handle] = feature;
   if (feature == NVSDK_NGX_Feature_FrameGeneration) {
+    fg::native_options::ObserveNativeFeatureCreated();
     output_framerate::ReleaseNativeFeature(reinterpret_cast<uintptr_t>(handle));
 #if defined(NR_NEXUS_DEV_CONTROL)
     edit_reuse_native_fg_generation.fetch_add(1, std::memory_order_release);
@@ -26322,6 +26324,7 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureSlot(
         && InstallCommandListStateHooks(command_list)) {
       evaluate_chain.prefg_ran = true;
       prefg_owner = true;
+      fg::native_options::BeginNativePreColour();
       prefg_hudless = RunNativePreFg(command_list, parameters, handle, &prefg_backbuffer_replaced, &prefg_bindings);
     } else if (native_may_own && !evaluate_chain.prefg_ran) {
       native_fg_marker.store(nullptr, std::memory_order_release);
@@ -26713,6 +26716,7 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureCSlot(
         && InstallCommandListStateHooks(command_list)) {
       evaluate_chain.prefg_ran = true;
       prefg_owner = true;
+      fg::native_options::BeginNativePreColour();
       prefg_hudless = RunNativePreFg(command_list, parameters, handle, &prefg_backbuffer_replaced, &prefg_bindings);
     } else if (native_may_own && !evaluate_chain.prefg_ran) {
       native_fg_marker.store(nullptr, std::memory_order_release);
@@ -31706,6 +31710,7 @@ inline void EmitTelemetry(int64_t now_ns, bool force = false,
          // point because pre-FG could not serve frame generation.
          << " prefg_foreign_face=" << present_prefg_foreign_face.load(std::memory_order_relaxed)
          << " prefg_upscaled=" << present_prefg_upscaled.load(std::memory_order_relaxed)
+         << " native_hook_facts=" << fg::native_options::FrameHookFacts()
          << ']';
   }
   // DATA-12: evaluates that carried other create flags than the feature's.
@@ -32299,8 +32304,8 @@ inline void CancelDx12HostColor(reshade::api::swapchain* swapchain) {
   std::erase_if(dx12_host_color_turns, [swapchain](const auto& turn) { return turn.swapchain == swapchain; });
 }
 
-// True means this exact callback already belongs to native FG, or its
-// ordinary colour will run later at the matching host overlay.
+// Native output refreshes the pre-FG contract without another colour pass;
+// ordinary output retains its turn through the matching host overlay.
 inline bool ResolveDx12HostColorTurn(reshade::api::command_queue* queue, reshade::api::swapchain* swapchain,
     bool auto_fallback, bool implicit_full_update = true) {
   if (queue == nullptr || swapchain == nullptr || queue->get_device() == nullptr
@@ -32320,29 +32325,22 @@ inline bool ResolveDx12HostColorTurn(reshade::api::command_queue* queue, reshade
   const auto output = output_framerate::MatchPresentOutput(reinterpret_cast<uintptr_t>(swapchain), color.handle);
   if (!output || native == 0) return false;
   auto* const object = reinterpret_cast<IUnknown*>(native);
+  const bool native_base_only = fg::native_options::IsNativeBaseOnlySource(output);
   if (enabled.load(std::memory_order_relaxed) && hook_point.load(std::memory_order_relaxed) == kHookPresent
       && fg::native_options::ObservesPresentDecisions() && StreamlineBaseIdentity(object) == nullptr) {
     const auto endpoint = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(object));
     const auto buffer = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(
         reinterpret_cast<IUnknown*>(color.handle)));
-    // Claim the actual callback before host effects. A later SDK outcome
-    // must not reinterpret an already accepted worker's pre-overlay turn.
-    if (output_framerate::ConsumeNativeWorkerPresent(output, endpoint, buffer, GetCurrentThreadId(), SteadyNowNs())) {
-      RuntimeLock lock(runtime_mutex);
-      const auto owner = present_streams.find(swapchain);
-      if (owner != present_streams.end() && owner->second.output == output) {
-        InvalidatePresentBaseFrames(&owner->second);
-      }
-      if (screenshot::WantsFinalPresent()) {
-        screenshot::internal::requires_passthrough_frame.store(true, std::memory_order_release);
-        RejectNativeFgFinalComparison();
-      }
-      present_frames_seen.fetch_add(1, std::memory_order_relaxed);
-      CountNrDecline(NrDeclineReason::kPresentPreFg);
+    const bool forwarded = native_passthrough_identity == reinterpret_cast<const void*>(endpoint)
+        && native_passthrough_input.phase == fg::native_options::PresentPhase::SDK_FORWARD;
+    if (!forwarded && !native_base_only
+        && ((PresentRequestsNativePreFg() && output_framerate::NativeSdkOwnsPhysicalPresent(output, endpoint, buffer))
+            || output_framerate::ConsumeNativeWorkerPresent(output, endpoint, buffer, GetCurrentThreadId(), SteadyNowNs()))) {
+      RunPresentPath(queue, swapchain, auto_fallback, OrdinaryPresentColorTurn::SDK_OUTPUT);
       return true;
     }
   }
-  if (OtherFgOwnsTemporalOutput(output)) return false;
+  if (native_base_only ? fg::xefg::Enabled(output) : OtherFgOwnsTemporalOutput(output)) return false;
   // A stock SDK-Off turn also stays live through the matching overlay.
   // Writing in the public Present event would leave later scene producers free to replace it.
   Microsoft::WRL::ComPtr<IDXGISwapChain1> chain;
@@ -32489,11 +32487,11 @@ inline void OnPresent(
   presents_observed.fetch_add(1, std::memory_order_relaxed);
   fg::native_options::Poll(+[]() noexcept -> fg::native_options::ActiveOptions {
     // A title can ship Streamline for super resolution alone. Looking up a
-    // missing feature logs an SDK error; wait for a named plugin or actual
-    // native FG evidence before asking the host about it.
-    if (native_fg_last_submission_ns.load(std::memory_order_relaxed) == 0
-        && present_fg_flips.load(std::memory_order_relaxed) == 0 && GetModuleHandleW(L"sl.dlss_g.dll") == nullptr) {
-      return {.has_lookup = true};
+    // missing feature logs an SDK error; wait for actual native FG evidence
+    // before asking the host about it, independent of any module filename.
+    if (!fg::native_options::HasNativeFeatureCreate() && native_fg_last_submission_ns.load(std::memory_order_relaxed) == 0
+        && present_fg_flips.load(std::memory_order_relaxed) == 0) {
+      return {};
     }
     HMODULE module = nullptr;
     if (!GetModuleHandleExW(0, L"sl.interposer.dll", &module)) return {};
@@ -32501,10 +32499,11 @@ inline void OnPresent(
     const auto lookup = reinterpret_cast<PFun_slGetFeatureFunction*>(
         GetProcAddress(interposer.get(), "slGetFeatureFunction"));
     const auto options = StreamlineFeatureLookupSeh(lookup, sl::kFeatureDLSS_G, "slDLSSGSetOptions");
-    return {.has_lookup = lookup != nullptr,
-        .function = options,
-        .present = (options != nullptr ? StreamlineFeatureLookupSeh(lookup, sl::kFeatureDLSS_G, "slHookPresent") : nullptr),
-        .present1 = (options != nullptr ? StreamlineFeatureLookupSeh(lookup, sl::kFeatureDLSS_G, "slHookPresent1") : nullptr)};
+    return {.function = options,
+        .present = StreamlineFeatureLookupSeh(lookup, sl::kFeatureDLSS_G, "slHookPresent"),
+        .present1 = StreamlineFeatureLookupSeh(lookup, sl::kFeatureDLSS_G, "slHookPresent1"),
+        .state = StreamlineFeatureLookupSeh(lookup, sl::kFeatureDLSS_G, "slDLSSGGetState"),
+        .common = StreamlineFeatureLookupSeh(lookup, sl::kFeatureCommon, "slEvaluateFeature")};
   });
   // The foreign-session discriminator (P4 A1): the presenting queue's device
   // API.  Two relaxed loads and two stores on the present thread; the sticky

@@ -45,13 +45,36 @@ extern "C" __declspec(dllexport) bool ReShadeGetBasePath(char*, size_t* size) {
   return false;
 }
 
+static std::atomic_bool expose_native_sdk_fixture{false};
+static std::atomic_bool wrap_native_sdk_controls_fixture{false};
+static std::atomic_uint32_t fixture_options_calls{0};
+static std::atomic_uint32_t fixture_state_calls{0};
+
 extern "C" __declspec(dllexport) void* slGetPluginFunction(const char* name) {
+  // Only the native gateway test simulates being the loaded SDK. Without
+  // different observable calls, /OPT:ICF also merges unrelated fixture stubs.
+  if (!expose_native_sdk_fixture.load()) return nullptr;
   const std::string_view entry(name);
+  if (wrap_native_sdk_controls_fixture.load()) {
+    // Return outside-module entries like a control wrapper. Discovery must
+    // not call or attach these stand-ins.
+    const auto system = GetModuleHandleW(L"kernel32.dll");
+    if (entry == "slDLSSGSetOptions") {
+      return reinterpret_cast<void*>(GetProcAddress(system, "GetCurrentProcessId"));
+    }
+    if (entry == "slDLSSGGetState") {
+      return reinterpret_cast<void*>(GetProcAddress(system, "GetCurrentThreadId"));
+    }
+  }
   if (entry == "slDLSSGSetOptions") {
-    return reinterpret_cast<void*>(+[](const sl::ViewportHandle&, const sl::DLSSGOptions&) { return sl::Result::eOk; });
+    return reinterpret_cast<void*>(+[](const sl::ViewportHandle&, const sl::DLSSGOptions&) {
+      fixture_options_calls.fetch_add(1);
+      return sl::Result::eOk;
+    });
   }
   if (entry == "slDLSSGGetState") {
     return reinterpret_cast<void*>(+[](const sl::ViewportHandle&, sl::DLSSGState&, const sl::DLSSGOptions*) {
+      fixture_state_calls.fetch_add(1);
       return sl::Result::eOk;
     });
   }
@@ -7184,46 +7207,96 @@ int RunNativePresentDecisionTest() {
   try {
     namespace options = renodx::addons::dlss5::fg::native_options;
     using Phase = options::PresentPhase;
+    funnel_accounting_tests::Restore gateway_fixture;
+    gateway_fixture.Atomic(&expose_native_sdk_fixture);
+    gateway_fixture.Atomic(&wrap_native_sdk_controls_fixture);
+    expose_native_sdk_fixture = true;
     const auto feature = reinterpret_cast<const void*>(+[] {});
-    const auto image = options::ReferenceOptionsImage({.has_lookup = true, .function = feature}, L"kernel32.dll");
-    Check(image == GetModuleHandleW(nullptr),
-          "the active feature wins even if a different legacy name is already loaded");
+    const auto image = options::ReferenceOptionsImage(feature);
+    Check(image == GetModuleHandleW(nullptr), "the active address identifies its module directly");
     if (image != nullptr) FreeLibrary(image);
-    const auto legacy = options::ReferenceOptionsImage({}, L"kernel32.dll");
-    Check(legacy != nullptr && legacy == GetModuleHandleW(L"kernel32.dll"),
-          "the conventional module remains a fallback if the active SDK lookup is unavailable");
-    if (legacy != nullptr) FreeLibrary(legacy);
     int not_an_image = 0;
-    Check(options::ReferenceOptionsImage({.has_lookup = true, .function = &not_an_image}, L"kernel32.dll") == nullptr
-              && options::ReferenceOptionsImage({.has_lookup = true}, L"kernel32.dll") == nullptr,
-          "an initializing SDK and an invalid active address do not select a legacy image");
+    Check(options::ReferenceOptionsImage(&not_an_image) == nullptr
+              && options::ReferenceOptionsImage(nullptr) == nullptr
+              && !options::internal::ResolveOptionsImage({}).module,
+          "missing active lookup and invalid active addresses do not select a mapped image");
     const auto wrapped_options = reinterpret_cast<const void*>(
         GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetCurrentProcessId"));
     const auto sdk_options = slGetPluginFunction("slDLSSGSetOptions");
+    const auto sdk_state = slGetPluginFunction("slDLSSGGetState");
+    Check(sdk_options != nullptr && sdk_state != nullptr && sdk_options != sdk_state,
+          "the fixture's two ABI signatures cannot share an ICF-folded entry");
     const void* const sdk_present = slGetPluginFunction("slHookPresent");
     const auto sdk_present1 = slGetPluginFunction("slHookPresent1");
-    const auto direct = options::internal::ResolveOptionsImage(
-        {.has_lookup = true, .function = sdk_options}, L"kernel32.dll");
+    const auto direct = options::internal::ResolveOptionsImage({.function = sdk_options});
     Check(direct.module.get() == GetModuleHandleW(nullptr) && direct.options == sdk_options,
           "direct options still discover the active SDK image");
-    options::ActiveOptions wrapped{.has_lookup = true, .function = wrapped_options,
-        .present = sdk_present, .present1 = sdk_present1};
-    const auto selected = options::internal::ResolveOptionsImage(wrapped, L"kernel32.dll");
+    options::ActiveOptions wrapped{.function = wrapped_options, .present = sdk_present, .present1 = sdk_present1};
+    const auto selected = options::internal::ResolveOptionsImage(wrapped);
     Check(selected.module.get() == GetModuleHandleW(nullptr) && selected.options == sdk_options
-              && selected.state == slGetPluginFunction("slDLSSGGetState")
+              && selected.state == sdk_state
               && selected.present == sdk_present && selected.present1 == sdk_present1,
           "wrapped options do not hide the active SDK's own two Present entries");
     for (const void* other : {static_cast<const void*>(nullptr), wrapped_options, sdk_present}) {
       wrapped.present1 = other;
-      Check(!options::internal::ResolveOptionsImage(wrapped, L"kernel32.dll").module,
+      Check(!options::internal::ResolveOptionsImage(wrapped).module,
             "a missing or mismatched host Present pair grants no route to a wrapped module");
     }
     wrapped.function = nullptr;
     wrapped.present1 = sdk_present1;
-    Check(!options::internal::ResolveOptionsImage(wrapped, L"kernel32.dll").module,
-          "a host initializing DLSS-G cannot be mistaken for active wrapped options");
-
+    Check(options::internal::ResolveOptionsImage(wrapped).module.get() == GetModuleHandleW(nullptr),
+          "two exact active Present pointers identify their module even when options are hidden");
+    Check(!options::internal::ResolveOptionsImage(
+              {.function = sdk_options, .present = sdk_present, .present1 = wrapped_options}).module
+              && !options::internal::ResolveOptionsImage(
+                  {.function = sdk_options, .present = wrapped_options}).module,
+          "confirmed options cannot override conflicting physical Present pointers");
     Gpu gpu;
+    {
+      const auto before_create = options::internal::native_create_generation.load();
+      funnel_accounting_tests::Restore restore;
+      restore.Value(&native::ngx_slot_real[0]);
+      native::ngx_slot_real[0].create = reinterpret_cast<void*>(+[](
+          ID3D12GraphicsCommandList*, NVSDK_NGX_Feature, NVSDK_NGX_Parameter*, NVSDK_NGX_Handle** output) {
+        static uint32_t token = 44;
+        *output = reinterpret_cast<NVSDK_NGX_Handle*>(&token);
+        return NVSDK_NGX_Result_Success;
+      });
+      renodx::addons::dlss5::bridge::OwnedParameters parameters;
+      NVSDK_NGX_Handle* handle = nullptr;
+      Check(NVSDK_NGX_SUCCEED(native::HookedCreateFeatureSlot<0>(
+                gpu.list.Get(), NVSDK_NGX_Feature_FrameGeneration, &parameters, &handle))
+                && handle != nullptr,
+            "the production NGX wrapper records one successful frame generation create");
+      const auto observed_generation = options::internal::native_create_generation.load();
+      const auto provider = options::internal::FindCreateProvider(observed_generation);
+      const auto future = options::internal::FindCreateProvider(observed_generation + 1);
+      Check(observed_generation == before_create + 1 && provider.module.get() == GetModuleHandleW(nullptr)
+                && provider.present == sdk_present && provider.present1 == sdk_present1 && future.module == nullptr,
+            "the observed generation selects only its own Create caller's verified gateway");
+      size_t caller_index = 0;
+      {
+        std::scoped_lock lock(options::internal::native_create_mutex);
+        auto& origin = options::internal::native_create_origin;
+        auto caller = std::find_if(origin.images.begin(), origin.images.begin() + origin.count,
+            [](const auto& image) { return image.module == GetModuleHandleW(nullptr); });
+        Check(caller != origin.images.begin() + origin.count, "Create captured the fixture image");
+        // Same mapping address, different PE identity: only this generation's proven image may attach.
+        caller_index = static_cast<size_t>(caller - origin.images.begin());
+        ++caller->identity;
+      }
+      const auto replaced = options::internal::FindCreateProvider(observed_generation);
+      Check(replaced.module == nullptr,
+            "a different image at the recorded address is not the Create provider");
+      {
+        std::scoped_lock lock(options::internal::native_create_mutex);
+        --options::internal::native_create_origin.images[caller_index].identity;
+      }
+      const renodx::addons::dlss5::RuntimeLock lock(native::runtime_mutex);
+      native::ForgetSourceHandleLocked(handle);
+    }
+    expose_native_sdk_fixture = false;
+
     HWND window = CreateWindowExW(0, L"STATIC", L"NR WARP routing", WS_OVERLAPPED,
         0, 0, 8, 8, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
     Check(window != nullptr, "routing hidden test window");
@@ -7388,6 +7461,8 @@ int RunNativePresentDecisionTest() {
         route_settings.Atomic(&native::queue_tracking_active);
         route_settings.Atomic(&native::present_pre_fg);
         route_settings.Atomic(&native::present_guides);
+        route_settings.Atomic(&native::stack_passes);
+        route_settings.Atomic(&native::pass_stage[0]);
         route_settings.Atomic(&options::internal::decisions_ready);
         const auto output_key = reinterpret_cast<const void*>(local_key);
         Check(!native::present_streams.contains(output_key), "the worker test creates a fresh NR owner");
@@ -7407,6 +7482,19 @@ int RunNativePresentDecisionTest() {
         owner.prefg_target_valid = true;
         auto private_backbuffer = gpu.Texture();
         const auto* handle = reinterpret_cast<const NVSDK_NGX_Handle*>(feature);
+        {
+          native::PresentStream single;
+          single.output = output;
+          single.native_fg_handle = handle;
+          native::present_pre_fg = native::kPresentPreFgOff;
+          native::stack_passes = 1;
+          native::pass_stage[0] = 0;
+          Check(!native::fg_service::OwnerRequested() && !native::YieldPresentToNativeFg(single),
+                "the old per-Present option keeps single-pass NR on the output");
+          native::stack_passes = 2;
+          Check(native::fg_service::OwnerRequested(), "two Present passes move together to the native FG input");
+          native::present_pre_fg = 1;
+        }
         renodx::addons::dlss5::bridge::OwnedParameters parameters;
         parameters.Set(NVSDK_NGX_DLSSG_Parameter_Backbuffer, private_backbuffer.Get());
         parameters.Set(NVSDK_NGX_DLSSG_Parameter_MultiFrameCount, 1u);
@@ -7437,11 +7525,13 @@ int RunNativePresentDecisionTest() {
           no_failed_owner = !yield();
           native::RestoreNativePreFg(gpu.list.Get(), &parameters, nullptr, true, handle, false, &bindings);
           only_sdk_owned = yield() && yield() && !yield();
+          native::RestoreNativePreFg(gpu.list.Get(), &parameters, nullptr, true, handle, false, &bindings);
+          only_sdk_owned = only_sdk_owned && !yield();
         });
         worker.join();
         Check(ticket_on_decline && no_failed_owner && only_sdk_owned && model_calls == original_model_calls
                   && native::native_fg_submitted_frames.load() == original_deliveries,
-              "accepted 2x FG owns both physical Presents even if NR never claimed its work; it publishes no NR receipt");
+              "accepted 2x FG owns exactly two Presents without an NR receipt; replay cannot reopen its batch");
       }
       Check(present() == S_OK && run_worker(0).yielded == 0,
             "a handled SDK call cannot alone suppress arbitrary worker Presents");
@@ -7467,10 +7557,13 @@ int RunNativePresentDecisionTest() {
       const auto newer = rate::BeginNativeOutputPresent(output);
       const auto sdk_tid = GetCurrentThreadId();
       rate::ObserveNativePresent(output, true, rate::NowNs(), false, newer.binding, {},
-          {.call = newer.serial, .first_backbuffer = buffers[0], .sdk_thread = sdk_tid});
+          {.call = newer.serial, .first_backbuffer = buffers[0], .sdk_thread = sdk_tid,
+           .registered_scope = true, .physical_call = newer.physical_serial});
       rate::ObserveNativePresent(output, true, rate::NowNs(), true, older.binding, {},
-          {.call = older.serial, .first_backbuffer = buffers[0], .sdk_thread = sdk_tid});
-      Check(run_worker(3).yielded == 0, "a late older SDK completion cannot revive a newer FORWARD");
+          {.call = older.serial, .first_backbuffer = buffers[0], .sdk_thread = sdk_tid,
+           .registered_scope = true, .physical_call = older.physical_serial});
+      Check(run_worker(3).yielded == 0 && !rate::NativeSdkOwnsPhysicalPresent(output, canonical, buffers[0]),
+            "a late older SDK completion cannot revive a newer FORWARD");
 
       sdk_result = S_OK;
       Check(present() == S_OK, "native SDK has pending output for the first evaluation");
@@ -7481,6 +7574,66 @@ int RunNativePresentDecisionTest() {
       Check(!rate::ConsumeNativeWorkerPresent(output, canonical, buffers[0], simulated_worker, rate::NowNs())
                 && run_worker(3).yielded == 4,
             "even a reused first backbuffer cannot let an earlier evaluation claim the current SDK batch");
+      native::PresentStream older_worker;
+      older_worker.output = output;
+      Check(native::YieldPresentToNativeFg(older_worker, rate::NativeSdkOwnsPhysicalPresent(output, canonical, buffers[0]))
+                && native::YieldPresentToNativeFg(older_worker, rate::NativeSdkOwnsPhysicalPresent(output, canonical, buffers[1]))
+                && !rate::NativeSdkOwnsPhysicalPresent(output, canonical, other_key)
+                && !rate::NativeSdkOwnsPhysicalPresent(independent, other_key, buffers[0]),
+            "both SDK output turns skip final NR despite the superseded source ticket, only on the routed physical chain");
+      handled = false;
+      sdk_result = S_FALSE;
+      Check(present() == S_FALSE && native::TakeNativePassthrough(identity, nullptr)
+                && !rate::NativeSdkOwnsPhysicalPresent(output, canonical, buffers[0])
+                && !native::YieldPresentToNativeFg(older_worker),
+            "the first real SDK_FORWARD restores final NR even with a nonzero successful HRESULT");
+      handled = true;
+      Check(present() == S_FALSE && rate::NativeSdkOwnsPhysicalPresent(output, canonical, buffers[0]),
+            "the SDK retakes physical output after forwarding without an NR receipt");
+      {
+        const auto sdk_request = [&](uint32_t frame, uint64_t pre_colour) {
+          const options::internal::PresentDecisionScope request(swapchain.Get(), 0);
+          const auto recorded = rate::RecordNativeColourRequest(output, request.binding_generation,
+              request.present_call, frame, pre_colour);
+          request.Publish(S_OK, true);
+          return recorded;
+        };
+        Check(sdk_request(40, 1) && sdk_request(41, 2), "both outstanding completed SDK calls keep their requests");
+        bool old_generated = true, old_base = true, raw_base = false;
+        std::thread physical_worker([&] {
+          old_generated = rate::ConsumeNativeBaseOnlySource(output, canonical, 40, true, 2);
+          old_base = rate::ConsumeNativeBaseOnlySource(output, canonical, 40, false, 2);
+          raw_base = rate::ConsumeNativeBaseOnlySource(output, canonical, 41, false, 2);
+        });
+        physical_worker.join();
+        Check(!old_generated && !old_base && raw_base
+                  && !rate::ConsumeNativeBaseOnlySource(output, canonical, 41, false, 2),
+              "late insertion and its base cannot borrow the newer raw request; that base is served once");
+        Check(sdk_request(42, 2) && !rate::ConsumeNativeBaseOnlySource(output, other_key, 42, false, 2)
+                  && !rate::ConsumeNativeBaseOnlySource(output, canonical, 42, false, 3),
+              "an unpresented insertion does not turn an already evaluated source back into raw");
+        Check(sdk_request(43, 3) && !rate::ConsumeNativeBaseOnlySource(output, canonical, 43, true, 3)
+                  && !rate::ConsumeNativeBaseOnlySource(output, canonical, 43, false, 3),
+              "an actual generated sibling prevents final NR even if it did not record any upstream NR");
+        Check(sdk_request(44, 3) && !sdk_request(44, 3)
+                  && !rate::ConsumeNativeBaseOnlySource(output, canonical, 44, false, 3),
+              "a repeated SDK frame token does not authorize either delivery");
+        Check(sdk_request(45, 3), "observe the last request before SDK input retirement");
+      }
+      {
+        const options::internal::PresentDecisionScope request(swapchain.Get(), 0);
+        constexpr uint32_t viewport = 12345;
+        rate::BindNativeOutput(output, viewport);
+        rate::ReleaseNativeViewport(viewport);
+        Check(rate::NativeBindingGeneration(output) != request.binding_generation
+                  && !rate::ConsumeNativeBaseOnlySource(output, canonical, 45, false, 3),
+              "SDK teardown replaces its input binding and retires older colour requests");
+        request.Publish(S_OK, false);
+        Check(native::TakeNativePassthrough(identity, nullptr)
+                  && !rate::NativeSdkOwnsPhysicalPresent(output, canonical, buffers[0]),
+              "the native output grants the first raw Present even if input resources retire inside that call");
+      }
+      sdk_result = S_OK;
 
       // The SDK may present generated output before the application's
       // slHookPresent returns. The active SDK request alone is not a receipt.
@@ -7488,8 +7641,9 @@ int RunNativePresentDecisionTest() {
         const options::internal::PresentDecisionScope request(swapchain.Get(), 0);
         const auto worker_buffer = (request.sdk_back_buffer == buffers[0] ? buffers[1] : buffers[0]);
         Check(worker_buffer != request.sdk_back_buffer
-                  && request.sdk_back_buffer == options::internal::CurrentNativeBackbuffer(swapchain.Get()),
-              "the application cursor is observed on the actual WARP chain");
+                  && request.sdk_back_buffer == options::internal::CurrentNativeBackbuffer(swapchain.Get())
+                  && !rate::NativeSdkOwnsPhysicalPresent(output, canonical, worker_buffer),
+              "the first active WARP application call has no settled SDK output ownership");
         bool evaluated = false, renewed = false;
         uint32_t owned = 0, later_owned = 0;
         const auto before_source = ++worker_source;
@@ -7504,9 +7658,14 @@ int RunNativePresentDecisionTest() {
               && !rate::ConsumeNativeWorkerPresent(output, canonical, worker_buffer, thread, rate::NowNs())
               && !rate::AcceptNativeWorkerEvaluation(ticket, feature, before_source, other_key, rate::NowNs())
               && rate::AcceptNativeWorkerEvaluation(ticket, feature, before_source, worker_buffer, rate::NowNs());
-          for (uint32_t i = 0; i < 5; ++i) {
-            if (rate::ConsumeNativeWorkerPresent(output, canonical, worker_buffer, thread, rate::NowNs())) ++owned;
-          }
+          std::thread physical_present([&] {
+            for (uint32_t i = 0; i < 5; ++i) {
+              if (rate::ConsumeNativeWorkerPresent(output, canonical, worker_buffer, GetCurrentThreadId(), rate::NowNs())) {
+                ++owned;
+              }
+            }
+          });
+          physical_present.join();
           worker_done.store(true, std::memory_order_release);
           worker_done.notify_one();
           sdk_returned.wait(false, std::memory_order_acquire);
@@ -7524,7 +7683,7 @@ int RunNativePresentDecisionTest() {
         sdk_returned.notify_one();
         worker.join();
         Check(evaluated && owned == 4 && renewed && later_owned == 4,
-              "an exact SDK output admits two distinct genuine worker sources across return, never the same source twice");
+              "the first accepted SDK input supplies a different Present thread before return, once per genuine source");
       }
       for (const HRESULT disposition : {S_OK, E_FAIL}) {
         const options::internal::PresentDecisionScope request(swapchain.Get(), 0);
@@ -7781,6 +7940,39 @@ int RunNativePresentDecisionTest() {
       rate::DestroyPresentOutput(primary);
       rate::DestroyPresentOutput(secondary);
     }
+    // Reproduce the installed combination: the actual provider owns its
+    // Present callbacks but an external wrapper supplies its controls.
+    expose_native_sdk_fixture = true;
+    wrap_native_sdk_controls_fixture = true;
+    const auto presented = options::internal::ResolveOptionsImage({
+        .function = slGetPluginFunction("slDLSSGSetOptions"), .present = sdk_present, .present1 = sdk_present1});
+    Check(presented.module.get() == GetModuleHandleW(nullptr) && presented.HasPresentPair()
+              && presented.options == nullptr && presented.state == nullptr,
+          "an exact SDK Present pair remains available despite wrapped SetOptions/GetState");
+    options::ActiveOptions wrapped_delivery{.function = slGetPluginFunction("slDLSSGSetOptions"),
+        .present = sdk_present, .present1 = sdk_present1};
+    Check(options::internal::StateObservationEntry(presented, wrapped_delivery) == nullptr,
+          "the gateway's wrapped state alone is not an active state interface");
+    wrapped_delivery.state = sdk_state;
+    Check(options::internal::StateObservationEntry(presented, wrapped_delivery) == nullptr,
+          "a disagreement between the SDK gateway and public state lookup cannot select a wrapper");
+    wrapped_delivery.state = slGetPluginFunction("slDLSSGGetState");
+    Check(options::internal::StateObservationEntry(presented, wrapped_delivery) == wrapped_delivery.state,
+          "matching active SDK entries authorize read-only wrapped state observation without wrapped controls");
+    options::Configure(+[](bool) noexcept {});
+    options::Poll(+[]() noexcept -> options::ActiveOptions { return {}; });
+    using Hook = options::internal::FrameHook;
+    constexpr auto required = Hook::CREATE_PROVIDER_SELECTED | Hook::PRESENT_ATTACHED | Hook::PRESENT1_ATTACHED;
+    Check(options::ObservesPresentDecisions() && (options::FrameHookFacts() & required) == required
+              && (options::FrameHookFacts() & Hook::OPTIONS_ATTACHED) == 0
+              && options::internal::state.real == nullptr && options::internal::state.get_state == nullptr
+              && options::internal::state.present_record.target == sdk_present
+              && options::internal::state.present1_record.target == sdk_present1,
+          "real Create attaches both native Present callbacks without touching the control wrapper");
+    const auto installed_present = reinterpret_cast<options::internal::Present>(const_cast<void*>(sdk_present));
+    bool installed_skip = false;
+    Check(installed_present(swapchain.Get(), 0, 0, installed_skip) == S_OK && installed_skip,
+          "the installed entry forwards to the actual SDK callback");
     std::cout << "NR_RELEASE_PARITY native-prefg-present-x2 native-output-isolation"
                  " off=other-options-unchanged release=other-owner-and-tag-preserved"
                  " unknown-viewport=established-options-preserved options-only-off=c-and-cpp-forwarded"

@@ -225,9 +225,17 @@ inline bool present_slot_wait_off = false;
 // Before frame generation.  NRPresentPreFg:
 // 1 (default) Auto - NR runs on DLSS-G's input whenever a DLSS-G evaluate is
 // seen and can be served, once per game frame with the HUD composite - 2 the
-// same with two NR passes whenever a HUD-less frame is tagged (no composite),
-// and 0 every present, as through v8.0.3.
+// same with two NR passes whenever a HUD-less frame is tagged (no composite).
+// 0 keeps ordinary Present for a single pass; when native FG consumes a
+// double-Present source, both passes belong on that input.
 inline constexpr uint32_t kPresentPreFgOff = 0;
+
+inline bool PresentRequestsNativePreFg() {
+  if (present_pre_fg.load(std::memory_order_relaxed) != kPresentPreFgOff) return true;
+  if (stack_passes.load(std::memory_order_relaxed) != 2) return false;
+  const auto plan = RequestedStagePlan(stage_source_rr.load(std::memory_order_relaxed), capability::Api::DX12);
+  return plan.valid && !plan.mixed && plan.At(stage_plan::Stage::PRESENT).count == 2;
+}
 // How long a served pre-FG frame keeps the presents from running NR: 0.1 s
 // or two game frames' presents at the SERVED frame's multiplier, whichever
 // lasts longer. A host hitch over 0.1 s must not enhance a frame twice.
@@ -269,8 +277,8 @@ inline std::atomic_uint64_t present_prefg_upscaled{0};
 // shape (kPresentPreFgMisses; not NR's own declines, which the Upscaled path
 // meets too), the DLSS evaluates run the Upscaled hook point - v7's path, which
 // DLSS-G interpolates from on every frame it makes - and the presents run none,
-// until pre-FG could serve this many in a row again.  NRPresentPreFg=0 keeps
-// the presents: the user chose them.  Under runtime_mutex, except the flag.
+// until pre-FG could serve this many in a row again.  Under runtime_mutex,
+// except the flag.
 inline constexpr uint32_t kPresentPreFgMissFrames = 30;
 inline constexpr uint32_t kPresentPreFgMisses = 2 | 8 | 16 | 32 | 128 | 1024;
 inline uint32_t present_prefg_miss_streak = 0;
@@ -4018,7 +4026,8 @@ inline void ObservePresentFrameGeneration(const NVSDK_NGX_Parameter* parameters)
 // FG already owns the application image. It still needs a funnel terminal.
 inline bool YieldPresentToNativeFg(const PresentStream& stream, bool sdk_worker_owns_output = false) {
   if (hook_point.load(std::memory_order_relaxed) != kHookPresent) return false;
-  if (!sdk_worker_owns_output && !NativeOwnsPresentOutput(stream.output, stream.native_fg_handle)) return false;
+  if (!sdk_worker_owns_output && (!PresentRequestsNativePreFg()
+          || !NativeOwnsPresentOutput(stream.output, stream.native_fg_handle))) return false;
   CountNrDecline(NrDeclineReason::kPresentPreFg);
   return true;
 }
@@ -6684,6 +6693,7 @@ enum class OrdinaryPresentColorTurn : uint8_t {
   AFTER_PRODUCERS,
   PRE_OVERLAY,
   SDK_FORWARD,
+  SDK_OUTPUT,
 };
 
 inline void RejectNativeFgFinalComparison() {
@@ -7168,6 +7178,41 @@ inline void RunPresentPath(
       : 0.f;
   target.ui_correction = present_ui_correction.load();
 
+  const auto update_output = [&](PresentStream& stream) {
+    stream.output = target.adaptive_output;
+    if (stream.device_identity == nullptr) {
+      auto* const native_device = reinterpret_cast<IUnknown*>(api_device->get_native());
+      stream.device_identity = renodx::utils::directx::NativeIdentity(native_device);
+      stream.streamline_identity = StreamlineBaseIdentity(native_device);
+    }
+    stream.backbuffer_width = back_width;
+    stream.backbuffer_height = back_height;
+    stream.backbuffer_format = back_format;
+    stream.d3d11 = d3d11;
+    if (!d3d11) {
+      stream.prefg_target = target;
+      stream.prefg_target_valid = true;
+    }
+  };
+  if (color_turn == OrdinaryPresentColorTurn::SDK_OUTPUT) {
+    // Keep the current format and player settings visible to the next pre-FG
+    // input. This callback needs no ordinary resources, NGX turn or GPU work.
+    RuntimeLock lock(runtime_mutex);
+    auto& stream = present_streams[swapchain];
+    update_output(stream);
+    stream.native_output_identity = reinterpret_cast<const void*>(swapchain_identity);
+    if (stream.native_route_id == 0) {
+      stream.native_route_id = ++native_route_serial;
+    }
+    InvalidatePresentBaseFrames(&stream);
+    if (screenshot::WantsFinalPresent()) {
+      screenshot::internal::requires_passthrough_frame.store(true, std::memory_order_release);
+      RejectNativeFgFinalComparison();
+    }
+    CountNrDecline(NrDeclineReason::kPresentPreFg);
+    return;
+  }
+
   // A D3D11 immediate context may be protected by the game's recursive
   // device section. The order on both the game and present paths is device
   // section -> NGX turn -> runtime_mutex, including neutral-guide clears.
@@ -7248,7 +7293,7 @@ inline void RunPresentPath(
     LogPresent(reshade::log::level::info, "the swapchain can be served again");
   }
   PresentStream& stream = present_streams[swapchain];
-  stream.output = target.adaptive_output;
+  update_output(stream);
   // A matching DLSS-G declaration is authoritative. When absent, timing
   // needs two complete, consistent windows; hitches do not change NR's
   // motion contract. Count before ring readiness so busy NR does not lower
@@ -7262,21 +7307,6 @@ inline void RunPresentPath(
            && (present_generation - set.captured_at <= kPresentGuideMaxAge * stream.fg_multiplier
                || now_ns - set.captured_ns <= kPresentGuideMaxAgeNs);
   };
-  if (stream.device_identity == nullptr) {
-    auto* const native_device = reinterpret_cast<IUnknown*>(api_device->get_native());
-    stream.device_identity = renodx::utils::directx::NativeIdentity(native_device);
-    stream.streamline_identity = StreamlineBaseIdentity(native_device);
-  }
-  stream.backbuffer_width = back_width;
-  stream.backbuffer_height = back_height;
-  stream.backbuffer_format = back_format;
-  stream.d3d11 = d3d11;
-  // The target is retained with its owner; another swapchain's last present
-  // cannot supply this frame's encoding or dimensions to native pre-FG recording.
-  if (!d3d11) {
-    stream.prefg_target = target;
-    stream.prefg_target_valid = true;
-  }
   if (mixed) {
     if (!d3d11 && ngx_turn->owns()) {
       auto* native_queue = reinterpret_cast<ID3D12CommandQueue*>(queue->get_native());
@@ -7300,7 +7330,11 @@ inline void RunPresentPath(
       stream.native_route_id = ++native_route_serial;
     }
     NativePresentInput input;
-    if (TakeNativePassthrough(identity, base_identity, deferred, &input)) {
+    if (fg::native_options::IsNativeBaseOnlySource(output)) {
+      // The SDK arranged transport for this real source but never ran its
+      // native colour producer. Keep the ordinary host writeback turn.
+      native_passthrough = true;
+    } else if (TakeNativePassthrough(identity, base_identity, deferred, &input)) {
       native_passthrough = true;
       // The current FG invocation can withdraw guides while a recent SR
       // capture still exists. That capture cannot override this decision.
@@ -7359,14 +7393,21 @@ inline void RunPresentPath(
       // its source and submission receipts.
       return;
     } else {
-      // A physical callback on the SDK's output worker has no thread-local
-      // ticket. Do not treat the already routed batch as new game frames.
-      sdk_worker_owns_output = output_framerate::ConsumeNativeWorkerPresent(output,
-          reinterpret_cast<uintptr_t>(identity), backbuffer_identity, GetCurrentThreadId(), SteadyNowNs());
+      // The SDK owns the physical output even if the producer ran on a
+      // different thread or a newer application call completed meanwhile.
+      const auto endpoint = reinterpret_cast<uintptr_t>(identity);
+      sdk_worker_owns_output = (PresentRequestsNativePreFg()
+              && output_framerate::NativeSdkOwnsPhysicalPresent(output, endpoint, backbuffer_identity))
+          || output_framerate::ConsumeNativeWorkerPresent(output, endpoint, backbuffer_identity,
+              GetCurrentThreadId(), SteadyNowNs());
     }
   }
   if (!native_passthrough && YieldPresentToNativeFg(stream, sdk_worker_owns_output)) {
     InvalidatePresentBaseFrames(&stream);
+    if (sdk_worker_owns_output && screenshot::WantsFinalPresent()) {
+      screenshot::internal::requires_passthrough_frame.store(true, std::memory_order_release);
+      RejectNativeFgFinalComparison();
+    }
     return;
   }
   if (!d3d11 && !stream.native_color.writes.empty()

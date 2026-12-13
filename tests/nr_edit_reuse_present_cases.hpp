@@ -802,10 +802,18 @@ int RunNrEditReusePresentContracts(const char* project_id_path, bool diagnostic_
       const auto index = static_cast<size_t>(addon::NrDeclineReason::kPresentPreFg);
       const auto skips = addon::nr_decline_counts[index].load();
       const auto worker_callbacks = native::present_frames_seen.load();
+      const auto before_worker = stats();
+      const auto previous_strength = native::color_strength.exchange(0.375f);
       Check(native::ResolveDx12HostColorTurn(&output.queue, &output, false)
                 && native::dx12_host_color_turns.empty() && addon::nr_decline_counts[index].load() == skips + 1
                 && native::present_frames_seen.load() == worker_callbacks + 1,
             "a new pending application request before the first physical callback leaves accepted worker ownership intact");
+      const auto after_worker = stats();
+      Check(native::present_streams.at(&output).prefg_target.pass_color_strength[0] == 0.375f
+                && before_worker.calls == after_worker.calls
+                && before_worker.ring_submissions == after_worker.ring_submissions,
+            "SDK output refreshes hot-adjusted pre-FG colour without any final NR model call or GPU submission");
+      native::color_strength.store(previous_strength);
       rate::ObserveNativePresent(selected, true, rate::NowNs(), true, next.binding, std::nullopt,
           {.call = next.serial, .first_backbuffer = native_buffer, .sdk_thread = writer + 1});
       native::OnHostOverlayWithPresentColor(&host);

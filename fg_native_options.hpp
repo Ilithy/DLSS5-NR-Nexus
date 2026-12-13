@@ -9,6 +9,8 @@
 #include <dxgi1_4.h>
 #include <wrl/client.h>
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -24,6 +26,7 @@
 #include "../../utils/directx.hpp"
 #include "detour_guard.hpp"
 #include "fg_frame.hpp"
+#include "fg_native_delivery.hpp"
 #include "lastgasp.hpp"
 #include "output_framerate.hpp"
 #include "native_fg_frame.hpp"
@@ -47,6 +50,7 @@ static std::atomic<OptionsChanged> options_changed{nullptr};
 static std::atomic<PresentObserved> present_observed{nullptr};
 static std::atomic_bool stopped{false};
 static std::atomic_bool decisions_ready{false};
+static std::atomic_uint64_t native_create_generation{0};
 static thread_local uint32_t present_depth = 0;
 static thread_local std::optional<output_framerate::OutputIdentity> options_output;
 #if defined(NR_NEXUS_TEST_NATIVE_SDK_CLOCK)
@@ -70,11 +74,12 @@ struct State {
   Present1 present1 = nullptr;
   detour_guard::Record present_record;
   detour_guard::Record present1_record;
+  uint64_t create_probe_generation = 0;
+  int64_t next_options_lookup_ns = 0;
   bool installed = false;
 };
 static State state;
 
-#if defined(NR_NEXUS_DEV_CONTROL)
 // Installation facts are separate from observed calls. These bits never grant
 // a frame; the existing bounded source log uses them to explain a missing scope.
 enum FrameHook : uint32_t {
@@ -84,9 +89,30 @@ enum FrameHook : uint32_t {
   PRESENT1_RESOLVED = 1u << 3,
   PRESENT_ATTACHED = 1u << 4,
   PRESENT1_ATTACHED = 1u << 5,
+  PRESENT_ENTERED = 1u << 6,
+  PRESENT_MATCHED = 1u << 7,
+  PRESENT_HANDLED = 1u << 8,
+  PRESENT_FORWARDED = 1u << 9,
+  GET_STATE_ATTACHED = 1u << 10,
+  GET_STATE_OBSERVED = 1u << 11,
+  CREATE_PROVIDER_SELECTED = 1u << 13,
+  CREATE_PROVIDER_AMBIGUOUS = 1u << 14,
+  CREATE_STACK_CAPTURED = 1u << 15,
+  CREATE_GATEWAY_FOUND = 1u << 16,
+  CREATE_IMAGE_REVALIDATED = 1u << 17,
+  CREATE_CONFLICTS_WITH_SDK = 1u << 18,
+  CHI_BOUNDARIES_ATTACHED = 1u << 19,
+  CHI_REQUEST_OBSERVED = 1u << 20,
+  CHI_PRESENT_OBSERVED = 1u << 21,
+  CHI_BASE_ONLY_OBSERVED = 1u << 22,
 };
 static std::atomic_uint32_t frame_hooks{0};
-#endif
+
+inline void NoteFrameHookFacts(uint32_t facts) {
+  if ((frame_hooks.load(std::memory_order_relaxed) & facts) != facts) {
+    frame_hooks.fetch_or(facts, std::memory_order_relaxed);
+  }
+}
 
 struct ReflexMarkerHook {
   HMODULE module = nullptr;
@@ -95,6 +121,17 @@ struct ReflexMarkerHook {
   bool installed = false;
 };
 static ReflexMarkerHook reflex_marker;
+
+struct NativeCreateOrigin {
+  struct Image {
+    HMODULE module;
+    uint64_t identity;
+  };
+  std::array<Image, 24> images{};
+  size_t count = 0;
+};
+static std::mutex native_create_mutex;
+static NativeCreateOrigin native_create_origin;
 
 static sl::Result HookedReflexMarker(sl::PCLMarker marker, const sl::FrameToken& frame) {
   if (stopped.load(std::memory_order_acquire)) return reflex_marker.real(marker, frame);
@@ -127,6 +164,7 @@ struct PresentDecisionScope {
   uintptr_t native_swapchain = 0;
   uint64_t binding_generation = 0;
   uint64_t present_call = 0;
+  uint64_t physical_call = 0;
   uintptr_t sdk_back_buffer = 0;
   uintptr_t application_back_buffer = 0;
   bool application_tags_conflicting = false;
@@ -142,9 +180,11 @@ struct PresentDecisionScope {
     const bool outermost = present_depth++ == 0;
     if (outermost && observing) {
       output_identity = output_framerate::MatchNativeSwapchain(native_swapchain);
+      NoteFrameHookFacts(PRESENT_ENTERED | (output_identity ? PRESENT_MATCHED : 0u));
       const auto call = output_framerate::BeginNativeOutputPresent(output_identity, GetCurrentThreadId(), NowNs());
       binding_generation = call.binding;
       present_call = call.serial;
+      physical_call = call.physical_serial;
     }
     frame_scope.emplace(native_swapchain, observing && (!outermost || output_identity), NowNs());
     if (outermost && observing) {
@@ -168,10 +208,13 @@ struct PresentDecisionScope {
   void Publish(HRESULT result, bool skip) const {
     active = previous;
     if (output_identity && !stopped.load(std::memory_order_acquire)) {
-      output_framerate::ObserveNativePresent(output_identity, result == S_OK, NowNs(),
+      if (SUCCEEDED(result)) {
+        NoteFrameHookFacts(skip ? PRESENT_HANDLED : PRESENT_FORWARDED);
+      }
+      output_framerate::ObserveNativePresent(output_identity, SUCCEEDED(result), NowNs(),
           skip, binding_generation, application_frame,
           {.call = present_call, .first_backbuffer = sdk_back_buffer, .sdk_thread = GetCurrentThreadId(),
-           .registered_scope = present_call != 0});
+           .registered_scope = physical_call != 0, .physical_call = physical_call});
     }
     if (callback != nullptr) {
       const auto* outer = std::exchange(publishing, this);
@@ -184,6 +227,88 @@ struct PresentDecisionScope {
     active = previous;
     --present_depth;
   }
+};
+
+struct ChiDelivery {
+  chi::Entrypoints real;
+  detour_guard::Record request;
+  detour_guard::Record boundary;
+  detour_guard::Record present;
+  std::atomic_bool ready{false};
+};
+static ChiDelivery chi_delivery;
+static std::atomic_uint64_t pre_colour_serial{0};
+
+struct ChiBoundary {
+  void* context = nullptr;
+  uint32_t frame = 0;
+  int32_t generated = -1;
+};
+static thread_local ChiBoundary chi_boundary;
+static thread_local output_framerate::OutputIdentity base_only_source;
+
+inline bool ObserveChi(void* context) noexcept {
+  return context != nullptr && chi_delivery.ready.load(std::memory_order_acquire)
+      && !stopped.load(std::memory_order_acquire)
+      && *static_cast<void* const**>(context) == chi_delivery.real.table;
+}
+
+static void HookedChiRequest(void* context, uint32_t frame, uint32_t interval, uint32_t flags,
+                            const void* parameters) {
+  if (ObserveChi(context)) {
+    PinRuntimeCallback();
+    const auto* present = PresentDecisionScope::active;
+    if (present != nullptr && (flags & DXGI_PRESENT_TEST) == 0
+        && output_framerate::RecordNativeColourRequest(present->output_identity, present->binding_generation,
+            present->present_call, frame, pre_colour_serial.load(std::memory_order_acquire))) {
+      NoteFrameHookFacts(CHI_REQUEST_OBSERVED);
+    }
+  }
+  chi_delivery.real.request(context, frame, interval, flags, parameters);
+}
+
+static void HookedChiBoundary(void* context, uint32_t frame, int32_t generated, bool begin,
+                             uint32_t interval, uint32_t flags, const void* parameters) {
+  if (ObserveChi(context)) {
+    PinRuntimeCallback();
+    chi_boundary = (begin && (flags & DXGI_PRESENT_TEST) == 0 ? ChiBoundary{context, frame, generated}
+                                                            : ChiBoundary{});
+  }
+  chi_delivery.real.boundary(context, frame, generated, begin, interval, flags, parameters);
+}
+
+static int HookedChiPresent(void* context, void* swapchain, uint32_t interval, uint32_t flags, void* parameters) {
+  const auto outer = std::exchange(base_only_source, {});
+  if (ObserveChi(context) && swapchain != nullptr && chi_boundary.context == context
+      && (flags & DXGI_PRESENT_TEST) == 0) {
+    PinRuntimeCallback();
+    // A boundary alone has no swapchain. Consume it only inside the actual
+    // native presentation of the exact registered physical chain.
+    const auto boundary = std::exchange(chi_boundary, {});
+    const auto endpoint = reinterpret_cast<uintptr_t>(
+        renodx::utils::directx::NativeIdentity(static_cast<IDXGISwapChain*>(swapchain)));
+    const auto output = output_framerate::MatchNativeSwapchain(endpoint);
+    if (output) {
+      NoteFrameHookFacts(CHI_PRESENT_OBSERVED);
+      if (output_framerate::ConsumeNativeBaseOnlySource(output, endpoint, boundary.frame,
+              boundary.generated >= 0, pre_colour_serial.load(std::memory_order_acquire))) {
+        base_only_source = output;
+        NoteFrameHookFacts(CHI_BASE_ONLY_OBSERVED);
+      }
+    }
+  }
+  const auto result = chi_delivery.real.present(context, swapchain, interval, flags, parameters);
+  base_only_source = outer;
+  return result;
+}
+
+static const detour_guard::Hook CHI_HOOKS[] = {
+    {"CHI delimitPresentRequest", reinterpret_cast<void**>(&chi_delivery.real.request),
+        reinterpret_cast<void*>(&HookedChiRequest), &chi_delivery.request},
+    {"CHI delimitFrame", reinterpret_cast<void**>(&chi_delivery.real.boundary),
+        reinterpret_cast<void*>(&HookedChiBoundary), &chi_delivery.boundary},
+    {"CHI present", reinterpret_cast<void**>(&chi_delivery.real.present),
+        reinterpret_cast<void*>(&HookedChiPresent), &chi_delivery.present},
 };
 
 #if defined(NR_NEXUS_DEV_CONTROL) && defined(NR_NEXUS_TEST_FG_OUTPUT_PROBE)
@@ -265,8 +390,11 @@ static sl::Result HookedGetState(const sl::ViewportHandle& viewport, sl::DLSSGSt
   // SDK's since-last-call counter and violate its non-thread-safe contract.
   if (!stopped.load(std::memory_order_acquire)) {
     const bool valid = result == sl::Result::eOk && output.structVersion >= sl::kStructVersion1;
-    output_framerate::ObserveNativeState(query, valid && output.status == sl::DLSSGStatus::eOk,
-        valid ? output.numFramesActuallyPresented : 0, NowNs());
+    const bool usable = valid && output.status == sl::DLSSGStatus::eOk;
+    if (usable) {
+      NoteFrameHookFacts(GET_STATE_OBSERVED);
+    }
+    output_framerate::ObserveNativeState(query, usable, valid ? output.numFramesActuallyPresented : 0, NowNs());
   }
   return result;
 }
@@ -306,6 +434,35 @@ inline void Configure(void (*callback)(bool enabled) noexcept,
   internal::present_observed.store(present, std::memory_order_release);
 }
 
+inline void ObserveNativeFeatureCreated() noexcept {
+  // Capture the caller's image identity while it is still on the NGX stack.
+  // Taking loader references or calling a plug-in gateway must wait for Poll.
+  internal::NativeCreateOrigin origin;
+  std::array<void*, origin.images.size()> stack{};
+  const auto count = CaptureStackBackTrace(1, static_cast<DWORD>(stack.size()), stack.data(), nullptr);
+  for (uint16_t frame = 0; frame < count; ++frame) {
+    MEMORY_BASIC_INFORMATION mapping{};
+    if (VirtualQuery(stack[frame], &mapping, sizeof(mapping)) == 0 || mapping.Type != MEM_IMAGE) continue;
+    const auto module = static_cast<HMODULE>(mapping.AllocationBase);
+    const auto end = origin.images.begin() + origin.count;
+    if (std::find_if(origin.images.begin(), end, [module](const auto& image) { return image.module == module; })
+        != end) continue;
+    if (const auto identity = detour_guard::ImageIdentity(module); identity != 0) {
+      origin.images[origin.count++] = {.module = module, .identity = identity};
+    }
+  }
+  if (origin.count != 0) {
+    internal::NoteFrameHookFacts(internal::CREATE_STACK_CAPTURED);
+  }
+  std::scoped_lock lock(internal::native_create_mutex);
+  internal::native_create_origin = origin;
+  internal::native_create_generation.fetch_add(1, std::memory_order_release);
+}
+
+inline bool HasNativeFeatureCreate() noexcept {
+  return internal::native_create_generation.load(std::memory_order_acquire) != 0;
+}
+
 inline bool ObservesPresentDecisions() noexcept {
   return internal::decisions_ready.load(std::memory_order_acquire)
       && !internal::stopped.load(std::memory_order_acquire);
@@ -338,6 +495,16 @@ inline frame_source::Frame CurrentPresentFrame(const void* output, ID3D12Resourc
 }
 
 inline bool InSdkPresent() noexcept { return internal::present_depth != 0; }
+
+inline void BeginNativePreColour() noexcept {
+  if (internal::chi_delivery.ready.load(std::memory_order_acquire)) {
+    internal::pre_colour_serial.fetch_add(1, std::memory_order_acq_rel);
+  }
+}
+
+inline bool IsNativeBaseOnlySource(const output_framerate::OutputIdentity& output) noexcept {
+  return output && output == internal::base_only_source;
+}
 
 // The successful Streamline tag call is the viewport-to-output evidence.
 // Look up the tagged native pointer as a recorded backbuffer before using it.
@@ -418,11 +585,11 @@ inline void ObserveBackBufferTags(uint32_t viewport, const sl::ResourceTag* tags
 inline frame_source::Frame CurrentFrame(uintptr_t output_identity) {
   return frame_source::CurrentFrame(output_identity, internal::NowNs());
 }
+#endif
 
 inline uint32_t FrameHookFacts() {
-  return internal::frame_hooks.load(std::memory_order_acquire);
+  return internal::frame_hooks.load(std::memory_order_relaxed);
 }
-#endif
 
 // Terminal logical disable; it does not drain an already executing callback.
 // Both images remain pinned and the installed hook continues to pass through.
@@ -436,6 +603,12 @@ inline void Stop() noexcept {
   internal::options_changed.store(nullptr, std::memory_order_release);
   internal::present_observed.store(nullptr, std::memory_order_release);
   internal::decisions_ready.store(false, std::memory_order_release);
+  internal::chi_delivery.ready.store(false, std::memory_order_release);
+  for (const auto& hook : internal::CHI_HOOKS) {
+    if (hook.record->target != nullptr) {
+      detour_guard::Neutralize(hook.real, hook.detour, *hook.record);
+    }
+  }
   if (internal::state.installed) {
     detour_guard::Neutralize(reinterpret_cast<void* const*>(&internal::state.real),
         reinterpret_cast<void*>(&internal::HookedSetOptions), internal::state.record);
@@ -459,22 +632,18 @@ inline void Stop() noexcept {
 }
 
 struct ActiveOptions {
-  // A live SDK whose feature is still initializing is not a legacy SDK.
-  bool has_lookup = false;
   const void* function = nullptr;
   const void* present = nullptr;
   const void* present1 = nullptr;
+  const void* state = nullptr;
+  const void* common = nullptr;
 };
 
 // Hold the chosen image while checking its gateway and installing the hooks.
-inline HMODULE ReferenceOptionsImage(ActiveOptions active, const wchar_t* legacy_name) noexcept {
+inline HMODULE ReferenceOptionsImage(const void* entry) noexcept {
   HMODULE module = nullptr;
-  if (active.has_lookup) {
-    return active.function != nullptr
-        && GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
-                             reinterpret_cast<LPCWSTR>(active.function), &module) ? module : nullptr;
-  }
-  return GetModuleHandleExW(0, legacy_name, &module) ? module : nullptr;
+  return entry != nullptr && GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+      reinterpret_cast<LPCWSTR>(entry), &module) ? module : nullptr;
 }
 
 namespace internal {
@@ -507,40 +676,92 @@ struct OptionsImage {
   void* state = nullptr;
   void* present = nullptr;
   void* present1 = nullptr;
+  void* advertised_state = nullptr;
+  bool exposes_dlssg_options = false;
+
+  [[nodiscard]] bool HasPresentPair() const noexcept { return present != nullptr && present1 != nullptr; }
 };
 
-inline OptionsImage ResolveOptionsImage(ActiveOptions active, const wchar_t* legacy_name) {
-  const auto resolve = [&](ImageReference module, bool from_present) -> OptionsImage {
-    const auto plugin = module.get();
-    if (plugin == nullptr) return {};
-    const auto size = detour_guard::ImageIdentity(plugin) & 0xFFFFFFFFu;
-    const auto gateway = reinterpret_cast<PluginGateway>(GetProcAddress(plugin, "slGetPluginFunction"));
-    if (!InPluginImage(plugin, size, reinterpret_cast<const void*>(gateway))) return {};
-    const auto options = ResolvePluginFunction(gateway, "slDLSSGSetOptions");
-    if (!InPluginImage(plugin, size, options)
-        || (active.has_lookup && !from_present && active.function != options)) return {};
+inline OptionsImage ReadOptionsImage(ImageReference module) {
+  const auto plugin = module.get();
+  if (plugin == nullptr) return {};
+  const auto size = detour_guard::ImageIdentity(plugin) & 0xFFFFFFFFu;
+  const auto gateway = reinterpret_cast<PluginGateway>(GetProcAddress(plugin, "slGetPluginFunction"));
+  if (!InPluginImage(plugin, size, reinterpret_cast<const void*>(gateway))) return {};
+  const auto options = ResolvePluginFunction(gateway, "slDLSSGSetOptions");
+  const auto get_state = ResolvePluginFunction(gateway, "slDLSSGGetState");
+  const auto present = ResolvePluginFunction(gateway, "slHookPresent");
+  const auto present1 = ResolvePluginFunction(gateway, "slHookPresent1");
+  OptionsImage image{.module = std::move(module),
+      .options = (InPluginImage(plugin, size, options) ? options : nullptr),
+      .state = (InPluginImage(plugin, size, get_state) ? get_state : nullptr),
+      .present = (InPluginImage(plugin, size, present) ? present : nullptr),
+      .present1 = (InPluginImage(plugin, size, present1) ? present1 : nullptr),
+      .advertised_state = get_state,
+      .exposes_dlssg_options = options != nullptr && get_state != nullptr};
+  // Wrapping options does not change which plug-in owns the active Present
+  // pair. Never adopt a wrapped SetOptions as the vendor's control endpoint.
+  if (image.options == nullptr && (!image.exposes_dlssg_options || !image.HasPresentPair())) return {};
+  return image;
+}
 
-    const auto present = ResolvePluginFunction(gateway, "slHookPresent");
-    const auto present1 = ResolvePluginFunction(gateway, "slHookPresent1");
-    const bool own_present = InPluginImage(plugin, size, present);
-    const bool own_present1 = InPluginImage(plugin, size, present1);
-    if (from_present && (!own_present || !own_present1 || active.present != present || active.present1 != present1)) {
+inline OptionsImage ResolveOptionsImage(ActiveOptions active) {
+  // The host's actual Present pair owns physical delivery. An options
+  // wrapper may itself expose a different, otherwise valid plug-in gateway.
+  if (active.present != nullptr && active.present1 != nullptr) {
+    auto paired = ReadOptionsImage(ImageReference(ReferenceOptionsImage(active.present), FreeLibrary));
+    if (active.present != paired.present || active.present1 != paired.present1) return {};
+    return paired;
+  }
+
+  auto direct = ReadOptionsImage(ImageReference(ReferenceOptionsImage(active.function), FreeLibrary));
+  if (direct.module == nullptr || direct.options != active.function
+      || (active.present != nullptr && active.present != direct.present)
+      || (active.present1 != nullptr && active.present1 != direct.present1)) return {};
+  return direct;
+}
+
+inline const void* StateObservationEntry(const OptionsImage& image, const ActiveOptions& active) {
+  if (image.state != nullptr) return image.state;
+  // A wrapper can delegate state without owning Present. Observe its existing
+  // query only if both the authenticated provider and host publish this ABI.
+  if (image.HasPresentPair() && active.state != nullptr && active.state == image.advertised_state
+      && active.state != active.function && active.state != image.present && active.state != image.present1) {
+    return active.state;
+  }
+  return nullptr;
+}
+
+inline OptionsImage FindCreateProvider(uint64_t generation) {
+  NativeCreateOrigin origin;
+  {
+    std::scoped_lock lock(native_create_mutex);
+    if (generation != native_create_generation.load(std::memory_order_relaxed)) return {};
+    origin = native_create_origin;
+  }
+  OptionsImage selected;
+  for (size_t index = 0; index < origin.count; ++index) {
+    const auto& caller = origin.images[index];
+    HMODULE module = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+            reinterpret_cast<LPCWSTR>(caller.module), &module)) continue;
+    ImageReference image(module, FreeLibrary);
+    if (module != caller.module || detour_guard::ImageIdentity(module) != caller.identity) continue;
+    NoteFrameHookFacts(CREATE_IMAGE_REVALIDATED);
+    if (GetProcAddress(module, "slGetPluginFunction") == nullptr) continue;
+    NoteFrameHookFacts(CREATE_GATEWAY_FOUND);
+    auto candidate = ReadOptionsImage(std::move(image));
+    if (!candidate.exposes_dlssg_options || !candidate.HasPresentPair()) continue;
+    if (selected.module != nullptr) {
+      NoteFrameHookFacts(CREATE_PROVIDER_AMBIGUOUS);
       return {};
     }
-    const auto state = ResolvePluginFunction(gateway, "slDLSSGGetState");
-    return {std::move(module), options, InPluginImage(plugin, size, state) ? state : nullptr,
-        own_present ? present : nullptr, own_present1 ? present1 : nullptr};
-  };
-
-  auto direct = resolve(ImageReference(ReferenceOptionsImage(active, legacy_name), FreeLibrary), false);
-  if (direct.module != nullptr || !active.has_lookup || active.function == nullptr
-      || active.present == nullptr || active.present1 == nullptr) return direct;
-
-  // A mod may wrap both public options functions while the active SDK still
-  // supplies Present and Present1 from the real plug-in. Verify both against
-  // that image's gateway rather than selecting a packaged or OTA DLL by name.
-  return resolve(ImageReference(ReferenceOptionsImage({.has_lookup = true, .function = active.present},
-                                      legacy_name), FreeLibrary), true);
+    selected = std::move(candidate);
+  }
+  if (selected.module != nullptr) {
+    NoteFrameHookFacts(CREATE_PROVIDER_SELECTED);
+  }
+  return selected;
 }
 }  // namespace internal
 
@@ -553,6 +774,9 @@ inline void Poll(ActiveOptions (*active_options_lookup)() noexcept = nullptr) {
       || internal::options_changed.load(std::memory_order_acquire) == nullptr) return;
   // The borrowed reference can be released only after dropping state.mutex.
   internal::OptionsImage active_image;
+  internal::ImageReference common_image(nullptr, FreeLibrary);
+  chi::Entrypoints common_entrypoints;
+  ActiveOptions sdk;
   std::unique_lock lock(internal::state.mutex, std::try_to_lock);
   if (!lock.owns_lock() || (internal::state.installed && internal::reflex_marker.installed)
       || internal::stopped.load(std::memory_order_acquire)) return;
@@ -560,9 +784,45 @@ inline void Poll(ActiveOptions (*active_options_lookup)() noexcept = nullptr) {
   if (!internal::state.installed && active_options_lookup != nullptr) {
     // The packaged image can coexist with a driver-selected OTA module. The
     // Streamline host identifies the image and must be called outside our lock.
+    const auto generation = internal::native_create_generation.load(std::memory_order_acquire);
+    const bool new_generation = generation != 0 && internal::state.create_probe_generation != generation;
+    const auto now = internal::NowNs();
+    if (!new_generation && now < internal::state.next_options_lookup_ns) return;
+    // Inspect this actual caller once. If the SDK was still starting, its own
+    // lookup can succeed later without repeating the stack verification.
+    if (new_generation) {
+      internal::state.create_probe_generation = generation;
+    }
+    internal::state.next_options_lookup_ns = now + 1'000'000'000;
     lock.unlock();
-    active_image = internal::ResolveOptionsImage(active_options_lookup(), L"sl.dlss_g.dll");
-    if (!lock.try_lock() || internal::stopped.load(std::memory_order_acquire)) return;
+    sdk = active_options_lookup();
+    active_image = internal::ResolveOptionsImage(sdk);
+    if (active_image.module == nullptr && new_generation) {
+      active_image = internal::FindCreateProvider(generation);
+      if (active_image.module != nullptr) {
+        // A single active SDK entry may already identify a different real
+        // gateway. An opaque wrapper alone does not contradict Create.
+        const auto conflicts = [&](const void* entry, void* internal::OptionsImage::* method) {
+          if (entry == nullptr || entry == active_image.*method) return false;
+          const auto source = internal::ReadOptionsImage(
+              internal::ImageReference(ReferenceOptionsImage(entry), FreeLibrary));
+          return source.module != nullptr && entry == source.*method;
+        };
+        if (conflicts(sdk.present, &internal::OptionsImage::present)
+            || conflicts(sdk.present1, &internal::OptionsImage::present1)) {
+          internal::NoteFrameHookFacts(internal::CREATE_CONFLICTS_WITH_SDK);
+          return;
+        }
+      }
+    }
+    if (active_image.module == nullptr) return;
+    if (active_image.HasPresentPair() && sdk.common != nullptr) {
+      common_image.reset(ReferenceOptionsImage(sdk.common));
+      common_entrypoints = chi::ResolveEntryPoints(common_image.get());
+    }
+    lock.lock();
+    if (internal::stopped.load(std::memory_order_acquire)
+        || generation != internal::native_create_generation.load(std::memory_order_acquire)) return;
   }
   const HMODULE plugin = active_image.module.get();
   if (!internal::reflex_marker.installed
@@ -581,9 +841,7 @@ inline void Poll(ActiveOptions (*active_options_lookup)() noexcept = nullptr) {
           size_t failed = 0;
           internal::reflex_marker.installed = detour_guard::AttachAll(internal::REFLEX_MARKER_HOOK, &failed) == 1;
           if (internal::reflex_marker.installed) {
-#if defined(NR_NEXUS_DEV_CONTROL)
-            internal::frame_hooks.fetch_or(internal::REFLEX_ATTACHED, std::memory_order_release);
-#endif
+            internal::NoteFrameHookFacts(internal::REFLEX_ATTACHED);
             frame_source::Activate();
             if (internal::stopped.load(std::memory_order_acquire)) {
               detour_guard::Neutralize(reinterpret_cast<void* const*>(&internal::reflex_marker.real),
@@ -595,23 +853,21 @@ inline void Poll(ActiveOptions (*active_options_lookup)() noexcept = nullptr) {
     }
   }
   if (internal::state.installed || plugin == nullptr) return;
+  const bool has_decisions = active_image.HasPresentPair();
+  const auto anchor = (has_decisions ? active_image.present : active_image.options);
   HMODULE pinned = nullptr;
   if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
-                          reinterpret_cast<LPCWSTR>(active_image.options), &pinned) || pinned != plugin) return;
+                          reinterpret_cast<LPCWSTR>(anchor), &pinned) || pinned != plugin) return;
 
   if (internal::stopped.load(std::memory_order_acquire)) return;
 
   internal::state.real = reinterpret_cast<PFun_slDLSSGSetOptions*>(active_image.options);
-  internal::state.get_state = reinterpret_cast<PFun_slDLSSGGetState*>(active_image.state);
-#if defined(NR_NEXUS_DEV_CONTROL)
   if (active_image.present != nullptr) {
-    internal::frame_hooks.fetch_or(internal::PRESENT_RESOLVED, std::memory_order_release);
+    internal::NoteFrameHookFacts(internal::PRESENT_RESOLVED);
   }
   if (active_image.present1 != nullptr) {
-    internal::frame_hooks.fetch_or(internal::PRESENT1_RESOLVED, std::memory_order_release);
+    internal::NoteFrameHookFacts(internal::PRESENT1_RESOLVED);
   }
-#endif
-  const bool has_decisions = active_image.present != nullptr && active_image.present1 != nullptr;
   internal::state.present = has_decisions ? reinterpret_cast<internal::Present>(active_image.present) : nullptr;
   internal::state.present1 = has_decisions ? reinterpret_cast<internal::Present1>(active_image.present1) : nullptr;
   const detour_guard::Hook hooks[] = {{
@@ -622,29 +878,53 @@ inline void Poll(ActiveOptions (*active_options_lookup)() noexcept = nullptr) {
   }};
   size_t failed = 0;
   internal::state.installed = detour_guard::AttachAll(hooks, &failed) == 1;
-#if defined(NR_NEXUS_DEV_CONTROL)
   if (internal::state.installed) {
-    internal::frame_hooks.fetch_or(internal::OPTIONS_ATTACHED, std::memory_order_release);
+    internal::NoteFrameHookFacts(internal::OPTIONS_ATTACHED);
   }
-#endif
-  if (internal::state.installed && internal::state.get_state != nullptr) {
+  if (has_decisions) {
+    const auto attached = detour_guard::AttachAll(internal::PRESENT_HOOKS, &failed);
+    internal::state.installed = internal::state.installed || attached != 0;
+    internal::decisions_ready.store(attached == 2, std::memory_order_release);
+    if (attached != 0 && internal::state.present_record.target != nullptr) {
+      internal::NoteFrameHookFacts(internal::PRESENT_ATTACHED);
+    }
+    if (attached != 0 && internal::state.present1_record.target != nullptr) {
+      internal::NoteFrameHookFacts(internal::PRESENT1_ATTACHED);
+    }
+  }
+  if (internal::decisions_ready.load(std::memory_order_acquire) && common_entrypoints.table != nullptr) {
+    HMODULE pinned_common = nullptr;
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                          reinterpret_cast<LPCWSTR>(sdk.common), &pinned_common)
+        && pinned_common == common_image.get()) {
+      auto& delivery = internal::chi_delivery;
+      delivery.real = common_entrypoints;
+      const auto attached = detour_guard::AttachAll(internal::CHI_HOOKS, &failed);
+      if (attached == std::size(internal::CHI_HOOKS) && !internal::stopped.load(std::memory_order_acquire)) {
+        delivery.ready.store(true, std::memory_order_release);
+        internal::NoteFrameHookFacts(internal::CHI_BOUNDARIES_ATTACHED);
+      } else if (attached != 0) {
+        for (const auto& hook : internal::CHI_HOOKS) {
+          if (hook.record->target != nullptr) {
+            detour_guard::Neutralize(hook.real, hook.detour, *hook.record);
+          }
+        }
+      }
+    }
+  }
+  const auto state_entry = internal::StateObservationEntry(active_image, sdk);
+  HMODULE state_module = nullptr;
+  if (internal::state.installed && state_entry != nullptr
+      && GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+          reinterpret_cast<LPCWSTR>(state_entry), &state_module)) {
+    internal::state.get_state = reinterpret_cast<PFun_slDLSSGGetState*>(const_cast<void*>(state_entry));
     const detour_guard::Hook state_hooks[] = {{
         .name = "slDLSSGGetState", .real = reinterpret_cast<void**>(&internal::state.get_state),
         .detour = reinterpret_cast<void*>(&internal::HookedGetState), .record = &internal::state.get_state_record,
     }};
-    detour_guard::AttachAll(state_hooks, &failed);
-  }
-  if (internal::state.installed && has_decisions) {
-    internal::decisions_ready.store(detour_guard::AttachAll(internal::PRESENT_HOOKS, &failed) == 2,
-                                    std::memory_order_release);
-#if defined(NR_NEXUS_DEV_CONTROL)
-    if (internal::state.present != nullptr) {
-      internal::frame_hooks.fetch_or(internal::PRESENT_ATTACHED, std::memory_order_release);
+    if (detour_guard::AttachAll(state_hooks, &failed) == 1) {
+      internal::NoteFrameHookFacts(internal::GET_STATE_ATTACHED);
     }
-    if (internal::state.present1 != nullptr) {
-      internal::frame_hooks.fetch_or(internal::PRESENT1_ATTACHED, std::memory_order_release);
-    }
-#endif
   }
 }
 

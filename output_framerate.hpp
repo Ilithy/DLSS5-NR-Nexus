@@ -568,12 +568,22 @@ struct NativeWorkerBatch {
   uintptr_t feature = 0;
   uint32_t thread = 0;
   uint32_t remaining = 0;
+  bool accepted_inside_sdk_present = false;
 };
 
 struct NativeWorkerDeclaration {
   uintptr_t feature = 0;
   int64_t accepted_ns = 0;
   uint32_t multiplier = 0;
+};
+
+// Both request and delivery use Streamline's requestedFrameIndex. The
+// pre-colour serial is our own work counter, never compared to an SDK ID.
+struct NativeColourRequest {
+  uint64_t pre_colour = 0;
+  uint32_t frame = 0;
+  bool pending = false;
+  bool generated = false;
 };
 
 struct NativeBinding {
@@ -591,6 +601,8 @@ struct NativeBinding {
   NativePresentRoute present_route;
   NativeWorkerBatch worker_batch;
   NativeWorkerDeclaration worker_declaration;
+  std::array<NativeColourRequest, 16> colour_requests{};
+  std::optional<uint32_t> last_colour_request;
   int64_t application_ns = 0;
   std::optional<NativeApplicationFrame> application_frame;
   uint64_t applications = 0;
@@ -613,6 +625,9 @@ struct Output {
   std::vector<SourceIdentity> sources;
   Stream stream;
   NativeBinding native;
+  uint64_t sdk_present_call = 0;
+  uint64_t sdk_color_call = 0;
+  bool sdk_handles_color = false;
   uint32_t xefg_requested = 0;
   uint32_t xefg_maximum = 0;
   uint64_t xefg_serial = 0;
@@ -712,6 +727,8 @@ inline void AdvanceNativeBindingGeneration(NativeBinding* native) {
   // supply a pending request or remain charged to its replacement.
   native->present_request = {};
   native->sdk_in_flight = 0;
+  native->colour_requests = {};
+  native->last_colour_request.reset();
   native->generation = ++state.generation;
 }
 
@@ -935,6 +952,48 @@ inline OutputIdentity MatchNativeSwapchain(uintptr_t native_swapchain) {
   return match;
 }
 
+inline bool RecordNativeColourRequest(const OutputIdentity& identity, uint64_t binding, uint64_t call,
+                                      uint32_t frame, uint64_t pre_colour) {
+  std::unique_lock lock(internal::state.mutex);
+  auto* output = internal::FindOutput(identity);
+  if (output == nullptr || identity.view != 0) return false;
+  auto& native = output->native;
+  if (native.generation != binding || native.sdk_in_flight != 1 || call == 0
+      || native.present_request.call != call) return false;
+  auto& request = native.colour_requests[frame % native.colour_requests.size()];
+  if (native.last_colour_request) {
+    const uint32_t distance = frame - *native.last_colour_request;
+    if (distance == 0 || distance > (UINT32_MAX / 2)) {
+      // A reused token must not authorize a second request or an older copy.
+      if (request.frame == frame) request = {};
+      return false;
+    }
+  }
+  native.last_colour_request = frame;
+  request = {.pre_colour = pre_colour, .frame = frame, .pending = true};
+  return true;
+}
+
+inline bool ConsumeNativeBaseOnlySource(const OutputIdentity& identity, uintptr_t native_swapchain,
+                                       uint32_t frame, bool generated, uint64_t pre_colour) {
+  if (!identity || identity.view != 0 || native_swapchain == 0) return false;
+  std::unique_lock lock(internal::state.mutex);
+  auto* output = internal::FindOutput(identity);
+  if (output == nullptr || output->native_swapchain != native_swapchain) return false;
+  auto& requests = output->native.colour_requests;
+  auto& request = requests[frame % requests.size()];
+  if (!request.pending || request.frame != frame) return false;
+  if (generated) {
+    request.generated = true;
+    return false;
+  }
+  // A source can execute pre-FG NR and still lose all its generated
+  // presents. Neither the real marker nor a count of 1 grants another NR.
+  const bool raw_source = request.pre_colour == pre_colour && !request.generated;
+  request = {};
+  return raw_source;
+}
+
 struct NativeWorkerEvaluation {
   OutputIdentity output;
   uint64_t binding = 0;
@@ -994,9 +1053,21 @@ inline bool AcceptNativeWorkerEvaluation(const NativeWorkerEvaluation& evaluatio
   native.worker_source_serial = source_serial;
   native.worker_batch = {.decided_ns = now_ns, .binding = evaluation.binding,
       .first_backbuffer = worker_backbuffer, .feature = feature, .thread = evaluation.thread,
-      .remaining = evaluation.generated + 1};
+      .remaining = evaluation.generated + 1, .accepted_inside_sdk_present = still_entered};
   native.worker_declaration = {.feature = feature, .accepted_ns = now_ns, .multiplier = native.worker_batch.remaining};
   return true;
+}
+
+// An SDK decision applies to the physical output, not to an individual NR
+// submission. A separate worker receipt can describe a source without
+// deciding whether the SDK's output may run another colour stack.
+inline bool NativeSdkOwnsPhysicalPresent(const OutputIdentity& identity, uintptr_t native_swapchain,
+    uintptr_t backbuffer) {
+  if (!identity || identity.view != 0 || native_swapchain == 0) return false;
+  std::shared_lock lock(internal::state.mutex);
+  const auto* output = internal::FindOutput(identity);
+  return output != nullptr && output->sdk_handles_color && output->native_swapchain == native_swapchain
+      && internal::OwnsBackBuffer(*output, backbuffer);
 }
 
 inline bool ConsumeNativeWorkerPresent(const OutputIdentity& identity, uintptr_t native_swapchain,
@@ -1011,8 +1082,10 @@ inline bool ConsumeNativeWorkerPresent(const OutputIdentity& identity, uintptr_t
   // An application request doesn't withdraw work the SDK already accepted.
   // Only a conflicting decision, a new accepted evaluation, or owner
   // invalidation can replace this bounded worker batch.
-  if (batch.binding != native.generation || batch.thread != present_thread || batch.remaining == 0
-      || !internal::Fresh(batch.decided_ns, now_ns)) return false;
+  // Before an actual SDK routing result, a successful evaluation within its
+  // registered output call may feed an independent physical Present worker.
+  if (batch.binding != native.generation || batch.remaining == 0 || !internal::Fresh(batch.decided_ns, now_ns)
+      || (batch.thread != present_thread && !batch.accepted_inside_sdk_present)) return false;
   if (batch.first_backbuffer != 0) {
     if (batch.first_backbuffer != backbuffer) {
       // Never let a later rotation of the ring masquerade as this batch.
@@ -1266,6 +1339,7 @@ inline bool BindNativeLegacySourceOutput(const SourceIdentity& source, const Nat
 struct NativePresentCall {
   uint64_t binding = 0;
   uint64_t serial = 0;
+  uint64_t physical_serial = 0;
 };
 
 struct NativePresentHandoff {
@@ -1273,6 +1347,7 @@ struct NativePresentHandoff {
   uintptr_t first_backbuffer = 0;
   uint32_t sdk_thread = 0;
   bool registered_scope = false;
+  uint64_t physical_call = 0;
 };
 
 inline NativePresentCall BeginNativeOutputPresent(const OutputIdentity& identity,
@@ -1289,7 +1364,7 @@ inline NativePresentCall BeginNativeOutputPresent(const OutputIdentity& identity
   } else {
     native.present_request = {};
   }
-  return {.binding = native.generation, .serial = serial};
+  return {.binding = native.generation, .serial = serial, .physical_serial = ++output->sdk_present_call};
 }
 
 inline void WithdrawNativeApplicationTag(uint32_t viewport, uint32_t frame) {
@@ -1319,6 +1394,8 @@ inline void ReleaseNative() {
   std::unique_lock lock(internal::state.mutex);
   for (auto& [swapchain, output] : internal::state.present) {
     internal::ResetNativeBinding(&output);
+    output.sdk_color_call = output.sdk_present_call;
+    output.sdk_handles_color = false;
   }
   internal::state.native_options.clear();
 }
@@ -1582,6 +1659,13 @@ inline void ObserveNativePresent(const OutputIdentity& identity, bool success, i
   auto* output = internal::FindOutput(identity);
   if (output == nullptr || identity.view != 0) return;
   auto& native = output->native;
+  if (success && handoff.registered_scope && handoff.physical_call > output->sdk_color_call
+      && handoff.physical_call <= output->sdk_present_call) {
+    // Settle the DXGI route even if the SDK changes its viewport or replaces
+    // its feature during this call. Those lifetimes only scope input receipts.
+    output->sdk_color_call = handoff.physical_call;
+    output->sdk_handles_color = handled;
+  }
   if (entered_binding.has_value() && native.generation != *entered_binding) return;
   const auto* options = internal::Options(native);
   const bool ambiguous = handoff.registered_scope

@@ -223,7 +223,7 @@ inline bool OwnerRequested() noexcept {
   return enabled.load(std::memory_order_relaxed)
       && hooks_enabled.load(std::memory_order_acquire)
       && !NrYieldsToForeign() && hook_point.load(std::memory_order_relaxed) == kHookPresent
-      && present_pre_fg.load(std::memory_order_relaxed) != kPresentPreFgOff;
+      && PresentRequestsNativePreFg();
 }
 
 inline bool Requested() noexcept {
@@ -3102,15 +3102,20 @@ inline ID3D12Resource* RunNativePreFg(ID3D12GraphicsCommandList* list,
   const bool has_index = GetUIntIfPresent(parameters, NVSDK_NGX_DLSSG_Parameter_MultiFrameIndex, &declared_index);
   const uint32_t index = (has_index ? declared_index : 1u);
   output_framerate::NativeWorkerEvaluation worker_evaluation;
-  if (handle != nullptr && bindings != nullptr && has_no_game && no_game == 0 && index == 1
+  uint64_t worker_source_serial = 0;
+  if (handle != nullptr && bindings != nullptr && no_game == 0 && index == 1
       && !fg::native_options::InSdkPresent() && fg::native_options::ObservesPresentDecisions()) {
     uint32_t generated = 0;
     if (GetUIntIfPresent(parameters, NVSDK_NGX_DLSSG_Parameter_MultiFrameCount, &generated)) {
       worker_evaluation = output_framerate::BeginNativeWorkerEvaluation(owner->output,
           reinterpret_cast<uintptr_t>(owner->native_output_identity), GetCurrentThreadId(), generated, SteadyNowNs());
-      // Routing evidence survives an NR admission failure. It doesn't attest
-      // that this frame carried an enhanced image.
-      bindings->worker_evaluation = worker_evaluation;
+      if (worker_evaluation.output) {
+        static uint64_t next_worker_source = 0;  // runtime_mutex
+        worker_source_serial = ++next_worker_source;
+        // Keep the one-shot route ticket even if the NR stack declines.
+        bindings->worker_evaluation = worker_evaluation;
+        bindings->worker_source_serial = worker_source_serial;
+      }
     }
   }
   const uint32_t guide_mode = diagnostics::GuideMode(owner->prefg_target.diagnostic.guides,
@@ -3926,6 +3931,7 @@ inline ID3D12Resource* RunNativePreFg(ID3D12GraphicsCommandList* list,
     bindings->decision = sdk_decision;
     bindings->redelivery = repeated_frame;
     bindings->worker_evaluation = worker_evaluation;
+    bindings->worker_source_serial = worker_source_serial;
   }
   envelope.MarkInjectionCommandsRecorded();
   if (hudless != nullptr && hudless != backbuffer) {
@@ -3966,9 +3972,8 @@ inline bool AcceptNativeFgWorkerRoute(const NativePreFgBindings* bindings, const
   auto* const swapchain = static_cast<IUnknown*>(const_cast<void*>(owner->second.native_output_identity));
   // The SDK application cursor is unrelated to the worker's current turn.
   const auto worker_backbuffer = fg::native_options::internal::CurrentNativeBackbuffer(swapchain);
-  static uint64_t worker_serial = 0;
   return output_framerate::AcceptNativeWorkerEvaluation(ticket, reinterpret_cast<uintptr_t>(feature),
-      ++worker_serial, worker_backbuffer, now);
+      bindings->worker_source_serial, worker_backbuffer, now);
 }
 
 inline void RestoreNativePreFg(ID3D12GraphicsCommandList* list,

@@ -3915,6 +3915,7 @@ inline bool logged_second_workset = false;
 // One-shot latch for the style tone-look advisory (the model parameter log).
 inline bool style_tone_advisory_logged = false;
 inline uint64_t worksets_released = 0;
+inline std::atomic_uint64_t workset_worker_released{0};
 // Release lines emitted for retired worksets (DrainRetiredResources /
 // FlushRetiredResources), capped: a session retires a handful, a thrashing
 // one must not line-spam.  A fault log without these lines now says the
@@ -4535,6 +4536,12 @@ inline PFun_slSetConstants* real_streamline_set_constants = nullptr;
 inline decltype(&slFreeResources) real_streamline_free[2] = {};
 // detour_guard records, in kStreamlineHooks order.
 inline detour_guard::Record streamline_records[6];
+
+inline frame_contract_log::DeferredWrite frame_contract_writer;
+
+inline void PostWorksetDiagnostic(std::string message) {
+  frame_contract_writer.Post("[" NR_NEXUS_ADDON_NAME "] " NR_NEXUS_NAME ": " + std::move(message));
+}
 
 inline void Log(reshade::log::level level, const std::string& message) {
 #if defined(NR_NEXUS_TEST_NATIVE_NGX) && defined(NR_NEXUS_TEST_COLD_CPU_TRACE)
@@ -6358,9 +6365,25 @@ inline void ReleaseLookMotionView(ID3D12Resource** view) {
   }
 }
 
-inline void ReleaseFinalResources(FinalResources& resources) {
+// Preserve unfinished rotating views under runtime_mutex. The completed
+// workset's other references can then be destroyed without runtime state.
+inline void DetachWorksetViews(FinalResources* resources) {
+  for (auto* workset = resources; workset != nullptr; workset = workset->resolution_tail) {
+    for (auto views : {std::span<ID3D12Resource*>{workset->motion_views},
+                       std::span<ID3D12Resource*>{workset->temporal_confidence_views}}) {
+      for (auto*& view : views) {
+        if (view != nullptr && !submission::ResourceReleasable(view)
+            && retired_look_motion_views.insert(view).second) {
+          view = nullptr;
+        }
+      }
+    }
+  }
+}
+
+inline void ReleaseFinalResources(FinalResources& resources, bool views_detached = false) {
   if (resources.resolution_tail != nullptr) {
-    ReleaseFinalResources(*resources.resolution_tail);
+    ReleaseFinalResources(*resources.resolution_tail, views_detached);
     delete resources.resolution_tail;
   }
   ReleaseCom(resources.descriptors);
@@ -6390,8 +6413,16 @@ inline void ReleaseFinalResources(FinalResources& resources) {
   ReleaseCom(resources.look_up_neural);
   ReleaseCom(resources.look_trace_histogram);
   ReleaseCom(resources.look_trace_blocks);
-  for (auto*& motion : resources.motion_views) ReleaseLookMotionView(&motion);
-  for (auto*& confidence : resources.temporal_confidence_views) ReleaseLookMotionView(&confidence);
+  for (auto views : {std::span<ID3D12Resource*>{resources.motion_views},
+                     std::span<ID3D12Resource*>{resources.temporal_confidence_views}}) {
+    for (auto*& view : views) {
+      if (views_detached) {
+        ReleaseCom(view);
+      } else {
+        ReleaseLookMotionView(&view);
+      }
+    }
+  }
   for (ID3D12Resource*& exposure : resources.exposure_views) ReleaseCom(exposure);
   for (ID3D12Resource*& depth : resources.control_mask_depth_views) ReleaseCom(depth);
   for (ID3D12Resource*& motion : resources.control_mask_motion_views) ReleaseCom(motion);
@@ -6549,17 +6580,13 @@ inline std::atomic_uint64_t queue_detour_inert_submits = 0;
 
 inline void RetireWorksetResources(FinalResources&& resources) {
   if (resources.original == nullptr) return;
+  const bool tracked = queue_tracking_active.load(std::memory_order_relaxed);
   ++worksets_retired;
-  retired_final_resources.push_back(
-      {std::move(resources),
-       present_generation,
-       AcquireGpuLease(),
-       // The queue hook was live for every recording that used this workset,
-       // so the tracker's exact proofs - not the every-queue lease guess -
-       // decide its release (issue 01: an idle queue can no longer star the
-       // retirement, and an unrelated queue's submission can no longer
-       // "prove" it).
-       queue_tracking_active.load(std::memory_order_relaxed)});
+  // Exact tracked uses decide retirement; an all-queues snapshot on this
+  // path would take the submitters' map lock for a lease nobody consumes.
+  retired_final_resources.push_back({.resources = std::move(resources),
+      .generation = present_generation, .lease = (tracked ? GpuLease{} : AcquireGpuLease()),
+      .tracker_proof = tracked});
 }
 
 inline void RetireSecondResolutionResources(FinalResources* parent) {
@@ -6717,7 +6744,7 @@ inline void RetireSupersededWorksets(int64_t now_ns) {
                               : " s while its stream is idle and another renders")
               << " (frees " << (it->second.allocated_bytes >> 20) << " MiB"
               << (stream_idle ? (retain_models ? "; owner NR models retained)" : "; the stream's NR features retire too)") : ")");
-      Log(reshade::log::level::info, message.str());
+      PostWorksetDiagnostic(std::move(message).str());
     }
     RetireWorksetResources(std::move(it->second));
     it = worksets.erase(it);
@@ -7004,7 +7031,24 @@ inline bool AdaptiveSessionRetirementPending(const std::shared_ptr<adaptive_reso
   return false;
 }
 
-inline void DrainRetiredResources(bool nr_release_allowed) {
+struct CompletedWorksetBatch {
+  std::vector<FinalResources> worksets;
+  HMODULE module = nullptr;
+
+  ~CompletedWorksetBatch() {
+    for (auto& workset : worksets) {
+      ReleaseFinalResources(workset, true);
+    }
+    workset_worker_released.fetch_add(worksets.size(), std::memory_order_relaxed);
+  }
+
+  static void CALLBACK Run(PTP_CALLBACK_INSTANCE callback, void* context) noexcept {
+    std::unique_ptr<CompletedWorksetBatch> batch(static_cast<CompletedWorksetBatch*>(context));
+    FreeLibraryWhenCallbackReturns(callback, batch->module);
+  }
+};
+
+inline void DrainRetiredResources(bool nr_release_allowed, CompletedWorksetBatch* batch = nullptr) {
   temporal_backend::client::GuideSubmission::CollectRetired();
   temporal_backend::StandaloneDepthDx11::PollRetired();
   std::erase_if(adaptive_retiring_collections, [](const auto& pending) {
@@ -7081,20 +7125,24 @@ inline void DrainRetiredResources(bool nr_release_allowed) {
   for (auto it = retired_final_resources.begin();
        it != retired_final_resources.end();) {
     if (workset_released(*it)) {
-      // Bounded release line (v8.0.1): the crash-report fault logs could not
-      // say whether a retired workset's memory was actually Release()d before
-      // the log ended - the retire line logs, the free was silent.
+      // Record proof separately from the actual driver release, which may
+      // finish on the workset worker after this callback returns.
       if (worksets_released_logged < 16) {
         ++worksets_released_logged;
         std::ostringstream message;
-        message << "NR workset ws" << it->resources.id << " released: proof="
+        message << "NR workset ws" << it->resources.id << " completion proven: proof="
                 << (it->tracker_proof ? "tracker" : "lease")
-                << (it->late_leases != 0 ? "+late" : "") << " (frees "
+                << (it->late_leases != 0 ? "+late" : "") << " ("
                 << (it->resources.allocated_bytes >> 20) << " MiB)";
-        Log(reshade::log::level::info, message.str());
+        PostWorksetDiagnostic(std::move(message).str());
       }
-      ReleaseFinalResources(it->resources);
-      ++worksets_released;
+      if (batch != nullptr) {
+        DetachWorksetViews(&it->resources);
+        batch->worksets.push_back(std::move(it->resources));
+      } else {
+        ReleaseFinalResources(it->resources);
+        ++worksets_released;
+      }
       it = retired_final_resources.erase(it);
     } else {
       ++it;
@@ -10934,8 +10982,6 @@ inline float FrameCodecDivisor(const Resources& resources) {
 // Compact field contract.  The useful distinction is whether normalization is
 // fixed from calibrated units or computed from THIS frame on the GPU; all of
 // the former CPU normalization/health state has intentionally been removed.
-inline frame_contract_log::DeferredWrite frame_contract_writer;
-
 inline void LogFrameContract(
     const NVSDK_NGX_Parameter* game_parameters,
     const FeatureState& current,
@@ -31904,6 +31950,7 @@ inline void RunLifecycleTick(int64_t present_ns, bool from_present) {
     retirement_turn.emplace(/*force=*/true);
   }
   uint64_t generation = 0;
+  auto return_worksets = std::unique_ptr<CompletedWorksetBatch>{};
   {
     RuntimeTryLock lock(runtime_mutex);
     if (!lock.owns_lock()) {
@@ -31919,6 +31966,7 @@ inline void RunLifecycleTick(int64_t present_ns, bool from_present) {
       lifecycle_tick_owed_ns.exchange(0, std::memory_order_relaxed);
     }
     ResolveAdaptiveBorrowedDeliveries();
+    worksets_released += workset_worker_released.exchange(0, std::memory_order_relaxed);
     generation = ++present_generation;
     processed_outputs.clear();
     processed_render_outputs.clear();
@@ -31939,7 +31987,10 @@ inline void RunLifecycleTick(int64_t present_ns, bool from_present) {
         && (enabled.load(std::memory_order_relaxed)
             || disable_release_mode.load(std::memory_order_relaxed) == 0u)) {
       RetireSupersededWorksets(SteadyNowNs());
-      DrainRetiredResources(retirement_turn.has_value() && retirement_turn->owns());
+      if (!retired_final_resources.empty()) {
+        return_worksets.reset(new (std::nothrow) CompletedWorksetBatch);
+      }
+      DrainRetiredResources(retirement_turn.has_value() && retirement_turn->owns(), return_worksets.get());
     } else {
       PruneCompletedSubmissionUses();
     }
@@ -32013,6 +32064,22 @@ inline void RunLifecycleTick(int64_t present_ns, bool from_present) {
   }
   retirement_turn.reset();
   retirement_device_lock.reset();
+  if (return_worksets != nullptr && !return_worksets->worksets.empty()) {
+    // D3D12 destruction can enter the driver. Hold this module, but no
+    // rendering lock or NGX turn, while the thread pool returns the memory.
+    NoteLoaderCall("workset_release:retain_self");
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                           reinterpret_cast<LPCWSTR>(&CompletedWorksetBatch::Run), &return_worksets->module)) {
+      auto* batch = return_worksets.release();
+      const HMODULE module = batch->module;
+      if (!TrySubmitThreadpoolCallback(&CompletedWorksetBatch::Run, batch, nullptr)) {
+        return_worksets.reset(batch);
+        NoteLoaderCall("workset_release:release_self", LoaderCallSafety::kUnsafeUnderLoaderLock);
+        FreeLibrary(module);
+      }
+    }
+    // Scheduling failure still releases outside rendering locks.
+  }
   SweepListShadowsOncePerSecond();
   PollHotkeys();
   screenshot::OnPresent(generation,

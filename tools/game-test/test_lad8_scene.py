@@ -25,6 +25,24 @@ def modal_references():
     return {"no": no, "yes": yes}
 
 
+def paint_selection(image, state, item):
+    if state == "main":
+        for row, y in enumerate(range(110, 335, 28)):
+            image.paste((211, 169, 42) if row == item else (0, 0, 0), (2, y - 4, 10, y + 5))
+    else:
+        for row, y in enumerate((93, 173, 254, 334)):
+            image.paste((211, 169, 42) if row == item else (0, 0, 0), (587, y + 8, 594, y + 70))
+    return image
+
+
+def navigation_references():
+    refs = {state: sample(i).convert("RGB") for i, state in enumerate(lad.REFS)}
+    refs.update(modal_references())
+    paint_selection(refs["main"], "main", 1)
+    paint_selection(refs["slot"], "slot", 2)
+    return refs
+
+
 class Lad8SceneTests(unittest.TestCase):
     def test_each_reference_and_wrong_slot(self):
         refs = {state: sample(i) for i, state in enumerate(lad.REFS)}
@@ -71,6 +89,22 @@ class Lad8SceneTests(unittest.TestCase):
         self.assertTrue(matched)
         self.assertEqual(scores, [1., 1., 0., 1.])
 
+    def test_confirm_question_and_focus_stay_valid_when_behind_panel_changes(self):
+        refs = modal_references()
+        shifted = refs["no"].copy()
+        edge = (176, 140, 370, 220)
+        shifted.paste(ImageOps.invert(shifted.crop(edge)), edge)
+        accepted, scores = lad.is_ref(shifted, refs, "no")
+        self.assertLess(scores[0], .89)
+        self.assertEqual(scores[1:], [1., 0., 1.])
+        self.assertTrue(accepted)
+
+        shifted.paste(sample(23).crop((354, 261, 521, 292)), (354, 261))
+        self.assertFalse(lad.is_ref(shifted, refs, "no")[0])
+        shifted.paste(refs["no"].crop((376, 264, 502, 289)), (376, 264))
+        paint_focus(shifted, 322)
+        self.assertFalse(lad.is_ref(shifted, refs, "no")[0])
+
     def test_small_question_shift_is_allowed_but_cool_pixels_do_not_count_as_gold(self):
         refs = modal_references()
         shifted = refs["no"].copy()
@@ -92,20 +126,19 @@ class Lad8SceneTests(unittest.TestCase):
         self.assertEqual(lad.is_ref(preview, {"title": sample(5)}, "title"), (False, [-1.]))
 
     def test_navigation_commits_the_five_observed_keys_only_after_predicates(self):
-        refs = {state: sample(i) for i, state in enumerate(lad.REFS)}
-        refs.update(modal_references())
+        refs = navigation_references()
         order = []
+        now = [0.]
         result = lad.navigate_manual_02(refs, lambda state: refs[state].copy(), order.append,
                                         lambda state, frame, scores: order.append(state), 200.,
                                         before_title_action=lambda: order.append("check_module"),
-                                        tick=lambda: 0.)
+                                        tick=lambda: now[0], sleep=lambda t: now.__setitem__(0, now[0] + t))
         self.assertEqual(result, {"scene": "manual-02", "slot": 2})
         self.assertEqual(order, ["title", "check_module", "ENTER", "main", "E", "slot", "E",
                                  "no", "UP", "yes", "E", "world"])
 
     def test_wrong_slot_refuses_to_open_the_modal_or_send_later_keys(self):
-        refs = {state: sample(i) for i, state in enumerate(lad.REFS)}
-        refs.update(modal_references())
+        refs = navigation_references()
         now, keys = [0.], []
         def observe(state):
             return refs["main" if state == "slot" else state].copy()
@@ -113,6 +146,85 @@ class Lad8SceneTests(unittest.TestCase):
             lad.navigate_manual_02(refs, observe, keys.append, lambda *args: None, 185.,
                                   tick=lambda: now[0], sleep=lambda s: now.__setitem__(0, now[0]+s))
         self.assertEqual(keys, ["ENTER", "E"])
+
+    def test_navigation_handles_new_game_initial_focus_and_other_selected_saves(self):
+        refs = navigation_references()
+        for initial_menu, initial_slot in ((0, 0), (2, 3), (1, 1), (1, 2)):
+            with self.subTest(main=initial_menu, slot=initial_slot):
+                active = {"main": initial_menu, "slot": initial_slot}
+                state = [""]
+                keys = []
+                now = [0.]
+
+                def observe(current):
+                    state[0] = current
+                    if current in active:
+                        return paint_selection(refs[current].copy(), current, active[current])
+                    return refs[current].copy()
+
+                def send(key):
+                    keys.append((state[0], key))
+                    if state[0] in active and key in ("UP", "DOWN"):
+                        active[state[0]] += 1 if key == "DOWN" else -1
+                    elif state[0] in active:
+                        self.assertEqual(active[state[0]], {"main": 1, "slot": 2}[state[0]])
+
+                receipt = lad.navigate_manual_02(refs, observe, send, lambda *args: None, 80.,
+                                                 tick=lambda: now[0], sleep=lambda t: now.__setitem__(0, now[0] + t))
+                self.assertEqual(receipt["slot"], 2)
+                moves = [phase for phase, key in keys if key in ("UP", "DOWN")]
+                self.assertEqual(moves.count("main"), abs(initial_menu - 1))
+                self.assertEqual(moves.count("slot"), abs(initial_slot - 2))
+        wrong_main = paint_selection(refs["main"].copy(), "main", 0)
+        # The old main correlation is identical although pressing E here chooses New Game.
+        self.assertTrue(lad.is_ref(wrong_main, refs, "main")[0])
+        self.assertEqual(lad.focused_choice(wrong_main, refs, "main")[:2], (0, 1))
+
+    def test_no_more_inputs_until_the_move_is_visually_acknowledged(self):
+        refs = navigation_references()
+        keys, now = [], [0.]
+
+        def observe(stage):
+            if stage == "slot":
+                return paint_selection(refs["slot"].copy(), "slot", 0)
+            return refs[stage].copy()
+
+        with self.assertRaisesRegex(TimeoutError, "slot state"):
+            lad.navigate_manual_02(refs, observe, keys.append, lambda *args: None, 50.,
+                                  tick=lambda: now[0], sleep=lambda t: now.__setitem__(0, now[0] + t))
+        self.assertEqual(keys, ["ENTER", "E", "DOWN"])
+
+    def test_dim_save_focus_requires_two_edges_of_the_same_row(self):
+        refs = navigation_references()
+        frame = paint_selection(refs["slot"].copy(), "slot", None)
+        gold = (150, 110, 55)
+        for y in (93, 173, 254, 334):
+            frame.paste((0, 0, 0), (300, y + 73, 575, y + 79))
+        frame.paste(gold, (591, 262, 592, 291))
+        self.assertEqual(lad.focused_choice(frame, refs, "slot")[:2], (None, 2))
+
+        wrong_row = frame.copy()
+        wrong_row.paste(gold, (300, 249, 458, 250))
+        self.assertEqual(lad.focused_choice(wrong_row, refs, "slot")[:2], (None, 2))
+        wrong_row.paste((0, 0, 0), (591, 262, 592, 291))
+        self.assertEqual(lad.focused_choice(wrong_row, refs, "slot")[:2], (None, 2))
+
+        frame.paste(gold, (300, 330, 458, 331))
+        self.assertEqual(lad.focused_choice(frame, refs, "slot")[:2], (2, 2))
+        frame.paste(gold, (591, 181, 592, 243))
+        self.assertEqual(lad.focused_choice(frame, refs, "slot")[:2], (None, 2))
+
+    def test_confirm_already_selected_yes_and_absent_target_refuses(self):
+        refs = navigation_references()
+        keys = []
+        lad.navigate_manual_02(refs, lambda stage: refs["yes" if stage == "no" else stage].copy(),
+                               keys.append, lambda *args: None, 80., tick=lambda: 0.)
+        self.assertEqual(keys, ["ENTER", "E", "E", "E"])
+        missing = refs["slot"].copy()
+        missing.paste((0, 0, 0), (60, 255, 84, 274))
+        active, desired, _ = lad.focused_choice(missing, refs, "slot")
+        self.assertEqual(active, 2)
+        self.assertIsNone(desired)
 
     def test_owner_gate_rejects_a_player_window_before_capture(self):
         with self.assertRaisesRegex(ValueError, "independently owned"):

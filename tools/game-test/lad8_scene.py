@@ -79,7 +79,9 @@ def confirm_modal(image, references, kind):
 
     yes, no = gold(322), gold(351)
     expected, other = (no, yes) if kind == "no" else (yes, no)
-    matched = backdrop >= .89 and best >= .90 and expected >= .70 and other <= .12
+    # The dialog's question and selected button identify the action. The
+    # scene visible behind it changes independently of that action.
+    matched = best >= .90 and expected >= .70 and other <= .12
     return matched, [round(score, 4) for score in (backdrop, best, yes, no)]
 
 
@@ -93,21 +95,98 @@ def is_ref(image, references, kind):
     return matched, [round(score, 4) for score in scores]
 
 
+def focused_choice(image, references, state):
+    """Read the menu header, selected item and target independently."""
+    r, g, b = np.moveaxis(np.asarray(image.convert("RGB"), dtype=np.int16), -1, 0)
+    warm = (r > 38) & (g > 24) & (r - b > 19) & (g - b > 11)
+    if state == "main":
+        header = corr(image, references["main"], (.031, .124, .135, .178))
+        # The glowing left edge stays visible when the NR monitor covers the labels.
+        selected = [float(warm[y - 4:y + 5, 2:10].mean()) for y in range(110, 335, 28)]
+        focused = [item for item, score in enumerate(selected) if score >= .65]
+        desired = 1  # Continue, the item after New Game.
+        scores = [header, *selected]
+        if header < .85:
+            return None, None, scores
+    else:
+        header = corr(image, references["slot"], (.041, .095, .215, .133))
+        if header < .85:
+            return None, None, [header]
+        # The slot number belongs to the thumbnail. A dim transition can reveal
+        # only part of the gold border; require two edges of the same row then.
+        row_tops = (93, 173, 254, 334)
+        right = [float(warm[y + 8:y + 70, 587:594].mean(axis=0).max()) for y in row_tops]
+        bottom = [float(warm[y + 73:y + 79, 300:575].mean(axis=1).max()) for y in row_tops]
+        focused = [row for row, (r, b) in enumerate(zip(right, bottom)) if r >= .65 or (r >= .35 and b >= .45)]
+        grayscale = np.asarray(image.convert("L"), dtype=np.float32)
+        reference = np.asarray(references["slot"].convert("L"), dtype=np.float32)[259:271, 64:80]
+
+        def glyph(pixel):
+            return np.maximum(pixel - np.percentile(pixel, 38), 0).ravel()
+
+        expected = glyph(reference)
+        if expected.std() < 1:
+            return None, None, [header, *right, *bottom]
+        badges = []
+        for y in (99, 179, 259, 339):
+            best = -1.
+            for dy in (-1, 0, 1):
+                for dx in (-1, 0, 1):
+                    sample = glyph(grayscale[y + dy:y + dy + 12, 64 + dx:80 + dx])
+                    if sample.std() >= 1:
+                        best = max(best, float(np.corrcoef(expected, sample)[0, 1]))
+            badges.append(best)
+        matches = [row for row, score in enumerate(badges) if score >= .82]
+        desired = matches[0] if len(matches) == 1 else None
+        scores = [header, *right, *bottom, *badges]
+    active = focused[0] if len(focused) == 1 else None
+    if state == "main" and active == desired:
+        # The bottom hint identifies Continue independently of its screen position.
+        detail = corr(image, references["main"], (.05, .852, .22, .895))
+        scores.append(detail)
+        if detail < .82:
+            desired = None
+    return active, desired, [round(score, 4) for score in scores]
+
+
 def navigate_manual_02(references, observe, send, record, deadline, *,
                        before_title_action=None, tick=time.monotonic, sleep=time.sleep):
-    """Advance the observed stages once each; never press ahead of the current state."""
+    """Follow observed focus, treating each input and visual acknowledgement separately."""
+    yes_already_observed = False
     for state, key, budget in MANUAL_02:
+        if state == "yes" and yes_already_observed:
+            continue
         until = min(deadline, tick() + budget)
+        move_pending = None
+        scores = []
         while tick() < until:
             with observe(state) as frame:
                 if frame.size == SMALL:
-                    matched, scores = is_ref(frame, references, state)
+                    if state in ("main", "slot"):
+                        active, desired, scores = focused_choice(frame, references, state)
+                        matched = act_on_focus = False
+                        if active is not None and desired is not None:
+                            if move_pending is not None and active == move_pending:
+                                move_pending = None
+                            if move_pending is None:
+                                matched = active == desired
+                                act_on_focus = not matched
+                        if act_on_focus and tick() < until:
+                            step = 1 if active < desired else -1
+                            send("DOWN" if step == 1 else "UP")
+                            move_pending = active + step
+                    else:
+                        matched, scores = is_ref(frame, references, state)
+                        if state == "no" and not matched:
+                            yes_already_observed, alternate = is_ref(frame, references, "yes")
+                            if yes_already_observed:
+                                matched, scores, key = True, alternate, "E"
                     if matched and tick() < until:
-                        record(state, frame, scores)
+                        record("yes" if state == "no" and yes_already_observed else state, frame, scores)
                         break
-            sleep(min(.35, max(0, until - tick())))
+            sleep(min(.25, max(0, until - tick())))
         else:
-            raise TimeoutError("LAD8 manual 02 did not reach the verified " + state + " state")
+            raise TimeoutError(f"LAD8 manual 02 did not reach the verified {state} state; last evidence={scores}")
         if key:
             if state == "title" and before_title_action:
                 before_title_action()

@@ -162,7 +162,7 @@ inline int Run() {
     CheckRecordings(gpu);
     submission::OnCommandListReset(gpu.list.Get());
     constexpr auto kPq = DXGI_FORMAT_R10G10B10A2_UNORM;
-    constexpr uint32_t kWidth = 5;
+    constexpr uint32_t kWidth = 7;
     const auto rgb10 = [](uint32_t r, uint32_t g, uint32_t b, uint32_t a = 3u) {
       return r | (g << 10) | (b << 20) | (a << 30);
     };
@@ -222,14 +222,18 @@ inline int Run() {
     // clamped behind the original UI. The measured transmission should
     // reproduce the edited light as soon as it falls below white.
     constexpr uint64_t kGray = 0x3c00380038003800ull, kBright = 0x3c00400040004000ull;
-    upload(snapshot.scene.Get(), std::array{kGray, kGray, kGray, kBright, kGray});
-    upload(snapshot.ui.Get(), std::array{0u, 0xffcc6633u, 0x80402010u, 0x80404040u, 0x80402010u});
+    // A neutral 1/32 scene with two edits. Only the first can remove
+    // a negative green residual and still encode the edited HDR10 color.
+    constexpr uint64_t kDark = 0x3c00280028002800ull;
+    upload(snapshot.scene.Get(), std::array{kGray, kGray, kGray, kBright, kDark, kDark, kGray});
+    upload(snapshot.ui.Get(), std::array{0u, 0xffcc6633u, 0x80402010u, 0x80404040u, 0x80282828u, 0x80282828u, 0x80402010u});
     const auto gray = rgb10(438, 438, 438);
     const auto edited = rgb10(527, 527, 527);
-    upload(h.Get(), std::array{gray, gray, gray, rgb10(761, 761, 761), gray});
-    upload(slot->color[1], std::array{edited, edited, edited, rgb10(542, 542, 542), gray});
+    const auto dark = rgb10(64, 64, 64);
+    upload(h.Get(), std::array{gray, gray, gray, rgb10(761, 761, 761), dark, dark, gray});
+    upload(slot->color[1], std::array{edited, edited, edited, rgb10(542, 542, 542), rgb10(168, 74, 60), rgb10(160, 48, 115), gray});
     const std::array back{rgb10(438, 438, 438, 0), rgb10(506, 412, 304, 1), rgb10(419, 384, 350, 2),
-                          rgb10(527, 527, 527, 3), rgb10(419, 384, 350, 3)};
+                          rgb10(527, 527, 527, 3), rgb10(242, 242, 242, 1), rgb10(242, 242, 242, 2), rgb10(419, 384, 350, 3)};
     upload(b.Get(), back);
     service::RecordNativeColorInputs(&stream, slot, gpu.list.Get(), input, &snapshot);
     auto transfer = gpu.CreateTextureTransfer(slot->color[0]);
@@ -241,15 +245,15 @@ inline int Run() {
     std::array<uint32_t, kWidth> result{};
     Check(bytes.size() == sizeof(result) && !slot->color_inputs_prepared, "preserve the original SDK binding route");
     std::memcpy(result.data(), bytes.data(), sizeof(result));
-    Check(result[0] == rgb10(527, 527, 527, 0) && result[1] == back[1] && result[4] == back[4],
+    Check(result[0] == rgb10(527, 527, 527, 0) && result[1] == back[1] && result.back() == back.back(),
           "clear HUD uses edited H, opaque HUD and unchanged scene preserve the exact B codes");
-    const std::array expected{rgb10(470, 442, 414), rgb10(495, 495, 495)};
+    const std::array expected{rgb10(470, 442, 414), rgb10(495, 495, 495), rgb10(265, 233, 239), rgb10(260, 220, 253)};
     for (size_t i = 0; i < expected.size(); ++i) {
       Check(result[i + 2] >> 30 == back[i + 2] >> 30, "preserve B alpha under translucent HUD");
       for (auto shift : {0, 10, 20}) {
         const int channel = (result[i + 2] >> shift) & 1023u;
         const int reference = (expected[i] >> shift) & 1023u;
-        Check(std::abs(channel - reference) <= 1, "translucent HUD and compressed highlights match the reference");
+        Check(std::abs(channel - reference) <= 1, "translucent HUD, highlights and signed colors match the reference");
       }
     }
     native::ReleaseCom(slot->color_heap);

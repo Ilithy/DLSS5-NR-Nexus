@@ -56,7 +56,13 @@ void main(uint3 id : SV_DispatchThreadID) {
   // lost at the PQ boundary. Transfer only the change made by NR.
   const float3 before = scene.Load(coord).rgb;
   const float3 delta = DisplayLinear(edited) - DisplayLinear(original);
-  const float3 after = SignedPower(SignedPower(before, gamma) + delta, 1.f / gamma);
+  float3 after = SignedPower(SignedPower(before, gamma) + delta, 1.f / gamma);
+  // The sub-code residual can push an in-gamut edit below black. Prefer
+  // the nonnegative reconstruction only if it reproduces all three H codes.
+  [branch] if (all(before >= 0.f) && any(after < 0.f)) {
+    const float3 positive = max(after, 0.f);
+    if (all(abs(DisplayCode(positive) - edited) < .5f / 1023.f)) after = positive;
+  }
   const float3 overlay = straight ? ui.rgb * ui.a : ui.rgb;
   const float transmission = 1.f - ui.a;
   // A compositor may clamp scene highlights under UI. Measure how much

@@ -314,7 +314,6 @@ inline const void* present_prefg_hudless_device = nullptr;
 // more over a larger share (a menu over most of the screen, a tone map after
 // the UI) is ambiguous and runs the two passes, as through rc3
 // (shaders/prefg_compose.cs_5_1.hlsl).
-inline constexpr uint32_t kPresentPreFgTwoPass = 2;
 inline constexpr uint32_t kPresentPreFgHudTwoPass = 3;
 // Served frames the GPU measured as grain above the HUD share under Auto,
 // which took the residual (read late, like prefg_hud_permille).
@@ -1339,6 +1338,32 @@ inline void RetirePresentResource(T** resource) {
   *resource = nullptr;
 }
 
+namespace native_renderer {
+// A recording may outlive both the SDK consumer and the active Present
+// path. Retire the private images with that recording's other resources.
+inline void ReleaseSnapshots() {
+  std::unique_lock recordings(list_mutex);
+  has_renderer.store(false, std::memory_order_release);
+  {
+    std::shared_lock lock(device_mutex);
+    for (const auto& [_, owner] : devices) owner->requested.store(0, std::memory_order_release);
+  }
+  lists.clear();
+  std::lock_guard lock(pool_mutex);
+  published.reset();
+  watched_h = watched_b = 0;
+  for (auto& slot : pool) {
+    if (!slot) continue;
+    slot->current = false;
+    auto* scene = slot->scene.Detach();
+    auto* ui = slot->ui.Detach();
+    RetirePresentResource(&scene);
+    RetirePresentResource(&ui);
+    slot.reset();
+  }
+}
+}  // namespace native_renderer
+
 inline void DrainPresentRetired() {
   for (auto it = present_retired.begin(); it != present_retired.end();) {
     if (it->tracker_proof ? submission::ResourceReleasable(it->key)
@@ -1948,6 +1973,7 @@ inline void RetirePreFgCompose() {
 inline bool RetireIdlePresentPath(bool keep_source_observation = false) {
   InvalidateOrdinaryPresentAttemptsLocked();
   if (!ReleasePresentRing()) return false;
+  native_renderer::ReleaseSnapshots();
   present_base_capture_active.store(false, std::memory_order_relaxed);
   if (keep_source_observation) {
     for (const auto& [swapchain, stream] : present_streams) {
@@ -1985,6 +2011,7 @@ inline bool RetireIdlePresentPath(bool keep_source_observation = false) {
 inline bool ReleasePresentPath() {
   InvalidateOrdinaryPresentAttemptsLocked();
   if (!ReleasePresentRing()) return false;
+  native_renderer::ReleaseSnapshots();
   ReleasePresentQueueOrder();
   present_base_capture_active.store(false, std::memory_order_relaxed);
   for (auto& [_, stream] : present_streams) {
@@ -5865,6 +5892,7 @@ inline MixedCopyResourceFn real_mixed_copy_resource = nullptr;
 inline MixedCopyRegionFn real_mixed_copy_region = nullptr;
 inline std::shared_mutex mixed_copy_hook_mutex;
 inline bool mixed_copy_hooks_installed = false;
+inline std::array<void*, 2> mixed_copy_targets{};
 
 #if defined(NR_NEXUS_DEV_CONTROL)
 inline std::atomic_bool ui_alpha_only_copy_hooks = false;
@@ -6008,6 +6036,18 @@ inline bool HasNativeMediaRecordingReset(ID3D12GraphicsCommandList* list) {
   return target != nullptr && target == (*reinterpret_cast<void***>(list))[kCmdSlotReset];
 }
 
+inline bool RendererWritesCovered(ID3D12GraphicsCommandList* list) {
+  auto** table = *reinterpret_cast<void***>(list);
+  Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList4> pass_list;
+  list->QueryInterface(IID_PPV_ARGS(&pass_list));
+  std::shared_lock lock(mixed_copy_hook_mutex);
+  return HasNativeMediaRecordingReset(list) && mixed_copy_hooks_installed
+      && mixed_copy_targets[0] == table[kCmdSlotCopyResource] && mixed_copy_targets[1] == table[kCmdSlotCopyTextureRegion]
+      && native_media_color_clear_hook.target == table[native_renderer_slots::LIST_CLEAR_TARGET]
+      && (!pass_list || (pass_list.Get() == list
+          && native_media_begin_pass_hook.target == table[native_renderer_slots::LIST4_BEGIN_PASS]));
+}
+
 struct MediaColorViews {
   ID3D12Device* native = nullptr;
   std::unordered_map<uint64_t, uint64_t> registered_targets;
@@ -6114,12 +6154,13 @@ inline void STDMETHODCALLTYPE HookedNativeMediaColorClear(ID3D12GraphicsCommandL
                                                           const FLOAT color[4], UINT rect_count, const D3D12_RECT* rects) {
   const PresentCommandScope clear_scope;
   reinterpret_cast<NativeMediaClearFn>(real_native_media_color_clear)(list, descriptor, color, rect_count, rects);
-  if (!clear_scope.outermost || !temporal_media::registry.HasBindings()
-      || color == nullptr || (rect_count != 0 && rects == nullptr) || !HasNativeMediaRecordingReset(list)) return;
+  if (!clear_scope.outermost || SuppressCommandStateObservation()) return;
   CallbackScope callback;
-  if (callback && !SuppressCommandStateObservation()) {
-    GuardHook([&] { RecordNativeMediaColorClear(list, descriptor, {rects, rect_count}); });
-  }
+  if (!callback) return;
+  GuardHook([&] { native_renderer::OnClear(list, descriptor.ptr); });
+  if (!temporal_media::registry.HasBindings() || color == nullptr || (rect_count != 0 && rects == nullptr)
+      || !HasNativeMediaRecordingReset(list)) return;
+  GuardHook([&] { RecordNativeMediaColorClear(list, descriptor, {rects, rect_count}); });
 }
 
 inline void STDMETHODCALLTYPE HookedNativeMediaBeginPass(ID3D12GraphicsCommandList4* list, UINT count,
@@ -6127,10 +6168,16 @@ inline void STDMETHODCALLTYPE HookedNativeMediaBeginPass(ID3D12GraphicsCommandLi
     D3D12_RENDER_PASS_FLAGS flags) {
   const PresentCommandScope clear_scope;
   reinterpret_cast<NativeMediaBeginPassFn>(real_native_media_begin_pass)(list, count, colors, depth, flags);
-  if (!clear_scope.outermost || colors == nullptr || !temporal_media::registry.HasBindings()
-      || !HasNativeMediaRecordingReset(list)) return;
+  if (!clear_scope.outermost || SuppressCommandStateObservation()) return;
   CallbackScope callback;
-  if (!callback || SuppressCommandStateObservation()) return;
+  if (!callback) return;
+  // No snapshot copies inside a render pass. Its attachments can still
+  // replace the contents of an SDK input recorded by an earlier list.
+  GuardHook([&] {
+    native_renderer::Boundary(list);
+    for (UINT i = 0; colors && i < count; ++i) native_renderer::OnClear(list, colors[i].cpuDescriptor.ptr);
+  });
+  if (colors == nullptr || !temporal_media::registry.HasBindings() || !HasNativeMediaRecordingReset(list)) return;
   GuardHook([&] {
     for (UINT index = 0; index < count; ++index) {
       if (colors[index].BeginningAccess.Type == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_CLEAR) {
@@ -6149,6 +6196,9 @@ inline void STDMETHODCALLTYPE HookedMixedCopyResource(ID3D12GraphicsCommandList*
   if (callback) GuardHook([&] {
     if (!SuppressCommandStateObservation() && HasNativeMediaRecordingReset(list)) {
       temporal_media::native_color_writes.Copy(list, source, destination, UINT32_MAX, UINT32_MAX, nullptr);
+    }
+    if (native_renderer::has_renderer.load(std::memory_order_relaxed) && !SuppressCommandStateObservation()) {
+      native_renderer::OnCopy(list,source,destination,PresentSourceUnpredicated(list));
     }
     ObservePresentSourceCopy(list, source, destination, true, true);
   });
@@ -6183,6 +6233,20 @@ inline void STDMETHODCALLTYPE HookedMixedCopyRegion(ID3D12GraphicsCommandList* l
       temporal_media::native_color_writes.Copy(list, source->pResource, destination->pResource,
           source->SubresourceIndex, destination->SubresourceIndex, box);
     }
+    if (native_renderer::has_renderer.load(std::memory_order_relaxed) && !SuppressCommandStateObservation()) {
+      bool whole_renderer_copy = full;
+      if (!whole_renderer_copy && box != nullptr && x == 0 && y == 0 && z == 0
+          && source->pResource != nullptr && source->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX
+          && source->SubresourceIndex == 0 && destination->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX
+          && destination->SubresourceIndex == 0 && box->left == 0 && box->top == 0 && box->front == 0
+          && box->back == 1) {
+        const auto desc = source->pResource->GetDesc();
+        whole_renderer_copy = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            && box->right == desc.Width && box->bottom == desc.Height;
+      }
+      native_renderer::OnCopy(list,source->pResource,destination->pResource,
+          whole_renderer_copy && PresentSourceUnpredicated(list));
+    }
     ObservePresentSourceCopy(list, source->pResource, destination->pResource, full);
   });
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -6206,8 +6270,7 @@ inline bool InstallMixedPresentCopyHooks(ID3D12GraphicsCommandList* list, [[mayb
   if (native_media_begin_pass_hook.target == nullptr) {
     Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList4> render_pass_list;
     if (SUCCEEDED(list->QueryInterface(IID_PPV_ARGS(&render_pass_list)))) {
-      constexpr size_t BEGIN_RENDER_PASS_SLOT = 68;
-      real_native_media_begin_pass = (*reinterpret_cast<void***>(render_pass_list.Get()))[BEGIN_RENDER_PASS_SLOT];
+      real_native_media_begin_pass = (*reinterpret_cast<void***>(render_pass_list.Get()))[native_renderer_slots::LIST4_BEGIN_PASS];
       const detour_guard::Hook hook{.name = "D3D12 native media render-pass load clear", .real = &real_native_media_begin_pass,
                                     .detour = reinterpret_cast<void*>(&HookedNativeMediaBeginPass), .record = &native_media_begin_pass_hook};
       size_t failed = 0;
@@ -6215,8 +6278,7 @@ inline bool InstallMixedPresentCopyHooks(ID3D12GraphicsCommandList* list, [[mayb
     }
   }
   if (native_media_color_clear_hook.target == nullptr) {
-    constexpr size_t CLEAR_TARGET_SLOT = 48;
-    real_native_media_color_clear = (*reinterpret_cast<void***>(list))[CLEAR_TARGET_SLOT];
+    real_native_media_color_clear = (*reinterpret_cast<void***>(list))[native_renderer_slots::LIST_CLEAR_TARGET];
     const detour_guard::Hook hook{
         .name = "D3D12 native media color clear", .real = &real_native_media_color_clear, .detour = reinterpret_cast<void*>(&HookedNativeMediaColorClear), .record = &native_media_color_clear_hook};
     size_t failed = 0;
@@ -6245,10 +6307,12 @@ inline bool InstallMixedPresentCopyHooks(ID3D12GraphicsCommandList* list, [[mayb
   ui_alpha_only_copy_hooks.store(ui_alpha_only, std::memory_order_relaxed);
 #endif
   mixed_copy_hooks_installed = DetourTransactionCommit() == NO_ERROR;
+  if (mixed_copy_hooks_installed) mixed_copy_targets = {table[kCmdSlotCopyResource], table[kCmdSlotCopyTextureRegion]};
   return mixed_copy_hooks_installed;
 }
 inline void UnhookMixedPresentCopyHooks() {
   UnhookPresentSourceHooks();
+  native_renderer_hook::Uninstall();
 #if defined(NR_NEXUS_DEV_CONTROL)
   UnhookNativePremiseBarriers();
 #endif

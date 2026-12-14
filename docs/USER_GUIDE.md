@@ -623,6 +623,8 @@ Dual models, different-sized pairs and mixed stages have targeted GPU/automated 
 
 [Depth and motion controls](#en-present) also apply to compatible ordinary Present in games without DLSS. Neutral inputs carry less motion information, so compare them while moving the camera. Diagnostics shows the active route. Legacy DLSS-G Pre-FG uses its FG inputs; use the game or FG tool to configure an existing FG provider.
 
+**Shared dual-pass processing (experimental, unreleased).** With native DLSS Frame Generation on DX12 HDR10, set both passes to **Present** and leave **Pre-FG** on **Auto**. When NR Nexus identifies the same scene and verifies how the game blends its HUD, it runs both passes once on the HUD-free image. It uses that result for frame generation and restores the HUD, including translucent elements, on the displayed game frame. This reduces four model calls per game frame to two. During the initial check or if the images cannot be matched, processing stays separate.
+
 <a id="en-xefg-colors"></a>
 #### XeFG: single backbuffer and dual-chain selection
 
@@ -1329,6 +1331,8 @@ Render／Upscaled 使用 FP16 scRGB。符合上述条件的固定尺寸 Upscaled
 #### Present 深度、运动与 FG
 
 没有启用 DLSS 的游戏也可在兼容的普通 Present 路径使用[深度与运动设置](#zh-present)。中性输入的运动信息较少，建议转动镜头比较。诊断可查看当前路径。旧 DLSS-G Pre-FG 沿用自身提供的数据；已有的 FG 仍通过游戏或相应工具设置。
+
+**两路画面共用双 Pass 结果（实验功能，尚未发布）。** 在 DX12 HDR10 下使用原生 DLSS 帧生成时，将两个 Pass 都设为 **Present**，**Pre-FG** 保持**自动**。NR Nexus 确认两路来自同一场景，并验证游戏的 HUD 混合方式后，只对无 HUD 画面执行一组双 Pass。补帧使用这份结果，显示的游戏帧在此基础上合回原有 HUD，包括半透明部分。每张游戏帧的模型调用由四次减至两次。首次校准期间或无法匹配时，两路仍各自处理。
 
 <a id="zh-xefg-colors"></a>
 #### XeFG：单层 Backbuffer 与双链选择

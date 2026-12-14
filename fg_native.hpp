@@ -5,6 +5,7 @@
 #pragma once
 
 // Included inside dlss5::internal after present_path.hpp's resource helpers.
+#include "present_renderer_measure.hpp"
 using NativeParameterInputs = std::array<NativePreFgBindings::ColorBinding, 2>;
 struct NativeParameterBorrow {
   uint64_t serial = 0;
@@ -166,6 +167,8 @@ struct Stream {
   uint64_t source_frame_id = 0;
   uint64_t source_sdk_decision = 0;
   ID3D12PipelineState* color_pipeline = nullptr;
+  ID3D12PipelineState* renderer_pipeline = nullptr;
+  native_renderer::Measurement renderer_colors;
   bool native = false;
 };
 
@@ -275,6 +278,7 @@ inline bool PrepareCapture(ID3D12GraphicsCommandList* list) noexcept {
 // An unsubmitted recording can have created handles and advanced NGX CPU
 // history. Rebuild the feature and workset, including their GPU state ledger.
 inline void Invalidate(Stream* stream) {
+  stream->renderer_colors.Reset();
   SetNativeInputObservation(stream, NativeInputObservation::NONE);
   stream->xefg_monitor_colors = {};
   stream->native_worker_monitor_colors = {};
@@ -335,6 +339,7 @@ inline void Release(Stream* stream) {
   }
   Invalidate(stream);
   RetirePresentResource(&stream->color_pipeline);
+  RetirePresentResource(&stream->renderer_pipeline);
   RetirePresentResource(&stream->native_depth_upload);
   for (auto& role : stream->roles) {
     RetirePresentResource(&role.neutral_motion);
@@ -478,47 +483,64 @@ inline bool NeedsNativeColorCoupling(const fg::FrameInput& input,
       && PreFgResource(parameters, NVSDK_NGX_DLSSG_Parameter_UI) == input.ui;
 }
 
-inline bool PrepareNativeColorInputs(Stream* stream, Slot* slot, const fg::FrameInput& input) {
+inline bool PrepareNativeColorInputs(Stream* stream, Slot* slot, const fg::FrameInput& input,
+                                     const native_renderer::Snapshot* renderer = nullptr) {
   if (input.color_x != 0 || input.color_y != 0) return false;
-  for (auto* source : {input.backbuffer, input.hudless, input.ui}) {
+  const auto readable = [&](ID3D12Resource* source, DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN) {
     if (source == nullptr) return false;
     const auto desc = source->GetDesc();
-    if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
-        || desc.Width != input.color_width || desc.Height != input.color_height
-        || desc.DepthOrArraySize != 1 || desc.SampleDesc.Count != 1
-        || (desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0) return false;
-  }
-  // These FG colors are normalized code values, including HDR10/PQ. Float
-  // scene-linear inputs require a different range contract, not a clamp.
-  for (auto* source : {input.backbuffer, input.hudless}) {
-    switch (CodecViewFormat(ConcreteResourceFormat(source->GetDesc().Format))) {
-      case DXGI_FORMAT_R8G8B8A8_UNORM:
-      case DXGI_FORMAT_B8G8R8A8_UNORM:
-      case DXGI_FORMAT_R10G10B10A2_UNORM:
-      case DXGI_FORMAT_R16G16B16A16_UNORM: break;
-      default: return false;
+    return desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && desc.Width == input.color_width && desc.Height == input.color_height
+        && desc.DepthOrArraySize == 1 && desc.SampleDesc.Count == 1
+        && (format == DXGI_FORMAT_UNKNOWN || (format == desc.Format && desc.MipLevels == 1))
+        && (desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) == 0;
+  };
+  if (renderer != nullptr) {
+    constexpr auto kPq = DXGI_FORMAT_R10G10B10A2_UNORM;
+    if (!renderer->current.load(std::memory_order_acquire) || input.ui != nullptr || !(renderer->profile.gamma > 0.f)
+        || !readable(input.backbuffer, kPq) || !readable(input.hudless, kPq)
+        || !readable(renderer->scene.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT)
+        || !(readable(renderer->ui.Get(), DXGI_FORMAT_B8G8R8A8_UNORM)
+             || readable(renderer->ui.Get(), DXGI_FORMAT_R8G8B8A8_UNORM))
+        || !readable(slot->color[1], kPq) || !readable(slot->color[0], kPq)
+        || (slot->color[0]->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) == 0) return false;
+    if (stream->renderer_pipeline == nullptr) {
+      D3D12_FEATURE_DATA_FORMAT_SUPPORT support{.Format = kPq};
+      if (FAILED(stream->device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support)))
+          || (support.Support1 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW) == 0
+          || (support.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE) == 0) return false;
     }
-  }
-  switch (CodecViewFormat(ConcreteResourceFormat(input.ui->GetDesc().Format))) {
-    case DXGI_FORMAT_R8G8B8A8_UNORM:
-    case DXGI_FORMAT_B8G8R8A8_UNORM:
-    case DXGI_FORMAT_R10G10B10A2_UNORM:
-    case DXGI_FORMAT_R16G16B16A16_UNORM: break;
-    default: return false;
-  }
-  constexpr auto kFormat = DXGI_FORMAT_R16G16B16A16_UNORM;
-  if (!SupportsCodecFormat(stream->device, kFormat)
-      || !EnsureCodecRootSignature(stream->device)
-      || !CreateCodecPipelineState(stream->device, __native_fg_color, &stream->color_pipeline,
-                                  L"DLSS5 native FG color inputs", "native FG color inputs")) return false;
-  for (auto** resource : {&slot->coupled_hudless, &slot->coupled_ui}) {
-    if (*resource != nullptr && ((*resource)->GetDesc().Width != input.color_width
-        || (*resource)->GetDesc().Height != input.color_height || NativeParameterBorrowsResource(*resource))) {
-      RetirePresentResource(resource);
+    if (!EnsureCodecRootSignature(stream->device)
+        || !CreateCodecPipelineState(stream->device, __present_renderer_recompose, &stream->renderer_pipeline,
+            L"" NR_NEXUS_NAME " native FG HDR composition", "native FG HDR composition",
+            codec_pipeline.root_signature, true)) return false;
+  } else {
+    // These FG colors are normalized code values, including HDR10/PQ. Float
+    // scene-linear inputs require a different range contract, not a clamp.
+    for (auto* source : {input.backbuffer, input.hudless, input.ui}) {
+      if (!readable(source)) return false;
+      switch (CodecViewFormat(ConcreteResourceFormat(source->GetDesc().Format))) {
+        case DXGI_FORMAT_R8G8B8A8_UNORM:
+        case DXGI_FORMAT_B8G8R8A8_UNORM:
+        case DXGI_FORMAT_R10G10B10A2_UNORM:
+        case DXGI_FORMAT_R16G16B16A16_UNORM: break;
+        default: return false;
+      }
     }
-    if (*resource == nullptr && !CreateScratchTexture(stream->device, input.color_width, input.color_height,
-            kFormat, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, resource, L"DLSS5 coupled FG color")) return false;
+    constexpr auto kFormat = DXGI_FORMAT_R16G16B16A16_UNORM;
+    if (!SupportsCodecFormat(stream->device, kFormat)
+        || !EnsureCodecRootSignature(stream->device)
+        || !CreateCodecPipelineState(stream->device, __native_fg_color, &stream->color_pipeline,
+                                    L"DLSS5 native FG color inputs", "native FG color inputs")) return false;
+    for (auto** resource : {&slot->coupled_hudless, &slot->coupled_ui}) {
+      if (*resource != nullptr && ((*resource)->GetDesc().Width != input.color_width
+          || (*resource)->GetDesc().Height != input.color_height || NativeParameterBorrowsResource(*resource))) {
+        RetirePresentResource(resource);
+      }
+      if (*resource == nullptr && !CreateScratchTexture(stream->device, input.color_width, input.color_height,
+              kFormat, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+              D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, resource, L"DLSS5 coupled FG color")) return false;
+    }
   }
   if (slot->color_heap == nullptr) {
     const D3D12_DESCRIPTOR_HEAP_DESC desc{.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
@@ -526,12 +548,9 @@ inline bool PrepareNativeColorInputs(Stream* stream, Slot* slot, const fg::Frame
     if (FAILED(stream->device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&slot->color_heap)))) return false;
     const auto cpu = slot->color_heap->GetCPUDescriptorHandleForHeapStart();
     const auto stride = stream->device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-    D3D12_SHADER_RESOURCE_VIEW_DESC null_srv{
-        .Format = DXGI_FORMAT_R32_FLOAT,
-        .ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D,
+    const D3D12_SHADER_RESOURCE_VIEW_DESC null_srv{
+        .Format = DXGI_FORMAT_R16G16_FLOAT, .ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D,
         .Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, .Texture2D = {.MipLevels = 1}};
-    stream->device->CreateShaderResourceView(nullptr, &null_srv, DescriptorHeapSlot(cpu, 6, stride));
-    null_srv.Format = DXGI_FORMAT_R16G16_FLOAT;
     stream->device->CreateShaderResourceView(nullptr, &null_srv, DescriptorHeapSlot(cpu, 7, stride));
     stream->device->CreateConstantBufferView(nullptr, DescriptorHeapSlot(cpu, 8, stride));
   }
@@ -539,52 +558,78 @@ inline bool PrepareNativeColorInputs(Stream* stream, Slot* slot, const fg::Frame
 }
 
 inline void RecordNativeColorInputs(Stream* stream, Slot* slot, ID3D12GraphicsCommandList* list,
-                                    const fg::FrameInput& input) {
+                                    const fg::FrameInput& input, const native_renderer::Snapshot* renderer = nullptr) {
   constexpr auto kRead = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
   const auto cpu = slot->color_heap->GetCPUDescriptorHandleForHeapStart();
   const auto stride = stream->device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-  uint32_t index = 0;
-  for (auto* resource : {slot->color[0], input.backbuffer, input.hudless, input.ui}) {
+  // Both operations use the codec tables. Renderer composition writes only B,
+  // consuming the exact H result and the two snapshots from its producer.
+  std::array<ID3D12Resource*, 5> sources{slot->color[0], input.backbuffer, input.hudless, input.ui, nullptr};
+  std::array<ID3D12Resource*, 2> outputs{slot->coupled_hudless, slot->coupled_ui};
+  if (renderer != nullptr) {
+    sources = {input.backbuffer, input.hudless, slot->color[1], renderer->scene.Get(), renderer->ui.Get()};
+    outputs = {slot->color[0], nullptr};
+    Transition(list, input.backbuffer, input.backbuffer_state, kRead);
+    Transition(list, input.hudless, input.hudless_state, kRead);
+  }
+  for (uint32_t i = 0; i < sources.size(); ++i) {
+    auto* resource = sources[i];
     const D3D12_SHADER_RESOURCE_VIEW_DESC desc{
-        .Format = CodecViewFormat(ConcreteResourceFormat(resource->GetDesc().Format)),
+        .Format = (resource != nullptr ? CodecViewFormat(ConcreteResourceFormat(resource->GetDesc().Format))
+                                       : DXGI_FORMAT_R32_FLOAT),
         .ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D,
         .Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, .Texture2D = {.MipLevels = 1}};
-    stream->device->CreateShaderResourceView(resource, &desc, DescriptorHeapSlot(cpu, index++, stride));
-    submission::TrackUse(list, resource);
+    stream->device->CreateShaderResourceView(resource, &desc, DescriptorHeapSlot(cpu, i == 4 ? 6 : i, stride));
+    if (resource != nullptr) {
+      submission::TrackUse(list, resource);
+    }
   }
-  for (auto* resource : {slot->coupled_hudless, slot->coupled_ui}) {
+  for (uint32_t i = 0; i < outputs.size(); ++i) {
+    auto* resource = outputs[i];
     const D3D12_UNORDERED_ACCESS_VIEW_DESC desc{
-        .Format = DXGI_FORMAT_R16G16B16A16_UNORM, .ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D};
-    stream->device->CreateUnorderedAccessView(resource, nullptr, &desc, DescriptorHeapSlot(cpu, index++, stride));
-    submission::TrackUse(list, resource);
-    Transition(list, resource, kRead, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        .Format = (renderer != nullptr ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R16G16B16A16_UNORM),
+        .ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D};
+    stream->device->CreateUnorderedAccessView(resource, nullptr, &desc, DescriptorHeapSlot(cpu, 4 + i, stride));
+    if (resource != nullptr) {
+      submission::TrackUse(list, resource);
+      Transition(list, resource, kRead, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    }
   }
+  auto* pipeline = (renderer != nullptr ? stream->renderer_pipeline : stream->color_pipeline);
   submission::TrackUse(list, slot->color_heap);
-  submission::TrackUse(list, stream->color_pipeline);
+  submission::TrackUse(list, pipeline);
   submission::TrackUse(list, codec_pipeline.root_signature);
   list->SetDescriptorHeaps(1, &slot->color_heap);
   list->SetComputeRootSignature(codec_pipeline.root_signature);
-  list->SetPipelineState(stream->color_pipeline);
+  list->SetPipelineState(pipeline);
   const auto gpu = slot->color_heap->GetGPUDescriptorHandleForHeapStart();
   list->SetComputeRootDescriptorTable(0, gpu);
-  list->SetComputeRootDescriptorTable(1, {gpu.ptr + static_cast<uint64_t>(4) * stride});
-  // The shared codec root signature also retains guide/proof tables across
-  // heap switches, even though this color shader does not read them.
-  list->SetComputeRootDescriptorTable(3, {gpu.ptr + static_cast<uint64_t>(6) * stride});
-  list->SetComputeRootDescriptorTable(4, {gpu.ptr + static_cast<uint64_t>(7) * stride});
-  list->SetComputeRootDescriptorTable(5, {gpu.ptr + static_cast<uint64_t>(8) * stride});
+  list->SetComputeRootDescriptorTable(1, DescriptorHeapSlot(gpu, 4, stride));
+  list->SetComputeRootDescriptorTable(3, DescriptorHeapSlot(gpu, 6, stride));
+  list->SetComputeRootDescriptorTable(4, DescriptorHeapSlot(gpu, 7, stride));
+  list->SetComputeRootDescriptorTable(5, DescriptorHeapSlot(gpu, 8, stride));
   const uint32_t size[4]{input.color_width, input.color_height};
   list->SetComputeRoot32BitConstants(2, 4, size, 0);
-  list->Dispatch((input.color_width + 15) / 16, (input.color_height + 15) / 16, 1);
-  for (auto* resource : {slot->coupled_hudless, slot->coupled_ui}) {
-    Transition(list, resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kRead);
+  if (renderer != nullptr) {
+    static_assert(sizeof(renderer->profile) == 4 * sizeof(float));
+    list->SetComputeRoot32BitConstants(2, 4, &renderer->profile, 4);
   }
-  slot->color_inputs_prepared = true;
+  list->Dispatch((input.color_width + 15) / 16, (input.color_height + 15) / 16, 1);
+  if (renderer != nullptr) {
+    Transition(list, input.hudless, kRead, input.hudless_state);
+    Transition(list, input.backbuffer, kRead, input.backbuffer_state);
+  }
+  for (auto* resource : outputs) {
+    if (resource != nullptr) {
+      Transition(list, resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kRead);
+    }
+  }
+  slot->color_inputs_prepared = renderer == nullptr;
 }
 
 inline bool PrepareSurfaces(Stream* stream, Slot* slot, const fg::FrameInput& input,
                              bool coupled_ui = false, bool need_original_hudless = true,
-                             const temporal_guides::Rect* native_hudless_region = nullptr) {
+                             const temporal_guides::Rect* native_hudless_region = nullptr, bool renderer_uav = false) {
   const uint32_t width = input.color_width;
   const uint32_t height = input.color_height;
   D3D12_RESOURCE_DESC hudless_desc{};
@@ -621,6 +666,7 @@ inline bool PrepareSurfaces(Stream* stream, Slot* slot, const fg::FrameInput& in
     auto* source = (i == 0 || i == 3 ? input.backbuffer : input.hudless);
     if (source == nullptr || ((i == 1 || i == 2) && source == input.backbuffer)) continue;
     auto** output = outputs[i];
+    const auto flags = (i == 0 && renderer_uav ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE);
     const auto desc = source->GetDesc();
     const bool hudless_surface = native_hudless_region != nullptr && (i == 1 || i == 2);
     const uint32_t x = (hudless_surface ? native_hudless_region->x : input.color_x);
@@ -631,13 +677,13 @@ inline bool PrepareSurfaces(Stream* stream, Slot* slot, const fg::FrameInput& in
       const auto have = (*output)->GetDesc();
       // An unreturned SDK binding can read this surface again after GPU completion.
       if (have.Width != width || have.Height != height || have.Format != desc.Format
-          || (stream->native && NativeParameterBorrowsResource(*output))) {
+          || (have.Flags & flags) != flags || (stream->native && NativeParameterBorrowsResource(*output))) {
         RetirePresentResource(output);
       }
     }
     if (*output == nullptr
         && !CreateScratchTexture(stream->device, width, height, desc.Format,
-                                D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                flags, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                                 output, L"DLSS5 FG private color")) return false;
   }
   return true;
@@ -686,7 +732,8 @@ inline fg::Result Record(Stream* stream, Slot* slot, ID3D12GraphicsCommandList* 
                          bool ui_recomposition = true, const fg::FrameInput* service_scope = nullptr,
                          SharedPresentColor* shared = nullptr,
                          const temporal_guides::Rect* native_hudless_region = nullptr,
-                         const NativeFgUiWindow* native_ui_window = nullptr) {
+                         const NativeFgUiWindow* native_ui_window = nullptr,
+                         const native_renderer::Snapshot* renderer = nullptr) {
   *output_ready = false;
   *recordings = {};
   slot->adaptive_delivery = {};
@@ -717,8 +764,12 @@ inline fg::Result Record(Stream* stream, Slot* slot, ID3D12GraphicsCommandList* 
   constexpr auto kRead = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
   const bool has_hudless = input.hudless != nullptr && input.hudless != input.backbuffer;
   const bool coupled_ui = NeedsNativeColorCoupling(input, native_parameters, ui_recomposition);
-  const bool may_compose = ui_recomposition && has_hudless && native_parameters != nullptr && input.ui != nullptr
+  const bool may_compose_ui = ui_recomposition && has_hudless && native_parameters != nullptr && input.ui != nullptr
       && (native_hudless_region != nullptr || (input.color_x == 0 && input.color_y == 0));
+  const bool may_compose_renderer = renderer != nullptr && stream->native && native_parameters != nullptr
+      && has_hudless && ui_recomposition && input.ui == nullptr && native_hudless_region == nullptr
+      && native_ui_window == nullptr && present_pre_fg.load(std::memory_order_relaxed) != kPresentPreFgTwoPass;
+  const bool may_compose = may_compose_ui || may_compose_renderer;
   const uint32_t guide_mode = diagnostics::GuideMode(
       base.diagnostic.guides, present_guides.load(std::memory_order_relaxed));
   const bool has_motion = input.motion != nullptr && input.guide_width != 0 && input.guide_height != 0
@@ -767,7 +818,7 @@ inline fg::Result Record(Stream* stream, Slot* slot, ID3D12GraphicsCommandList* 
   const bool game_reset = input.reset || (service_scope != nullptr && stream->pending_xefg_game_reset);
   contract.frame_reset = (game_reset ? 1 : 0);
   const uint64_t previous_adaptive_layout = stream->adaptive_frame.layout_identity;
-  uint32_t required_model_roles = (may_compose && stream->adaptive_model_roles == 2
+  const uint32_t required_model_roles = (may_compose && stream->adaptive_model_roles == 2
       ? 2u : (has_hudless && !coupled_ui ? 3u : 1u));
   const bool missing_prepared_role = nr_adaptive_enabled.load() && (stream->adaptive_required_roles & 2u) != 0 && !has_hudless;
   const auto adaptive_plan = EvaluationStagePlan(stream->roles[0].Handle(), false);
@@ -801,13 +852,15 @@ inline fg::Result Record(Stream* stream, Slot* slot, ID3D12GraphicsCommandList* 
         input.motion->GetDesc(), input.depth->GetDesc(), base.hdr_mode, hdr10,
         nr_model::ResolvePreset(preset.load(), 0, direct_runtime_requirements.dual_models));
   }
+  // A renderer snapshot can change the required model roles for this frame
+  // without changing the SDK input layout or invalidating the HUDLess cache.
   const auto freeze_adaptive = [&](uint32_t roles) {
     return FreezeAdaptiveFrame(&stream->adaptive_session, adaptive_plan, adaptive_group,
       input.color_width, input.color_height, contract.input_width, contract.input_height,
       reinterpret_cast<uintptr_t>(stream) ^ reinterpret_cast<uintptr_t>(stream->device)
           ^ reinterpret_cast<uintptr_t>(stream->queue) ^ input.epoch ^ static_cast<uint64_t>(base.hdr_mode)
           ^ (static_cast<uint64_t>(backbuffer_desc.Format) * 1099511628211ull) ^ contract.create_flags
-          ^ (static_cast<uint64_t>(coupled_ui) << 40) ^ (static_cast<uint64_t>(may_compose) << 41),
+          ^ (static_cast<uint64_t>(coupled_ui) << 40) ^ (static_cast<uint64_t>(may_compose_ui) << 41),
       !base.d3d11_bridge && !base.native_prefg_resolution_pair,
       input.application_frame, roles, true, 1, stream->adaptive_model_roles, false, nullptr,
       input.output, input.epoch, {.upper = xefg_adaptive_upper_reuse});
@@ -961,8 +1014,9 @@ inline fg::Result Record(Stream* stream, Slot* slot, ID3D12GraphicsCommandList* 
     }
     return fg::Result::NOT_SERVED;
   }
+  const bool renderer_ready = may_compose_renderer && PrepareNativeColorInputs(stream, slot, input, renderer);
   if (codec_pipeline.incremental_preparation && pipeline_preparation_opportunity->created) {
-    // The coupled-color PSO shares this source's budget with codec/look.
+    // Native color PSOs share this source's budget with codec/look.
     return pipeline_wait(PrepareAdaptivePipelines(stream->device, stream->adaptive_frame, base.hdr_mode, mask_pipeline));
   }
   if (stream->adaptive_session != nullptr && stream->adaptive_frame.enabled) {
@@ -1154,17 +1208,18 @@ inline fg::Result Record(Stream* stream, Slot* slot, ID3D12GraphicsCommandList* 
       && backbuffer_desc.Width == input.color_width && backbuffer_desc.Height == input.color_height
       && !xefg_edit_reuse_frame;
   if (!borrow_color_inputs) {
-    CopyColor(list, slot->color[0], kRead, input.backbuffer, input.backbuffer_state,
-              input.color_x, input.color_y);
+    if (!renderer_ready) {
+      CopyColor(list, slot->color[0], kRead, input.backbuffer, input.backbuffer_state,
+                input.color_x, input.color_y);
+    }
     if (has_hudless && !coupled_ui) {
       const uint32_t x = (native_hudless_region != nullptr ? native_hudless_region->x : input.color_x);
       const uint32_t y = (native_hudless_region != nullptr ? native_hudless_region->y : input.color_y);
       CopyColor(list, slot->color[1], kRead, input.hudless, input.hudless_state, x, y);
     }
   }
-  if (has_hudless) {
-    // Only UI composition reads the pre-NR snapshot; dual NR keeps its own inputs.
-    if (may_compose) CopyColor(list, slot->original_hudless, kRead, slot->color[1], kRead);
+  if (may_compose_ui) {
+    CopyColor(list, slot->original_hudless, kRead, slot->color[1], kRead);
   }
   gate_ever_opened.store(true, std::memory_order_relaxed);
   bool prepared = false;
@@ -1186,6 +1241,10 @@ inline fg::Result Record(Stream* stream, Slot* slot, ID3D12GraphicsCommandList* 
   bool service_frame_observed = false;
   for (const uint32_t i : {1u, 0u}) {
     if (i == 1 && (!has_hudless || coupled_ui)) continue;
+    if (i == 0 && renderer_ready) {
+      // A declined composition still needs the original input for B's NR.
+      CopyColor(list, slot->color[0], kRead, input.backbuffer, input.backbuffer_state);
+    }
     auto& role = stream->roles[i];
     // Public motion relates adjacent application frames, not the last frame
     // for which a busy service could obtain a recording slot or NGX turn.
@@ -1573,9 +1632,14 @@ inline fg::Result Record(Stream* stream, Slot* slot, ID3D12GraphicsCommandList* 
         }
       }
     }
-    // Exact public UI alpha permits one-model composition. Without alpha
-    // each consumed color has its own NR history and result.
-    if (i == 1 && may_compose) {
+    if (i == 1 && renderer_ready && recording.model_recorded && recording.group_complete && recording.model_pass_mask == 3u
+        && recording.model_evaluate_mask == 3u && renderer->current.load(std::memory_order_acquire)) {
+      RecordNativeColorInputs(stream, slot, list, input, renderer);
+      composed_roles |= 1u;
+      break;
+    }
+    // The SDK's explicit UI surface has its own composition contract.
+    if (i == 1 && may_compose_ui) {
       const uint64_t pending_capture_serial = screenshot::PendingModelCaptureSerial(list);
       const uint64_t capture_serial = (pending_capture_serial != previous_capture_serial ? pending_capture_serial : 0);
       bool capture_was_complete = false;
@@ -1633,6 +1697,8 @@ inline fg::Result Record(Stream* stream, Slot* slot, ID3D12GraphicsCommandList* 
         restore_guides();
         return fg::Result::PREPARED;
       }
+    }
+    if (i == 1 && may_compose) {
       if (native_edit_recorded) {
         // The active edit history belongs to HUDLess. Do not publish it next
         // to an independently refreshed BB when this frame's composition fails.
@@ -2793,6 +2859,7 @@ inline void OnNativeFgFeatureReleased(const NVSDK_NGX_Handle* handle) {
   if (const auto entry = fg_service::streams.find({true, binding->second});
       entry != fg_service::streams.end() && entry->second.native_handle == handle) {
     fg_service::ResetNativeFrame(&entry->second);
+    entry->second.renderer_colors.Reset();
     entry->second.native_handle = nullptr;
     entry->second.native_pending_parameters = nullptr;
     entry->second.native_pending_redelivery = false;
@@ -3649,6 +3716,7 @@ inline ID3D12Resource* RunNativePreFg(ID3D12GraphicsCommandList* list,
       stream.native_regional_attempt_decision = 0;
     }
     fg_service::ResetNativeFrame(&stream);
+    stream.renderer_colors.Reset();
     stream.native_configuration = configuration;
     stream.native_options_generation = options_generation;
     stream.native_handle = handle;
@@ -3894,9 +3962,30 @@ inline ID3D12Resource* RunNativePreFg(ID3D12GraphicsCommandList* list,
     input.jitter_y = (has_jitter_y ? jitter_y : 0.f);
     input.position_jitter_known = has_jitter_x && has_jitter_y;
     input.application_frame = ++stream.application_frame;
+    std::shared_ptr<native_renderer::Snapshot> renderer_source;
+    if (index == 1 && !regional_color && !public_off && current_guides && ui_recomposition
+        && owner->prefg_target.hdr_mode == 2 && !resolution_pair
+        && input.ui == nullptr && hudless != nullptr && hudless != backbuffer
+        && pair_plan.valid && !pair_plan.mixed && pair_plan.pass_count == 2
+        && pair_plan.At(stage_plan::Stage::PRESENT).count == 2
+        && present_pre_fg.load(std::memory_order_relaxed) != kPresentPreFgTwoPass) {
+      renderer_source = native_renderer::Take(device, list, hudless, backbuffer);
+      if (input.reset) stream.renderer_colors.Reset();
+      if (renderer_source && !stream.renderer_colors.Qualify(device, list, hudless, backbuffer, renderer_source.get())) {
+        renderer_source.reset();
+      }
+    }
     diagnostic.reason = "private_surfaces_unavailable";
     const auto* hudless_window = (hudless_region ? &*hudless_region : nullptr);
-    if (!fg_service::PrepareSurfaces(&stream, slot, input, coupled_ui, ui_recomposition, hudless_window)) return nullptr;
+    const bool need_hudless_copy = ui_recomposition && input.ui != nullptr;
+    if (!fg_service::PrepareSurfaces(&stream, slot, input, coupled_ui, need_hudless_copy,
+                                     hudless_window, renderer_source != nullptr)) {
+      if (renderer_source == nullptr
+          || !fg_service::PrepareSurfaces(&stream, slot, input, coupled_ui, need_hudless_copy, hudless_window)) {
+        return nullptr;
+      }
+      renderer_source.reset();
+    }
     const auto remember_producer = [&](ID3D12Resource* marker) {
       stream.native_pair_producer_marker = marker;
       stream.native_pair_recording = (marker != nullptr ? submission::RecordingIdentity(list)
@@ -3947,7 +4036,7 @@ inline ID3D12Resource* RunNativePreFg(ID3D12GraphicsCommandList* list,
     }
     const auto result = fg_service::Record(&stream, slot, list, input, target, &output_ready, &recordings,
                                           parameters, ui_recomposition, nullptr, nullptr, hudless_window,
-                                          regional_ui ? &*regional_ui : nullptr);
+                                          regional_ui ? &*regional_ui : nullptr, renderer_source.get());
     diagnostic.recordings = recordings;
     if (regional_color && std::ranges::any_of(recordings, [](const auto& recording) {
           return recording.model_evaluate_mask != 0;

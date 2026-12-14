@@ -212,6 +212,13 @@
 #define NVSDK_NGX_Parameter_GetUI DLSS5_NGX_GET_UI
 #define NVSDK_NGX_Parameter_GetI DLSS5_NGX_GET_I
 
+#include <DirectXPackedVector.h>
+#include "present_hdr_pair.hpp"
+#include "present_renderer_shader.hpp"
+#include "present_renderer_calibration.hpp"
+#include "present_renderer_slots.hpp"
+#include <embed/present_renderer_recompose.h>
+
 namespace renodx::addons::dlss5 {
 namespace internal {
 
@@ -2788,6 +2795,7 @@ inline bool PresentHookServes(bool include_auto = true) {
 inline std::atomic_uint32_t present_frames = defaults::kPresentFrames;
 inline std::atomic_uint32_t present_fg_source = defaults::kPresentFgSource;
 inline std::atomic_uint32_t present_pre_fg = defaults::kPresentPreFg;
+inline constexpr uint32_t kPresentPreFgTwoPass = 2;
 inline std::atomic_uint32_t present_pre_fg_contract = defaults::kPresentPreFgContract;
 // XeFG AUTO single-color preference, latched when its context is initialized.
 inline std::atomic_bool present_block_hudless = true;
@@ -23808,6 +23816,10 @@ inline HRESULT STDMETHODCALLTYPE HookedNativeCmdClose(ID3D12GraphicsCommandList*
   return result;
 }
 
+#include "present_renderer_bindings.hpp"
+#include "present_renderer.hpp"
+#include "present_renderer_hooks.hpp"
+
 inline void ObserveCmdResetState(ID3D12GraphicsCommandList* command_list,
                                  ID3D12PipelineState* initial_state, HRESULT result) {
   if (SUCCEEDED(result)) {
@@ -23860,6 +23872,7 @@ inline HRESULT STDMETHODCALLTYPE HookedNativeCmdReset(ID3D12GraphicsCommandList*
     } else if (SUCCEEDED(result)) {
       submission::OnCommandListReset(command_list);
     }
+    if (SUCCEEDED(result)) native_renderer::OnReset(command_list, initial_state);
   });
   return result;
 }
@@ -23911,6 +23924,9 @@ inline void STDMETHODCALLTYPE HookedCmdClearState(
   });
   reinterpret_cast<CmdClearStateFn>(real_cmd_clear_state)(
       command_list, pipeline_state);
+  if (native_renderer::has_renderer.load(std::memory_order_relaxed) && !SuppressCommandStateObservation()) {
+    GuardHook([&] { native_renderer::Boundary(command_list); });
+  }
 }
 
 inline void STDMETHODCALLTYPE HookedCmdSetPipelineState(
@@ -23930,6 +23946,9 @@ inline void STDMETHODCALLTYPE HookedCmdSetPipelineState(
   reinterpret_cast<CmdSetPipelineStateFn>(real_cmd_set_pipeline_state)(
       command_list, pipeline_state);
   host_gui_dx12::ObservePipelineBound(command_list, pipeline_state);
+  if (native_renderer::has_renderer.load(std::memory_order_relaxed) && !SuppressCommandStateObservation()) {
+    GuardHook([&] { native_renderer::OnPipeline(command_list, pipeline_state); });
+  }
 }
 
 // A bundle's bindings persist into the parent list after ExecuteBundle, and
@@ -24174,6 +24193,9 @@ inline void STDMETHODCALLTYPE HookedCmdSetDescriptorHeaps(
   });
   reinterpret_cast<CmdSetDescriptorHeapsFn>(real_cmd_set_descriptor_heaps)(
       command_list, num_descriptor_heaps, descriptor_heaps);
+  if (native_renderer::has_renderer.load(std::memory_order_relaxed) && !SuppressCommandStateObservation()) {
+    GuardHook([&] { native_renderer::OnHeaps(command_list, num_descriptor_heaps, descriptor_heaps); });
+  }
 }
 
 inline void STDMETHODCALLTYPE HookedCmdSetComputeRootSignature(
@@ -24521,6 +24543,8 @@ inline bool InstallCommandListStateHooks(ID3D12GraphicsCommandList* command_list
     return false;
   }
   cmd_hook_fail_streak = 0;
+  native_renderer_hook::observed_methods = {
+      targets[kCmdSlotClearState], targets[kCmdSlotSetPipelineState], targets[kCmdSlotSetDescriptorHeaps]};
   native_list = command_list;
   cmd_hooks_on_reshade_proxy.store(
       renodx::utils::directx::NativeFromReShadeProxy(&native_list),
@@ -25231,11 +25255,13 @@ inline void STDMETHODCALLTYPE HookedQueueExecuteCommandLists(
   // must not happen either way is the game's submit not being made.
   bool tracking = false;
   std::vector<submission::PendingSubmission> pending_submissions;
+  std::shared_ptr<native_renderer::Snapshot> renderer_pair;
   GuardHook([&] {
     tracking = queue_tracking_active.load(std::memory_order_relaxed)
         && submission::HasEverTrackedUses();
     if (tracking) {
       pending_submissions = submission::BeginSubmission(count, command_lists);
+      renderer_pair = native_renderer::SubmittedPair(count, command_lists, pending_submissions);
     }
   });
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -25358,6 +25384,9 @@ inline void STDMETHODCALLTYPE HookedQueueExecuteCommandLists(
   const bool healthy_native_forward = ordered.forward_calls != 0 && ordered.forwarded_lists == count
       && ordered.unsafe_lists == 0;
   if (healthy_native_forward) {
+    if (renderer_pair && ordered.forward_calls == 1 && ordered.recording_order_deviations == 0) {
+      GuardHook([&] { native_renderer::Publish(renderer_pair); });
+    }
     GuardHook([&] { temporal_media::native_color_writes.Submit(count, command_lists); });
   }
   const auto queue_order = (present_submit.isolated && healthy_native_forward
@@ -28730,6 +28759,10 @@ inline void OnDestroyCommandListEvent(reshade::api::command_list* cmd_list) {
       static_cast<uintptr_t>(cmd_list->get_native()));
   if (native == nullptr) return;
   ForgetMediaColorList(native);
+  if (native_renderer::has_renderer.load(std::memory_order_relaxed)) {
+    std::unique_lock lock(native_renderer::list_mutex);
+    native_renderer::lists.erase(native);
+  }
   temporal_media::native_color_writes.Forget(native);
   submission::OnCommandListDestroyed(native);
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -28903,6 +28936,7 @@ inline void OnInitDevice(reshade::api::device* device) {
     });
     if (device->get_api() == reshade::api::device_api::d3d12) {
       RememberMediaColorDevice(device);
+      GuardHook([&] { native_renderer_hook::InstallDevice(device); });
     }
     if (device->get_api() == reshade::api::device_api::d3d11) {
       auto* native = reinterpret_cast<ID3D11Device*>(device->get_native());
@@ -29023,6 +29057,7 @@ inline void OnInitSwapchain(reshade::api::swapchain* swapchain, bool /*resize*/)
     return;
   }
   d3d12_swapchain_seen.store(true, std::memory_order_relaxed);
+  GuardHook([&] { native_renderer_hook::InstallDevice(device); });
   fg::xefg::RegisterD3D12SourceSwapchain(
       reinterpret_cast<uintptr_t>(swapchain), reinterpret_cast<IDXGISwapChain*>(swapchain->get_native()));
   // A game can create its SR feature between swapchain creation and its first Present.
@@ -41787,6 +41822,8 @@ inline void OnDestroyDevice(reshade::api::device* device) {
   if (device == nullptr) return;
   if (device->get_api() == reshade::api::device_api::d3d12) {
     ForgetMediaColorDevice(device);
+    std::unique_lock lock(native_renderer::device_mutex);
+    std::erase_if(native_renderer::devices, [device](const auto& entry) { return entry.second->host == device; });
   }
   if (shutting_down.load(std::memory_order_acquire)) return;
   if (device->get_api() == reshade::api::device_api::d3d11) {
@@ -42558,6 +42595,7 @@ inline void RegisterReShadeCallbacks() {
           }
         });
       });
+  reshade::register_event<reshade::addon_event::init_pipeline>(internal::native_renderer::OnHostPipeline);
   reshade::register_event<reshade::addon_event::init_resource_view>(internal::RememberMediaColorView);
   reshade::register_event<reshade::addon_event::destroy_resource>(
       +[](reshade::api::device* device, reshade::api::resource resource) {

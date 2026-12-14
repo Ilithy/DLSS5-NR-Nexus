@@ -921,6 +921,7 @@ void PublishOriginalFgRuntimeMock() {
 #endif
 #include "nr_edit_reuse_native_cases.hpp"
 #include "native_mfg_ordering_cases.hpp"
+#include "native_renderer_source_cases.hpp"
 #if defined(NR_NEXUS_DEV_CONTROL) && defined(NR_NEXUS_TEST_XEFG_PRESENT_PROBE)
 #include "nr_xefg_present_probe_cases.hpp"
 #endif
@@ -993,6 +994,9 @@ int main(int argc, char** argv) {
   }
   if (argc == 2 && std::strcmp(argv[1], "--native-mfg-ordering") == 0) {
     return run_edit_reuse_case(native_mfg_ordering_cases::Run);
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--native-renderer-source") == 0) {
+    return run_edit_reuse_case(native_renderer_source_cases::Run);
   }
   if (argc == 2 && std::strcmp(argv[1], "--nr-edit-reuse-xefg-contracts") == 0) {
     return run_edit_reuse_case(+[] { return nr_edit_reuse_xefg_cases::Run(); });

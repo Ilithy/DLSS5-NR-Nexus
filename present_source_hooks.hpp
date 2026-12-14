@@ -54,6 +54,10 @@ struct Command {
             ObserveStandaloneSceneWrite(list, std::get<0>(std::tie(args...)));
           }
           ObservePresentSourceWork(list, UnknownLayout);
+          if (!SuppressCommandStateObservation()) {
+            if constexpr (Slot == 49 || Slot == 50) native_renderer::OnWrite(list,std::get<2>(std::tie(args...)));
+            else native_renderer::OnWrite(list,std::get<0>(std::tie(args...)));
+          }
         });
       }
       return;
@@ -68,6 +72,19 @@ struct Command {
       });
     }
     forward(list, args...);
+    if (callback && scope.outermost && !SuppressCommandStateObservation()
+        && native_renderer::has_renderer.load(std::memory_order_relaxed)) {
+      GuardHook([&] {
+        if constexpr (Slot == 12 || Slot == 13) {
+          const auto values = std::tie(args...);
+          native_renderer::OnDraw(list, std::get<0>(values), std::get<1>(values), PresentSourceUnpredicated(list));
+        } else if constexpr (Slot == 26) {
+          native_renderer::Barrier(list,args...);
+        } else if constexpr (UnknownLayout || Slot == 79) {
+          native_renderer::Boundary(list, Slot == 27 || Slot == 59 || Slot == 79);
+        }
+      });
+    }
   }
   inline static Hook hook{&original, reinterpret_cast<void*>(&Call)};
 };

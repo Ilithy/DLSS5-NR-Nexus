@@ -1,6 +1,39 @@
 {
   "rows": [
     {
+      "id": "native-present-renderer-color-reuse",
+      "state": "ready",
+      "intent": [],
+      "globalIntent": [],
+      "commands": [],
+      "producer": "Native draws share a scene, composite a separate UI layer and use the same output transform. A measured color profile must explain H and B.",
+      "consumer": "The matching SDK input pair can use the private scene and HUD snapshots from that single submission.",
+      "success": "A complete two-pass H edit supplies the HUD-less color and the HDR reconstruction of B, with the original backbuffer alpha.",
+      "refusal": "Different scene, stale or overwritten image, different output transform, missing submission proof or unsupported composition falls back.",
+      "fallback": "Keep the existing independent model paths and native SDK UI handling.",
+      "sources": [
+        ["present_hdr_pair.hpp", "struct Frame {"],
+        ["present_renderer.hpp", "inline std::shared_ptr<Snapshot> SubmittedPair("],
+        ["fg_native.hpp", "RecordNativeColorInputs(stream, slot, list, input, renderer);"],
+        ["present_renderer_shader.hpp", "inline Bindings Read("],
+        ["present_renderer_measure.hpp", "bool Qualify("],
+        ["present_renderer_calibration.hpp", "inline Profile Calibrate("],
+        ["shaders/present_renderer_recompose.cs_5_1.hlsl", "void main("]
+      ],
+      "cases": [
+        {
+          "suite": "fg-native",
+          "name": "native-renderer-source",
+          "log": "native-renderer-source",
+          "receipt": "^PASS case=native-renderer-source evidence=WARP\\+MOCK dev={dev}$",
+          "scenarios": ["native-renderer-sources"],
+          "expect": {
+            "native-renderer-sources": "^reflective-bindings=checked calibration=measured mismatched-colors=refused pending=bounded mrt=revoked nested-reset=one slot-rewrite=refused unrelated-write=accepted late-write=revoked clear=edited-H opaque=original-B translucent=HDR10 alpha=preserved$"
+          }
+        }
+      ]
+    },
+    {
       "id": "native-upscaled-foveated-stage",
       "state": "ready",
       "intent": [],

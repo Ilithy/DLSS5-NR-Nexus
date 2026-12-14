@@ -1,3 +1,4 @@
+import ctypes
 import itertools
 from pathlib import Path
 import random
@@ -40,7 +41,7 @@ class BridgeCurseSceneTests(unittest.TestCase):
         }
         self.assertEqual(scene.classify(ambiguous, mixed)[0], "unknown")
 
-    def run_route(self, captures, *, seconds=10, expect_timeout=False):
+    def run_route(self, captures, *, seconds=10, expect_timeout=False, continued=True):
         out = self.root / self._testMethodName
         out.mkdir()
         frames = iter(captures)
@@ -67,21 +68,25 @@ class BridgeCurseSceneTests(unittest.TestCase):
         desktop.capture.side_effect = capture
         with patch.dict(sys.modules, desktop=desktop):
             if expect_timeout:
-                with self.assertRaisesRegex(TimeoutError, "did not confirm checkpoint"):
+                phase = "checkpoint" if continued else "main menu"
+                with self.assertRaisesRegex(TimeoutError, "did not confirm " + phase):
                     run()
                 result = None
             else:
                 result = run()
             desktop.park_cursor.assert_called_once_with(
                 owner, client_point=scene.CONTINUE_POINT, activate=False)
-            desktop.click.assert_called_once_with(owner, *scene.CONTINUE_POINT, activate=False)
+            if continued:
+                desktop.click.assert_called_once_with(owner, *scene.CONTINUE_POINT, activate=False)
+            else:
+                desktop.click.assert_not_called()
         return out, result, event, desktop, owner
 
     def test_content_continue_and_confirmed_gameplay(self):
         captures = [
             ("checkpoint", True), ("checkpoint", True),
             ("content-screen", True), ("content-screen", True), ("content-screen", True),
-            ("main-menu", True), ("main-menu", True), ("main-menu", True),
+            *[("main-menu", True)] * 14,
             ("checkpoint", False), ("unknown", False), ("checkpoint", True), ("checkpoint", True),
         ]
         out, result, event, desktop, owner = self.run_route(captures)
@@ -94,11 +99,16 @@ class BridgeCurseSceneTests(unittest.TestCase):
         with Image.open(out / result["image"]) as frame:
             self.assertEqual(scene.classify(frame, self.references)[0], "checkpoint")
 
+    def test_disappearing_hovered_menu_is_not_clicked(self):
+        captures = itertools.chain([("main-menu", True)] * 3, itertools.repeat(("unknown", True)))
+        _, _, event, _, _ = self.run_route(captures, seconds=3, expect_timeout=True, continued=False)
+        event.assert_not_called()
+
     def test_unknown_post_continue_image_never_counts_as_gameplay(self):
         captures = itertools.chain(
-            [("main-menu", True)] * 2, itertools.repeat(("unknown", True)),
+            [("main-menu", True)] * 14, itertools.repeat(("unknown", True)),
         )
-        out, _, event, desktop, _ = self.run_route(captures, seconds=2, expect_timeout=True)
+        out, _, event, desktop, _ = self.run_route(captures, seconds=4, expect_timeout=True)
         desktop.key.assert_not_called()
         desktop.require_foreground.assert_not_called()
         self.assertEqual(event.call_args_list, [call("bridge_curse_navigation", state="main-menu",
@@ -117,12 +127,30 @@ class BridgeCurseSceneTests(unittest.TestCase):
         desktop.windows.return_value = [warning]
         self.assertEqual(scene._owned_foreground(owner, desktop, warning["hwnd"]), warning)
         desktop.u.EnumChildWindows.side_effect = lambda hwnd, callback, _: callback(hwnd, 0)
-        desktop.u.GetWindowTextW.side_effect = lambda _hwnd, text, _length: setattr(text, "value", "Other dialog")
+        desktop.u.GetWindowThreadProcessId.side_effect = lambda _, pid: setattr(pid._obj, "value", warning["pid"])
+
+        def read(_, message, limit, address, flags, timeout, count):
+            if (message, limit, flags, timeout) != (0x000D, 256, 0x0002, 150):
+                return 0
+            text = (ctypes.c_wchar * limit).from_address(address)
+            text.value = caption
+            count._obj.value = len(caption)
+            return 1
+
+        caption = "Other dialog"
+        desktop.u.SendMessageTimeoutW.side_effect = read
         with self.assertRaisesRegex(RuntimeError, "does not match"):
             scene._require_save_warning(warning, desktop)
-        desktop.u.GetWindowTextW.side_effect = (
-            lambda _hwnd, text, _length: setattr(text, "value", "储存设定档时发生异常"))
+        caption = "储存设定档时发生异常"
         scene._require_save_warning(warning, desktop)
+        desktop.u.GetWindowThreadProcessId.side_effect = lambda _, pid: setattr(pid._obj, "value", 41)
+        with self.assertRaisesRegex(RuntimeError, "does not match"):
+            scene._require_save_warning(warning, desktop)
+        self.assertEqual(desktop.u.SendMessageTimeoutW.call_count, 2)
+        desktop.u.GetWindowThreadProcessId.side_effect = lambda _, pid: setattr(pid._obj, "value", warning["pid"])
+        desktop.u.SendMessageTimeoutW.side_effect = lambda *_: 0
+        with self.assertRaisesRegex(RuntimeError, "does not match"):
+            scene._require_save_warning(warning, desktop)
 
 
 if __name__ == "__main__":

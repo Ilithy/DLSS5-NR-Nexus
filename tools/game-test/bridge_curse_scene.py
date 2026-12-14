@@ -10,6 +10,9 @@ from PIL import Image
 CLIENT_SIZE = (3840, 2160)
 CONTINUE_POINT = (220, 1020)
 POLL_SECONDS = .22
+# The selected row can match before the menu transition has finished.
+# Keep checking the hovered menu under the original navigation deadline.
+CONTINUE_HOVER_SECONDS = 2
 REFERENCES = {
     "content-screen": ((30, 19, 130, 49), .80),
     "main-menu": ((7, 39, 21, 47), .88),
@@ -75,12 +78,26 @@ def _owned_foreground(owner, desktop, foreground):
 
 def _require_save_warning(window, desktop):
     captions = []
+    # GetWindowTextW cannot reliably read a control owned by another
+    # process. Only query this game's visible dialog children, with a
+    # bounded WM_GETTEXT so a hung window cannot stall protected recovery.
+    W = desktop.W
+    send = desktop.u.SendMessageTimeoutW
+    send.argtypes = [W.HWND, W.UINT, W.WPARAM, W.LPARAM, W.UINT, W.UINT, ctypes.POINTER(ctypes.c_size_t)]
+    send.restype = W.LPARAM
+    wm_gettext, abort_if_hung = 0x000D, 0x0002
 
     @ctypes.WINFUNCTYPE(desktop.W.BOOL, desktop.W.HWND, desktop.W.LPARAM)
     def read_caption(hwnd, _):
+        pid = W.DWORD()
+        desktop.u.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value != window["pid"] or not desktop.u.IsWindowVisible(hwnd):
+            return True
         caption = ctypes.create_unicode_buffer(256)
-        desktop.u.GetWindowTextW(hwnd, caption, len(caption))
-        captions.append(caption.value)
+        count = ctypes.c_size_t()
+        if send(hwnd, wm_gettext, len(caption), ctypes.addressof(caption), abort_if_hung, 150, ctypes.byref(count)):
+            if 0 < count.value < len(caption):
+                captions.append(caption.value)
         return True
 
     desktop.u.EnumChildWindows(window["hwnd"], read_caption, 0)
@@ -96,6 +113,7 @@ def navigate(owner, output, references, deadline, event, *, tick=time.monotonic,
     probe = output / "latest.png"
     until = min(deadline, tick() + 31)
     content_sent = continued = False
+    hovered_at = None
     last, consecutive = "unknown", 0
     scores = {}
     acknowledged_warnings = set()
@@ -112,8 +130,10 @@ def navigate(owner, output, references, deadline, event, *, tick=time.monotonic,
             continue
         if active["hwnd"] != owner["hwnd"]:
             if active["hwnd"] not in acknowledged_warnings:
+                dialog = output / "bridge-curse-dialog.png"
+                desktop.capture(active, dialog, activate=False)
                 _require_save_warning(active, desktop)
-                desktop.capture(active, output / "bridge-curse-save-warning.png", activate=False)
+                dialog.replace(output / "bridge-curse-save-warning.png")
                 desktop.key(active, "ENTER", seconds=.20, activate=False)
                 acknowledged_warnings.add(active["hwnd"])
                 event("bridge_curse_navigation", state="protected-save-warning", hwnd=active["hwnd"])
@@ -124,6 +144,8 @@ def navigate(owner, output, references, deadline, event, *, tick=time.monotonic,
             stage, scores = classify(frame, references)
         if stage == "checkpoint" and (stats["dark_fraction"] >= .75 or stats["std_luma"] < 8):
             stage = "unknown"
+        if stage != "main-menu":
+            hovered_at = None
         consecutive = consecutive + 1 if stage == last else 1
         last = stage
         if tick() >= until:
@@ -136,12 +158,15 @@ def navigate(owner, output, references, deadline, event, *, tick=time.monotonic,
                 until = min(until, tick() + 14)
                 event("bridge_curse_navigation", state=stage, scores=scores)
             elif not continued and stage == "main-menu":
-                probe.replace(output / "bridge-curse-main-menu.png")
-                desktop.park_cursor(owner, client_point=CONTINUE_POINT, activate=False)
-                desktop.click(owner, *CONTINUE_POINT, activate=False)
-                continued = True
-                until = min(deadline, tick() + 27)
-                event("bridge_curse_navigation", state=stage, scores=scores)
+                if hovered_at is None:
+                    desktop.park_cursor(owner, client_point=CONTINUE_POINT, activate=False)
+                    hovered_at = tick()
+                elif tick() - hovered_at >= CONTINUE_HOVER_SECONDS:
+                    probe.replace(output / "bridge-curse-main-menu.png")
+                    desktop.click(owner, *CONTINUE_POINT, activate=False)
+                    continued = True
+                    until = min(deadline, tick() + 27)
+                    event("bridge_curse_navigation", state=stage, scores=scores)
             elif continued and stage == "checkpoint":
                 desktop.require_foreground(owner, "Bridge Curse checkpoint confirmation")
                 image = output / "bridge-curse-checkpoint.png"

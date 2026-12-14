@@ -16,8 +16,11 @@
   要求 Steam 已运行。runner 从已核对的 Steam 安装直接创建游戏进程，传入 `-dx12`，按子进程身份保护启动、窗口和退出。
   `-Preflight` 可先检查安装和候选；`-Scene continue -ReferenceDirectory <本地 D 盘参考图目录>`
   用同一 3840×2160 场景的 `content-screen.png`、`main-menu.png`、`checkpoint.png` 确认警告页、继续和进档。
-  参考图与当前游戏语言和 HDR／SDR 模式对应。识别到本次进程的已知存档保护警告时，runner 会确认该对话框再继续，
-  并保护配置和存档至进程退出。进档后可传 `-CaptureScript` 和 `-CaptureSeconds` 启动采集。
+  光标移到“继续”后，须在原启动时限内持续两秒确认主菜单才能点击，画面变化会重新确认。
+  参考图与当前游戏语言和 HDR／SDR 模式对应。runner 仅在核对本次进程、可见对话框与已知存档保护警告的完整匹配条件后确认，
+  跨进程子控件文字读取有超时上限。无法识别时保留现场并停止输入，配置和存档保护持续至退出恢复。
+  `python -B tools/game-test/test_bridge_curse_scene.py` 离线检查匹配和拒绝分支。实机已验证普通进档和未知弹窗停止，已知警告的自动确认待实机复核。
+  进档后可传 `-CaptureScript` 和 `-CaptureSeconds` 启动采集。
 - **最终幻想 XV Steam**：`./tools/game-test/run-steam-game.ps1 -Game ffxv -Scene hammerhead-05 -Preflight`。
   复用已实机用过的游戏直启和手柄进 05 存档流程。需要通过本地存档、配置、参考图和手柄工具预检。`window` 仅检查窗口入口；迁入版尚待正式实机验证。
 - **仙剑奇侠传 7 Steam／DX12**：`./tools/game-test/run-steam-game.ps1 -Game pal7 -Scene continue-103 -Preflight`。

@@ -141,6 +141,7 @@
 #include "temporal/dynamic_fg_policy.hpp"
 #include "temporal/standalone_vfg_async_window.hpp"
 #include "temporal/standalone_xefg_present_adapter.hpp"
+#include "temporal/xefg_streamline_provider.hpp"
 #include "temporal/standalone_xefg_virtual_camera.hpp"
 #include "temporal/standalone_source_frame.hpp"
 #include "temporal/standalone_camera_events.hpp"
@@ -2283,6 +2284,8 @@ inline constexpr uint32_t kAmdAnalysisDetail = static_cast<uint32_t>(temporal_ba
 inline constexpr uint32_t kAmdAnalysisSize = static_cast<uint32_t>(temporal_backend::AmdAnalysisSize::ORIGINAL_SOURCE);
 inline constexpr uint32_t kNvofPreset = static_cast<uint32_t>(temporal_backend::NvofQuality::QUALITY);
 inline constexpr bool kStandaloneXeFGPresentPacing = false;
+inline constexpr bool kStandaloneXeFGTensorCore = false;
+inline constexpr bool kStandaloneXeFGStreamline = false;
 inline constexpr uint32_t kStandaloneXeFGHighMultiplierPacing =
     static_cast<uint32_t>(temporal_backend::standalone_xefg::PacingMode::DRIVER_PREFERRED);
 inline constexpr bool kStandaloneXeFGDx11CopyOrder = false;
@@ -2630,11 +2633,13 @@ inline std::atomic_uint32_t independent_vfg_dynamic_target_limit{0};
 inline std::atomic_uint32_t independent_xefg_dynamic_target_limit{0};
 inline std::atomic_bool independent_vfg_prefer_driver{false};
 // These preferences are sampled when creating a standalone XeFG swap chain.
+inline std::atomic_bool standalone_xefg_tensor_core{defaults::kStandaloneXeFGTensorCore};
+inline std::atomic_bool standalone_xefg_streamline{defaults::kStandaloneXeFGStreamline};
 inline std::atomic_bool standalone_xefg_present_pacing{defaults::kStandaloneXeFGPresentPacing};
 inline std::atomic_bool standalone_xefg_dx11_copy_order{defaults::kStandaloneXeFGDx11CopyOrder};
 inline std::atomic_bool standalone_xefg_high_priority_display_queue{defaults::kStandaloneXeFGHighPriorityDisplayQueue};
 inline std::atomic_uint32_t standalone_xefg_high_multiplier_pacing{defaults::kStandaloneXeFGHighMultiplierPacing};
-inline constexpr std::array<std::string_view, 36> independent_temporal_parameters{
+inline constexpr std::array<std::string_view, 38> independent_temporal_parameters{
     "NRNativeDlaa", "NRMotionEstimator", "NRAmdAnalysisDetail", "NRAmdAnalysisSize",
     "NRAmdAnalysisWidth", "NRAmdAnalysisPercent", "NRAmdFlowRefinement", "NRNvofPreset", "NRNvofOutputGrid",
     "NRNvofAnalysisWidth", "NRNvofTemporalHints", "NRNvofAnalysisSize", "NRNvofSourcePercent",
@@ -2643,6 +2648,7 @@ inline constexpr std::array<std::string_view, 36> independent_temporal_parameter
     ui::independent_fg_panel::kOutputFpsKey,
     presets::XEFG_PRESENT_PACING_KEY, presets::XEFG_DX11_COPY_ORDER_KEY, presets::XEFG_DISPLAY_QUEUE_PRIORITY_KEY,
     presets::XEFG_HIGH_MULTIPLIER_PACING_KEY,
+    ui::independent_fg_panel::kXeFGTensorCoreKey, ui::independent_fg_panel::kXeFGStreamlineKey,
     "NRIndependentFfxSafetyMarginMs", "NRIndependentFfxVariance", "NRIndependentFfxHybridSleep",
     "NRIndependentFfxHybridSpin", "NRIndependentFfxFenceEvent", ui::independent_fg_panel::kVfgPreferDriverKey,
     ui::independent_fg_panel::kVfgDynamicKey, ui::independent_fg_panel::kVfgDynamicMaximumKey,
@@ -23416,6 +23422,22 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedCreateFeatureSlot(
   // Every pass-through takes its NGX turn (ngx_serial.hpp).
   const auto real = ngx_serial::Serialized(
       reinterpret_cast<decltype(&NVSDK_NGX_D3D12_CreateFeature)>(ngx_slot_real[Slot].create));
+  using temporal_backend::standalone_xefg::streamline::Provider;
+  if (feature == NVSDK_NGX_Feature_FrameGeneration && Provider::Recording(Slot, command_list)) {
+    const auto result = real(command_list, feature, parameters, output_handle);
+    if (NVSDK_NGX_SUCCEED(result)
+        && (output_handle == nullptr || !Provider::OnCreate(command_list, feature, result, *output_handle, Slot))) {
+      // A successful, unbound handle would run a different model. Retire
+      // only the feature just created by the owned SL session.
+      if (output_handle != nullptr && *output_handle != nullptr) {
+        const auto release = ngx_serial::Serialized(
+            reinterpret_cast<decltype(&NVSDK_NGX_D3D12_ReleaseFeature)>(ngx_slot_real[Slot].release));
+        release(std::exchange(*output_handle, nullptr));
+      }
+      return NVSDK_NGX_Result_FAIL_InvalidParameter;
+    }
+    return result;
+  }
   CallbackScope callback_scope;
   // A plugin copy forwarding into the core copy re-enters here on this
   // thread; the outermost entry records the create once (NgxNesting).
@@ -26188,6 +26210,8 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureSlot(
 #endif
   debug::TouchNgxEval();
   ngx_entry_evaluate[Slot].fetch_add(1, std::memory_order_relaxed);
+  if (const auto result = temporal_backend::standalone_xefg::streamline::Provider::TryEvaluate(
+          command_list, handle, parameters, Slot)) return *result;
   const auto real = ngx_serial::Serialized(
       reinterpret_cast<decltype(&NVSDK_NGX_D3D12_EvaluateFeature)>(ngx_slot_real[Slot].evaluate));
   CallbackScope callback_scope;
@@ -26618,6 +26642,8 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureCSlot(
     PFN_NVSDK_NGX_ProgressCallback_C callback) {
   debug::TouchNgxEval();
   ngx_entry_evaluate_c[Slot].fetch_add(1, std::memory_order_relaxed);
+  if (const auto result = temporal_backend::standalone_xefg::streamline::Provider::TryEvaluate(
+          command_list, handle, parameters, Slot)) return *result;
   const auto real = ngx_serial::Serialized(
       reinterpret_cast<decltype(&NVSDK_NGX_D3D12_EvaluateFeature_C)>(
           ngx_slot_real[Slot].evaluate_c));
@@ -26961,6 +26987,7 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedReleaseFeatureSlot(NVSDK_NGX_Handle* ha
   ngx_entry_release[Slot].fetch_add(1, std::memory_order_relaxed);
   const auto real = ngx_serial::Serialized(
       reinterpret_cast<decltype(&NVSDK_NGX_D3D12_ReleaseFeature)>(ngx_slot_real[Slot].release));
+  if (temporal_backend::standalone_xefg::streamline::Provider::OnRelease(handle, Slot)) return real(handle);
   bool foreign_last_feature = false;
   // Spans real(): a plugin copy's release forwarding into the core copy is
   // recorded once, by the outermost entry (NgxNesting).
@@ -28496,6 +28523,7 @@ inline NgxHookRetry streamline_retry;
 inline uint64_t streamline_unhookable_image = 0;
 
 inline void InstallStreamlineHooks(bool allow_active_plugin_lookup = false) {
+  if (temporal_backend::standalone_xefg::streamline::Host::Owned()) return;
   // A Vulkan process: the Streamline layer's tags are Vulkan handles, which
   // the fallback cannot read; NR on Vulkan reaches Streamline's DLSS through
   // the NGX Vulkan exports (vulkan_path.hpp).  Hooks installed before the
@@ -28963,7 +28991,7 @@ inline void OnInitDevice(reshade::api::device* device) {
     }
   }
   fg::native_options::Configure(OnNativeFgOptions, OnNativePresentObserved);
-  fg::native_options::Poll();
+  if (!temporal_backend::standalone_xefg::streamline::Host::Owned()) fg::native_options::Poll();
   // The Direct3D 11 bridge's own private device (ReShade wraps it like any
   // other): not a D3D12 game, so none of the D3D12 half below applies.
   if (bridge_creating_device) return;
@@ -29031,7 +29059,7 @@ inline void OnInitDevice(reshade::api::device* device) {
 inline void OnInitSwapchain(reshade::api::swapchain* swapchain, bool /*resize*/) {
   ConfigureOrdinaryPresentOwner();
   fg::native_options::Configure(OnNativeFgOptions, OnNativePresentObserved);
-  fg::native_options::Poll();
+  if (!temporal_backend::standalone_xefg::streamline::Host::Owned()) fg::native_options::Poll();
   fg::xefg::Configure(fg_service::Service, fg_service::PrepareCapture, fg_service::Retire,
       fg_service::Requested, present_block_hudless.load(std::memory_order_relaxed),
       xefg_sdk_detours_enabled.load(std::memory_order_relaxed), fg_service::PrepareRuntime);
@@ -32519,7 +32547,7 @@ inline void OnPresent(
   // "did the addon get ticked", not "did it get far".
   fg::xefg::Poll(false);
   presents_observed.fetch_add(1, std::memory_order_relaxed);
-  fg::native_options::Poll(+[]() noexcept -> fg::native_options::ActiveOptions {
+  const auto lookup_native_options = +[]() noexcept -> fg::native_options::ActiveOptions {
     // A title can ship Streamline for super resolution alone. Looking up a
     // missing feature logs an SDK error; wait for actual native FG evidence
     // before asking the host about it, independent of any module filename.
@@ -32538,7 +32566,8 @@ inline void OnPresent(
         .present1 = StreamlineFeatureLookupSeh(lookup, sl::kFeatureDLSS_G, "slHookPresent1"),
         .state = StreamlineFeatureLookupSeh(lookup, sl::kFeatureDLSS_G, "slDLSSGGetState"),
         .common = StreamlineFeatureLookupSeh(lookup, sl::kFeatureCommon, "slEvaluateFeature")};
-  });
+  };
+  if (!temporal_backend::standalone_xefg::streamline::Host::Owned()) fg::native_options::Poll(lookup_native_options);
   // The foreign-session discriminator (P4 A1): the presenting queue's device
   // API.  Two relaxed loads and two stores on the present thread; the sticky
   // flags are what keep every foreign-path install out of D3D12 sessions.
@@ -32719,7 +32748,8 @@ inline void OnPresent(
   // on a slow cadence so the present path stays cheap; GetModuleHandleW
   // needs the loader lock, which is why it runs here, outside runtime_mutex.
   static std::atomic<uint32_t> escalation_poll{0};
-  if (!streamline_hooks_enabled.load(std::memory_order_relaxed)
+  if (!temporal_backend::standalone_xefg::streamline::Host::Owned()
+      && !streamline_hooks_enabled.load(std::memory_order_relaxed)
       && !streamline_auto_escalated.load(std::memory_order_relaxed)
       && streamline_escalation_allowed.load(std::memory_order_relaxed)
       && streamline_escalation_deficits.load(std::memory_order_relaxed) >= 60u
@@ -32879,6 +32909,7 @@ inline void OnPresent(
   if (enabled.load(std::memory_order_relaxed)
       && hooks_enabled.load(std::memory_order_relaxed)
       && !streamline_hooks_enabled.load(std::memory_order_relaxed)
+      && !temporal_backend::standalone_xefg::streamline::Host::Owned()
       && ngx_any_hooked.load(std::memory_order_relaxed)
       && successful_evaluations.load() == 0
       && successful_pre_sr_evaluations.load() == 0
@@ -33132,6 +33163,7 @@ inline std::optional<double> ParseIndependentTemporalParameterValue(size_t index
   if (key == "NRIndependentXeFGFrames"
       && (number == 0 || number > ui::independent_fg_panel::kMaxSavedXeFGInterpolations)) return {};
   if ((key == presets::XEFG_PRESENT_PACING_KEY || key == presets::XEFG_DX11_COPY_ORDER_KEY
+       || key == ui::independent_fg_panel::kXeFGTensorCoreKey || key == ui::independent_fg_panel::kXeFGStreamlineKey
        || key == presets::XEFG_DISPLAY_QUEUE_PRIORITY_KEY || key == ui::independent_fg_panel::kVfgPreferDriverKey) && number > 1) return {};
   if (key == presets::XEFG_HIGH_MULTIPLIER_PACING_KEY
       && number > static_cast<uint32_t>(temporal_backend::standalone_xefg::PacingMode::NEXUS_SOFTWARE)) return {};
@@ -33615,6 +33647,12 @@ inline constexpr Setting kSetIndependentXeFGDynamic{
 inline constexpr Setting kSetIndependentXeFGDynamicMaximum{
     ui::independent_fg_panel::kXeFGDynamicMaximumKey, &independent_xefg_dynamic_maximum,
     ui::independent_fg_panel::kDefaultDynamicMaximum, SettingEffect::kNone};
+inline constexpr Setting kSetXeFGTensorCore{
+    ui::independent_fg_panel::kXeFGTensorCoreKey, &standalone_xefg_tensor_core, defaults::kStandaloneXeFGTensorCore,
+    SettingEffect::kNone};
+inline constexpr Setting kSetXeFGStreamline{
+    ui::independent_fg_panel::kXeFGStreamlineKey, &standalone_xefg_streamline, defaults::kStandaloneXeFGStreamline,
+    SettingEffect::kNone};
 inline constexpr Setting kSetXeFGPresentPacing{
     presets::XEFG_PRESENT_PACING_KEY, &standalone_xefg_present_pacing, defaults::kStandaloneXeFGPresentPacing, SettingEffect::kNone};
 inline constexpr Setting kSetXeFGHighMultiplierPacing{
@@ -34244,6 +34282,7 @@ inline constexpr const Setting* kFrameGenerationSettings[] = {
     &kSetIndependentVfgMultiplier, &kSetIndependentVfgModel, &kSetVfgPreferDriver,
     &kSetIndependentVfgDynamic, &kSetIndependentVfgDynamicMaximum, &kSetIndependentFgDynamicTarget,
     &kSetIndependentXeFGDynamic, &kSetIndependentXeFGDynamicMaximum,
+    &kSetXeFGTensorCore, &kSetXeFGStreamline,
     &kSetIndependentVfgTargetLimit, &kSetIndependentXeFGTargetLimit,
     &kSetXeFGInterpolations, &kSetXeFGPresentPacing, &kSetXeFGDx11CopyOrder, &kSetXeFGDisplayQueuePriority, &kSetXeLLOutputFps,
     &kSetXeFGHighMultiplierPacing, &kSetIndependentFgOutputFps,
@@ -36178,7 +36217,9 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   const bool vfg_can_choose_pacing = vfg_controls
       && (dynamic_controls ? kSetIndependentVfgDynamicMaximum.Get()
                            : independent_vfg_multiplier.load(std::memory_order_relaxed)) > panel::kMinVfgMultiplier;
-  if (xefg_controls) {
+  const bool xefg_window = intel && actual.owner == panel::Owner::NEXUS_XEFG;
+  const bool streamline_hosted = xefg_window && intel->streamline_hosted;
+  if (xefg_controls && !streamline_hosted && kSetXeFGStreamline.Get() == 0.f) {
     ImGui::TextWrapped("%s", text.Tr(
         "For the best experience, set the frame rate limit in your graphics driver or RTSS to 3–4 FPS below your display refresh rate and enable VSync."));
   } else if (vfg_controls) {
@@ -36191,7 +36232,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
             : "For NVIDIA VFG, turn off in-game VSync and use the FG output FPS limit below "
               "instead of limiting FPS in the graphics driver or RTSS."));
   }
-  const auto legacy_fps = xell_output_fps.load(std::memory_order_relaxed);
+  const auto legacy_fps = (streamline_hosted ? 0u : xell_output_fps.load(std::memory_order_relaxed));
   const auto inherited_fps = (!vulkan_output && requested_engine == panel::Engine::INTEL_XEFG ? legacy_fps : 0u);
   const auto saved_cap = SavedIndependentFgOutputFps();
   const auto draw_fg_fps = [](const char* id, const Setting& setting, uint32_t shown) {
@@ -36233,7 +36274,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     }
   } else if (actual.enabled == false) {
     ImGui::TextUnformatted(ui::Tr("Off"));
-  } else if (actual.owner == panel::Owner::NEXUS_XEFG && intel && intel->settings.xell_mode_valid
+  } else if (xefg_window && !streamline_hosted && intel->settings.xell_mode_valid
              && intel->settings.xell_minimum_interval_us != 0) {
     ImGui::TextWrapped("%u FPS · %s", (std::max)(1u, 1'000'000u / intel->settings.xell_minimum_interval_us),
                        ui::Tr("XeLL target, limiter unconfirmed"));
@@ -36402,7 +36443,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     }
     ImGui::PopID();
     const bool wants_dynamic = kSetIndependentXeFGDynamic.Get() != 0.f;
-    const auto* dynamic = (wants_dynamic && intel && actual.owner == panel::Owner::NEXUS_XEFG && intel->dynamic.intent != 0
+    const auto* dynamic = (wants_dynamic && xefg_window && intel->dynamic.intent != 0
         ? &intel->dynamic : nullptr);
     const auto multiplier_label = [&](uint32_t multiplier) {
       return multiplier >= 2 && multiplier <= std::size(kMultipliers) + 1
@@ -36413,7 +36454,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
         : xefg_interpolations.load(std::memory_order_relaxed);
     using temporal_backend::standalone_xefg::PacingMode;
     const auto pacing_mode = static_cast<PacingMode>(standalone_xefg_high_multiplier_pacing.load(std::memory_order_relaxed));
-    const bool dynamic_pacing_unavailable = dynamic != nullptr && dynamic->accepted_mask == 1u && chosen > 1
+    const bool dynamic_pacing_unavailable = !streamline_hosted && dynamic != nullptr && dynamic->BaseOnly() && chosen > 1
         && pacing_mode == PacingMode::NVIDIA_DRIVER && intel->settings.requested.interpolations == chosen
         && intel->settings.requested.pacing_mode == pacing_mode && intel->settings.pacing_unavailable;
     if (wants_dynamic && dynamic_controls) {
@@ -36444,7 +36485,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
       draw_target_limit(kSetIndependentXeFGTargetLimit, dynamic != nullptr ? dynamic->external_output : 0u,
                         intel && intel->driver_limit_configured);
       ImGui::TextWrapped("%s: %s", ui::Tr("This window"),
-          dynamic == nullptr ? ui::Tr("Unconfirmed") : dynamic->accepted_mask == 1u
+          dynamic == nullptr ? ui::Tr("Unconfirmed") : dynamic->BaseOnly()
               ? ui::Tr("Base frames only") : multiplier_label(dynamic->applied));
       if (dynamic == nullptr || (dynamic->applied == 0 && !dynamic_pacing_unavailable)) {
         ImGui::TextWrapped("%s", ui::Tr(dynamic != nullptr
@@ -36459,7 +36500,10 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
           }
         }
         if (dynamic->physical_fps > 0.) {
-          ImGui::TextWrapped("%s: %.1f", ui::Tr(panel::RateLabel(panel::RateBasis::PHYSICALLY_ACCEPTED)), dynamic->physical_fps);
+          const char* label = dynamic->evidence == temporal_backend::dynamic_fg::Evidence::STREAMLINE_REPORTED
+              ? output_framerate::SourceText(output_framerate::Source::INDEPENDENT_STREAMLINE)
+              : panel::RateLabel(panel::RateBasis::PHYSICALLY_ACCEPTED);
+          ImGui::TextWrapped("%s: %.1f", ui::Tr(label), dynamic->physical_fps);
         }
         if (dynamic->goal.effective > 0.) {
           ImGui::TextWrapped("%s: %.1f FPS", ui::Tr("Effective target FPS"), dynamic->goal.effective);
@@ -36469,7 +36513,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
         }
       }
     }
-    if (intel && actual.owner == panel::Owner::NEXUS_XEFG) {
+    if (xefg_window) {
       using IntelSetting = temporal_backend::standalone_xefg::SettingState;
       const auto& observed = intel->settings;
       if (!wants_dynamic && (observed.requested.interpolations != chosen || observed.interpolation_state == IntelSetting::WAITING)) {
@@ -36483,6 +36527,19 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
         ImGui::Text("%s: %u", ui::Tr("Generated frames reported by SDK"), observed.last_sdk_interpolations);
       }
     }
+    ToggleSetting(text, kSetXeFGTensorCore, "Tensor Core acceleration (experimental)",
+        "Accelerate supported XeSS-FG operations on NVIDIA RTX. Requires xefg_cuda_layers.fatbin. Restart the game to apply.", true);
+    if (xefg_window && intel->tensor_requested) {
+      ImGui::TextWrapped("%s", ui::Tr(intel->tensor_active
+          ? "Tensor Cores used in this window." : "No Tensor Core activity detected in this window."));
+    }
+    ToggleSetting(text, kSetXeFGStreamline, "Streamline pacing (experimental)",
+        "Use NVIDIA Streamline and Reflex to present XeSS-FG frames. Requires the Streamline runtime. Restart the game to apply.", true);
+    if (xefg_window && intel->streamline_requested) {
+      ImGui::TextWrapped("%s", ui::Tr(streamline_hosted && !intel->settings.pacing_unavailable
+          ? "Streamline connected. The XeLL frame limit is off." : "Streamline is unavailable in this window."));
+    }
+    const char* pacing_label = (streamline_hosted || kSetXeFGStreamline.Get() != 0.f ? "Fallback pacing" : "Frame pacing");
     constexpr const char* kPacingModes[] = {"Prefer NVIDIA driver", "Intel SDK", "NVIDIA driver", "Nexus pacing"};
     constexpr uint32_t kPacingModeValues[] = {
         static_cast<uint32_t>(PacingMode::DRIVER_PREFERRED),
@@ -36490,22 +36547,24 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
         static_cast<uint32_t>(PacingMode::NVIDIA_DRIVER),
         static_cast<uint32_t>(PacingMode::NEXUS_SOFTWARE)};
     if (!wants_dynamic && chosen == 1) {
-      ui::RowLabel("Frame pacing");
+      ui::RowLabel(pacing_label);
       ImGui::TextUnformatted(ui::Tr("Nexus pacing"));
     } else {
-      ChoiceSetting(text, kSetXeFGHighMultiplierPacing, "Frame pacing", kPacingModes, nullptr, {}, kPacingModeValues);
+      ChoiceSetting(text, kSetXeFGHighMultiplierPacing, pacing_label, kPacingModes, nullptr, {}, kPacingModeValues);
     }
     ui::RowLabel("Current pacing");
     const char* current_pacing = ui::XeFGPacingOwnerLabel(temporal_backend::PacingOwner::UNCONFIRMED);
     constexpr const char* unavailable_pacing = "The selected pacing provider is unavailable. Only base frames are displayed.";
-    if (wants_dynamic) {
+    if (streamline_hosted && intel->settings.pacing_unavailable) {
+      current_pacing = unavailable_pacing;
+    } else if (wants_dynamic) {
       if (dynamic_pacing_unavailable) {
         current_pacing = unavailable_pacing;
       } else if (dynamic != nullptr && dynamic->applied >= 2) {
         current_pacing = ui::XeFGPacingOwnerLabel(dynamic->first_owner);
       }
-    } else if (intel && actual.owner == panel::Owner::NEXUS_XEFG && intel->settings.requested.interpolations == chosen
-        && (chosen == 1 || intel->settings.requested.pacing_mode == pacing_mode)) {
+    } else if (xefg_window && intel->settings.requested.interpolations == chosen
+        && (chosen == 1 || streamline_hosted || intel->settings.requested.pacing_mode == pacing_mode)) {
       const auto& observed = intel->settings;
       if (observed.interpolation_state == temporal_backend::standalone_xefg::SettingState::RECREATE_REQUIRED) {
         current_pacing = "Frame generation needs to be rebuilt for this window.";
@@ -36544,7 +36603,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
       ImGui::EndCombo();
     }
     ImGui::EndDisabled();
-    if (actual.owner == panel::Owner::NEXUS_XEFG && runtime != nullptr) {
+    if (actual.owner == panel::Owner::NEXUS_XEFG && !streamline_hosted && runtime != nullptr) {
       ui::DrawDisplayedFrameIntervals(temporal_backend::client::ReadDisplayIntervalsDxgi(
           xefg_frontend, static_cast<HWND>(runtime->get_hwnd()), xefg_generation));
     }
@@ -36616,6 +36675,10 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   };
   restart(status.enable_restart, "Independent frame generation");
   restart(status.engine_restart, "Independent FG engine");
+  if (xefg_controls && intel && actual.installed_engine == panel::Engine::INTEL_XEFG) {
+    restart(intel->tensor_requested != (kSetXeFGTensorCore.Get() != 0.f), "Tensor Core acceleration (experimental)");
+    restart(intel->streamline_requested != (kSetXeFGStreamline.Get() != 0.f), "Streamline pacing (experimental)");
+  }
   restart(status.single_color_restart, "XeFG single-color processing");
   restart(status.hook_restart, "Hook policy");
   if (!external && actual.vfg_failure && status.progress == panel::Progress::UNAVAILABLE) {
@@ -36666,6 +36729,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   };
   rate_detail(panel::RateBasis::APPLICATION, application_fps);
   if (reported.available && (reported.source == output_framerate::Source::XEFG_STATUS
+                            || reported.source == output_framerate::Source::INDEPENDENT_STREAMLINE
                             || reported.source == output_framerate::Source::NATIVE_STATE)) {
     rate_detail(panel::RateBasis::SDK_ESTIMATE, reported.fps);
   }
@@ -40472,6 +40536,8 @@ inline void LoadConfiguration() {
   auto saved_ffx_pacing = kDefaultFfxPacing;
   uint32_t saved_xefg_interpolations = 1, saved_xell_output_fps = 0;
   bool saved_xefg_present_pacing = defaults::kStandaloneXeFGPresentPacing;
+  bool saved_xefg_tensor_core = defaults::kStandaloneXeFGTensorCore;
+  bool saved_xefg_streamline = defaults::kStandaloneXeFGStreamline;
   uint32_t saved_xefg_high_multiplier_pacing = defaults::kStandaloneXeFGHighMultiplierPacing;
   bool saved_vfg_prefer_driver = false;
   bool saved_xefg_dx11_copy_order = defaults::kStandaloneXeFGDx11CopyOrder;
@@ -40629,6 +40695,8 @@ inline void LoadConfiguration() {
   read_temporal_setting(kSetNvofPreset, &saved_nvof_preset);
   read_temporal_setting(kSetXeFGInterpolations, &saved_xefg_interpolations);
   read_temporal_setting(kSetXeFGPresentPacing, &saved_xefg_present_pacing);
+  read_temporal_setting(kSetXeFGTensorCore, &saved_xefg_tensor_core);
+  read_temporal_setting(kSetXeFGStreamline, &saved_xefg_streamline);
   read_temporal_setting(kSetXeFGHighMultiplierPacing, &saved_xefg_high_multiplier_pacing);
   read_temporal_setting(kSetVfgPreferDriver, &saved_vfg_prefer_driver);
   read_temporal_setting(kSetXeFGDx11CopyOrder, &saved_xefg_dx11_copy_order);
@@ -41583,6 +41651,8 @@ inline void LoadConfiguration() {
   nvof_temporal_hints = saved_nvof_temporal_hints;
   xefg_interpolations = ui::independent_fg_panel::NormalizeSavedXeFGInterpolationCount(saved_xefg_interpolations);
   standalone_xefg_present_pacing.store(saved_xefg_present_pacing, std::memory_order_relaxed);
+  standalone_xefg_tensor_core.store(saved_xefg_tensor_core, std::memory_order_relaxed);
+  standalone_xefg_streamline.store(saved_xefg_streamline, std::memory_order_relaxed);
   standalone_xefg_high_multiplier_pacing.store(saved_xefg_high_multiplier_pacing, std::memory_order_relaxed);
   independent_vfg_prefer_driver.store(saved_vfg_prefer_driver, std::memory_order_relaxed);
   standalone_xefg_dx11_copy_order.store(saved_xefg_dx11_copy_order, std::memory_order_relaxed);
@@ -42440,7 +42510,8 @@ inline bool Shutdown(bool proof_gated) {
     // the mapped D3D12 observers so Create/Release between chains do not
     // disappear until the next Present. The callback drain still guards
     // all NR work, and full device/add-on teardown still removes the hooks.
-    UnhookInstalledDetours(/*keep_d3d12_source_hooks=*/proof_gated);
+    UnhookInstalledDetours(/*keep_d3d12_source_hooks=*/proof_gated
+        || temporal_backend::standalone_xefg::streamline::Host::Owned());
     // The queue detour stays installed; tracking is off while the state it
     // proves is released here, and re-arms at the end of this function.
     queue_tracking_active.store(false, std::memory_order_release);

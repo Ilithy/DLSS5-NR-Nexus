@@ -674,6 +674,8 @@ struct PresentStream {
   temporal_backend::client::MotionUseReceipt temporal_external_fg_motion;
   fg::xefg::ExternalSourceFrame external_source_frame;
   std::optional<temporal_backend::standalone_xefg_present::Diagnostics> temporal_xefg_ui;
+  bool temporal_xefg_tensor_logged = false;
+  bool temporal_xefg_streamline_logged = false;
   std::optional<temporal_backend::VfgStatusDxgi> temporal_vfg_status;
   bool temporal_fg_variable = false;
   temporal_backend::VfgPacingDxgi temporal_vfg_pacing;

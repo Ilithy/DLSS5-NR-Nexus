@@ -106,7 +106,12 @@ struct Options {
   standalone_xefg_output::ExternalReceiver external_receiver = nullptr;
   // The frontend's arbiter supplies the current cap, including zero upon
   // losing ownership. Sample outside the owner lock, even on a Present retry.
-  dynamic_fg::OutputLimitChoice (*read_output_fps)(void*, dynamic_fg::OutputLinkReference, uint32_t applied_auto) noexcept = nullptr;
+  dynamic_fg::OutputLimitChoice (*read_output_fps)(void*, dynamic_fg::OutputLinkReference, uint32_t applied_auto,
+                                                  bool xell_available) noexcept = nullptr;
+  bool tensor_acceleration = false;
+  sdk::tensor::NativeInterface native_interface = nullptr;
+  bool streamline_presentation = false;
+  std::shared_ptr<sdk::streamline::Session> streamline_session;
 };
 
 enum class InputState : uint32_t { BASE_ONLY, CAMERA_UNAVAILABLE, BASE_UNAVAILABLE, INITIALIZATION_MISMATCH, GUIDES_UNAVAILABLE, TAGGED, SDK_REJECTED, DEPTH_PAIR_UNAVAILABLE };
@@ -125,6 +130,10 @@ struct Diagnostics {
   std::optional<OutputLimitStatus> output_limit;
   sdk::DynamicStatus dynamic;
   bool driver_limit_configured = false;
+  bool tensor_requested = false;
+  bool tensor_active = false;
+  bool streamline_requested = false;
+  bool streamline_hosted = false;
 };
 
 struct DeferredFrame {
@@ -185,6 +194,7 @@ struct Owner {
   std::shared_mutex mutex;
   std::unique_ptr<sdk::Window> window = std::make_unique<sdk::Window>();
   std::unique_ptr<Handoff> handoff;
+  std::shared_ptr<standalone_xefg_output::PhysicalOutput> retiring_streamline_output;
   Options options;
   RetirementScope retirement_scope = RetirementScope::WINDOW;
   WindowStatusDx12 status;
@@ -257,7 +267,8 @@ struct Owner {
     const auto state = dynamic.Read();
     const auto& run = group.source.run;
     const bool current = run.intent == before.intent && run.multiplier == before.desired && (actual.mask & 1u) != 0;
-    const bool applied = current && (actual.mask & 3u) == 3u && run.multiplier == group.physical->multiplier;
+    const bool applied = current && ((actual.mask & 3u) == 3u || actual.streamline_presented != 0)
+        && run.multiplier == group.physical->multiplier;
     const auto goal = (current ? state.goal : dynamic_fg::Goal{});
     const bool closed_window = state.window_serial != 0 && state.window_serial != before.window_serial;
     const auto decision = (current && (state.intent != before.intent || closed_window) ? state.decision : dynamic_fg::Action::HOLD);
@@ -306,8 +317,11 @@ struct Owner {
 #endif
       } else {
         sdk::DynamicOutput::Delivery delivered{.source = group.source, .accepted_mask = actual.mask,
-            .multiplier = group.physical->multiplier, .first_owner = actual.phases[1].owner,
-            .rejected = group.rejected, .complete_range = actual.complete_range, .attempted = group.attempted};
+            .multiplier = group.physical->multiplier, .first_owner = actual.FirstOwner(),
+            .rejected = group.rejected, .complete_range = actual.complete_range, .attempted = group.attempted,
+            .streamline_presented = actual.streamline_presented,
+            .evidence = (options.streamline_session != nullptr ? dynamic_fg::Evidence::STREAMLINE_REPORTED
+                                                              : dynamic_fg::Evidence::PHYSICAL)};
         for (uint32_t phase = 0; phase < delivered.accepted_ns.size(); ++phase) {
           delivered.accepted_ns[phase] = sdk::sdk_direct::internal::ToNs(actual.phases[phase].returned);
         }
@@ -356,11 +370,12 @@ struct Owner {
 
   uint32_t OutputBudgetFrames() const noexcept {
     if (last_group_physical == nullptr) return last_group_frames;
-    const auto receipt = last_group_physical->Read();
-    const auto accepted = static_cast<uint32_t>(std::popcount(receipt.mask));
+    const auto group = last_group_physical->Read();
+    if (group.streamline_presented != 0) return group.streamline_presented;
+    const auto accepted = static_cast<uint32_t>(std::popcount(group.mask));
     // Past B no I can legally be inserted into this source. Before B, an
     // observed I is a lower bound, not permission to release the balance.
-    return (receipt.complete_range ? accepted : (std::max)(last_group_frames, accepted));
+    return (group.complete_range ? accepted : (std::max)(last_group_frames, accepted));
   }
 
   void ResetOutputLimit() noexcept {
@@ -392,7 +407,8 @@ struct Owner {
 
   dynamic_fg::OutputLimitChoice ReadLiveOutputLimit() const noexcept {
     if (options.read_output_fps == nullptr) return {};
-    return options.read_output_fps(options.context, OutputLinkEvidence(), applied_auto_limit.load(std::memory_order_acquire));
+    return options.read_output_fps(options.context, OutputLinkEvidence(), applied_auto_limit.load(std::memory_order_acquire),
+                                   options.streamline_session == nullptr);
   }
 
   void SetLiveOutputFps(dynamic_fg::OutputLimitChoice choice) noexcept {
@@ -417,6 +433,10 @@ inline IDXGISwapChain4* OutputControl(void* context) noexcept {
 }
 
 inline sdk::Settings SelectSourceSettings(Owner& owner, sdk::Settings requested) noexcept {
+  if (owner.options.streamline_session != nullptr) {
+    requested.pacing_mode = sdk::PacingMode::STREAMLINE;
+    requested.xell_minimum_interval_us = 0;
+  }
   if ((requested.dynamic.enabled || owner.selected.dynamic.enabled)
       && (owner.pending || owner.deferred.has_value() || owner.prepare_failure.has_value()
           || owner.retry_flags.has_value() || (owner.handoff != nullptr && owner.handoff->HasBaseRetry()))) {
@@ -451,6 +471,9 @@ inline sdk::Settings SelectSourceSettings(Owner& owner, sdk::Settings requested)
       // profile can legally create a different receiver for a higher request.
       maximum = (std::max)(maximum, runtime->compatibility_capacity + 1);
     }
+  }
+  if (owner.options.streamline_session != nullptr) {
+    maximum = (std::min)(maximum, owner.options.streamline_session->host.MaximumInterpolations() + 1);
   }
   uint32_t possible = 0;
   for (uint32_t m = dynamic_fg::MIN_MULTIPLIER; m <= (std::min)(maximum, dynamic_fg::MAX_MULTIPLIER); ++m) {
@@ -625,6 +648,22 @@ inline bool TryDestroy(void* context, bool background_retry = false) noexcept {
       result = (owner->window != nullptr ? owner->window->Close() : XEFG_SWAPCHAIN_RESULT_SUCCESS);
     }
   }
+  if (result >= 0 && owner->options.streamline_session != nullptr) {
+    // A frontend can still own the base wrapper after the SDK has closed.
+    // Only references to the physical output count here. Local options
+    // also hold the session during an unpublished creation failure.
+    if (handoff != nullptr) owner->retiring_streamline_output = std::move(handoff->setup.retained_output);
+    owner->window.reset();
+    owner->handoff.reset();
+    if (owner->retiring_streamline_output.use_count() > 1) {
+      result = XEFG_SWAPCHAIN_RESULT_ERROR_POINTER_STILL_IN_USE;
+    } else {
+      owner->retiring_streamline_output.reset();
+      if (FAILED(owner->options.streamline_session->Close())) {
+        result = XEFG_SWAPCHAIN_RESULT_ERROR_HRESULT_FAILURE;
+      }
+    }
+  }
   if (result < 0) {
     owner->diagnostics.retirement_result = result;
     const auto failure = owner->options.retirement_failure;
@@ -656,7 +695,8 @@ inline xefg_swapchain_result_t InitializeWindow(sdk::Window* window, const sdk::
     return result;
   };
   const auto requested = setup.settings.interpolations;
-  const bool sdk_pacing = !sdk::RequestsNexusSoftwarePacing(setup.settings.pacing_mode, requested);
+  const bool sdk_pacing = setup.streamline_session == nullptr
+      && !sdk::RequestsNexusSoftwarePacing(setup.settings.pacing_mode, requested);
   if (setup.managed_dx11_bridge && sdk_pacing && requested > 1
       && (setup.runtime == nullptr || !setup.runtime->SupportsStagedMultiframe(requested))) {
     if (observe != nullptr && setup.runtime != nullptr) {
@@ -726,8 +766,24 @@ inline constexpr uint32_t InitialCompatibilityCapacity(uint32_t requested, bool 
 
 inline standalone_xefg_output::BridgeCopyOrder* ReceiverBridgeCopyOrder(const Options& options,
                                                                       uint32_t interpolations) noexcept {
+  if (options.streamline_session != nullptr) return nullptr;
   if (options.managed_dx11_bridge && (!options.pace_output || interpolations != 1)) return nullptr;
   return options.bridge_copy_order;
+}
+
+inline sdk::Settings InitialSettings(const Options& options) noexcept {
+  auto initial = options.settings;
+  if (options.streamline_session != nullptr) {
+    initial.pacing_mode = sdk::PacingMode::STREAMLINE;
+    initial.xell_minimum_interval_us = 0;
+    // DLSS-G reports its device limit only after the factory has been
+    // upgraded. Auto can choose a higher count on the first real source.
+    if (initial.dynamic.enabled) initial.interpolations = 1;
+  } else if (initial.dynamic.enabled) {
+    const auto maximum = std::clamp(initial.dynamic.maximum, dynamic_fg::MIN_MULTIPLIER, dynamic_fg::MAX_MULTIPLIER);
+    initial.interpolations = (std::min)(initial.interpolations, maximum - 1);
+  }
+  return initial;
 }
 
 inline WindowResult Create(const CreateWindowDx12* info, const Options& options,
@@ -757,17 +813,15 @@ inline WindowResult Create(const CreateWindowDx12* info, const Options& options,
   try {
     owner = std::make_unique<Owner>();
     owner->options = options;
+    owner->diagnostics.tensor_requested = options.tensor_acceleration;
+    owner->diagnostics.streamline_requested = options.streamline_presentation;
     owner->display_probe.Bind(info->window);
     owner->SetOutputFps(options.settings.output_fps);
     owner->observer = info->observer;
     owner->observer_context = info->observer_context;
     ComPtr<IDXGIFactory2> factory;
     if (FAILED(info->factory->QueryInterface(IID_PPV_ARGS(&factory)))) return WindowResult::INVALID_INPUT;
-    auto initial = options.settings;
-    if (initial.dynamic.enabled) {
-      const auto maximum = std::clamp(initial.dynamic.maximum, dynamic_fg::MIN_MULTIPLIER, dynamic_fg::MAX_MULTIPLIER);
-      initial.interpolations = (std::min)(initial.interpolations, maximum - 1);
-    }
+    const auto initial = InitialSettings(options);
     owner->selected = initial;
     owner->selected_run = {.multiplier = initial.interpolations + 1};
     const auto requested = initial.interpolations;
@@ -819,6 +873,7 @@ inline WindowResult Create(const CreateWindowDx12* info, const Options& options,
         }
       }
     }
+    if (options.streamline_session != nullptr && owner->handoff == nullptr) return WindowResult::FAILED;
     const auto initial_maximum = (can_handoff && requested == 1
         && (runtime->compatibility_capacity != 0 || (options.managed_dx11_bridge && owner->handoff != nullptr))
         ? 1u : options.maximum_interpolations);
@@ -854,11 +909,14 @@ inline WindowResult Create(const CreateWindowDx12* info, const Options& options,
         .bridge_copy_order = ReceiverBridgeCopyOrder(options, requested),
         .managed_dx11_bridge = options.managed_dx11_bridge && owner->handoff != nullptr,
         .external_receiver = options.external_receiver,
+        .tensor_acceleration = options.tensor_acceleration,
+        .native_interface = options.native_interface,
+        .streamline_session = options.streamline_session,
     };
     bool foreign_physical_receiver = false;
     auto result = InitializeWindow(owner->window.get(), setup, options.observe_initialization, options.context,
         owner->handoff != nullptr ? owner->handoff->native_application_queue.Get() : nullptr, &foreign_physical_receiver);
-    if (!foreign_physical_receiver && setup.managed_dx11_bridge && requested > 1
+    if (!foreign_physical_receiver && setup.streamline_session == nullptr && setup.managed_dx11_bridge && requested > 1
         && (result == XEFG_SWAPCHAIN_RESULT_ERROR_UNSUPPORTED || result == XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT)) {
       auto& handoff = *owner->handoff;
       handoff.refused_cold_request = setup.settings;
@@ -912,6 +970,7 @@ inline WindowResult Create(const CreateWindowDx12* info, const Options& options,
           || (owner->window->UsesNativeOutput() && !owner->window->TakeOutputFrom(nullptr, 0))) {
         setup.retained_output.reset();
         result = owner->window->Close();
+        if (result >= 0 && setup.streamline_session != nullptr) result = XEFG_SWAPCHAIN_RESULT_ERROR_UNSUPPORTED;
         if (result >= 0) {
           owner->handoff.reset();
           setup.queue = info->queue;
@@ -955,6 +1014,9 @@ inline WindowResult Create(const CreateWindowDx12* info, const Options& options,
       retire_failed_create();
       return foreign_physical_receiver ? WindowResult::EXTERNAL_PENDING : WindowResult::FAILED;
     }
+    owner->diagnostics.streamline_hosted = options.streamline_session != nullptr && owner->handoff != nullptr
+        && owner->handoff->setup.retained_output != nullptr
+        && owner->handoff->setup.retained_output->Proxy() == options.streamline_session.get();
     if (owner->window != nullptr) {
       owner->diagnostics.settings = owner->window->ReadSettings();
       owner->diagnostics.low_latency_enabled = owner->diagnostics.settings.xell_low_latency_configured;
@@ -1101,7 +1163,7 @@ inline bool SelectBase(void* context, const sdk::Settings& settings, UINT flags 
       const bool unsettled_relay = changes_route_request && handoff.setup.managed_dx11_bridge && native_output
           && owner.window->HasPendingRelayOutput();
       const bool changes_native_output = native_output ? requested.interpolations <= 1
-          : changes_route_request && !software_pacing
+          : changes_route_request && !software_pacing && handoff.setup.streamline_session == nullptr
               && (handoff.native_application_queue != nullptr || handoff.setup.managed_dx11_bridge)
               && runtime.SupportsStagedMultiframe(requested.interpolations);
       const bool changes_receiver = !native_output && requested.interpolations != current.applied_interpolations
@@ -1148,7 +1210,10 @@ inline bool SelectBase(void* context, const sdk::Settings& settings, UINT flags 
         auto* const output = handoff.base.Get();
         const auto accepted_bases = handoff.base_outputs;
         if (!replacement->TakeOutputFrom(output, accepted_bases)) {
-          if (!handoff.setup.managed_dx11_bridge || (flags & DXGI_PRESENT_DO_NOT_WAIT) != 0 || output == nullptr) return true;
+          // A blocking SL Present can keep the base queue continuously occupied
+          // after resize. Stop adding B while its last admitted copy drains.
+          const bool wait_for_base = handoff.setup.managed_dx11_bridge || handoff.setup.streamline_session != nullptr;
+          if (!wait_for_base || (flags & DXGI_PRESENT_DO_NOT_WAIT) != 0 || output == nullptr) return true;
           const auto base = handoff.base;
           lock.unlock();
           const auto drained = base->WaitForHostBaseHandoff(accepted_bases);
@@ -1795,16 +1860,21 @@ inline Diagnostics QueryDiagnostics(void* context) noexcept {
   const auto& physical = owner.latest_dynamic_physical;
   if (diagnostics.dynamic.applied != 0 && physical != nullptr
       && physical->epoch == diagnostics.dynamic.source_epoch && physical->sequence == diagnostics.dynamic.source_sequence) {
-    diagnostics.dynamic.first_owner = physical->Read().phases[1].owner;
+    diagnostics.dynamic.first_owner = physical->Read().FirstOwner();
   }
   if (owner.window != nullptr) {
     diagnostics.settings = owner.window->ReadSettings();
     diagnostics.pacing_owner = owner.window->ReadPacingOwner();
+    diagnostics.tensor_active = diagnostics.tensor_requested && owner.window->TensorStatistics().submitted_launches != 0;
     if (owner.handoff != nullptr && owner.handoff->refused_cold_request.has_value()) {
       diagnostics.settings.requested = *owner.handoff->refused_cold_request;
       diagnostics.settings.interpolation_state = sdk::SettingState::SDK_REJECTED;
       diagnostics.settings.interpolation_result = owner.handoff->cold_refusal;
     }
+  }
+  if (owner.options.streamline_session != nullptr && owner.options.streamline_session->Unavailable()) {
+    diagnostics.settings.pacing_unavailable = true;
+    diagnostics.pacing_owner = PacingOwner::UNCONFIRMED;
   }
   diagnostics.low_latency_enabled = diagnostics.settings.xell_low_latency_configured;
   return diagnostics;

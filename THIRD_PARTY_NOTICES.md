@@ -288,7 +288,7 @@ Nexus loads the installed driver's nvofapi64.dll from Windows System32
 only when selected. No NVIDIA Optical Flow SDK binary, model, or driver
 is included in the source distribution or add-on package.
 
-### Optional NVIDIA NVAPI flip metering and display settings
+### Optional NVIDIA NVAPI flip metering, display settings and compute
 
 `temporal/driver_nvapi_input.hpp` adapts the flip metering V2 ABI, status
 values, and three interface IDs; `temporal/standalone_vfg_display_vrr.hpp` uses the display and read-only foreground frame-limit profile ABIs from NVIDIA's MIT-licensed public NVAPI
@@ -297,7 +297,9 @@ headers at commit `51e5aae4bc40c3ccd3fb7d4dfd94256e7bfc496e`:
 [`nvapi_lite_common.h`](https://github.com/NVIDIA/nvapi/blob/51e5aae4bc40c3ccd3fb7d4dfd94256e7bfc496e/nvapi_lite_common.h),
 [`NvApiDriverSettings.h`](https://github.com/NVIDIA/nvapi/blob/51e5aae4bc40c3ccd3fb7d4dfd94256e7bfc496e/NvApiDriverSettings.h)
 and [`nvapi_interface.h`](https://github.com/NVIDIA/nvapi/blob/51e5aae4bc40c3ccd3fb7d4dfd94256e7bfc496e/nvapi_interface.h).
-Nexus supplies the Windows loader and the physical swap chain adapter.
+`temporal/xefg_tensor_kernels.hpp` also uses the D3D12 texture and surface
+descriptor ABI from these headers. Nexus supplies the Windows loader and
+the physical swap chain adapter.
 The loader uses `nvapi64.dll` from the installed NVIDIA driver in Windows
 System32. Neither the SDK static library nor the driver DLL is bundled.
 
@@ -324,7 +326,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 ```
 
-### MFG Unlocker batch clock
+### MFG Unlocker batch clock and XeFG Tensor Core kernels
 
 `temporal/standalone_xefg_direct_clock.hpp` adapts batch clock and wait
 margin logic from MFG Unlocker
@@ -337,7 +339,15 @@ batch clock in `temporal/unlocker_pacing_meter.h`. Nexus connects the clock
 to its staged output queue to time each generated frame and the following
 base frame. The source is pinned to
 [`753953773d4925bece82f92f191d0747b9973105`](https://github.com/dashdogy/MFG-Unlocker/blob/753953773d4925bece82f92f191d0747b9973105/source/native/xess/sdk_pacing_meter.h).
-Both versions carry the following [MIT license](https://github.com/dashdogy/MFG-Unlocker/blob/753953773d4925bece82f92f191d0747b9973105/LICENSE).
+The optional XeFG accelerator uses the [CUDA kernels and parameter layout](https://github.com/dashdogy/MFG-Unlocker/tree/753953773d4925bece82f92f191d0747b9973105/source/native/xess/cuda)
+from that same v1.7.3 revision in `shaders/xefg_tensor/`.
+`temporal/xefg_tensor_kernels.hpp` adapts its layer fingerprints, launch
+geometry and NVAPI call definitions. Nexus binds those kernels to its
+own XeFG context and builds the optional GPU binary locally. The original
+SDK supplies the model and weights. No Intel shader program or model data
+from MFG Unlocker is included.
+
+Both revisions carry the following [MIT license](https://github.com/dashdogy/MFG-Unlocker/blob/753953773d4925bece82f92f191d0747b9973105/LICENSE).
 
 ```text
 MIT License
@@ -362,3 +372,19 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+### Optional Streamline presentation for XeFG
+
+`temporal/xefg_streamline_host.hpp` and `temporal/xefg_streamline_provider.hpp`
+implement a Nexus-owned Streamline session and consume the existing XeFG
+output images. Design references include the [RenoDX MFG Unlock host](https://github.com/mavismmg/MFGAdaUnlock-RenoDx/blob/83e1219f95a246db4fe5e43e78c8517b51ac53f4/src/addons/mfgunlock/sl_host.hpp)
+([MIT](https://github.com/mavismmg/MFGAdaUnlock-RenoDx/blob/83e1219f95a246db4fe5e43e78c8517b51ac53f4/LICENSE), Copyright (c) 2026 ImDreamt),
+the [MFG Unlocker provider](https://github.com/dashdogy/MFG-Unlocker/blob/753953773d4925bece82f92f191d0747b9973105/source/native/xess/d3d12_provider.cpp)
+and the [DLSSG for SM86 architecture notes](https://github.com/sdli1995/dlssg_for_sm86/blob/cb1d61005d26d69d525da5f8d639ec9157a28d5c/docs/ARCHITECTURE.md).
+No binary from these projects is required.
+
+The optional [NVIDIA Streamline 2.14.16 runtime](https://github.com/NVIDIA-RTX/Streamline/releases/tag/v2.14.16)
+is obtained separately. `host/xefg-streamline-lock.json` identifies the
+NVIDIA archive, runtime files and license documents. The local setup
+and staging tools retain the original notices alongside the runtime.
+NVIDIA's license terms apply to those files, including DLSS-G.

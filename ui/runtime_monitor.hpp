@@ -72,6 +72,7 @@ inline const char* XeFGPacingOwnerLabel(temporal_backend::PacingOwner owner) noe
   using temporal_backend::PacingOwner;
   switch (owner) {
     case PacingOwner::NVIDIA_DRIVER: return "NVIDIA driver";
+    case PacingOwner::STREAMLINE: return "Streamline";
     case PacingOwner::INTEL_SDK: return "Intel SDK";
     case PacingOwner::NEXUS: return "Nexus pacing";
     case PacingOwner::UNCONFIRMED: return "Pending confirmation";

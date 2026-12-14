@@ -484,7 +484,8 @@ int main() {
                   && runtime::RequestedAmdAnalysisSettings() == temporal::AmdAnalysisSettings{},
               "the default NVOF request keeps the existing compatible AMD fallback");
         check(runtime::kSetIndependentFg.Get() == 0.f && runtime::kSetXeFGPresentPacing.Get() == 0.f
-                  && runtime::kSetXeFGDx11CopyOrder.Get() == 0.f,
+                  && runtime::kSetXeFGDx11CopyOrder.Get() == 0.f && runtime::kSetXeFGTensorCore.Get() == 0.f
+                  && runtime::kSetXeFGStreamline.Get() == 0.f,
               "backend preferences leave independent frame generation, pacing and copy ordering Off by default");
         check(runtime::kSetXeFGInterpolations.Get() == 1.f && runtime::kSetXeFGInterpolations.fallback == 1.f
                   && runtime::RequestedStandaloneXeFGSettings().interpolations == 1u,
@@ -838,6 +839,39 @@ int main() {
         check(high_pacing.Get() == 0.f, "an invalid high-multiplier value loads driver preferred");
       }
       high_pacing.Commit(high_pacing.fallback);
+      {
+        namespace presets = renodx::addons::dlss5::presets;
+        const auto& tensor = runtime::kSetXeFGTensorCore;
+        const auto& streamline = runtime::kSetXeFGStreamline;
+        for (const auto* setting : {&tensor, &streamline}) {
+          const auto index = runtime::IndependentTemporalParameterIndex(setting->key);
+          const auto* rule = presets::FindRule(setting->key);
+          check(index && setting->fallback == 0.f && ui::independent_fg_panel::OwnsSetting(setting->key)
+                    && !runtime::ParseIndependentTemporalParameterValue(*index, "2")
+                    && !runtime::ParseIndependentTemporalParameterValue(*index, "0.5")
+                    && rule && rule->category == presets::FieldRule::COMPATIBILITY
+                    && runtime::preset_ui::ValidateValue(*rule, true) && !runtime::preset_ui::ValidateValue(*rule, 2),
+                "each optional XeFG engine setting is a default-off boolean in the FG section");
+        }
+        high_pacing.Commit(3.f);
+        for (const auto& [accelerate, host] : {std::pair{true, false}, {true, true}, {false, true}, {false, false}}) {
+          tensor.Commit(accelerate ? 1.f : 0.f);
+          streamline.Commit(host ? 1.f : 0.f);
+          tensor.Store(accelerate ? 0.f : 1.f);
+          streamline.Store(host ? 0.f : 1.f);
+          runtime::LoadConfiguration();
+          const auto captured = runtime::preset_ui::Capture(presets::Scope::FULL, runtime::preset_ui::Json::object());
+          check(runtime::standalone_xefg_tensor_core.load() == accelerate
+                    && runtime::standalone_xefg_streamline.load() == host
+                    && captured.settings.at(tensor.key) == accelerate && captured.settings.at(streamline.key) == host
+                    && high_pacing.Get() == 3.f && xefg_pacing.Get() == 0.f && runtime::kSetXeLLOutputFps.Get() == 125.f,
+                "XeFG acceleration and Streamline round-trip independently of pacing and the legacy XeLL preference");
+        }
+        load_theme_case((section + controls + "NRIndependentXeFGTensorCore=2\nNRIndependentXeFGStreamline=-1\n").c_str(),
+                        ui::ThemeId::CYBER_NEON);
+        check(tensor.Get() == 0.f && streamline.Get() == 0.f, "invalid XeFG startup preferences leave both features off");
+        std::puts("PASS XeFG Tensor Core and Streamline startup settings");
+      }
       const auto& xefg_queue_priority = runtime::kSetXeFGDisplayQueuePriority;
       check(xefg_queue_priority.Get() == 0.f && xefg_queue_priority.fallback == 0.f,
             "a missing XeFG output priority starts Normal");

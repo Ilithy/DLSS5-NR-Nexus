@@ -620,6 +620,8 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
       stream.temporal_external_input_owner = {};
       stream.temporal_external_fg_motion = {};
       stream.temporal_xefg_ui.reset();
+      stream.temporal_xefg_tensor_logged = false;
+      stream.temporal_xefg_streamline_logged = false;
       stream.temporal_vfg_status.reset();
       stream.temporal_ffx_pacing.reset();
       stream.temporal_fsr_output_limit.reset();
@@ -2953,6 +2955,12 @@ inline void RememberStandaloneXeFGSettings(void* context) noexcept {
       auto& stream = current->second;
       using temporal_backend::PacingOwner;
       if (!stream.temporal_fg_owner) facts.pacing_owner = PacingOwner::UNCONFIRMED;
+      if (facts.tensor_active && !std::exchange(stream.temporal_xefg_tensor_logged, true)) {
+        Log(reshade::log::level::info, "Independent XeFG submitted Tensor Core kernels");
+      }
+      if (facts.pacing_owner == PacingOwner::STREAMLINE && !std::exchange(stream.temporal_xefg_streamline_logged, true)) {
+        Log(reshade::log::level::info, "Independent XeFG confirmed a Streamline group with XeFG interpolation");
+      }
       if (facts.pacing_owner == PacingOwner::UNCONFIRMED && stream.temporal_xefg_ui
           && stream.temporal_xefg_ui->pacing_owner != PacingOwner::UNCONFIRMED) {
         ++stream.temporal_fg_pacing_reset;
@@ -2967,7 +2975,8 @@ inline void RememberStandaloneXeFGSettings(void* context) noexcept {
             && measured.window_end_ns > measured.window_begin_ns && measured.window_end_ns <= now;
         output_framerate::PublishIndependentVariable(stream.application_output, now, output_framerate::Snapshot{
             .available = available, .reason = (available ? output_framerate::Reason::kREADY : output_framerate::Reason::kWARMUP),
-            .source = output_framerate::Source::INDEPENDENT_PHYSICAL,
+            .source = (measured.evidence == temporal_backend::dynamic_fg::Evidence::STREAMLINE_REPORTED
+                ? output_framerate::Source::INDEPENDENT_STREAMLINE : output_framerate::Source::INDEPENDENT_PHYSICAL),
             .source_generation = stream.temporal_fg_cadence.application_generation,
             .configuration_generation = measured.intent, .window_serial = measured.window_serial,
             .window_begin_ns = measured.window_begin_ns, .window_end_ns = measured.window_end_ns,
@@ -2985,6 +2994,71 @@ inline void RememberStandaloneXeFGSettings(void* context) noexcept {
 }
 
 enum class StandaloneXeFGHandoff { NONE, DX12, DX11, DX11_LEGACY };
+
+class NexusStreamlineSession final : public temporal_backend::standalone_xefg::streamline::Session {
+ public:
+  explicit NexusStreamlineSession(std::filesystem::path directory) : directory_(std::move(directory)) {}
+
+  HRESULT Create(IDXGIFactory2* factory, IUnknown* queue, HWND window, const DXGI_SWAP_CHAIN_DESC1* description,
+                 const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fullscreen, IDXGIOutput* restrict_output,
+                 IDXGISwapChain1** output) noexcept override {
+    if (output == nullptr) return E_POINTER;
+    *output = nullptr;
+    if (!hooks_enabled.load(std::memory_order_acquire) || HoldingRuntimeLock()) return DXGI_ERROR_UNSUPPORTED;
+    try {
+      // Upgrade the physical factory only. ReShade still owns its application
+      // interfaces and the game continues to present to the Nexus front end.
+      renodx::utils::directx::NativeFromReShadeProxy(&queue);
+      renodx::utils::directx::NativeFromReShadeProxy(&factory);
+      Microsoft::WRL::ComPtr<ID3D12CommandQueue> display;
+      Microsoft::WRL::ComPtr<ID3D12Device> device;
+      if (queue == nullptr || FAILED(queue->QueryInterface(IID_PPV_ARGS(&display)))
+          || FAILED(display->GetDevice(IID_PPV_ARGS(&device)))
+          || !provider.Initialize(device.Get(), +[](IUnknown* object) noexcept -> const void* {
+               return renodx::utils::directx::NativeIdentity(object);
+             })) return DXGI_ERROR_UNSUPPORTED;
+      Microsoft::WRL::ComPtr<IDXGISwapChain1> proxy;
+      {
+        temporal_dxgi::InternalCreationScope creation(restrict_output);
+        const auto result = host.Create(directory_, factory, queue, window, description, fullscreen, restrict_output, &proxy);
+        if (FAILED(result)) return result;
+      }
+      // slSetD3DDevice loads the NGX core. No feature has been enabled yet.
+      // Publish the chain only if the existing NGX interception can route
+      // Create, Evaluate and Release for this exact module.
+      const auto module = GetModuleHandleW(L"_nvngx.dll");
+      if (module == nullptr) return HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND);
+      std::wstring path(32768, L'\0');
+      const auto length = GetModuleFileNameW(module, path.data(), static_cast<DWORD>(path.size()));
+      if (length == 0 || length >= path.size()) return E_FAIL;
+      path.resize(length);
+      {
+        RuntimeLock lock(runtime_mutex);
+        if (shutting_down.load(std::memory_order_acquire) || !hooks_enabled.load(std::memory_order_acquire)) return E_ABORT;
+        SweepNgxSlots(kNgx12Slots);
+        int slot = -1;
+        if (FindNgxSlot(kNgx12Slots, module, &slot)) {
+          if (slot < 0 || !TryHookNgxModule(module, slot, hooked_ngx_module == nullptr, path)) return E_NOINTERFACE;
+          ngx_any_hooked.store(true, std::memory_order_relaxed);
+        } else {
+          const auto it = std::find(std::begin(ngx_slot_module), std::end(ngx_slot_module), module);
+          if (it == std::end(ngx_slot_module)) return E_NOINTERFACE;
+          slot = static_cast<int>(it - std::begin(ngx_slot_module));
+        }
+        const auto& real = ngx_slot_real[slot];
+        if (real.create == nullptr || real.release == nullptr || real.evaluate == nullptr) return E_NOINTERFACE;
+        provider.BindCoreSlot(slot);
+      }
+      *output = proxy.Detach();
+      return S_OK;
+    } catch (...) {
+      return E_FAIL;
+    }
+  }
+
+ private:
+  const std::filesystem::path directory_;
+};
 
 inline temporal_backend::WindowResult CreateStandaloneXeFG(
     const temporal_backend::CreateWindowDx12* window, void** owner, IDXGISwapChain4** output,
@@ -3019,7 +3093,8 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
             GetProcAddress(module->image, temporal_dxgi::BIND_XEFG_APPLICATION_LATENCY));
       }
     }
-    const standalone_xefg_present::Options options{
+    const bool tensor = standalone_xefg_tensor_core.load(std::memory_order_relaxed);
+    standalone_xefg_present::Options options{
         .paths = {.frame_generation = frame_generation_path, .low_latency = latency_path,
                   .admit = &fg::xefg::AdmitStandaloneImages,
                   .report_failure = +[](const char* stage, int32_t status, HMODULE fg_image, HMODULE ll_image) noexcept {
@@ -3034,7 +3109,9 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
                           + " status=" + std::to_string(status) + " XeFG=" + module_path(fg_image)
                           + " XeLL=" + module_path(ll_image));
                     });
-                  }},
+                  },
+                  .tensor_fatbin = (tensor ? frame_generation_path.parent_path() / L"xefg_cuda_layers.fatbin"
+                                           : std::filesystem::path{})},
          .resolve = &ResolveStandaloneXeFGInputs, .retirement_failure = &RetainStandaloneXeFGRetirement,
          .context = window->window,
          .settings = settings,
@@ -3109,13 +3186,22 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
           .managed_dx11_bridge = handoff == StandaloneXeFGHandoff::DX11,
           .external_receiver = dx11 ? &fg::xefg::HasExternalReceiver : nullptr,
           .read_output_fps = +[](void* window_context, temporal_backend::dynamic_fg::OutputLinkReference reference,
-                                uint32_t applied_auto) noexcept {
+                                uint32_t applied_auto, bool xell_available) noexcept {
             auto limit = standalone_xefg_present::SelectLinkedOutputLimit(ConfiguredXeFGDynamic(),
-                ConfiguredIndependentFgOutputFps(), ConfiguredXeLLOutputFps() != 0, reference, applied_auto);
+                ConfiguredIndependentFgOutputFps(), xell_available && ConfiguredXeLLOutputFps() != 0, reference, applied_auto);
             limit.fps = StandaloneDxgiOutputFps(standalone_xefg_frontend.load(std::memory_order_acquire),
                 ui::independent_fg_panel::Owner::NEXUS_XEFG, static_cast<HWND>(window_context), limit.fps);
             return limit;
-          }};
+          },
+          .tensor_acceleration = tensor,
+          .native_interface = +[](IUnknown* object) noexcept {
+            renodx::utils::directx::NativeFromReShadeProxy(&object);
+            return object;
+          },
+          .streamline_presentation = standalone_xefg_streamline.load(std::memory_order_relaxed)};
+    if (options.streamline_presentation && managed_handoff && bind_application_latency != nullptr) {
+      options.streamline_session = std::make_shared<NexusStreamlineSession>(frame_generation_path.parent_path() / L"streamline");
+    }
     // Window vtables live in the companion; these concrete calls are owned
     // by this add-on and must remain valid while the application has a window.
     if (!fg::PinRuntimeCallback() || !fg::xefg::ReserveStandaloneImages(frame_generation_path.c_str(), latency_path.c_str())) {
@@ -3125,6 +3211,18 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
     bool retirement_deferred = false;
     HRESULT latency_result = S_OK;
     auto created = standalone_xefg_present::Create(window, options, owner, output, &initialization, &retirement_deferred);
+    if (created == WindowResult::FAILED && !retirement_deferred && options.streamline_session != nullptr
+        && !fg::xefg::HasExternalReceiver(window->window)) {
+      GuardHook([&] {
+        const auto& host = options.streamline_session->host;
+        Log(reshade::log::level::warning, std::string("Independent XeFG Streamline unavailable at ")
+            + host.LastStage() + " result=" + std::to_string(static_cast<int>(host.LastResult()))
+            + ", retrying with the saved pacing preference");
+      });
+      options.streamline_session.reset();
+      initialization.reset();
+      created = standalone_xefg_present::Create(window, options, owner, output, &initialization, &retirement_deferred);
+    }
     if (created == WindowResult::READY && dx11 && fg::xefg::HasExternalReceiver(window->window)) {
       // A legacy SDK path may return its own proxy without using our physical
       // factory. A matching external receiver still owns the target HWND.
@@ -3139,7 +3237,10 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
       if (const auto physical = (staged_owner.handoff != nullptr ? staged_owner.handoff->setup.retained_output
                                                                : staged_owner.window->RetainPhysicalOutput());
           physical != nullptr) {
-        latency_result = bind_application_latency(*output, physical->Chain());
+        // An older frontend can release this reference after destroying the
+        // window owner. Route latency through the retained base writer so
+        // its SL module outlives the last physical proxy reference.
+        latency_result = bind_application_latency(*output, physical->Proxy() != nullptr ? *output : physical->Chain());
       }
       if (FAILED(latency_result)) {
         std::exchange(*output, nullptr)->Release();

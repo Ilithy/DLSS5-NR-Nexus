@@ -49,7 +49,7 @@ Nexus uses game depth when available and a fixed plane otherwise. The **Optical 
 | Feature | What you can use it for |
 | --- | --- |
 | **Estimate missing motion** | Turn on **Optical flow estimation** to use NVIDIA Optical Flow or AMD Optical Flow when game motion is unavailable. Present NR, Nexus DLAA and independent FG prefer valid game depth and use a fixed plane when depth is missing. Optical flow estimation is off by default. [Setup and checks](docs/USER_GUIDE.md#en-estimated-guides-and-fg) |
-| **Independent frame generation** | Enable independent FG in a compatible game without active FG, even with NR off. NVIDIA VFG uses color frames, needs no optical flow and can use NVIDIA driver pacing at 3× and above; enable estimation for paths that require it. Compatible DX11 Bridge/DX12 windows default to Intel XeSS-FG; Vulkan uses AMD FSR. Nexus-estimated guides are the general route. Selected DirectX paths can instead use game guides that pass their checks; native motion and depth are not a general independent FG capability. Compatible DX11 and DX12 windows can use 3× or 4× XeSS-FG with selectable pacing. VFG and XeSS-FG also offer Dynamic multiplier selection for a target FPS. With estimated optical flow, independent FG worked in menus and pre-rendered cutscenes in Mafia: Definitive Edition. [Engine, restart and status](docs/USER_GUIDE.md#en-frame-generation) |
+| **Independent frame generation** | Enable independent FG in a compatible game without active FG, even with NR off. NVIDIA VFG uses color frames, needs no optical flow and can use NVIDIA driver pacing at 3× and above; enable estimation for paths that require it. Compatible DX11 Bridge/DX12 windows default to Intel XeSS-FG; Vulkan uses AMD FSR. Nexus-estimated guides are the general route. Selected DirectX paths can instead use game guides that pass their checks; native motion and depth are not a general independent FG capability. Compatible DX11 and DX12 windows can use 3× or 4× XeSS-FG with selectable pacing. VFG and XeSS-FG can adjust the multiplier for a target FPS. Local builds add two optional XeSS-FG experiments on NVIDIA GPUs, Tensor Core acceleration and Streamline pacing. With estimated optical flow, independent FG worked in menus and pre-rendered cutscenes in Mafia: Definitive Edition. [Engine, restart and status](docs/USER_GUIDE.md#en-frame-generation) |
 | **Foveated NR and optical-flow accumulation** | Prioritize detail in an adjustable area, and use motion to stabilize NR edits across frames. Both work with the other quality controls on compatible paths. [Quality controls](docs/USER_GUIDE.md#en-quality) |
 | **Nexus optical-flow DLAA** | Smooth edges at the game's output resolution without upscaling. Use it on a compatible path with the game's and other add-ons' temporal upscaling and DLAA disabled. [How to enable it](docs/USER_GUIDE.md#en-estimated-guides-and-fg) |
 | **Set a target FPS and adjust NR resolution automatically** | Set a target output FPS including generated frames, a minimum scale and Default or 2–15 levels. Choose Prepare all levels or experimental On-demand preparation. NR lowers its resolution one level at a time while FPS stays below target, holds at the exact target and tries a higher level only with sustained FPS headroom. [Adaptive resolution and supported paths](docs/USER_GUIDE.md#en-adaptive-resolution) |
@@ -193,6 +193,18 @@ pwsh ./tools/build.ps1 -ToolRoot .local/shader-tools -Configuration Release
 On the development branch, use a D-drive checkout for the fixed temporal dependency preparation.
 [host/temporal-lock.json](host/temporal-lock.json) pins the frame generation and optical flow inputs.
 The output is **`build/Release/renodx-dlss5.addon64`**, with the companion DLL and assets in **`build/Release/nexus-temporal/`**.
+
+For the two experimental XeSS-FG options, prepare the components you want after building. The Tensor script builds the pinned GPU kernels with a local toolchain it downloads. The Streamline script verifies the NVIDIA SDK archive and extracts its production runtime and notices. You can also supply its ZIP with `-Archive <path>`.
+
+```powershell
+pwsh ./tools/setup-xefg-tensor.ps1
+pwsh ./tools/setup-xefg-streamline.ps1
+pwsh ./tools/stage-xefg-options.ps1 -Tensor -Streamline
+pwsh ./tools/stage-xefg-options.ps1 -Tensor -Streamline -VerifyOnly
+```
+
+For just one component, run its setup and pass only its switch to both staging commands. Omitting a switch leaves any previously staged files in place. If setup or staging reports a conflicting file, back it up and move it out of the indicated directory before repeating the steps. Keep the resulting `nexus-temporal/` layout alongside the add-on, including the notices. This prepares a local installation. These options are not included in v1.3.4 or earlier.
+
 For the first local Windows x64 package, install x64 CPython **3.12.14** and MSVC **14.44.35207** with the SDK above. With that Python on `PATH`, build and stage the pinned full Add-on ReShade, then create the ZIP.
 
 ```powershell
@@ -314,7 +326,7 @@ NR Nexus 通过 [ReShade](https://reshade.me/) 为兼容游戏提供 NVIDIA DLSS
 | 能力 | 玩家用途 |
 | --- | --- |
 | **补足缺失的运动矢量** | 开启**光流估算**后，缺少游戏运动矢量时可用 NVIDIA 光流或 AMD 光流。Present NR、Nexus DLAA 和独立补帧优先使用有效的游戏深度，缺少深度时使用固定平面。光流估算默认关闭。[开启与确认](docs/USER_GUIDE.md#zh-estimated-guides-and-fg) |
-| **独立补帧** | 未启用其他补帧的兼容游戏可使用独立补帧，关闭 NR 时也能使用。NVIDIA VFG 直接用颜色帧，不需要光流，3× 及更高倍率可选 NVIDIA 驱动排帧；其他需要估算运动的路径按需开启光流。兼容 DX11 Bridge／DX12 窗口默认用 Intel XeSS-FG；Vulkan 使用 AMD FSR。独立补帧通常使用 Nexus 估算引导；部分 DirectX 路径可采用通过检查的原生引导，不是所有后端都支持原生运动和深度。兼容的 DX11／DX12 窗口可采用 3×／4× XeSS-FG，并选择排帧方案。VFG 和 XeSS-FG 也可按目标输出帧率自动选档。使用估算光流时，《Mafia: Definitive Edition》的菜单和预渲染过场已实测可补帧。[引擎、重启与状态](docs/USER_GUIDE.md#zh-frame-generation) |
+| **独立补帧** | 未启用其他补帧的兼容游戏可使用独立补帧，关闭 NR 时也能使用。NVIDIA VFG 直接用颜色帧，不需要光流，3× 及更高倍率可选 NVIDIA 驱动排帧；其他需要估算运动的路径按需开启光流。兼容 DX11 Bridge／DX12 窗口默认用 Intel XeSS-FG；Vulkan 使用 AMD FSR。独立补帧通常使用 Nexus 估算引导；部分 DirectX 路径可采用通过检查的原生引导，不是所有后端都支持原生运动和深度。兼容的 DX11／DX12 窗口可采用 3×／4× XeSS-FG，并选择排帧方案。VFG 和 XeSS-FG 也可按目标输出帧率自动选档。本地构建还为 NVIDIA 显卡提供两项可选的 XeSS-FG 实验功能，分别是 Tensor Core 加速和 Streamline 排帧。使用估算光流时，《Mafia: Definitive Edition》的菜单和预渲染过场已实测可补帧。[引擎、重启与状态](docs/USER_GUIDE.md#zh-frame-generation) |
 | **中心画质优先与光流累积** | 在可调区域优先保留细节，并利用运动信息稳定连续帧的 NR 编辑。兼容路径下可以与其他画质控件搭配。[画质设置](docs/USER_GUIDE.md#zh-quality) |
 | **Nexus 光流 DLAA** | 在游戏输出分辨率平滑边缘，无需放大画面。适用于兼容路径，使用前关闭游戏及其他插件的时域超分和 DLAA。[开启方法](docs/USER_GUIDE.md#zh-estimated-guides-and-fg) |
 | **设定目标帧率，自动调整 NR 分辨率** | 设置含生成帧的目标输出 FPS、最低比例和默认或 2–15 档，选择全档预备或按需备档（实验）。持续欠帧时逐档降低 NR 分辨率，恰好达标即保持，持续有帧率余量才试升。[自适应分辨率与支持范围](docs/USER_GUIDE.md#zh-adaptive-resolution) |
@@ -453,6 +465,18 @@ pwsh ./tools/build.ps1 -ToolRoot .local/shader-tools -Configuration Release
 
 开发分支在 D 盘目录准备时域依赖。[host/temporal-lock.json](host/temporal-lock.json) 固定帧生成、估算和深度模型版本。
 产物为 **`build/Release/renodx-dlss5.addon64`**，伴随 DLL 和资源位于同级的 **`build/Release/nexus-temporal/`** 文件夹。
+
+如需 XeSS-FG 的两项实验功能，请在完成构建后按需准备组件。Tensor 脚本会下载指定版本的工具链，在本地编译 GPU 内核。Streamline 脚本会校验 NVIDIA SDK 压缩包并提取正式运行库和许可文件。也可通过 `-Archive <路径>` 指定已下载的 ZIP。
+
+```powershell
+pwsh ./tools/setup-xefg-tensor.ps1
+pwsh ./tools/setup-xefg-streamline.ps1
+pwsh ./tools/stage-xefg-options.ps1 -Tensor -Streamline
+pwsh ./tools/stage-xefg-options.ps1 -Tensor -Streamline -VerifyOnly
+```
+
+只使用一个组件时，运行对应的准备脚本，并在后两条命令里只保留对应的功能开关。省略开关会保留上次已放入的文件。如准备或部署时提示文件冲突，请先备份并移走报错的旧文件，再重新执行。安装时将整个 `nexus-temporal/` 目录保存在插件旁，保留原目录结构和许可文件。上述步骤供本地构建使用，v1.3.4 及更早版本不含这两项功能。
+
 首次本地打包 Windows x64 安装 ZIP 时，除上述 SDK 外还需 x64 CPython **3.12.14** 和 MSVC **14.44.35207**。将该版本的 Python 加入 `PATH`，先从源码构建并暂存锁定的完整 Add-on ReShade，再打包。
 
 ```powershell

@@ -86,6 +86,7 @@ struct MonitorCadence {
     bool dynamic = false;
     uint32_t multiplier = 0;
     bool base_only = false;
+    bool streamline_hosted = false;
   } xefg;
   struct PacingSample {
     uintptr_t frontend = 0;
@@ -647,7 +648,8 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
             const auto& facts = stream->second.temporal_xefg_ui;
             cadence.xefg = {.dynamic = dynamic_xefg,
                 .multiplier = dynamic_xefg && facts ? facts->dynamic.applied : 0u,
-                .base_only = dynamic_xefg && facts && facts->dynamic.accepted_mask == 1u};
+                .base_only = dynamic_xefg && facts && facts->dynamic.BaseOnly(),
+                .streamline_hosted = cadence.independent_xefg && facts && facts->streamline_hosted};
             if (need_monitor && fg_requested && cadence.independent_xefg && cadence.independent_frontend != 0) {
               const auto actual_owner = (dynamic_xefg
                   ? facts && cadence.xefg.multiplier >= 2 ? facts->dynamic.first_owner : temporal_backend::PacingOwner::UNCONFIRMED
@@ -702,7 +704,9 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
                 nullptr, native->application_generation, false, &rate)) {
           output_rates.accepted_output_fps = rate;
         }
-        if (read_display_intervals && (cadence.independent_xefg || cadence.independent_vfg)) {
+        // A Streamline group has no per-picture mapping to the proxy's DXGI display timestamps.
+        if (read_display_intervals && (cadence.independent_xefg || cadence.independent_vfg)
+            && !cadence.xefg.streamline_hosted) {
           output_framerate::DisplayIntervals intervals{};
           if (module != nullptr && module->read_display_intervals_dxgi != nullptr) {
             module->read_display_intervals_dxgi(reinterpret_cast<IDXGISwapChain4*>(cadence.independent_frontend),

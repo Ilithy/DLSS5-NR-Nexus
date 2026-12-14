@@ -1,0 +1,51 @@
+{
+  "sdkVersion": "2.14.16",
+  "archive": {
+    "url": "https://github.com/NVIDIA-RTX/Streamline/releases/download/v2.14.16/streamline-sdk-v2.14.16.zip",
+    "sha256": "32041E51DB0CAB709A271B72A352281B690C2ABBD669A827809401A5DD23956B"
+  },
+  "runtime": [
+    {
+      "path": "bin/x64/sl.interposer.dll",
+      "sha256": "B1D7395AEBD7B9722841D64DCF7433680020B6A8E421F851C16D5BA0C2182EDF"
+    },
+    {
+      "path": "bin/x64/sl.common.dll",
+      "sha256": "38EEA3B4209AFC455636EA372B5933D65FCC13BECEC6C84D101DCFC4D8648F75"
+    },
+    {
+      "path": "bin/x64/sl.dlss_g.dll",
+      "sha256": "3ED9538DF724993BEA8A050195A6A78B9C8C8A566D5B05ADE477AAB3C390E90F"
+    },
+    {
+      "path": "bin/x64/sl.pcl.dll",
+      "sha256": "5698C38E722318681F215C9FE68E45B9BEDD51378ACC699D8EEE26E961E57770"
+    },
+    {
+      "path": "bin/x64/sl.reflex.dll",
+      "sha256": "443577E869352436FF7EC8F4D9C90418D3E95368436CE219261E0F4F07A38122"
+    },
+    {
+      "path": "bin/x64/nvngx_dlssg.dll",
+      "sha256": "8D59D49B36410DD6B62FEF2503A5871D347415BD85D943FA0848563A95DD50C7"
+    }
+  ],
+  "licenses": [
+    {
+      "path": "license.txt",
+      "sha256": "7B6F23E7D6F3AD6292F9308D2B42CDC3D82AE4E9B2ABB55F230279D83BEDD43D"
+    },
+    {
+      "path": "3rd-party-licenses.md",
+      "sha256": "CB251639994465F31D2178C16ACEDF1FF4F9CEF1C370A09782ED36D4C86C1DCA"
+    },
+    {
+      "path": "bin/x64/nvngx_dlss.license.txt",
+      "sha256": "3027F23CA5A46DD9CB8183FBD522983A86F64D7DAAC5982912BF9F214671F294"
+    },
+    {
+      "path": "bin/x64/reflex.license.txt",
+      "sha256": "EBF83C07FB3B2939908C3795D887AFDE3161C89A28BA391724EFC784CE1BDABE"
+    }
+  ]
+}

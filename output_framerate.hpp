@@ -20,7 +20,7 @@
 
 namespace renodx::addons::dlss5::output_framerate {
 
-enum class Source { NONE, PRESENT, XEFG_STATUS, NATIVE_STATE, NATIVE_FIXED, INDEPENDENT_PHYSICAL };
+enum class Source { NONE, PRESENT, XEFG_STATUS, NATIVE_STATE, NATIVE_FIXED, INDEPENDENT_PHYSICAL, INDEPENDENT_STREAMLINE };
 enum class Reason { kWARMUP, kREADY, kSTALE, kFAILED, kTEST_PRESENT, kDUPLICATE, kUNKNOWN_FG, kAMBIGUOUS };
 
 inline const char* SourceText(Source source) {
@@ -30,6 +30,7 @@ inline const char* SourceText(Source source) {
     case Source::NATIVE_STATE: return "DLSS FG SDK output estimate";
     case Source::NATIVE_FIXED: return "Fixed FG multiplier estimate";
     case Source::INDEPENDENT_PHYSICAL: return "Physically accepted FPS";
+    case Source::INDEPENDENT_STREAMLINE: return "Streamline reported FPS";
     default: return "Output FPS unavailable";
   }
 }

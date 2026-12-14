@@ -37,7 +37,7 @@ function Get-ReleaseParityBuildContext([string]$SourceRoot, [string]$HostRoot) {
         }
         $dependencies[$dependency.path] = $commit
     }
-    $patterns = @('*.hpp','*.h','*.cpp','shaders/*.hlsl','shaders/*.hlsli','shaders/*.slang',
+    $patterns = @('*.hpp','*.h','*.cpp','shaders/*.hlsl','shaders/*.hlsli','shaders/*.slang','shaders/*.cu',
         'tools/*.ps1','tools/release-experiment-parity.json','tests/run-ui-layout-tests.ps1','host/*.json','host/*.patch')
     $changedFiles = @(& git --no-optional-locks -C $SourceRoot -c core.quotePath=false diff --name-only HEAD -- @patterns)
     if ($LASTEXITCODE -ne 0) { throw 'Cannot enumerate changed test inputs.' }

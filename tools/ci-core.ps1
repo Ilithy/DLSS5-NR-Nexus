@@ -132,6 +132,19 @@ try {
                     (Get-FileHash -LiteralPath $_.path).Hash -cne $_.sha256
                 })
                 if (@($manifest).Count -and !$inputChanged.Count) {
+                    # A targeted provider or Auto run shares the XeFG executable
+                    # but does not exercise all registered output paths.
+                    if ($suite -ceq 'standalone-xefg') {
+                        try {
+                            foreach ($case in @($parityCases | Where-Object suite -CEQ $suite)) {
+                                $log = Join-Path $directory "$($case.log).stdout.log"
+                                $null = Get-CoreCaseReceipt "$suite/$($case.name)" $log $case.receipt.Replace('{dev}', '0')
+                            }
+                        } catch {
+                            Write-Host ('Re-running ordinary {0}: {1}' -f $suite,$_.Exception.Message)
+                            continue
+                        }
+                    }
                     $ordinary[$suite] = $directory
                     $reusedSuites[$suite] = $directory
                     break

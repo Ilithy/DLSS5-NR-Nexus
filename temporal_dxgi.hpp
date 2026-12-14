@@ -488,8 +488,8 @@ class FrontendDx12 final : public IDXGISwapChain4 {
     // The SDK context retains its own COM reference. Release the host's
     // primary reference before destroying that context and its implementation.
     swapchain.Reset();
-    if (window_owner != nullptr) functions.destroy(window_owner);
     application_latency_chain.Reset();
+    if (window_owner != nullptr) functions.destroy(window_owner);
   }
 
 #ifdef NR_NEXUS_TEMPORAL_DXGI_EXPORTS

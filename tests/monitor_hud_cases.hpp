@@ -197,7 +197,8 @@ void RunMonitorHudCases(const Check& check) {
     const auto* metric_table = context.Tables.GetByKey(dashboard);
     const auto columns = (metric_table != nullptr ? metric_table->ColumnsCount : 0);
     const float width = window->Size.x;
-    for (const auto owner : {PacingOwner::NVIDIA_DRIVER, PacingOwner::INTEL_SDK, PacingOwner::NEXUS, PacingOwner::UNCONFIRMED}) {
+    for (const auto owner : {PacingOwner::NVIDIA_DRIVER, PacingOwner::INTEL_SDK, PacingOwner::NEXUS,
+                             PacingOwner::STREAMLINE, PacingOwner::UNCONFIRMED}) {
       inputs.fg_pacing_owner = owner;
       frame();
       const auto multiplier = output.find("4x");

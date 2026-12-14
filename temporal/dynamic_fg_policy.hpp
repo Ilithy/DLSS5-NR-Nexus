@@ -146,7 +146,7 @@ inline SourceSupply EstimateSource(double interval_ms, double waiting_ms,
           .possible = (faster > 0. ? 1000. / faster : 0.)};
 }
 
-enum class Evidence { NONE, SDK_CALIBRATED, PHYSICAL, SCAN };
+enum class Evidence { NONE, SDK_CALIBRATED, PHYSICAL, SCAN, STREAMLINE_REPORTED };
 
 // The target comparison already accounts for the nominal spacing of each
 // mode. Penalize additional holds, not the regular cadence at a lower rate.

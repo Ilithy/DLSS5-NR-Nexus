@@ -188,7 +188,9 @@ class DynamicReturnClock {
     const auto first = pictures.phases[1].owner;
     // The managed legacy 2x writer is Nexus even with its timer off. Only actual software
     // pacing or an accepted NVIDIA batch makes the native return unsuitable for FRL learning.
-    const bool timed_by_output = pictures.gate_installed || pictures.software_waited || first == PacingOwner::NVIDIA_DRIVER;
+    // A single SL proxy return can also span multiple images.
+    const bool timed_by_output = pictures.gate_installed || pictures.software_waited || first == PacingOwner::NVIDIA_DRIVER
+        || pictures.streamline_presented != 0;
     const auto observe = [&](uint32_t phase) {
       if ((pictures.mask & (1u << phase)) == 0) return;
       const auto& picture = pictures.phases[phase];

@@ -309,7 +309,7 @@ foreach ($item in $Suite) {
         if (-not (Test-Path -LiteralPath (Join-Path $intelSdkRoot 'inc/xess_fg/xefg_swapchain_d3d12.h'))) {
             throw 'standalone-xefg requires the pinned Intel XeSS public headers; prepare temporal dependencies first.'
         }
-        $arguments += "/I$intelSdkRoot/inc"
+        $arguments += @("/I$intelSdkRoot/inc", "/I$HostRoot/external/DLSS/include")
         $link += @('user32.lib','d3dcompiler.lib')
     }
     if ($item -eq 'temporal-media') {

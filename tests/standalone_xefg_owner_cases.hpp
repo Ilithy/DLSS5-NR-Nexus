@@ -525,7 +525,7 @@ void RunOutputLimit(Check check) {
   mock.output_fps = 20;
   adapter::Owner owner;
   owner.options = {.resolve = &Mock::Resolve, .context = &mock,
-      .read_output_fps = +[](void* context, backend::dynamic_fg::OutputLinkReference, uint32_t) noexcept {
+      .read_output_fps = +[](void* context, backend::dynamic_fg::OutputLinkReference, uint32_t, bool) noexcept {
         return backend::dynamic_fg::OutputLimitChoice{.fps = static_cast<Mock*>(context)->output_fps.load()};
       }};
   const sdk::Settings settings{.interpolations = 3, .output_fps = mock.output_fps};
@@ -638,6 +638,69 @@ void RunDynamicWorkload(Check check) {
   check(changed.intent == first.intent && changed.applied == 2 && changed.window_serial > first.window_serial
             && changed.window_begin_ns >= 122 * 18'000'000ll,
         "the new actual size starts its own observation without forcing a multiplier change");
+
+  struct Session final : sdk::streamline::Session {
+    HRESULT Create(IDXGIFactory2*, IUnknown*, HWND, const DXGI_SWAP_CHAIN_DESC1*,
+                   const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*, IDXGIOutput*, IDXGISwapChain1**) noexcept override {
+      return E_NOTIMPL;
+    }
+  };
+  using Pacing = backend::PacingOwner;
+  adapter::Owner owner;
+  owner.options.streamline_session = std::make_shared<Session>();
+  owner.last_group_frames = 3;
+  auto run = owner.dynamic.Select({.enabled = true, .maximum = 3, .target_fps = 100}, 3, 1u << 3);
+  const auto report = [&](uint32_t source, Pacing pacing, uint32_t count, bool complete = true) {
+    const auto at = static_cast<int64_t>(source) * 25'000'000;
+    owner.source_attempt = {.run = run, .epoch = 1, .sequence = source, .color = source, .source_ns = at};
+    auto group = std::make_shared<sdk::PhysicalGroup>(1, source, source, source, run.multiplier);
+    owner.last_group_physical = group;
+    group->Accepted(0, sdk::sdk_direct::internal::AsQpc(at + 10'000'000), pacing,
+                    sdk::sdk_direct::internal::AsQpc(at + 8'000'000), complete, 1, 0, count);
+    owner.AcceptSource(group, false, true);
+  };
+  for (uint32_t n = 1; n <= 81; ++n) {
+    if (n % 4 == 0) {
+      report(n, Pacing::UNCONFIRMED, 0);
+    } else {
+      report(n, Pacing::STREAMLINE, 3);
+    }
+  }
+  const auto delivered = owner.last_group_physical->Read();
+  const auto measured = adapter::QueryDiagnostics(&owner).dynamic;
+  check(delivered.mask == 1 && delivered.streamline_presented == 3 && delivered.phases[1].entered == 0
+            && delivered.phases[1].returned == 0 && delivered.phases[2].returned == 0 && owner.OutputBudgetFrames() == 3,
+        "the SL batch settles the group budget without inventing an interpolation call or timestamp");
+  check(measured.applied == 3 && measured.last_confirmed == 3 && measured.accepted_mask == 1 && !measured.BaseOnly()
+            && measured.streamline_presented == 3 && measured.first_owner == Pacing::STREAMLINE
+            && measured.delivery == sdk::DynamicDelivery::CONFIRMED && measured.window_serial != 0
+            && measured.evidence == backend::dynamic_fg::Evidence::STREAMLINE_REPORTED
+            && measured.multiplier_observed == 2.5 && measured.physical_fps > 99.99 && measured.physical_fps < 100.01,
+        "Auto includes 60 full SL groups and 20 base-only returns in the same two-second rate");
+  report(82, Pacing::UNCONFIRMED, 0);
+  const auto paused = adapter::QueryDiagnostics(&owner).dynamic;
+  check(paused.applied == 0 && paused.BaseOnly() && paused.streamline_presented == 0 && paused.first_owner == Pacing::UNCONFIRMED
+            && paused.delivery == sdk::DynamicDelivery::BASE_ONLY && owner.OutputBudgetFrames() == 1,
+        "SL suspension releases unused slots and cannot reuse an old group's interpolation evidence");
+  report(83, Pacing::NEXUS, 3);
+  check(owner.dynamic.Read().applied == 0 && owner.OutputBudgetFrames() == 1,
+        "the same count from an unrelated writer cannot confirm an SL group");
+  report(84, Pacing::STREAMLINE, 2);
+  check(owner.dynamic.Read().applied == 0 && owner.OutputBudgetFrames() == 1,
+        "a mismatched SL count cannot stand in for the committed multiplier");
+  report(85, Pacing::STREAMLINE, 3, false);
+  check(owner.dynamic.Read().applied == 0 && owner.OutputBudgetFrames() == 3,
+        "an unresolved SL range retains the reservation without being reported as applied");
+  const auto pair = owner.dynamic.Select({.enabled = true, .maximum = 2, .target_fps = 80}, 2, 1u << 2);
+  report(86, Pacing::STREAMLINE, 3);
+  check(owner.dynamic.Read().intent == pair.intent && owner.dynamic.Read().applied == 0
+            && owner.dynamic.Read().evidence == backend::dynamic_fg::Evidence::NONE,
+        "an old SL group cannot confirm a different request or publish its old window");
+  run = pair;
+  report(87, Pacing::STREAMLINE, 2);
+  check(owner.dynamic.Read().applied == 2 && owner.dynamic.Read().accepted_mask == 1
+            && owner.dynamic.Read().streamline_presented == 2 && owner.OutputBudgetFrames() == 2,
+        "SL 2x requires the new source's own confirmed pair");
 }
 
 template <typename Check>

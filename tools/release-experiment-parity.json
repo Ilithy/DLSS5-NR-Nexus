@@ -657,6 +657,96 @@
       ]
     },
     {
+      "id": "temporal-xefg-tensor-core",
+      "state": "ready",
+      "intent": ["NRIndependentXeFGTensorCore"],
+      "commands": [],
+      "producer": "The saved Tensor Core preference requests an optional accelerator for a Nexus-owned XeFG context. Only the locked runtime and kernel image are eligible.",
+      "consumer": "The D3D12 adapter checks each pipeline and its bound resources. A matching dispatch can launch the corresponding CUDA kernel on the same command list, independently of the output scheduler.",
+      "success": "The active indicator requires a closed list with a kernel launch submitted to the actual queue. Native GPU tests separately check completion, generated pictures and queue timings. Software CI covers configuration, unavailability and the original XeFG input and submission path.",
+      "refusal": "A missing or unrecognized image, unsupported device, unknown shader or incomplete binding cannot count as accelerated execution.",
+      "fallback": "The original XeFG device and queue remain available on failed accelerator admission. Unmatched or declined dispatches run the original D3D12 shader.",
+      "sources": [
+        ["dlssnr.hpp", "read_temporal_setting(kSetXeFGTensorCore,"],
+        ["temporal_window.hpp", "standalone_xefg_tensor_core.load("],
+        ["temporal/standalone_xefg_present_adapter.hpp", ".tensor_acceleration = options.tensor_acceleration"],
+        ["temporal/standalone_xefg_dx12.hpp", "tensor_adapter_.Initialize("],
+        ["temporal/xefg_tensor_adapter.hpp", "Kernels::Match(description->CS)"],
+        ["temporal/xefg_tensor_adapter.hpp", "execution_->kernels.Launch("],
+        ["temporal/xefg_tensor_adapter.hpp", "original_->Dispatch(x, y, z)"],
+        ["temporal/xefg_tensor_kernels.hpp", "internal::Call(api.launch,"],
+        ["temporal/standalone_xefg_present_adapter.hpp", "TensorStatistics().submitted_launches != 0"]
+      ],
+      "cases": [
+        {
+          "suite": "standalone-xefg", "name": "test", "log": "test", "existingTrace": true,
+          "receipt": "^PASS XeFG Tensor Off and missing fatbin preserve 3x tags and output evidence=MOCK$",
+          "scenarios": ["original-context-and-frame-inputs"],
+          "expect": {
+            "original-context-and-frame-inputs": "^PASS XeFG Tensor Off and missing fatbin preserve 3x tags and output evidence=MOCK$"
+          }
+        },
+        {
+          "suite": "ui", "name": "monitor-session", "log": "monitor-session", "existingTrace": true,
+          "receipt": "^PASS XeFG Tensor Core and Streamline startup settings$",
+          "scenarios": ["independent-and-combined-preferences"],
+          "expect": {
+            "independent-and-combined-preferences": "^PASS XeFG Tensor Core and Streamline startup settings$"
+          }
+        }
+      ]
+    },
+    {
+      "id": "temporal-xefg-streamline",
+      "state": "ready",
+      "intent": ["NRIndependentXeFGStreamline"],
+      "commands": [],
+      "producer": "Nexus requests an owned Streamline host for the physical output. The staged XeFG receiver retains each confirmed interpolation and the matching base, depth and motion until the presentation queue is done.",
+      "consumer": "The provider supplies XeFG output only to the bound NGX feature, module slot and device. Streamline receives one proxy Present for the base and schedules the recorded phases.",
+      "success": "A complete provider mask and matching successful host report identify a generated group. The output budget uses that count without inventing individual display timestamps. Software CI exercises the provider, retirement, group accounting and refusal paths. Live Streamline, Reflex and displayed cadence require separate native verification.",
+      "refusal": "An unavailable handoff or existing foreign host cannot become a Nexus Streamline session. Missing, disabled and rejected phases do not confirm a generated group.",
+      "fallback": "A safely retired unpublished attempt can retry the saved XeFG pacing preference. A suspended Streamline group retains its base and does not reuse a previous group's interpolation count. An incomplete or rejected provider binding suspends generation for this session.",
+      "sources": [
+        ["dlssnr.hpp", "read_temporal_setting(kSetXeFGStreamline,"],
+        ["temporal_window.hpp", "standalone_xefg_streamline.load("],
+        ["temporal_window.hpp", "provider.BindCoreSlot("],
+        ["temporal/standalone_xefg_present_adapter.hpp", "requested.pacing_mode = sdk::PacingMode::STREAMLINE"],
+        ["temporal/standalone_xefg_dx12.hpp", "inputs->Record("],
+        ["temporal/standalone_xefg_output.hpp", "streamline->Present("],
+        ["temporal/xefg_streamline_host.hpp", "HRESULT BeginFrame("],
+        ["temporal/xefg_streamline_host.hpp", "= chain->Present(sync, flags);"],
+        ["temporal/xefg_streamline_host.hpp", "off.flags = sl::DLSSGFlags::eRetainResourcesWhenOff;"],
+        ["temporal/standalone_xefg_output.hpp", "group.use_ingress_base = true;"],
+        ["temporal/standalone_xefg_staged_output.hpp", "HRESULT RetireSnapshotWrite("],
+        ["temporal/xefg_streamline_provider.hpp", "ProviderReceipt End("],
+        ["temporal/xefg_streamline_output.hpp", "submission->interpolated ="],
+        ["temporal/standalone_xefg_dx12.hpp", "output_timing_->streamline->Unavailable()"],
+        ["temporal/standalone_xefg_staged_output.hpp", "HRESULT SealPresentation("],
+        ["temporal/standalone_xefg_physical_group.hpp", "streamline_presented_ = streamline_presented;"]
+      ],
+      "cases": [
+        {
+          "suite": "standalone-xefg", "name": "test", "log": "test", "existingTrace": true,
+          "receipt": "^PASS XeFG Streamline handoff refusal preserves Intel and XeLL evidence=MOCK$",
+          "scenarios": ["managed-handoff-and-fallback", "owned-phase-outputs", "input-retirement", "complete-and-suspended-groups"],
+          "expect": {
+            "managed-handoff-and-fallback": "^PASS XeFG Streamline handoff refusal preserves Intel and XeLL evidence=MOCK$",
+            "owned-phase-outputs": "^PASS XeFG Streamline phase outputs evidence=WARP\\+MOCK$",
+            "input-retirement": "^PASS XeFG Streamline snapshot and guide fence retirement evidence=WARP\\+MOCK$",
+            "complete-and-suspended-groups": "^PASS XeFG Streamline complete and base-only group accounting evidence=CPU$"
+          }
+        },
+        {
+          "suite": "ui", "name": "monitor-session", "log": "monitor-session", "existingTrace": true,
+          "receipt": "^PASS XeFG Tensor Core and Streamline startup settings$",
+          "scenarios": ["independent-and-combined-preferences"],
+          "expect": {
+            "independent-and-combined-preferences": "^PASS XeFG Tensor Core and Streamline startup settings$"
+          }
+        }
+      ]
+    },
+    {
       "id": "temporal-intel-dx11-copy-order",
       "state": "ready",
       "intent": ["NRIndependentXeFGDx11CopyOrder"],

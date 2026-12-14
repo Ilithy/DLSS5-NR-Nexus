@@ -511,6 +511,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                                      &runtime::kSetIndependentFgDynamicTarget,
                                      &runtime::kSetIndependentXeFGDynamic, &runtime::kSetIndependentXeFGDynamicMaximum,
                                      &runtime::kSetIndependentVfgTargetLimit, &runtime::kSetIndependentXeFGTargetLimit,
+                                     &runtime::kSetXeFGTensorCore, &runtime::kSetXeFGStreamline,
                                      &runtime::kSetAmdFlowRefinement};
     const size_t fg_setting_count = fg_settings.size() - (amd_flow_snapshot ? 0 : 1);
     const bool nvof_requested = fg_panel_snapshot && scenario.language == 1;
@@ -520,7 +521,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                                           (fg_panel_snapshot || fg_vfg_snapshot ? 0.f : 1.f),
                                           runtime::kSetIndependentVfgMultiplier.fallback, runtime::kSetIndependentVfgModel.fallback,
                                           0.f, runtime::kSetIndependentVfgDynamicMaximum.fallback, 0.f,
-                                          0.f, runtime::kSetIndependentXeFGDynamicMaximum.fallback, 0.f, 0.f, 0.f};
+                                          0.f, runtime::kSetIndependentXeFGDynamicMaximum.fallback, 0.f, 0.f,
+                                          0.f, 0.f, 0.f};
     std::array<float, fg_settings.size()> saved_fg_settings{};
     std::array<std::array<char, 32>, fg_settings.size()> saved_fg_ini{};
     std::optional<std::string> saved_xefg_multiplier_ini;
@@ -1531,6 +1533,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
             "the actual external owner is rendered without changing the saved Intel engine");
       check(!items.contains(xefg_choice("2x")) && !shows(ui::Tr("FG multiplier")) && shows(ui::Tr("FG output FPS limit"))
                 && !items.contains(copy_order_id) && !shows(ui::Tr("XeSS-FG display queue priority"))
+                && !items.contains(toggle_id(runtime::kSetXeFGTensorCore)) && !items.contains(toggle_id(runtime::kSetXeFGStreamline))
                 && !shows(ui::Tr("FG engine")),
             "external frame generation hides saved Intel controls and the independent engine summary");
       toggle_fg(false);
@@ -1601,6 +1604,49 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       set_pacing_receipt(2u, xefg::PacingMode::NEXUS_SOFTWARE, xefg::SettingState::APPLIED, false);
       settle();
       check(current_pacing_is(fg_window, ui::Tr("Nexus pacing")), "a matching Nexus submission supplies the short current pacing label");
+      {
+        using renodx::addons::dlss5::temporal_backend::PacingOwner;
+        const auto& tensor = runtime::kSetXeFGTensorCore;
+        const auto& streamline = runtime::kSetXeFGStreamline;
+        click(items.at(toggle_id(tensor)));
+        settle();
+        click(items.at(toggle_id(streamline)));
+        fit_settings_page();
+        const auto restart_prefix = std::string(ui::Tr("Restart required")) + ": ";
+        const auto tensor_restart = restart_prefix + ui::Tr("Tensor Core acceleration (experimental)");
+        const auto streamline_restart = restart_prefix + ui::Tr("Streamline pacing (experimental)");
+        check(runtime::ReadPresentRestoreRaw(tensor.key) == "1" && runtime::ReadPresentRestoreRaw(streamline.key) == "1"
+                  && shows(tensor_restart) && shows(streamline_restart) && high_multiplier_pacing.Get() == 3.f
+                  && current_pacing_is(fg_window, ui::Tr("Nexus pacing")),
+              "requesting both startup options keeps this window's actual pacing until restart");
+        const auto report = [&](bool requested, bool accelerated, bool hosted, PacingOwner owner) {
+          renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+          auto& receipt = *runtime::present_streams.at(window).temporal_xefg_ui;
+          receipt.tensor_requested = requested;
+          receipt.tensor_active = accelerated;
+          receipt.streamline_requested = requested;
+          receipt.streamline_hosted = hosted;
+          receipt.pacing_owner = owner;
+        };
+        report(true, false, false, PacingOwner::NEXUS);
+        fit_settings_page();
+        check(!shows(tensor_restart) && !shows(streamline_restart) && shows(ui::Tr("Streamline is unavailable in this window."))
+                  && shows(ui::Tr("No Tensor Core activity detected in this window."))
+                  && current_pacing_is(fg_window, ui::Tr("Nexus pacing")),
+              "the panel distinguishes an unavailable host and an unconfirmed Tensor request from actual use");
+        report(true, true, true, PacingOwner::UNCONFIRMED);
+        settle();
+        check(shows(ui::Tr("Tensor Cores used in this window.")) && shows(ui::Tr("Fallback pacing"))
+                  && shows(ui::Tr("Streamline connected. The XeLL frame limit is off."))
+                  && !shows(cap_guidance) && current_pacing_is(fg_window, ui::Tr("Pending confirmation")),
+              "hosting Streamline alone does not confirm presentation");
+        report(true, true, true, PacingOwner::STREAMLINE);
+        settle();
+        check(current_pacing_is(fg_window, ui::Tr("Streamline")), "only the matching delivery confirms Streamline pacing");
+        report(false, false, false, PacingOwner::NEXUS);
+        tensor.Commit(0.f);
+        streamline.Commit(0.f);
+      }
       const auto saved_dynamic = runtime::kSetIndependentXeFGDynamic.Get();
       runtime::kSetIndependentXeFGDynamic.Store(1.f);
       high_multiplier_pacing.Store(2.f);
@@ -1634,6 +1680,25 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       settle();
       check(current_pacing_is(fg_window, ui::Tr("NVIDIA driver")) && !shows(base_only),
             "Auto restores its confirmed pacing owner on its own interpolated delivery");
+      {
+        renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+        auto& receipt = *runtime::present_streams.at(window).temporal_xefg_ui;
+        receipt.streamline_requested = receipt.streamline_hosted = true;
+        receipt.settings.pacing_unavailable = false;
+        receipt.dynamic.accepted_mask = 1u;
+        receipt.dynamic.streamline_presented = 3;
+        receipt.dynamic.evidence = renodx::addons::dlss5::temporal_backend::dynamic_fg::Evidence::STREAMLINE_REPORTED;
+        receipt.dynamic.physical_fps = 115.;
+        receipt.dynamic.first_owner = renodx::addons::dlss5::temporal_backend::PacingOwner::STREAMLINE;
+      }
+      fit_settings_page();
+      check(current_pacing_is(fg_window, ui::Tr("Streamline")) && shows(current_prefix + "3x")
+                && shows(std::string(ui::Tr("Streamline reported FPS")) + ": 115.0"),
+            "Auto distinguishes the Streamline group from a base-only physical mask and labels its reported rate");
+      set_pacing_receipt(2u, xefg::PacingMode::STREAMLINE, xefg::SettingState::APPLIED, true);
+      settle();
+      check(current_pacing_is(fg_window, base_only) && shows(ui::Tr("Streamline is unavailable in this window.")),
+            "a failed provider supersedes its previous successful group");
       runtime::kSetIndependentXeFGDynamic.Store(saved_dynamic);
       high_multiplier_pacing.Store(3.f);
       {
@@ -3114,6 +3179,34 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       check(runtime::monitor_snapshot.monitor.summary.fg == ui::Tr("Pending confirmation"),
             "an independently accepted base proves a rate but no FG multiplier");
 
+      const auto set_streamline_host = [&](bool requested, bool hosted) {
+        renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+        auto& diagnostics = *runtime::present_streams.at(owner_key).temporal_xefg_ui;
+        diagnostics.streamline_requested = requested;
+        diagnostics.streamline_hosted = hosted;
+      };
+      set_streamline_host(true, true);
+      calls.intervals = 0;
+      settle();
+      check(calls.intervals == 0 && !runtime::monitor_snapshot.monitor.output_rates.displayed_intervals
+                && !shows_temporal_text(ui::Tr("Displayed frame intervals")),
+            "a hosted Streamline window drops prior F11 intervals even before pacing is confirmed");
+      check_accepted(10.);
+      independent_hud_fixture = false;
+      runtime::monitor_requested = false;
+      settle();
+      check(calls.intervals == 0 && !shows_temporal_text(ui::Tr("Displayed frame intervals")),
+            "the FG menu neither renews nor displays intervals for the Streamline proxy");
+      set_streamline_host(true, false);
+      settle();
+      check(std::exchange(calls.intervals, 0u) > 0, "the FG menu still renews display intervals after Streamline fallback");
+      independent_hud_fixture = true;
+      runtime::monitor_requested = true;
+      settle();
+      check(calls.intervals > 0 && runtime::monitor_snapshot.monitor.output_rates.displayed_intervals,
+            "a Streamline request alone does not hide F11 display intervals");
+      set_streamline_host(false, false);
+
       const auto routed = fixture_rate::RegisterXeFGOutput(0xF11201, fg_runtime->output.device, 0xF11202,
           fg_runtime->output.swapchain);
       check(routed && routed.swapchain != fg_runtime->output.swapchain && runtime::MatchRuntimeOutput(&*fg_runtime) == routed,
@@ -3198,6 +3291,16 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                 && runtime::monitor_snapshot.monitor.output_rates.accepted_multiplier == 0.
                 && runtime::monitor_snapshot.monitor.fg_pacing_owner == backend::PacingOwner::NEXUS,
             "F11 uses the current paired physical receipt and matching pacing owner, not the older 4x rate");
+      set_dynamic_receipt({.intent = 6, .source_epoch = 1, .source_sequence = 10, .desired = 3,
+          .applied = 3, .last_confirmed = 3, .multiplier_seen = 3, .accepted_mask = 1, .streamline_presented = 3,
+          .delivery = backend::standalone_xefg::DynamicDelivery::CONFIRMED,
+          .first_owner = backend::PacingOwner::STREAMLINE});
+      std::this_thread::sleep_for(std::chrono::nanoseconds(runtime::kIndependentHeadlineRefreshNs));
+      settle();
+      check(runtime::monitor_snapshot.monitor.summary.fg == "3x"
+                && !runtime::monitor_snapshot.monitor.output_rates.xefg_base_only
+                && runtime::monitor_snapshot.monitor.fg_pacing_owner == backend::PacingOwner::STREAMLINE,
+            "F11 accepts an Auto SL group with one actual Nexus physical call");
       runtime::independent_xefg_dynamic.store(saved_dynamic_xefg);
       set_dynamic_receipt({});
       settle();

@@ -108,7 +108,7 @@ enum class WindowResult : uint32_t { READY,
                                      HOST_GUI_FAILED,
                                      EXTERNAL_PENDING };
 
-enum class PacingOwner : uint8_t { UNCONFIRMED, NVIDIA_DRIVER, INTEL_SDK, NEXUS };
+enum class PacingOwner : uint8_t { UNCONFIRMED, NVIDIA_DRIVER, INTEL_SDK, NEXUS, STREAMLINE };
 
 // Private data on the native chain lets the separately built DXGI frontend
 // select isolated application buffers without changing the window-function ABI.

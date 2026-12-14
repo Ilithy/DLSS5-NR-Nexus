@@ -49,6 +49,8 @@ inline constexpr char kVfgDynamicKey[] = "NRIndependentVFGDynamic";
 inline constexpr char kVfgDynamicMaximumKey[] = "NRIndependentVFGDynamicMaxMultiplier";
 inline constexpr char kXeFGDynamicKey[] = "NRIndependentXeFGDynamic";
 inline constexpr char kXeFGDynamicMaximumKey[] = "NRIndependentXeFGDynamicMaxMultiplier";
+inline constexpr char kXeFGTensorCoreKey[] = "NRIndependentXeFGTensorCore";
+inline constexpr char kXeFGStreamlineKey[] = "NRIndependentXeFGStreamline";
 inline constexpr char kDynamicTargetFpsKey[] = "NRIndependentFGDynamicTargetFps";
 inline constexpr char kVfgTargetLimitKey[] = "NRIndependentVFGDynamicTargetLimit";
 inline constexpr char kXeFGTargetLimitKey[] = "NRIndependentXeFGDynamicTargetLimit";
@@ -69,6 +71,7 @@ constexpr bool OwnsSetting(std::string_view key) {
       || key == kVfgPreferDriverKey || key == kVfgDynamicKey || key == kVfgDynamicMaximumKey || key == kDynamicTargetFpsKey
       || key == kVfgTargetLimitKey || key == kXeFGTargetLimitKey
       || key == "NRIndependentXeFGFrames" || key == kXeFGDynamicKey || key == kXeFGDynamicMaximumKey
+      || key == kXeFGTensorCoreKey || key == kXeFGStreamlineKey
       || key == "NRIndependentXeFGPresentPacing"
       || key == "NRIndependentXeFGHighMultiplierPacing"
       || key == "NRIndependentXeFGDx11CopyOrder"

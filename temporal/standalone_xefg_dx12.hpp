@@ -41,6 +41,7 @@
 #include "standalone_xefg_dynamic.hpp"
 #include "standalone_xefg_output.hpp"
 #include "standalone_xefg_output_factory.hpp"
+#include "xefg_tensor_adapter.hpp"
 
 namespace renodx::addons::dlss5::temporal_backend::standalone_xefg {
 namespace camera = standalone_xefg_camera;
@@ -59,6 +60,7 @@ struct RuntimePaths {
   ReleaseModules release = nullptr;
   void* context = nullptr;
   void (*report_failure)(const char* stage, int32_t status, HMODULE fg, HMODULE ll) noexcept = nullptr;
+  std::filesystem::path tensor_fatbin;
 };
 
 struct Runtime {
@@ -71,6 +73,7 @@ struct Runtime {
   compatibility::State image_state = compatibility::State::STOCK;
   uint32_t compatibility_capacity = 0;  // Requested image profile. image_state records admission.
   bool direct_attached = false;
+  std::filesystem::path tensor_fatbin;
 #define NR_XEFG_FUNCTION(name) decltype(&name) name = nullptr
   NR_XEFG_FUNCTION(xefgSwapChainD3D12CreateContext);
   NR_XEFG_FUNCTION(xefgSwapChainD3D12GetProperties);
@@ -233,6 +236,18 @@ struct Runtime {
     if (fg_version_result < 0) return fail("xefg-version", fg_version_result, runtime->frame_generation, runtime->low_latency);
     const auto ll_version_result = runtime->xellGetVersion(&runtime->ll_version);
     if (ll_version_result != XELL_RESULT_SUCCESS) return fail("xell-version", ll_version_result, runtime->frame_generation, runtime->low_latency);
+    if (!paths.tensor_fatbin.empty() && runtime->image_state != compatibility::State::IMAGE_MISMATCH) {
+      // The SDK's interface queries and compute pipelines are version-specific.
+      // Stock 2x need not have passed the multiframe identity check.
+      try {
+        if (runtime->image_state == compatibility::State::ENABLED
+            || compatibility::MatchesImage(runtime->frame_generation, fg_path, compatibility::XEFG_IMAGE)) {
+          runtime->tensor_fatbin = paths.tensor_fatbin;
+        }
+      } catch (...) {
+        // Unavailable identity leaves the original D3D12 context intact.
+      }
+    }
     return runtime;
   }
 
@@ -347,6 +362,9 @@ struct CreateInfo {
   bool sdk_native = false;
   bool managed_dx11_bridge = false;
   standalone_xefg_output::ExternalReceiver external_receiver = nullptr;
+  bool tensor_acceleration = false;
+  tensor::NativeInterface native_interface = nullptr;
+  std::shared_ptr<streamline::Session> streamline_session;
 };
 
 struct InitializationCapacity {
@@ -646,6 +664,7 @@ class SettingsControl {
 };
 
 struct Slot {
+  std::shared_ptr<streamline::Inputs> streamline_inputs;
   ComPtr<ID3D12CommandAllocator> allocator;
   ComPtr<ID3D12GraphicsCommandList> commands;
   ComPtr<ID3D12GraphicsCommandList> base_commands;
@@ -761,6 +780,13 @@ class Window {
     submitted_ = 0;
     runtime_ = info.runtime;
     inverted_depth_ = info.inverted_depth;
+    motion_jittered_ = info.motion_contains_jitter;
+    if (info.streamline_session != nullptr
+        && (!info.managed_handoff || info.sdk_native || info.create_paced_output == nullptr
+            || info.settings.pacing_mode != PacingMode::STREAMLINE
+            || (info.retained_output != nullptr && info.retained_output->Proxy() != info.streamline_session.get()))) {
+      return XEFG_SWAPCHAIN_RESULT_ERROR_UNSUPPORTED;
+    }
     observe_base_ = info.observe_base;
     observer_context_ = info.observer_context;
     quiesce_xell_gpu_ = info.quiesce_xell_gpu;
@@ -808,7 +834,17 @@ class Window {
         runtime_->direct_attached = true;
       }
     }
-    auto result = runtime_->xefgSwapChainD3D12CreateContext(device_.Get(), &context_);
+    // The driver translates matching compute dispatches only for this
+    // SDK context. Neither game command lists nor the XeLL device change.
+    bool accelerate = info.tensor_acceleration && !runtime_->tensor_fatbin.empty()
+        && tensor_adapter_.Initialize(device_.Get(), queue_.Get(), runtime_->tensor_fatbin, info.native_interface);
+    auto result = runtime_->xefgSwapChainD3D12CreateContext(
+        accelerate ? tensor_adapter_.Device() : device_.Get(), &context_);
+    if (accelerate && result < 0 && context_ == nullptr) {
+      tensor_adapter_.Reset();
+      accelerate = false;
+      result = runtime_->xefgSwapChainD3D12CreateContext(device_.Get(), &context_);
+    }
     if (result < 0) return result;
     if (info.logger != nullptr) {
       runtime_->xefgSwapChainSetLoggingCallback(context_, XEFG_SWAPCHAIN_LOGGING_LEVEL_DEBUG,
@@ -899,7 +935,8 @@ class Window {
         && (info.fullscreen == nullptr || info.fullscreen->Windowed)) {
       try {
         physical_output_ = (info.retained_output != nullptr ? info.retained_output
-            : std::make_shared<standalone_xefg_output::PhysicalOutput>(info.managed_handoff));
+            : std::make_shared<standalone_xefg_output::PhysicalOutput>(
+                  info.managed_handoff, info.streamline_session, info.description.Flags));
         max_paced_interpolations_ = (staged_multiframe ? info.settings.interpolations : 1);
         // A staged receiver can serve any supported count in the loaded profile.
         // The SDK's initialization readback still limits in-place settings.
@@ -911,7 +948,8 @@ class Window {
         output_timing_ = std::make_shared<standalone_xefg_output::Timing>(
             (software_receiver ? application : queue_.Get()), physical_output_,
             true, max_paced_interpolations_, info.bridge_copy_order,
-            info.pace_output || software_receiver, nullptr, software_receiver, false, info.device_identity);
+            info.pace_output || software_receiver, nullptr, software_receiver, false, info.device_identity,
+            info.streamline_session);
         if (output_timing_->Available()) {
           auto wrap = &standalone_xefg_output::SwapChain::Wrap;
           if (info.managed_dx11_bridge && software_receiver) {
@@ -934,7 +972,8 @@ class Window {
         output_timing_.reset();
       }
     }
-    if ((info.retained_output != nullptr || info.managed_dx11_bridge) && output_factory == nullptr) {
+    if ((info.retained_output != nullptr || info.managed_dx11_bridge || info.streamline_session != nullptr)
+        && output_factory == nullptr) {
       return XEFG_SWAPCHAIN_RESULT_ERROR_UNSUPPORTED;
     }
     auto* factory = (output_factory != nullptr ? static_cast<IDXGIFactory2*>(output_factory.Get()) : info.factory);
@@ -942,7 +981,7 @@ class Window {
     // The locked SDK's InitFromSwapChain also recreates the physical target.
     // Use the controlled factory so replacement can reuse only the original chain.
     result = runtime_->xefgSwapChainD3D12InitFromSwapChainDesc(context_, info.window, &info.description,
-        info.fullscreen, queue_.Get(), factory, &initialization_);
+        info.fullscreen, accelerate ? tensor_adapter_.Queue() : queue_.Get(), factory, &initialization_);
     capacity.swap_chain_result = result;
     capacity.foreign_physical_receiver = output_factory != nullptr && output_factory->RefusedExternalReceiver();
     capacity.retained_factory = (output_factory != nullptr ? output_factory->ReadRetainedResult()
@@ -951,10 +990,19 @@ class Window {
     capacity.sdk_queue_relay = RelayPresenter() != nullptr;
     if (output_factory != nullptr) output_factory->FinishInitialization();
     if (capacity.foreign_physical_receiver) return XEFG_SWAPCHAIN_RESULT_ERROR_HRESULT_FAILURE;
+    if (info.streamline_session != nullptr && result >= 0) {
+      auto description = info.description;
+      description.Width = width;
+      description.Height = height;
+      if (!info.streamline_session->host.Supports(description, info.color_space, info.settings.interpolations)) {
+        return XEFG_SWAPCHAIN_RESULT_ERROR_UNSUPPORTED;
+      }
+    }
     if (output_factory == nullptr || !output_factory->Attached()) {
       output_timing_.reset();
       physical_output_.reset();
-      if ((info.retained_output != nullptr || info.sdk_native || info.managed_dx11_bridge) && result >= 0) {
+      if ((info.retained_output != nullptr || info.sdk_native || info.managed_dx11_bridge
+              || info.streamline_session != nullptr) && result >= 0) {
         return XEFG_SWAPCHAIN_RESULT_ERROR_UNSUPPORTED;
       }
     }
@@ -1027,7 +1075,9 @@ class Window {
     }
     result = SetEnabledLocked(false);
     if (result < 0) return result;
-    settings_.SetBounds(device_format_max, initialization_.maxInterpolatedFrames, properties_.maxSupportedInterpolations,
+    const auto output_max = (info.streamline_session != nullptr
+        ? std::min(device_format_max, info.streamline_session->host.MaximumInterpolations()) : device_format_max);
+    settings_.SetBounds(output_max, initialization_.maxInterpolatedFrames, properties_.maxSupportedInterpolations,
                         (info.sdk_native || software_receiver || info.managed_dx11_bridge) ? capacity.submitted_max : std::nullopt);
     const auto usable_max = settings_.status.initialized_max_interpolations;
     if (usable_max == 0) return XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT;
@@ -1068,6 +1118,10 @@ class Window {
   // Borrow only. The application/frontend must release its own acquired proxy
   // references and backbuffers before Close, as required by the Intel context.
   IDXGISwapChain4* SwapChain() const { return swapchain_.Get(); }
+  tensor::Statistics TensorStatistics() const noexcept {
+    std::shared_lock lock(mutex_);
+    return tensor_adapter_.Stats();
+  }
   std::shared_ptr<standalone_xefg_output::PhysicalOutput> RetainPhysicalOutput() const noexcept {
     std::shared_lock lock(mutex_);
     return physical_output_;
@@ -1078,6 +1132,9 @@ class Window {
   bool UsesNativeOutput() const noexcept { return native_window_ != nullptr; }
   bool UsesNexusSoftwareOutput() const noexcept {
     return StagedPresenter() != nullptr && output_timing_->UsesNexusSoftwarePacing();
+  }
+  bool UsesStreamlineOutput() const noexcept {
+    return output_timing_ != nullptr && output_timing_->streamline != nullptr;
   }
   bool CanResizeNativeInPlace() const noexcept { return UsesNativeOutput() && RelayPresenter() == nullptr; }
   bool HasPendingRelayOutput() const noexcept {
@@ -1116,7 +1173,7 @@ class Window {
     auto* presenter = StagedPresenter();
     if (presenter == nullptr) return false;
     const bool missed_base = presenter->HasUnacceptedBase();
-    if (!missed_base && (!advancing_source || max_paced_interpolations_ == 1)) return false;
+    if (!missed_base && (!advancing_source || (max_paced_interpolations_ == 1 && !UsesStreamlineOutput()))) return false;
     const bool wait_for_confirmed_tail = wait_for_tail_at_interpolations != 0
         && wait_for_tail_at_interpolations == settings_.status.applied_interpolations;
     // DX11's SDK can still be handing back an already confirmed software
@@ -1129,8 +1186,11 @@ class Window {
                       ? dx11_software_tail_wait
                       : std::chrono::milliseconds(1);
     }
+    const bool separate_pair = separate_streamline_buffers_ && wait_for_confirmed_tail
+        && wait_for_tail_at_interpolations == 1 && !reset_history_ && sdk_enabled_ == true
+        && runtime_->image_state == compatibility::State::ENABLED;
     const bool requires_handoff = missed_base
-        || !presenter->ReadyForNextStagedSource(settings_.status.applied_interpolations + 1, tail_wait);
+        || !presenter->ReadyForNextStagedSource(settings_.status.applied_interpolations + 1, tail_wait, separate_pair);
     if (const auto failure = presenter->Failure(); FAILED(failure)) {
       return SUCCEEDED(PhysicalDeviceFailure(failure));
     }
@@ -1183,7 +1243,7 @@ class Window {
     if (retry_base != nullptr) {
       // A preparing B belongs to an unconfirmed range and cannot have reached DXGI.
       const auto failure = presenter->Failure();
-      if (!prepared_ || !has_preparing_base || (max_paced_interpolations_ == 1 && !managed_dx11_bridge_)
+      if (!prepared_ || !has_preparing_base || (max_paced_interpolations_ == 1 && !managed_dx11_bridge_ && !UsesStreamlineOutput())
           || (current_.present_result != DXGI_ERROR_WAS_STILL_DRAWING && SUCCEEDED(failure))
           || FAILED(PhysicalDeviceFailure(failure))) return false;
     } else {
@@ -1212,6 +1272,7 @@ class Window {
   xell_result_t SleepBeforeInput(uint32_t present_id) {
     std::unique_lock lock(mutex_);
     if (latency_ == nullptr || retiring_) return XELL_RESULT_ERROR_UNINITIALIZED;
+    if (UsesStreamlineOutput()) return XELL_RESULT_ERROR_UNSUPPORTED;
     const auto result = runtime_->xellSleep(latency_, present_id);
     settings_.RecordInputSleep(quiesce_xell_gpu_, result);
     return result;
@@ -1220,6 +1281,7 @@ class Window {
   xell_result_t Mark(uint32_t present_id, xell_latency_marker_type_t marker) {
     std::unique_lock lock(mutex_);
     if (latency_ == nullptr || retiring_) return XELL_RESULT_ERROR_INVALID_ARGUMENT;
+    if (UsesStreamlineOutput()) return XELL_RESULT_ERROR_UNSUPPORTED;
     return runtime_->xellAddMarkerData(latency_, present_id, marker);
   }
 
@@ -1271,6 +1333,7 @@ class Window {
         direct_controller_ != nullptr && selection.xell_minimum_interval_us == 0, driver_block);
     const bool was_unavailable = settings_.status.pacing_unavailable;
     settings_.status.pacing_unavailable = refusal.has_value() || admission == PacingAdmission::UNSUPPORTED
+        || (UsesStreamlineOutput() && output_timing_->streamline->Unavailable())
         || (admission == PacingAdmission::INTEL_SDK && StagedPresenter() != nullptr)
         || (RequestsNexusSoftwarePacing(selection.requested.pacing_mode, selection.requested.interpolations)
             && !UsesNexusSoftwareOutput());
@@ -1373,11 +1436,30 @@ class Window {
     }
     slot.inputs.clear();
     slot.producer_fences.clear();
+    if (UsesStreamlineOutput()) {
+      // Reserve the base identity before Intel can accept B. A reset or
+      // skipped source still consumes its own Reflex interval.
+      auto& inputs = slot.streamline_inputs;
+      if (inputs.use_count() != 1) {
+        // The display queue can still be reading the ingress B after DXGI
+        // has accepted it. Give the new source a different backing image.
+        if (inputs && inputs->retained_base.image == slot.ingress_images.front()) {
+          slot.ingress_images.front().Reset();
+        }
+        inputs = std::make_shared<streamline::Inputs>();
+      }
+      inputs->retained_base = {};
+      inputs->frame = {.source_epoch = frame.source_epoch, .source_sequence = frame.source_sequence,
+                       .color_version = frame.color_version, .present_id = frame.present_id};
+      // The application has handed us its rendered source. Mark our submit
+      // before queuing ingress and XeFG work, not after the last SDK callback.
+      output_timing_->streamline->BeginSubmit(frame.source_epoch, frame.source_sequence);
+    }
     const bool interpolation_eligible = frame.enabled && generation_available_
                                         && frame.camera_valid && settings_.InterpolationUsable();
     const auto& early = frame.early_guides;
     const auto applied = settings_.status.applied_interpolations;
-    const bool staged_guides = presenter != nullptr && max_paced_interpolations_ > 1;
+    const bool staged_guides = presenter != nullptr && (max_paced_interpolations_ > 1 || UsesStreamlineOutput());
     const bool native_guides = UsesNativeOutput() && ingress_queue_ != nullptr
         && frame.motion.producer_fence == nullptr && frame.motion.producer_value == 0
         && frame.depth.producer_fence == nullptr && frame.depth.producer_value == 0;
@@ -1689,6 +1771,22 @@ class Window {
         }
       }
       prepared.resources_tagged = result >= 0;
+      if (prepared.resources_tagged && UsesStreamlineOutput() && !prepared.reset_history) {
+        auto& inputs = slot.streamline_inputs;
+        const streamline::Frame submission{
+            .motion = {sdk_motion.texture, sdk_motion.state, sdk_motion.offset, Extent(sdk_motion)},
+            .depth = {sdk_depth.texture, sdk_depth.state, sdk_depth.offset, Extent(sdk_depth)},
+            .constants = constants, .source_epoch = frame.source_epoch, .source_sequence = frame.source_sequence,
+            .color_version = frame.color_version, .present_id = frame.present_id,
+            .interpolations = settings_.status.applied_interpolations,
+            .color_space = physical_output_->color_space.load(std::memory_order_acquire),
+            .camera_valid = frame.camera_valid, .inverted_depth = inverted_depth_, .motion_jittered = motion_jittered_,
+            .motion_dilated = motion_extent.x == base_extent.x && motion_extent.y == base_extent.y, .enabled = true};
+        if (!inputs->Record(device_.Get(), slot.commands.Get(), submission)) {
+          inputs->frame = {.source_epoch = frame.source_epoch, .source_sequence = frame.source_sequence,
+                           .color_version = frame.color_version, .present_id = frame.present_id};
+        }
+      }
     }
     prepared.interpolation_enabled = interpolate && result >= 0;
     const auto observe = [&](ID3D12GraphicsCommandList* commands) {
@@ -1836,7 +1934,18 @@ class Window {
     }
     if (presenter != nullptr) {
       pending_bases_.push_back({.image = slot.ingress_images.front(), .ready_fence = ingress_fence_,
-          .ready_value = slot.ingress_value, .source_sequence = frame.source_sequence, .physical = prepared.physical});
+          .ready_value = slot.ingress_value, .source_sequence = frame.source_sequence,
+          .color_version = frame.color_version, .physical = prepared.physical});
+      // With no composition or subrect, this is the exact B copied to
+      // Intel. In 2x the SDK can return that B a full source period late.
+      if (separate_streamline_buffers_ && runtime_->image_state == compatibility::State::ENABLED
+          && applied == 1 && slot.streamline_inputs->frame.enabled
+          && sdk_ui_state_ == XEFG_SWAPCHAIN_UI_COMPOSITION_STATE_DISABLED
+          && frame.hudless.texture == nullptr && frame.ui.texture == nullptr
+          && frame.base.offset.x == 0 && frame.base.offset.y == 0
+          && base_extent.x == source_desc.Width && base_extent.y == source_desc.Height) {
+        slot.streamline_inputs->retained_base = pending_bases_.back();
+      }
     }
     current_ = prepared;
     current_slot_ = index;
@@ -1862,7 +1971,7 @@ class Window {
         .epoch = current_.source_epoch, .sequence = current_.source_sequence, .present_id = current_.present_id};
     auto* const output_presenter = StagedPresenter();
     auto* presenter = (ingress_queue_ != nullptr ? output_presenter : nullptr);
-    const bool staged_multiframe = presenter != nullptr && max_paced_interpolations_ > 1;
+    const bool staged_multiframe = presenter != nullptr && (max_paced_interpolations_ > 1 || UsesStreamlineOutput());
     const bool retrying = current_.present_result == DXGI_ERROR_WAS_STILL_DRAWING;
     if (retrying) {
       if (interval != retry_interval_ || flags != retry_flags_) return DXGI_ERROR_INVALID_CALL;
@@ -1884,15 +1993,18 @@ class Window {
     current_.present_start_marker.reset();
     current_.present_end_marker.reset();
     current_.recoverable_output_failure = false;
+    const auto retain_for_handoff = [&] {
+      current_.recoverable_output_failure = true;
+      current_.present_result = DXGI_ERROR_WAS_STILL_DRAWING;
+      retry_interval_ = interval;
+      retry_flags_ = flags;
+      if (receipt != nullptr) *receipt = current_;
+      return current_.present_result;
+    };
     if (output_timing_ != nullptr) {
       if (const auto failure = output_timing_->Failure(); FAILED(failure)) {
         if (staged_multiframe && SUCCEEDED(PhysicalDeviceFailure(failure))) {
-          current_.recoverable_output_failure = true;
-          current_.present_result = DXGI_ERROR_WAS_STILL_DRAWING;
-          retry_interval_ = interval;
-          retry_flags_ = flags;
-          if (receipt != nullptr) *receipt = current_;
-          return current_.present_result;
+          return retain_for_handoff();
         }
         // This transaction has not entered the SDK. A prior accepted output
         // remains accepted even when the physical chain later fails.
@@ -1956,18 +2068,27 @@ class Window {
         return current_.present_result;
       }
     }
-    if (current_.PresentIdBound()) {
+    // Intel still needs the latency context and Present ID. Only the SL
+    // writer has a real Present to bracket when it owns the display chain.
+    if (current_.PresentIdBound() && !UsesStreamlineOutput()) {
       current_.present_start_marker = runtime_->xellAddMarkerData(latency_, current_.present_id, XELL_PRESENT_START);
     }
     const auto applied_interpolations = settings_.status.applied_interpolations;
     const bool eligible_count = (staged_multiframe
-        ? applied_interpolations > 1 && applied_interpolations <= max_paced_interpolations_
+        ? (applied_interpolations > 1 || (UsesStreamlineOutput() && applied_interpolations == 1))
+            && applied_interpolations <= max_paced_interpolations_
             && settings_.status.interpolation_state == SettingState::APPLIED
         : applied_interpolations == 1);
-    const bool supported_present = (UsesNexusSoftwareOutput()
+    const bool supported_present = UsesStreamlineOutput() || (UsesNexusSoftwareOutput()
         ? standalone_xefg_output::SoftwareFlipQueue::SupportsMode(interval, flags) : interval == 0);
     const bool can_pace = current_.interpolation_enabled && !current_.reset_history && eligible_count
         && supported_present && settings_.status.xell_minimum_interval_us == 0;
+    // A reset or missing guide can become known after admitting a new 2x
+    // source. Hand off both bases before an ambiguous B-only proxy call.
+    if (!can_pace && applied_interpolations == 1 && staged_multiframe && UsesStreamlineOutput()
+        && presenter->HasUnsettledOutputRange()) {
+      return retain_for_handoff();
+    }
     if (output_timing_ != nullptr) {
       output_timing_->BeginApplication(can_pace, current_.present_id);
     }
@@ -2002,7 +2123,7 @@ class Window {
     if (output_timing_ != nullptr) {
       output_timing_->EndApplicationCall();
     }
-    if (current_.PresentIdBound()) {
+    if (current_.PresentIdBound() && !UsesStreamlineOutput()) {
       current_.present_end_marker = runtime_->xellAddMarkerData(latency_, current_.present_id, XELL_PRESENT_END);
     }
     if (relay != nullptr) {
@@ -2109,8 +2230,20 @@ class Window {
             // B callback arrives after the proxy Present. Keep its ingress B
             // until the physical writer has accepted that final sequence.
             if (outputs == 1 || full_staged_group) {
+              std::shared_ptr<streamline::Inputs> inputs;
+              if (UsesStreamlineOutput()) {
+                inputs = slots_[current_slot_].streamline_inputs;
+                inputs->frame.enabled &= can_pace && full_staged_group;
+                if (!inputs->frame.enabled || (flags & DXGI_PRESENT_DO_NOT_WAIT) != 0) {
+                  inputs->retained_base = {};
+                } else if (inputs->retained_base.image) {
+                  inputs->retained_base.interval = interval;
+                  inputs->retained_base.flags = flags;
+                }
+                output_timing_->streamline->BeginFrame(current_.source_epoch, current_.source_sequence, false);
+              }
               confirmed = presenter->ConfirmOutputs(final_sequence, outputs,
-                  (can_pace && full_staged_group ? current_.present_id : 0), &base);
+                  (can_pace && full_staged_group ? current_.present_id : 0), &base, std::move(inputs));
             }
           } else {
             const UINT legacy_pair = known_final_base && generated_output && outputs == 2 ? 2u : 0u;
@@ -2139,6 +2272,12 @@ class Window {
     prepared_ = current_.present_result == DXGI_ERROR_WAS_STILL_DRAWING;
     retry_interval_ = interval;
     retry_flags_ = flags;
+    if (UsesStreamlineOutput() && current_.present_result == S_OK && current_.source_epoch != 0
+        && current_.source_sequence != 0 && current_.source_sequence != UINT64_MAX) {
+      // The game's Present return is our last boundary before the next
+      // input sample. The asynchronous display worker only claims matching tokens.
+      output_timing_->streamline->BeginFrame(current_.source_epoch, current_.source_sequence + 1);
+    }
     if (receipt != nullptr) *receipt = current_;
     return current_.present_result;
   }
@@ -2341,6 +2480,7 @@ class Window {
       if (result != XELL_RESULT_SUCCESS) return XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE;
       latency_ = nullptr;
     }
+    tensor_adapter_.Reset();
     fence_.Reset();
     ingress_fence_.Reset();
     ingress_queue_.Reset();
@@ -2647,6 +2787,20 @@ class Window {
     }
   }
 
+  bool SeparateProxyBuffers(standalone_xefg_output::SwapChain* presenter) const noexcept {
+    DXGI_SWAP_CHAIN_DESC1 description{};
+    std::array<const void*, DXGI_MAX_SWAP_CHAIN_BUFFERS> colors{};
+    if (!presenter || FAILED(swapchain_->GetDesc1(&description)) || description.BufferCount != slots_.size()
+        || slots_.empty() || slots_.size() > colors.size()) return false;
+    for (UINT i = 0; i < slots_.size(); ++i) {
+      ComPtr<ID3D12Resource> color;
+      if (FAILED(swapchain_->GetBuffer(i, IID_PPV_ARGS(&color))) || !SameDevice(color.Get())) return false;
+      colors[i] = CanonicalDeviceIdentity(color.Get(), device_identity_);
+      if (!colors[i]) return false;
+    }
+    return presenter->SeparateBuffers(std::span(colors).first(slots_.size()), device_identity_);
+  }
+
   bool SameDevice(ID3D12Resource* resource) const {
     if (resource == nullptr) return false;
     ComPtr<ID3D12Device> device;
@@ -2666,6 +2820,9 @@ class Window {
         if (FAILED(result)) return result;
       }
       slots_ = std::move(slots);
+      // A resize rebuilds both the proxy's slots and this identity proof.
+      // No per-frame GetBuffer calls or retained swap-chain references.
+      separate_streamline_buffers_ = UsesStreamlineOutput() && SeparateProxyBuffers(StagedPresenter());
     } catch (const std::bad_alloc&) {
       return E_OUTOFMEMORY;
     }
@@ -2751,6 +2908,7 @@ class Window {
   bool dx11_copy_order_enabled_ = false;
   bool managed_dx11_bridge_ = false;
   std::shared_ptr<Runtime> runtime_;
+  tensor::Adapter tensor_adapter_;
   ComPtr<ID3D12Device> device_;
   ComPtr<ID3D12CommandQueue> queue_;
   ComPtr<ID3D12CommandQueue> ingress_queue_;
@@ -2780,6 +2938,7 @@ class Window {
   xefg_swapchain_properties_t properties_{};
   xefg_swapchain_d3d12_init_params_t initialization_{};
   std::vector<Slot> slots_;
+  bool separate_streamline_buffers_ = false;
   uint64_t submitted_ = 0;
   std::optional<UINT> unfenced_slot_;
   std::optional<bool> sdk_enabled_;
@@ -2801,6 +2960,7 @@ class Window {
   camera::D3D12DeviceDepth depth_rebase_;
   bool depth_rebase_available_ = false;
   bool inverted_depth_ = false;
+  bool motion_jittered_ = false;
   DeviceIdentity device_identity_ = nullptr;
   const void* queue_device_identity_ = nullptr;
   QuiesceXeLLGpu quiesce_xell_gpu_ = nullptr;

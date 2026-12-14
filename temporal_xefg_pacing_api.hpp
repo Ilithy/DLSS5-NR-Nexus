@@ -7,9 +7,11 @@
 
 namespace renodx::addons::dlss5::temporal_backend::standalone_xefg {
 
-enum class PacingMode : uint8_t { DRIVER_PREFERRED = 0, INTEL_SDK = 1, NVIDIA_DRIVER = 2, NEXUS_SOFTWARE = 3 };
+// STREAMLINE describes a proxy created with the window. The saved fallback
+// preference is one of the first four modes and can change independently.
+enum class PacingMode : uint8_t { DRIVER_PREFERRED = 0, INTEL_SDK = 1, NVIDIA_DRIVER = 2, NEXUS_SOFTWARE = 3, STREAMLINE };
 
-enum class PacingAdmission : uint8_t { NEXUS, INTEL_SDK, TRY_DRIVER, REQUIRE_DRIVER, UNSUPPORTED };
+enum class PacingAdmission : uint8_t { NEXUS, INTEL_SDK, TRY_DRIVER, REQUIRE_DRIVER, UNSUPPORTED, STREAMLINE };
 
 enum class PacingAttempt : uint8_t {
   NOT_ATTEMPTED,
@@ -25,8 +27,9 @@ constexpr bool RequestsNexusSoftwarePacing(PacingMode mode, uint32_t interpolati
 }
 
 constexpr PacingAdmission ResolvePacingAdmission(PacingMode mode, uint32_t interpolations) noexcept {
-  if (interpolations <= 1) return PacingAdmission::NEXUS;
+  if (interpolations <= 1 && mode != PacingMode::STREAMLINE) return PacingAdmission::NEXUS;
   switch (mode) {
+    case PacingMode::STREAMLINE: return PacingAdmission::STREAMLINE;
     case PacingMode::DRIVER_PREFERRED: return PacingAdmission::TRY_DRIVER;
     case PacingMode::INTEL_SDK: return PacingAdmission::INTEL_SDK;
     case PacingMode::NVIDIA_DRIVER: return PacingAdmission::REQUIRE_DRIVER;

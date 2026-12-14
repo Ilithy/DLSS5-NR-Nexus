@@ -84,8 +84,26 @@ inline void CheckRecordings(Gpu& gpu) {
   }
   renderer::Publish(pair);
   renderer::BindColors(list, 1, descriptors + 1, false);
-  renderer::Boundary(list, true);
+  renderer::Boundary(list, renderer::BoundaryEffect::POSSIBLE_DRAW);
   Check(!pair->current, "indirect graphics work cannot silently overwrite an SDK color");
+
+  renderer::BindColors(list, 1, descriptors + 1, false);
+  renderer::Publish(pair);
+  recording.writes.clear();
+  recording.frame.intermediate = 1;
+  renderer::Boundary(list, renderer::BoundaryEffect::UNKNOWN_LAYOUT);
+  Check(pair->current && recording.writes.empty() && !recording.frame.intermediate && !recording.render_target,
+        "an unknown layout discards the candidate without writing or qualifying a target");
+  renderer::Boundary(list, renderer::BoundaryEffect::POSSIBLE_DRAW);
+  Check(!pair->current, "an indirect write after a barrier must still invalidate B");
+  renderer::Publish(pair);
+  Check(!renderer::SubmittedPair(1, batch, {}) && !pair->current,
+        "a deferred indirect write after a barrier revokes a later publication");
+  renderer::Publish(pair);
+  renderer::Boundary(list);
+  renderer::Boundary(list, renderer::BoundaryEffect::POSSIBLE_DRAW);
+  Check(pair->current, "clearing OM bindings ends the lifetime of an attachment");
+  renderer::Revoke(pair->backbuffer);
   renderer::OnReset(list, nullptr);
   Check(!renderer::lists.contains(list), "an inactive list cannot preserve the previous recording");
   {

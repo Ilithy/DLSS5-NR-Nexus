@@ -326,10 +326,14 @@ inline void OnClear(ID3D12GraphicsCommandList* list, SIZE_T descriptor) {
   OnList(list, [&](List* state) { state->Write(ReadView(state->owner.get(), descriptor).plane.image); });
 }
 
-inline void Boundary(ID3D12GraphicsCommandList* list, bool may_draw = false) {
+enum class BoundaryEffect { CLEAR_BINDINGS, UNKNOWN_LAYOUT, POSSIBLE_DRAW };
+
+inline void Boundary(ID3D12GraphicsCommandList* list, BoundaryEffect effect = BoundaryEffect::CLEAR_BINDINGS) {
   OnList(list, [&](List* state) {
-    if (may_draw) state->WriteAttachments();
-    state->attachments = {};
+    if (effect == BoundaryEffect::POSSIBLE_DRAW) state->WriteAttachments();
+    // A barrier invalidates our layout proof without unbinding the OM.
+    // Keep the targets for write detection only, never to qualify a draw.
+    if (effect == BoundaryEffect::CLEAR_BINDINGS) state->attachments = {};
     state->Unknown();
     state->root = nullptr;
     state->layout = {};

@@ -81,7 +81,9 @@ struct Command {
         } else if constexpr (Slot == 26) {
           native_renderer::Barrier(list,args...);
         } else if constexpr (UnknownLayout || Slot == 79) {
-          native_renderer::Boundary(list, Slot == 27 || Slot == 59 || Slot == 79);
+          using Effect = native_renderer::BoundaryEffect;
+          constexpr bool may_draw = Slot == 27 || Slot == 59 || Slot == 79;
+          native_renderer::Boundary(list, may_draw ? Effect::POSSIBLE_DRAW : Effect::UNKNOWN_LAYOUT);
         }
       });
     }

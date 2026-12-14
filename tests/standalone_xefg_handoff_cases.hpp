@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <limits>
@@ -2954,7 +2955,13 @@ inline bool RunManagedDx11ColdCase(sdk::PacingMode mode) {
     }
     fixture.block_old->Signal(1);
     frontend.Reset();
-    adapter::TryDestroy(value);
+    // SelectBase can still be initializing the replacement against this
+    // fixture. TryDestroy defers managed DX11 retirement while it does.
+    if (!Await([value] { return adapter::TryDestroy(value); })) {
+      std::fputs("FAIL managed DX11 cold owner retirement timed out\n", stderr);
+      std::fflush(stderr);
+      std::_Exit(EXIT_FAILURE);
+    }
   };
   const std::unique_ptr<void, decltype(release)> owner_scope(context, release);
   auto& owner = *static_cast<adapter::Owner*>(context);

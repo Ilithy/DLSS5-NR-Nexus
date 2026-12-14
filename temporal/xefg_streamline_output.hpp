@@ -18,6 +18,10 @@
 #include "xefg_streamline_host.hpp"
 #include "xefg_streamline_provider.hpp"
 
+#if defined(NR_NEXUS_DEV_CONTROL)
+#include "dev_xefg_stage_timing.hpp"
+#endif
+
 namespace renodx::addons::dlss5::temporal_backend::standalone_xefg::streamline {
 
 // Intel consumes the tagged guides immediately. SL consumes the same values
@@ -121,6 +125,28 @@ class Session : public standalone_xefg_output::PresentationProxy {
         && recorded.feature_bound && !recorded.incomplete
         && recorded.rejected == 0 && recorded.disabled == 0 && recorded.evaluations != 0
         && recorded.recorded_mask == ((1u << batch.interpolations) - 1u);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (xefg_stage_timing::Enabled()) {
+      TraceLoggingWrite(xefg_stage_timing::Provider(), "StandaloneXeFGStreamline", TraceLoggingLevel(5),
+          TraceLoggingPointer(chain, "Output"), TraceLoggingUInt64(frame.source_epoch, "Epoch"),
+          TraceLoggingUInt64(frame.source_sequence, "Sequence"), TraceLoggingUInt32(frame.present_id, "PresentId"),
+          TraceLoggingUInt32(receipt.token, "Token"), TraceLoggingUInt32(receipt.status, "Status"),
+          TraceLoggingBool(receipt.tagged, "Tagged"), TraceLoggingBool(receipt.enabled, "Enabled"),
+          TraceLoggingBool(receipt.early_reflex, "EarlyReflex"),
+          TraceLoggingInt64(receipt.sleep_begin_qpc, "SleepBeginQpc"),
+          TraceLoggingInt64(receipt.sleep_end_qpc, "SleepEndQpc"),
+          TraceLoggingInt64(receipt.submit_start_qpc, "SubmitStartQpc"),
+          TraceLoggingInt64(receipt.present_begin_qpc, "ProxyPresentBeginQpc"),
+          TraceLoggingInt64(receipt.present_end_qpc, "ProxyPresentEndQpc"),
+          TraceLoggingBool(receipt.reset, "Reset"), TraceLoggingUInt32(receipt.presented, "Reported"),
+          TraceLoggingInt32(static_cast<int32_t>(receipt.result), "SlResult"), TraceLoggingString(receipt.stage, "Stage"),
+          TraceLoggingBool(recorded.feature_bound, "FeatureBound"), TraceLoggingUInt64(recorded.backbuffer_frame_id, "FrameId"),
+          TraceLoggingBool(recorded.incomplete, "Incomplete"), TraceLoggingBool(submission->interpolated, "Confirmed"),
+          TraceLoggingUInt32(recorded.evaluations, "Evaluations"), TraceLoggingUInt32(recorded.recorded_mask, "RecordedMask"),
+          TraceLoggingUInt32(recorded.rejected, "Rejected"), TraceLoggingUInt32(recorded.disabled, "Disabled"),
+          TraceLoggingUInt64(receipt.input_value, "InputFenceValue"), TraceLoggingHResult(result, "Result"));
+    }
+#endif
     return result;
   }
 

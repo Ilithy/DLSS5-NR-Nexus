@@ -230,6 +230,13 @@ XeFG Auto 使用同一 `NRNexusXeFGGpu` 提供者的 `StandaloneXeFGDynamicGroup
 
 `NexusLimit` 是本源使用的现有限额，`DriverProfileHint` 是只读线索，`ExternalLimit` 才是从独立原生返回确认的外限。软件 gate 已装或实际软件计时不表示驱动外限存在。`GoalSource` 区分手填软目标、已确认外限、现有 Nexus 限额和刷新参考。`Decision / NextIntent / NextDesired` 记录这个源被处理后真正发出的变更或闭窗决策；旧意图晚到仍保原身份。普通构建和决策不依赖该事件。
 
+同一 DEV 提供者还可核对 XeSS-FG 的两项可选能力。按相同进程、窗口、源代次和序列关联。
+
+- `StandaloneXeFGTensor` 的 `Launches` 和 `SubmittedLaunches` 分别在命令列表正常关闭、底层队列接收返回后累计。按同一上下文计算增量，遇到重建须分段。结合 `Fallbacks`、真实围栏和输出像素判断，提交数不能替代 GPU 完成时间。
+- `StandaloneXeFGOutputPresent.IngressBase` 为真时，2× 的 I 已进入快照，完整组已确认，实际基础帧使用同源入站颜色。`HandoffQpc` 取这次 I 的回调，`Sequence` 仍为组尾 B 的序号。用 Intel `ProxyPresent` 和 `DxgiPresent` 的 `PresentMonFrameId` 独立核对迟到的 B，不能再把它计作一次物理送显。
+- Streamline 的 `StandaloneXeFGOutputPresent.PresentEnterQpc / PresentReturnQpc` 包含会话提交和输入退役。要测 NVIDIA 代理本次真实调用，使用 `StandaloneXeFGStreamline.ProxyPresentBeginQpc / ProxyPresentEndQpc`。没有实际调用时两值均为零。
+- `StandaloneXeFGStreamline` 的 `Reported` 包含基础帧，`Confirmed` 要求同组的 XeFG 相位全部写入、SL 状态和数量匹配且 Present 成功。用 `RecordedMask / Evaluations / Rejected / Incomplete` 检查提供方。Auto 的 `StreamlinePresented` 单独记录这组报告数，不填造逐相 DXGI 时间。`EarlyReflex` 标记提前开始的 Reflex 区间。`SleepBeginQpc / SleepEndQpc` 记录同一令牌的 Reflex 等待区间，`SubmitStartQpc` 记录渲染提交标记时刻。只比较有效非零值，按 QPC 频率换算。这些事件无法给出游戏采样时刻或端到端延迟。系统侧送显分析另核对实际翻转及驱动延时。
+
 原窗备图的同一 DEV 提供者还记录 `StandaloneVfgOutputPrepare`（开始选择、取得背缓和录制槽、探针自身、录制颜色/GUI、Close、Execute、信号返回的 CPU QPC），以及实际尝试 Present 的 `StandaloneVfgOutputChoice`。提前备图时这两次选择可不同。`FrameGpuStages` 的 `StageGroup=4` 是 VFG 原窗输出列表：同一进程、源代/序号、已认证的复制围栏及值匹配后，`(Gpu1−Gpu0)/Frequency` 为色彩复制/解包，`(Gpu2−Gpu1)/Frequency` 为后续 GUI 区间（须核 `HasGui`）。GPU 原始刻度通过该事件的 CPU/GPU 校准点换算；仅在槽复用且其围栏已完成时读数，不等待 GPU。缺样、无法匹配或回退围栏另记；CPU 的 Execute/Signal 返回、GPU 执行结束与实际翻转分别计量。
 
 用 `SourceArrivalQpc` 和 `Preparation` 对齐源帧进入原窗与派发结果。`InputFence / InputFenceValue` 标识同组最终色输入，`ImageFence / ImageFenceValue` 标识生成图的 CUDA 信号，`ImageFenceCompletedAtPresent` 记录交图时观测到的完成值。`Phase=0` 的 `PhaseCloseQpc` 记结组时刻，`PhaseCloseReason` 区分真实帧接纳、真实帧失败、逐相处理完毕、期限已到、无可用时隙和输出失败。`PhaseDeadlineFromArrivalUs` 与 `PhaseTargetFromArrivalUs` 分别记录该组期限和最近所查相位的目标。

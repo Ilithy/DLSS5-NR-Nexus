@@ -193,6 +193,22 @@ Fixture 中 FG 模型／SDK 为替身：`same-stage-model-pair`、`same-stage-mi
 分别标记，参数与模型请求标 MOCK；XeFG resource lifecycle 是 WARP＋fake SDK MOCK，
 DLL 生命周期为 MOCK。NVIDIA GPU 资源通过不表示 NVIDIA NGX／XeFG SDK 已运行。
 
+## 独立 XeSS-FG 的 Tensor Core 和 Streamline
+
+从根目录执行。[准备依赖](../../README.md#zh-build)后，离线夹具直接使用锁定的本地输入，无需向游戏目录安装。普通和 DEV 的软件回归分别用 `./tools/run-tests.ps1 -Suite standalone-xefg -DevControlMode Off` 和 `-DevControlMode On`。其中 WARP 与模拟接口覆盖旧排帧回退、代理归属、快照退役、窗口重建和 Auto 计数。
+
+```powershell
+./tools/test-xefg-tensor.ps1 -Multiplier 2,3,4 -Width 3840 -Height 2160 -Warmup 32 -Samples 160
+./tools/test-xefg-tensor.ps1 -Streamline -Foreground -Multiplier 3 -SourceFps 35 -Warmup 8 -Samples 32
+./tests/xefg_streamline_host.ps1 -Foreground -DebugLayer
+```
+
+- 第一条在 NVIDIA GPU 上比较原始与加速的真实 Intel 推理。每个倍率的 `*-comparison.json` 记录逐像素差异、内核调用与源帧吞吐，两份运行记录包含 GPU、驱动和同一队列的 P50／P95。该耗时覆盖队列工作和调度。必须逐图相同、所有匹配层均实际执行且零回退。用 `-DevControl` 检查同一生产路径的诊断构建。
+- 第二条要求前台窗口，实际运行两种 XeFG 推理并交给 NVIDIA 送显。观察 `timed_interpolated_groups`、`longest_timed_interpolated_run` 和 `timed_early_reflex`，与 `timed_sl_base_only`、重置及禁插分开。去掉 `-Foreground` 可检查失焦时仅显示基础帧的路径。每次加载前最多等 60 秒，供 NVIDIA 更新器自行退出并使已有映射文件恢复可读。超时或 SDK 错误会使该轮失败。
+  加上 `-Dx11Bridge` 可用同一显卡的 D3D11 共享纹理测试。两份运行记录应为 `input_api=D3D11_SHARED`。对照 `dx11_bridge` 下的设备 LUID、格式和 `ready_completed / first_read_completed / returned_completed`，逐源查看 `groups[].dx11_bridge` 的共享槽复用与归还。该夹具覆盖深度和运动捕获、D3D12 接收及显示链路。游戏 Hook、输入来源选择和真实窗口重建由实机验证。
+- 前两条的 `base_comparison` 将实际基础帧与同源输入逐像素比较。离屏读取 Intel 回调，Streamline 读取交给 Host 的实际颜色，按 `output` 区分。2× 在计时结束后另测画面跳变、历史重置和暂停补帧，跳变样本核对 HDR10 的四档 alpha。查看逐项 `different_pixels`、`alpha_differences` 与输入输出直方图，和两种推理之间的图像对照分开判断。
+- 第三条单独验证 Streamline 设备、令牌、提交和 NGX 回调，用合成帧代替 XeFG。第 73–88 帧重复四次短暂停用和恢复，检查 `enabled / reset / presented` 和 Host 调用耗时 `present_us`。调试层需本机已有对应支持。真实推理、代理报告和屏幕显示分别验收，前台夹具不测输入到屏幕发光的延迟。
+
 ## 真实 Shader 与参数矩阵
 
 ~~~powershell

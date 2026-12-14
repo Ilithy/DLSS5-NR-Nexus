@@ -32,6 +32,10 @@
 #include "standalone_camera_geometry.hpp"
 #include "standalone_xefg_compatibility.hpp"
 
+#if defined(NR_NEXUS_DEV_CONTROL)
+#include "dev_xefg_stage_timing.hpp"
+#endif
+
 namespace renodx::addons::dlss5::temporal_backend::standalone_xefg::streamline {
 
 using Microsoft::WRL::ComPtr;
@@ -67,6 +71,9 @@ struct Receipt {
   sl::Result activation_result = sl::Result::eOk;
   const char* stage = "inactive";
   int64_t present_begin_qpc = 0, present_end_qpc = 0;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  int64_t sleep_begin_qpc = 0, sleep_end_qpc = 0, submit_start_qpc = 0;
+#endif
 };
 
 // SL initialization and DLSS-G settings are process-wide. The window owner
@@ -339,6 +346,10 @@ class Host {
       const auto result = StartInterval(interval);
       check((interval->simulation_start.has_value() ? "SimulationStart" : "reflex_start"), result);
       receipt->token = static_cast<uint32_t>(*interval->token);
+#if defined(NR_NEXUS_DEV_CONTROL)
+      receipt->sleep_begin_qpc = interval->sleep_begin_qpc;
+      receipt->sleep_end_qpc = interval->sleep_end_qpc;
+#endif
     }
     if (receipt->result != sl::Result::eOk || !interval) {
       // A marker failure is local to this token. Keep the next source's
@@ -354,6 +365,9 @@ class Host {
     };
     StartSubmit(interval);
     const bool markers = check((interval->simulation_ended ? "RenderSubmitStart" : "SimulationEnd"), interval->submit_result);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    receipt->submit_start_qpc = interval->submit_start_qpc;
+#endif
     const auto current = chain->GetCurrentBackBufferIndex();
     sl::float4x4 camera_world{};
     sl::Constants constants{};
@@ -611,6 +625,9 @@ class Host {
     std::optional<sl::Result> simulation_start;
     bool simulation_ended = false;
     sl::Result submit_result = sl::Result::eOk;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    int64_t sleep_begin_qpc = 0, sleep_end_qpc = 0, submit_start_qpc = 0;
+#endif
   };
 
   // SL owns a finite ring of FrameToken objects. Each successful request
@@ -633,7 +650,13 @@ class Host {
 
   sl::Result StartInterval(Interval* interval) const noexcept {
     if (interval->simulation_start.has_value()) return *interval->simulation_start;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    interval->sleep_begin_qpc = static_cast<int64_t>(xefg_stage_timing::Qpc());
+#endif
     const auto result = sleep_(*interval->token);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    interval->sleep_end_qpc = static_cast<int64_t>(xefg_stage_timing::Qpc());
+#endif
     if (result != sl::Result::eOk) return result;
     interval->simulation_start = marker_(sl::PCLMarker::eSimulationStart, *interval->token);
     return *interval->simulation_start;
@@ -648,6 +671,9 @@ class Host {
     interval->submit_result = marker_(sl::PCLMarker::eSimulationEnd, token);
     if (interval->submit_result != sl::Result::eOk) return E_FAIL;
     interval->simulation_ended = true;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    interval->submit_start_qpc = static_cast<int64_t>(xefg_stage_timing::Qpc());
+#endif
     interval->submit_result = marker_(sl::PCLMarker::eRenderSubmitStart, token);
     return (interval->submit_result == sl::Result::eOk ? S_OK : E_FAIL);
   }

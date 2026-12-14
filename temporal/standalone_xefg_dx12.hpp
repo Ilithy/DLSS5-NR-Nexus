@@ -2162,6 +2162,18 @@ class Window {
     const auto outputs = current_.sdk_present.framesPresented;
     const bool generated_output = current_.GeneratedOutputWasQueued();
 #if defined(NR_NEXUS_DEV_CONTROL)
+    if (xefg_stage_timing::Enabled()) {
+      const auto tensor = tensor_adapter_.Stats();
+      if (tensor.pipelines != 0) {
+        TraceLoggingWrite(xefg_stage_timing::Provider(), "StandaloneXeFGTensor", TraceLoggingLevel(5),
+            TraceLoggingUInt64(current_.source_epoch, "Epoch"), TraceLoggingUInt64(current_.source_sequence, "Sequence"),
+            TraceLoggingUInt32(current_.present_id, "PresentId"), TraceLoggingUInt64(tensor.pipelines, "Pipelines"),
+            TraceLoggingUInt64(tensor.matched, "Matched"), TraceLoggingUInt64(tensor.dispatches, "Dispatches"),
+            TraceLoggingUInt64(tensor.launches, "Launches"), TraceLoggingUInt64(tensor.fallbacks, "Fallbacks"),
+            TraceLoggingUInt64(tensor.submitted_launches, "SubmittedLaunches"),
+            TraceLoggingInt32(tensor.driver_result, "DriverResult"));
+      }
+    }
     if (relay != nullptr && xefg_stage_timing::Enabled()) {
       TraceLoggingWrite(xefg_stage_timing::Provider(), "StandaloneXeFGRelayStatus", TraceLoggingLevel(5),
           TraceLoggingUInt64(reinterpret_cast<uintptr_t>(relay), "Receiver"),

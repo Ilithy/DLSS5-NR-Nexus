@@ -2410,6 +2410,7 @@ class SwapChain final : public IDXGISwapChain4 {
             TraceLoggingUInt32(confirmed_batch.source_id, "ConfirmedSourceId"),
             TraceLoggingUInt32(confirmed_batch.outputs, "ConfirmedOutputs"),
             TraceLoggingUInt32(confirmed_position, "ConfirmedPosition"),
+            TraceLoggingBool(ingress_base != nullptr, "IngressBase"),
             TraceLoggingInt64(confirmed_batch.source_entry, "SourceEntryQpc"),
             TraceLoggingInt64(confirmed_batch.period, "SourcePeriodQpc"),
             TraceLoggingInt64(snapshot_wait_begin, "SnapshotWaitBeginQpc"),

@@ -100,6 +100,224 @@ class SteamLaunchTests(unittest.TestCase):
             find_owned.assert_called_once_with({}, {"deadline": 1})
 
 
+class SteamPreparationTests(unittest.TestCase):
+    """Replay a delayed Steam depot check using local files and a simulated clock."""
+
+    def setUp(self):
+        self.out = Path(self.enterContext(project_temporary_directory()))
+        (self.out / "logs").mkdir()
+        self.log = self.out / "logs/console_log.txt"
+        self.log.write_bytes(b"before the request\n")
+        self.cfg = dict(steam=str(self.out / "steam.exe"), app_id="1332010", steam_args=["-novsync"],
+                        startup_timeout=65, executable=str(self.out / "game.exe"))
+        self.pending = self.out / "startup-pending.json"
+        self.now = 0
+        self.task = ('[2026-12-15 02:26:58] GameAction [AppID 1332010, ActionID 9] : '
+                     'LaunchApp changed task to {} with ""\n')
+        self.clock = SimpleNamespace(monotonic=lambda: self.now, sleep=self.sleep, time_ns=lambda: 0)
+        self.enterContext(patch.object(steam_game, "time", self.clock))
+
+    def sleep(self, seconds):
+        self.now += seconds
+        self.assertLess(self.now, 400, "the simulated startup must make progress")
+
+    def append(self, rows):
+        with self.log.open("a", encoding="utf-8") as stream:
+            stream.write(rows)
+
+    def submit(self, command, *, first_task="CheckShaderDepotManifest", **kwargs):
+        launch = json.loads(self.pending.read_text(encoding="utf-8"))
+        self.assertEqual(command, launch["command"])
+        self.assertIn("steam_console", launch)
+        self.append(f'[2026-12-15 02:26:58] ExecCommandLine: "{command[0]} -applaunch 1332010 '
+                    f'"{command[3]}" -novsync"\n')
+        if first_task:
+            self.append(self.task.format(first_task))
+        return launch
+
+    def pending_launch(self, first_task="CheckShaderDepotManifest"):
+        steam = self.cfg["steam"]
+        flag = "-NRNexusGameplayDiag=" + "b" * 24
+        command = [steam, "-applaunch", self.cfg["app_id"], flag, "-novsync"]
+        mark = steam_game.steam_tracking.log_start(steam, "console_log.txt")
+        steam_game.runner.dump(self.pending, dict(deadline=65, command=command, nonce=flag, steam_console=mark))
+        return self.submit(command, first_task=first_task)
+
+    def test_worker_survives_211_second_check_then_verifies_nonce_and_waits_for_window(self):
+        session = steam_game.SteamSession.__new__(steam_game.SteamSession)
+        session.cfg, session.out, session.status = self.cfg, self.out, {}
+        session.event = lambda *args, **kwargs: None
+        child = dict(ProcessId=42, ExecutablePath=self.cfg["executable"])
+        completed = False
+
+        def inventory(exe):
+            nonlocal completed
+            if self.now >= 211 and not completed:
+                self.append(self.task.format("RunningInstallScript") + self.task.format("Completed"))
+                completed = True
+            if self.now < 212:
+                return [] if self.now < 80 else [child | dict(ProcessId=8, CommandLine="game.exe -other")]
+            child["CommandLine"] = "game.exe " + json.loads(self.pending.read_text(encoding="utf-8"))["nonce"]
+            return [child]
+
+        with (
+            patch.object(steam_game.subprocess, "Popen", side_effect=self.submit) as submit,
+            patch.object(steam_game.runner, "process_inventory", side_effect=inventory),
+            patch.object(steam_game.runner, "steam_launch_parent",
+                         return_value=(child, dict(created=steam_game.FILETIME_EPOCH + 1))) as lookup,
+            patch.object(steam_game.desktop, "same_process", return_value=True),
+            patch.object(steam_game, "bound_windows", side_effect=lambda _: [dict(hwnd=7)] if self.now >= 230 else []),
+        ):
+            session.launch()
+        submit.assert_called_once()
+        lookup.assert_called_once_with(42)
+        self.assertTrue(session.window["termination_authorized"])
+        self.assertEqual(session.status["startup"], "steam_nonce_and_window_confirmed")
+        self.assertAlmostEqual(steam_game.preparation_seconds(self.out, self.now), 211, delta=.36)
+        self.assertGreaterEqual(self.now, 230)
+
+    def test_interrupted_worker_recovers_late_child_after_old_deadline(self):
+        self.pending_launch()
+        self.now = 67
+        with (
+            patch.object(steam_game, "find_owned", side_effect=lambda *_: {"pid": 42} if self.now >= 212 else None),
+            patch.object(steam_game, "bound_windows", return_value=[]),
+        ):
+            self.assertEqual(steam_game.recover_launch(self.cfg, self.out, None), {"pid": 42})
+        self.assertGreaterEqual(self.now, 212)
+
+    def test_first_read_already_completed_grants_one_window_for_worker_or_watchdog(self):
+        for recovery in (False, True):
+            with self.subTest(recovery=recovery):
+                launch = self.pending_launch()
+                self.now = 64
+                self.append(self.task.format("Completed"))
+                self.now = 65
+                with (
+                    patch.object(steam_game, "find_owned", side_effect=lambda *_: {"pid": 42} if self.now >= 74 else None),
+                    patch.object(steam_game, "bound_windows", return_value=[]),
+                ):
+                    if recovery:
+                        owner = steam_game.recover_launch(self.cfg, self.out, None)
+                    else:
+                        owner, _ = steam_game.wait_for_launch_process(self.cfg, self.out, launch)
+                    self.assertEqual(owner, {"pid": 42})
+                receipt = json.loads(self.pending.read_text(encoding="utf-8"))
+                self.assertEqual(receipt["steam_preparation"]["resumed"], 65)
+                self.assertEqual(receipt["deadline"], 130)
+                with patch.object(steam_game, "find_owned", return_value=None):
+                    self.assertIsNone(steam_game.recover_launch(self.cfg, self.out, None))
+                    self.assertEqual(self.now, 130)
+
+    def test_watchdog_can_bind_first_action_after_worker_stops_during_partial_row(self):
+        launch = self.pending_launch(first_task=None)
+        self.append(self.task.format("CheckShaderDepotManifest").rstrip())
+        self.now = 65
+        with (
+            patch.object(steam_game, "find_owned", return_value=None),
+            patch.object(self.clock, "sleep", side_effect=InterruptedError("worker stopped")),
+            self.assertRaisesRegex(InterruptedError, "worker stopped"),
+        ):
+            steam_game.wait_for_launch_process(self.cfg, self.out, launch)
+        pending = json.loads(self.pending.read_text(encoding="utf-8"))["steam_preparation"]
+        self.assertEqual(pending, dict(started=0, action_id=None, task="AwaitingAction"))
+        self.append("\n")
+        with (
+            patch.object(steam_game, "find_owned", side_effect=lambda *_: {"pid": 42} if self.now >= 74 else None),
+            patch.object(steam_game, "bound_windows", return_value=[]),
+            patch("builtins.print") as notify,
+        ):
+            self.assertEqual(steam_game.recover_launch(self.cfg, self.out, None), {"pid": 42})
+        notify.assert_not_called()
+        self.assertEqual(json.loads(self.pending.read_text(encoding="utf-8"))["steam_preparation"]["action_id"], "9")
+
+    def test_unattended_timeout_keeps_parent_waiting_until_verified_child(self):
+        launch = self.pending_launch()
+        self.now = 300
+        with (
+            patch.object(steam_game, "find_owned", side_effect=lambda *_: {"pid": 42} if self.now >= 308 else None),
+            patch.object(steam_game, "bound_windows", return_value=[]),
+            patch("builtins.print") as notify,
+        ):
+            with self.assertRaisesRegex(TimeoutError, "CheckShaderDepotManifest"):
+                steam_game.wait_for_launch_process(self.cfg, self.out, launch)
+            self.assertEqual(steam_game.recover_launch(self.cfg, self.out, None), {"pid": 42})
+            notify.assert_called_once_with("HUMAN_INTERVENTION_REQUIRED=" + str(self.out), flush=True)
+        self.assertTrue((self.out / "steam-intervention-required.json").is_file())
+        self.assertEqual(steam_game.preparation_seconds(self.out, self.now), 300)
+
+    def test_rotated_log_never_authorizes_release_or_exit(self):
+        self.pending_launch()
+        self.log.write_bytes(b"short")
+        self.now = 70
+        with (
+            patch.object(steam_game, "find_owned", side_effect=[None, None, {"pid": 42}]),
+            patch.object(steam_game, "bound_windows", return_value=[]),
+            patch("builtins.print") as notify,
+        ):
+            self.assertEqual(steam_game.recover_launch(self.cfg, self.out, None), {"pid": 42})
+        notify.assert_called_once()
+        self.assertGreater(self.now, 70)
+
+    def test_manual_cancellation_resolves_pending_action_without_a_process(self):
+        self.pending_launch()
+        self.now = 300
+
+        def inventory(*_):
+            if self.now >= 306:
+                self.append(self.task.format("Canceled"))
+            return None
+
+        with patch.object(steam_game, "find_owned", side_effect=inventory), patch("builtins.print") as notify:
+            self.assertIsNone(steam_game.recover_launch(self.cfg, self.out, None))
+        self.assertGreaterEqual(self.now, 306)
+        notify.assert_called_once()
+
+    def test_terminal_action_without_process_is_bounded_and_does_not_rearm(self):
+        self.pending_launch()
+        self.now = 66
+
+        def inventory(*_):
+            if 67 <= self.now < 67.35:
+                self.append(self.task.format("Completed"))
+            return None
+
+        with patch.object(steam_game, "find_owned", side_effect=inventory):
+            self.assertIsNone(steam_game.recover_launch(self.cfg, self.out, None))
+            self.assertAlmostEqual(self.now, 132, delta=.36)
+            first = self.now
+            self.assertIsNone(steam_game.recover_launch(self.cfg, self.out, None))
+            self.assertEqual(self.now, first)
+
+    def test_no_request_direct_child_and_existing_owner_keep_the_original_contract(self):
+        launch = self.pending_launch()
+        self.now = 66
+        launch["nonce"] += "mismatch"
+        steam_game.runner.dump(self.pending, launch)
+        with patch.object(steam_game, "find_owned", return_value=None) as discover:
+            self.assertIsNone(steam_game.recover_launch(self.cfg, self.out, None))
+            self.assertEqual(self.now, 66)
+            self.assertEqual(steam_game.preparation_seconds(self.out, self.now), 0)
+            steam_game.runner.dump(self.pending, dict(direct_child=True, deadline=65))
+            self.assertIsNone(steam_game.recover_launch(self.cfg, self.out, None))
+            self.assertEqual(steam_game.recover_launch(self.cfg, self.out, {"pid": 7}), {"pid": 7})
+            discover.assert_called_once()
+
+    def test_uri_and_bg3_unchanged_at_expired_startup(self):
+        self.now = 65
+        with (
+            patch.object(steam_game, "find_owned", return_value=None),
+            patch.object(steam_game.steam_tracking, "launch_progress") as progress,
+        ):
+            for proof in (dict(steam_log={}, required_argument="-dx12"), dict(bg3_broker={"logs": {}})):
+                launch = dict(deadline=65, **proof)
+                steam_game.runner.dump(self.pending, launch)
+                self.assertEqual(steam_game.wait_for_launch_process(self.cfg, self.out, launch), (None, 65))
+                self.assertIsNone(steam_game.recover_launch(self.cfg, self.out, None))
+        progress.assert_not_called()
+        self.assertEqual(self.now, 65)
+
+
 class Pal7EntryTests(unittest.TestCase):
     def test_match_only_the_real_window_after_its_own_login(self):
         import datetime

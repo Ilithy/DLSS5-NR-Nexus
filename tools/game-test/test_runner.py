@@ -1234,10 +1234,21 @@ class SteamLaunchTests(unittest.TestCase):
     def test_guard_does_not_consult_empty_inventory_until_startup_deadline(self):
         with mock.patch.object(runner.time, 'monotonic', side_effect=[10, 11, 20]), \
                 mock.patch.object(runner.time, 'sleep') as sleep, \
+                mock.patch('builtins.print') as report, \
                 mock.patch.object(runner, 'process_inventory', return_value=[]) as inventory:
             runner.wait_for_fixture_exit(dict(executable='fixture.exe'), Path('.'), not_before=20)
         self.assertEqual(sleep.call_count, 2)
         self.assertEqual(inventory.call_count, 2)
+        report.assert_not_called()
+
+    def test_guard_reports_a_process_still_present_after_the_deadline(self):
+        with mock.patch.object(runner.time, 'monotonic', side_effect=[19, 20, 22]), \
+                mock.patch.object(runner.time, 'sleep') as sleep, \
+                mock.patch('builtins.print') as report, \
+                mock.patch.object(runner, 'process_inventory', side_effect=[[12], [], []]):
+            runner.wait_for_fixture_exit(dict(executable='fixture.exe'), Path('.'), not_before=20)
+        self.assertEqual(sleep.call_count, 2)
+        report.assert_called_once_with('HUMAN_INTERVENTION_REQUIRED=.', flush=True)
 
 
     def test_only_live_attached_startup_receipt_skips_wait(self):

@@ -1,15 +1,48 @@
-"""Read fresh Steam AppID ownership records without changing app options."""
+"""Read fresh Steam launch progress and AppID ownership records."""
 import os
 from pathlib import Path
 import re
 
 
-def log_start(steam_exe):
-    logfile = Path(steam_exe).parent / "logs/gameprocess_log.txt"
+def log_start(steam_exe, name="gameprocess_log.txt"):
+    logfile = Path(steam_exe).parent / "logs" / name
     with logfile.open("rb") as stream:
         identity = os.fstat(stream.fileno())
     return dict(path=str(logfile), file_id=[identity.st_dev, identity.st_ino],
                 offset=identity.st_size)
+
+
+def launch_progress(marker, steam, app_id, nonce):
+    """A launch action can hold protection, but never identifies a process."""
+    with Path(marker["path"]).open("rb") as stream:
+        info = os.fstat(stream.fileno())
+        size = info.st_size - marker["offset"]
+        if ([info.st_dev, info.st_ino] != marker["file_id"] or not 0 <= size <= 1 << 20):
+            raise RuntimeError("Steam console log rotated or exceeded its startup window")
+        stream.seek(marker["offset"])
+        data = stream.read(size)
+    request = re.compile(r'^ExecCommandLine:\s+"?"?' + re.escape(str(steam))
+                         + r'"?\s+-applaunch\s+' + re.escape(app_id) + r'(?=[\s"]|$)', re.I)
+    argument = re.compile(r'(?<!\S)(?:"' + re.escape(nonce) + r'"|' + re.escape(nonce)
+                          + r')(?=\s|"?$)', re.I)
+    action = re.compile(r'^GameAction \[AppID ' + re.escape(app_id)
+                        + r', ActionID (\d+)\] : LaunchApp changed task to (\w+) with ".*"$')
+    requested = False
+    progress = None
+    for line in data[:data.rfind(b"\n") + 1].decode("utf-8", "replace").splitlines():
+        row = line.partition("] ")[2].strip()
+        if command := request.match(row):
+            if requested:
+                raise RuntimeError("Concurrent Steam requests for this AppID")
+            args = row[command.end():].lstrip()
+            requested = argument.match(args) is not None and len(argument.findall(args)) == 1
+        elif requested and (event := action.match(row)):
+            if progress and progress["action_id"] != event[1]:
+                raise RuntimeError("Ambiguous Steam LaunchApp action")
+            progress = dict(action_id=event[1], task=event[2])
+    if requested and progress is None:
+        return dict(action_id=None, task="AwaitingAction")
+    return progress
 
 
 def new_tracking_record(marker, app_id, pid, required_argument):

@@ -74,6 +74,9 @@ MODULES = (
     "nexus-temporal/nexus-ffx-dx12.dll",
 )
 FILETIME_EPOCH = 116444736000000000
+# Limit unattended Steam preparation. The parent still protects the files
+# after this point, even if the Steam action outlives the worker.
+STEAM_PREPARATION_LIMIT = 300
 
 
 def discover_install(steam, profile):
@@ -161,6 +164,79 @@ def mhr_title_text(text):
     return name and prompt
 
 
+def preparation_seconds(out, now):
+    """Exclude only a recorded Steam preparation from the parent's run budget."""
+    receipt = out / "startup-pending.json"
+    if not receipt.is_file():
+        return 0
+    preparation = json.loads(receipt.read_text(encoding="utf-8")).get("steam_preparation")
+    if not preparation:
+        return 0
+    elapsed = preparation.get("resumed", now) - preparation["started"]
+    return min(STEAM_PREPARATION_LIMIT, max(0, elapsed))
+
+
+def wait_for_launch_process(cfg, out, launch, *, recovery=False):
+    """Worker and watchdog share the same startup and Steam handoff deadlines."""
+    deadline = launch["deadline"]
+    marker = launch.get("steam_console")
+    preparation = launch.get("steam_preparation")
+    intervention = False
+    while True:
+        try:
+            owner = find_owned(cfg, launch)
+            now = time.monotonic()
+            if owner is None and now < deadline:
+                time.sleep(min(.35, deadline - now))
+                continue
+            if not marker or (preparation and "resumed" in preparation):
+                return owner, deadline
+            if owner is None:
+                progress = steam_tracking.launch_progress(marker, cfg["steam"], cfg["app_id"], launch["nonce"])
+                if preparation and (not progress or (preparation["action_id"] is not None
+                                                     and progress["action_id"] != preparation["action_id"])):
+                    raise RuntimeError("Lost the pending Steam launch action")
+                if not progress or progress["task"] in ("Failed", "Canceled"):
+                    return None, deadline
+                changed = not preparation or preparation["task"] != progress["task"]
+                if changed:
+                    preparation = dict(started=deadline - cfg["startup_timeout"], **progress)
+                    launch["steam_preparation"] = preparation
+                if progress["task"] != "Completed":
+                    if changed:
+                        runner.dump(out / "startup-pending.json", launch)
+                    if now - preparation["started"] >= STEAM_PREPARATION_LIMIT:
+                        raise TimeoutError("Steam launch is still pending at " + progress["task"])
+                    time.sleep(.35)
+                    continue
+            if preparation:
+                # Completed can precede the real child of a launcher. Give the
+                # process/window its normal budget once, across worker failure.
+                preparation.update(resumed=now, handoff="owned_process" if owner else "Completed")
+                deadline = launch["deadline"] = now + cfg["startup_timeout"]
+                runner.dump(out / "startup-pending.json", launch)
+                if owner is None:
+                    continue
+            return owner, deadline
+        except (OSError, RuntimeError, subprocess.SubprocessError, ValueError) as error:
+            if not recovery or not marker:
+                raise
+            # An unreadable log, ambiguous action or expired worker budget is
+            # not proof that Steam has stopped preparing the game.
+            if not intervention:
+                intervention = True
+                try:
+                    print("HUMAN_INTERVENTION_REQUIRED=" + str(out), flush=True)
+                except OSError:
+                    pass  # A disconnected supervisor cannot release protection.
+                try:
+                    runner.dump(out / "steam-intervention-required.json", dict(
+                        time=runner.stamp(), error=str(error), state="waiting_with_original_file_locks_held"))
+                except OSError:
+                    pass
+            time.sleep(2)
+
+
 def recover_launch(cfg, out, existing):
     # Parent watchdog can see a Steam child that appeared after the worker stopped.
     # Use only an existing receipt for the actual request and the same nonce proof.
@@ -171,15 +247,11 @@ def recover_launch(cfg, out, existing):
         # We cannot reconstruct the original launch handle after an interruption
         # before the owned-process receipt. The parent keeps its protection.
         return None
-    while True:
-        owner = find_owned(cfg, launch)
-        if owner:
-            windows = bound_windows(owner)
-            return owner | windows[0] if len(windows) == 1 else owner
-        remaining = launch["deadline"] - time.monotonic()
-        if remaining <= 0:
-            return None
-        time.sleep(min(.35, remaining))
+    owner, _ = wait_for_launch_process(cfg, out, launch, recovery=True)
+    if owner:
+        windows = bound_windows(owner)
+        return owner | windows[0] if len(windows) == 1 else owner
+    return None
 
 
 class SteamSession(runner.Session):
@@ -257,18 +329,16 @@ class SteamSession(runner.Session):
         else:
             flag = "-NRNexusGameplayDiag=" + secrets.token_hex(12)
             argv = [self.cfg["steam"], "-applaunch", self.cfg["app_id"], flag, *self.cfg["steam_args"]]
-            proof = dict(nonce=flag)
+            proof = dict(nonce=flag, steam_console=steam_tracking.log_start(self.cfg["steam"], "console_log.txt"))
         launch = dict(time=runner.stamp(), command=argv, deadline=deadline,
                       after=time.time_ns() // 100 + FILETIME_EPOCH, **proof)
         runner.dump(self.out / "startup-pending.json", launch)
         subprocess.Popen(argv, cwd=self.out, creationflags=subprocess.CREATE_NO_WINDOW)
-        while time.monotonic() < deadline:
-            if self.window is None:
-                self.window = find_owned(self.cfg, launch)
-                if self.window is not None:
-                    runner.dump(self.out / "owned-process.json", self.window)
-                    self.event("steam_launch_bound", **self.window)
-            if self.window is not None:
+        self.window, deadline = wait_for_launch_process(self.cfg, self.out, launch)
+        if self.window is not None:
+            runner.dump(self.out / "owned-process.json", self.window)
+            self.event("steam_launch_bound", **self.window)
+            while time.monotonic() < deadline:
                 if not desktop.same_process(self.window):
                     raise RuntimeError("Owned game exited before its first usable window")
                 windows = bound_windows(self.window)
@@ -291,7 +361,7 @@ class SteamSession(runner.Session):
                                               else "steam_nonce_and_window_confirmed")
                     self.event("window", **self.window)
                     return
-            time.sleep(.35)
+                time.sleep(.35)
         raise TimeoutError("Steam did not produce the exact game process and a window")
 
     def pal7_render_windows(self, windows):

@@ -179,9 +179,11 @@ def protected_game_files(cfg):
 def wait_for_fixture_exit(cfg, out, not_before=0):
     waiting = False
     while True:
+        if time.monotonic() < not_before:
+            time.sleep(2)
+            continue
         try:
-            if (time.monotonic() >= not_before and not process_inventory(cfg['executable'])
-                    and not process_inventory('CrashReporter.exe')):
+            if not process_inventory(cfg['executable']) and not process_inventory('CrashReporter.exe'):
                 return
         except (OSError, subprocess.SubprocessError, ValueError):
             pass  # An unknown process state cannot authorize release of file locks.
@@ -1764,8 +1766,15 @@ def run_attempt(cfg, out):
                                 monitor.write(json.dumps(dict(time=stamp(), alive=alive, hung=hung, process=desktop.process_metrics(owned['pid'])))+'\n')
                             if hung_since and time.monotonic() - hung_since > 30:
                                 problem = 'persistent_unresponsive'
-                        if time.monotonic() - started > cfg['run_timeout']:
-                            problem = 'run_timeout'
+                        now = time.monotonic()
+                        overrun = now - started - cfg['run_timeout']
+                        if overrun > 0:
+                            preparation = 0
+                            if cfg.get('steam_scene'):
+                                from steam_game import preparation_seconds
+                                preparation = preparation_seconds(out, now)
+                            if overrun > preparation:
+                                problem = 'run_timeout'
                         if problem:
                             hang_capture_reason = problem
                             freeze_logs(cfg, out / 'watchdog-logs')

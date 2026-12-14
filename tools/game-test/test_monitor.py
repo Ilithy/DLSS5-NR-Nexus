@@ -302,6 +302,79 @@ class MonitorTests(unittest.TestCase):
         self.assertIn(("stop_worker", True), self.events)
         self.assert_recovered_under_guard()
 
+    def steam_fixture(self):
+        self.cfg.update(steam_scene="window", lock_files=[], steam=str(self.root / "steam.exe"),
+                        app_id="1332010", startup_timeout=65, run_timeout=175)
+        spec = importlib.util.spec_from_file_location("_steam_under_test", HERE / "steam_game.py")
+        steam = importlib.util.module_from_spec(spec)
+        with mock.patch.dict(sys.modules, runner=self.runner, desktop=self.desktop,
+                             normal_process=self.runner.normal_process):
+            spec.loader.exec_module(steam)
+        self.stack.enter_context(mock.patch.dict(sys.modules, steam_game=steam))
+        self.now = 0
+
+        def advance(seconds):
+            self.assertTrue(self.locked)
+            self.assertFalse((self.out / "guard-complete.json").exists())
+            self.now += seconds
+            self.assertLess(self.now, 500)
+
+        steam.time = self.runner.time = types.SimpleNamespace(monotonic=lambda: self.now, sleep=advance)
+        return steam
+
+    def test_watchdog_excludes_only_recorded_steam_preparation(self):
+        self.steam_fixture()
+        self.publish_owned = True
+        self.child.returncode = None
+
+        def launch(*args, **kwargs):
+            child = self.launch_worker()
+            self.runner.dump(self.out / "startup-pending.json", dict(
+                deadline=276, steam_preparation=dict(started=0, resumed=211, action_id="9")))
+            return child
+
+        self.popen.side_effect = launch
+        final = self.run_and_read()
+        self.assertEqual(final["parent_problem"], "run_timeout")
+        self.assertGreater(self.now, 175 + 211)
+        self.assertLessEqual(self.now, 175 + 211 + 2)
+        self.assert_recovered_under_guard()
+
+    def test_worker_failure_during_steam_queue_holds_original_locks_until_late_child_exits(self):
+        steam = self.steam_fixture()
+        self.now = 67
+        self.child.returncode = 1
+        self.worker_result = dict(result="failed", error="worker startup interrupted")
+        (self.root / "logs").mkdir()
+        log = self.root / "logs/console_log.txt"
+        log.write_bytes(b"before request\n")
+        mark = steam.steam_tracking.log_start(self.cfg["steam"], "console_log.txt")
+        nonce = "-NRNexusGameplayDiag=" + "c" * 24
+
+        def launch(*args, **kwargs):
+            child = self.launch_worker()
+            self.runner.dump(self.out / "startup-pending.json", dict(
+                deadline=65, nonce=nonce, steam_console=mark))
+            with log.open("a", encoding="utf-8") as stream:
+                stream.write(f'[02:26:58] ExecCommandLine: "{self.cfg["steam"]} -applaunch 1332010 "{nonce}""\n')
+                stream.write('[02:26:58] GameAction [AppID 1332010, ActionID 9] : '
+                             'LaunchApp changed task to CheckShaderDepotManifest with ""\n')
+            return child
+
+        def find_owned(*args):
+            if self.now >= 212:
+                self.alive = True
+                return self.owner
+            return None
+
+        self.popen.side_effect = launch
+        steam.find_owned = find_owned
+        steam.bound_windows = lambda _: []
+        final = self.run_and_read()
+        self.assertEqual(final["result"], "failed")
+        self.assertGreaterEqual(self.now, 212)
+        self.assert_recovered_under_guard()
+
     def test_watchdog_captures_live_process_after_worker_stops_before_recovery(self):
         self.publish_owned = True
         self.child.returncode = None

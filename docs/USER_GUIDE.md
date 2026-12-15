@@ -67,7 +67,7 @@ The modern layout has **Quality**, **Multi-Pass**, **Frame generation**, **Diagn
 | Combine independent looks | Follow the [two-pass example](#en-two-pass-example) for models, looks and results. |
 | Reduce NR cost | Reduce passes, then compare [working resolution](#en-resolution); use [GPU A/B](#en-gpu-ab). |
 | Keep and switch favourites | Create a [custom profile](#en-presets), then export files or copy share text. |
-| Use the same DLSS settings across games | [Set up Unified DLSS SR](#en-unified-sr) in the development build. |
+| Use the same DLSS settings across games | [Set up Unified DLSS SR](#en-unified-sr). |
 | Add FG to a game without active FG | [Turn on independent frame generation](#en-estimated-guides-and-fg). |
 | Smooth edges at the current output resolution | [Use Nexus DLAA](#en-estimated-guides-and-fg). |
 | Use the game's own FG or another FG tool | Keep its settings; check the NR route and FG status in [Diagnostics](#en-diagnostics). |
@@ -78,7 +78,7 @@ The modern layout has **Quality**, **Multi-Pass**, **Frame generation**, **Diagn
 <a id="en-unified-sr"></a>
 #### Unified DLSS SR for FSR, XeSS and native DLSS
 
-**Unreleased development build 1.4.0-dev.3 · off by default.** In **Quality → Processing & compatibility**, turn on **Unified DLSS SR**. Keep your chosen upscaler selected in the game. On supported paths, DLSS replaces FSR or XeSS and writes the image the game uses next. Native DLSS uses the game's existing call, with no extra upscaling pass. NR can stay off.
+**Off by default.** In **Quality → Processing & compatibility**, turn on **Unified DLSS SR**. Keep your chosen upscaler selected in the game. On supported paths, DLSS replaces FSR or XeSS and writes the image the game uses next. Native DLSS uses the game's existing call, with no extra upscaling pass. NR can stay off.
 
 - **DLSS SR preset** chooses a model hint. **Auto** keeps the original choice. Pick **J**, **K**, **L** or **M** to request a specific preset.
 - **DLSS SR mode** sets the quality mode sent to DLSS. **Auto** follows the game or the source upscaler’s scale. Change the game's own quality setting to change render resolution. Choosing **DLAA** here does not force native resolution.
@@ -132,9 +132,9 @@ Use **Frame generation** as its own tab. It separates saved settings from the en
 
 Compatible DX11 Bridge and DX12 windows default to **Intel XeSS-FG**. Vulkan uses **AMD FSR** and needs optical flow estimation. Independent frame generation starts off.
 
-**Using the game’s motion and depth (development build).** With estimation off, select Intel XeSS-FG or AMD FSR on DirectX and turn on **Independent frame generation**. A saved choice from an older build may need to be turned on again. Only frames with matching game motion and depth are eligible. Enable estimation if you want Nexus to fill gaps. On earlier releases, turn on estimation first for these engines. NVIDIA VFG uses two consecutive color frames and needs neither input.
+**Using the game’s motion and depth.** With estimation off, select Intel XeSS-FG or AMD FSR on DirectX and turn on **Independent frame generation**. A saved choice from an older build may need to be turned on again. Only frames with matching game motion and depth are eligible. Enable estimation if you want Nexus to fill gaps. On earlier releases, turn on estimation first for these engines. NVIDIA VFG uses two consecutive color frames and needs neither input.
 
-On DX12, Nexus automatically matches the game’s motion and depth to the main view. If post-processing hides the connection, Nexus checks the image from the same frame. With estimation off, an unconfirmed match leaves you with the original game frame.
+On DX12, Nexus automatically matches the game’s motion and depth to the main view. If post-processing hides the connection, Nexus checks whether the scene images match. It can briefly reuse a recent match for the same source, rather than compare every frame. With estimation off, an unconfirmed match leaves you with the original game frame.
 
 In **The Bridge Curse: Road to Salvation** on DX12, DLSS replaced FSR 2, NR used the game’s motion and depth, and independent Intel XeSS-FG (XeMFG) displayed generated frames using those inputs. Independent XeSS-FG also displayed generated frames using game motion and depth in **Sword and Fairy 7** on DX12 and **Stray** with Luma on DX11.
 
@@ -818,7 +818,7 @@ Full reset retains support policies EnableHooks/DX11Source/ForeignNr, exception 
 | 混搭两种独立外观 | 按[两层实例](#zh-two-pass-example)分别设置模型、外观和结果。 |
 | 降低 NR 开销 | 先减少层数，再比较[工作分辨率](#zh-resolution)；使用 [GPU A/B](#zh-gpu-ab)。 |
 | 保留并切换喜欢的设置 | 创建[自定义方案](#zh-presets)，需要分享时导出文件或复制分享文本。 |
-| 让不同游戏共用 DLSS 设置 | 在开发版中[设置统一 DLSS 超分](#zh-unified-sr)。 |
+| 让不同游戏共用 DLSS 设置 | [设置统一 DLSS 超分](#zh-unified-sr)。 |
 | 给没有启用补帧的游戏加补帧 | [开启独立帧生成](#zh-estimated-guides-and-fg)。 |
 | 在当前输出分辨率平滑边缘 | [使用 Nexus DLAA](#zh-estimated-guides-and-fg)。 |
 | 沿用游戏或其他工具的补帧 | 保留原有设置，在[诊断](#zh-diagnostics)查看 NR 路径和补帧状态。 |
@@ -829,7 +829,7 @@ Full reset retains support policies EnableHooks/DX11Source/ForeignNr, exception 
 <a id="zh-unified-sr"></a>
 #### 为 FSR、XeSS 和原生 DLSS 统一设置 DLSS 超分
 
-**开发版 1.4.0-dev.3 尚未发布，此功能默认关闭。** 在**画质 → 处理与兼容性**开启**统一 DLSS 超分**，保留游戏内选用的超分方式。在支持的游戏中，DLSS 会代替 FSR 或 XeSS，将结果写入游戏后续读取的图像。游戏原生 DLSS 沿用原来的调用，只执行一次超分。关闭 NR 也能使用。
+**默认关闭。** 在**画质 → 处理与兼容性**开启**统一 DLSS 超分**，保留游戏内选用的超分方式。在支持的游戏中，DLSS 会代替 FSR 或 XeSS，将结果写入游戏后续读取的图像。游戏原生 DLSS 沿用原来的调用，只执行一次超分。关闭 NR 也能使用。
 
 - **DLSS 超分预设**用于选择模型。**自动**保留原选项，也可以指定 **J、K、L 或 M**。
 - **DLSS 超分档位**决定传给 DLSS 的画质档位。**自动**沿用游戏选择或根据原超分比例匹配。要改变渲染分辨率，请调游戏自己的画质档位。在这里选 **DLAA** 不会强制游戏按原生分辨率渲染。
@@ -883,9 +883,9 @@ Full reset retains support policies EnableHooks/DX11Source/ForeignNr, exception 
 
 兼容的 DX11 Bridge 和 DX12 窗口默认使用 **Intel XeSS-FG**。Vulkan 使用 **AMD FSR**，需要开启光流估算。独立补帧默认关闭。
 
-**使用游戏的运动矢量和深度（开发版）。** 使用 DirectX 时，先关闭估算，再选 Intel XeSS-FG 或 AMD FSR，开启**独立帧生成**。旧版保存的开关可能需要重新开启。此时只有运动矢量和深度都与画面匹配的帧才能补帧。希望 Nexus 补足缺失输入时，开启估算。早期发行版使用这两种引擎时，请先开启估算。NVIDIA VFG 使用前后两张颜色图，无需运动矢量和深度。
+**使用游戏的运动矢量和深度。** 使用 DirectX 时，先关闭估算，再选 Intel XeSS-FG 或 AMD FSR，开启**独立帧生成**。旧版保存的开关可能需要重新开启。此时只有运动矢量和深度都与画面匹配的帧才能补帧。希望 Nexus 补足缺失输入时，开启估算。早期发行版使用这两种引擎时，请先开启估算。NVIDIA VFG 使用前后两张颜色图，无需运动矢量和深度。
 
-DX12 下，Nexus 会自动将游戏提供的运动矢量和深度与主画面匹配。如果后处理让对应关系难以追踪，Nexus 会核对同一帧的画面内容。关闭估算后，匹配无法确认时只显示游戏原帧。
+DX12 下，Nexus 会自动将游戏提供的运动矢量和深度与主画面匹配。如果后处理让对应关系难以追踪，Nexus 会核对场景画面是否匹配。对同一来源，近期的匹配结果可短时间复用，无需逐帧比图。关闭估算后，匹配无法确认时只显示游戏原帧。
 
 《女鬼桥：开魂路》在 DX12 下已由 DLSS 接管 FSR 2，NR 使用了游戏提供的运动矢量和深度，独立 Intel XeSS-FG（XeMFG）也用这两项输入生成并显示了插帧。在 DX12 的《仙剑奇侠传七》和 DX11 使用 Luma 的《迷失》中，独立 XeSS-FG 也已用游戏的运动矢量和深度生成并显示插帧。
 

@@ -243,10 +243,9 @@ native颜色记录包含Backbuffer、HUDLess、UI及UIAlpha的身份。XeFG区�
 如需核对实际交给 Intel 的运动和深度，在 DEV 测试中同时以 5 级启用 `NRNexusXeFGGpu` 和 `NRNexusXeFGGuideSampleControl`（`{01A278D6-0A16-7368-AC90-395E0C450105}`）。后者只控制采样。对零偏移、同尺寸 3840×2160 的原生输入，前者在标记命令的围栏完成后发出 `StandaloneXeFGGuidePixels`。以 `Epoch / Sequence / ColorVersion / Context / PresentId` 以及资源和围栏与 `GuideAccepted` 匹配。`Pixels` 依次是从 (1376,1096) 起 64×16 的归一化运动、标记运动和标记深度，分别用小端 FP16 双通道、双通道、单通道紧密排列。运动乘 `ScaleX / ScaleY` 后与相邻底帧的反向位移对照。没有样本时先检查格式、范围和采集窗口。此开关与估算路径已有的 `NR_NEXUS_DEV_XEFG_GUIDE_SAMPLES=1` 和 `OnlyNowGuidePixels` 相互独立。
 
 `Association=direct` 表示同一资源或直接复制，`ordered_postprocess` 表示游戏对 SR 输出有读取记录且后处理按序提交。
-使用 DEV 的 `client.set("NRNativeGuideSingleView", True, confirm=True)` 可通过玩家设置启用 DX12 单视图匹配，默认关闭。
-仅在打开时，`cross_queue_scene` 可用游戏跨队同步关联同窗唯一的完整 SR，核对 `SrBatchEnd < MatchedSignal < CopyBatchBegin`、`GameWaited=1`、`OrderedCapture=SrCapture` 与 `Dx12Source.CrossQueueScene`。
-`single_view_same_queue` 用于没有整图复制记录的同队列应用缓冲，核对 `BufferGeneration`、`ApplicationAttempt`、`ReaderForwarded` 和 `Dx12Source.SingleViewSameQueue`。该缓冲可以没有显式复制所用的 `ResourceGeneration`。
-两种单视图匹配均属场景推断。判断图像来源另用受控的 SR 输出图案与成像结果。
+DX12 在直达或明确复制关系不可用时会自动匹配主视图，不需要单视图设置。结合同一来源的资源代、提交和队列顺序及异步画面样本，近期仍匹配的样本可短时复用。
+跨队列关联核对 `SrBatchEnd < MatchedSignal < CopyBatchBegin`、`GameWaited=1`、`OrderedCapture=SrCapture` 和 `Dx12Source.CrossQueueScene`。同队列且无整图复制时，核对 `BufferGeneration`、`ApplicationAttempt`、`ReaderForwarded` 和历史命名的 `Dx12Source.SingleViewSameQueue`。
+场景关联与实际读写分列。判断图像来源时，另用受控的 SR 输出图案与成像结果。
 
 `ReaderReused=1` 表示本次读票沿用已退役捕获槽的分配器、拷贝列表及私有纹理。该值只统计存储复用，本次提交仍须核对独立的 `ReaderForwarded` 和捕获序号。
 

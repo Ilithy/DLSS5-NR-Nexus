@@ -1412,6 +1412,16 @@ class FrontendDx12 final : public IDXGISwapChain4 {
       else if (nvidia_vfg_output) mode = staged::ReadFullscreenMode(swapchain.Get(), requested);
       exclusive = managed_xefg ? !mode.Windowed() : mode.exclusive;
     }
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (managed_xefg) {
+      staged::ObserveFullscreenDx12 observe = nullptr;
+      UINT size = sizeof(observe);
+      if (swapchain->GetPrivateData(staged::OBSERVE_FULLSCREEN_DXGI, &size, &observe) == S_OK
+          && size == sizeof(observe) && observe != nullptr) {
+        observe(requested, set_result, mode.query, mode.exclusive);
+      }
+    }
+#endif
   }
   HRESULT STDMETHODCALLTYPE SetFullscreenState(BOOL enabled, IDXGIOutput* output) override {
     std::unique_lock lock(present_mutex);

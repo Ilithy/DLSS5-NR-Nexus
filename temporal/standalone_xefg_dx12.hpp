@@ -1710,14 +1710,24 @@ class Window {
         (interpolate ? &prepared.enable_result : &prepared.disable_result)));
     if (result >= 0 && interpolate) {
 #if defined(NR_NEXUS_DEV_CONTROL)
-      if (frame.estimate_reference_sequence != 0
+      // Ingress may replace the motion and depth textures and consume their
+      // waits. Preserve the source identities for joining GuideAccepted.
+      const bool fixed_view = frame.estimate_reference_sequence == 0 && !frame.shared_depth_policy
+          && frame.camera_domain != CameraDomain::ESTIMATED_GUIDES
+          && !frame.base.offset.x && !frame.base.offset.y && base_extent.x == 3840 && base_extent.y == 2160
+          && motion_extent.x == base_extent.x && motion_extent.y == base_extent.y
+          && !frame.motion.offset.x && !frame.motion.offset.y && xefg_stage_timing::FixedGuideSamplesEnabled();
+      if ((frame.estimate_reference_sequence != 0 || fixed_view)
           && sdk_motion.offset.x == sdk_depth.offset.x && sdk_motion.offset.y == sdk_depth.offset.y) {
+        const auto& producer = fixed_view ? source_frame : frame;
         sample_this_list = slot.guide_sample.Record(device_.Get(), slot.commands.Get(),
             {.context = reinterpret_cast<uintptr_t>(context_), .epoch = frame.source_epoch, .sequence = frame.source_sequence,
              .reference_sequence = frame.estimate_reference_sequence, .color_version = frame.color_version,
-             .guide_fence = reinterpret_cast<uintptr_t>(frame.guides_fence), .guide_fence_value = frame.guides_value,
+             .guide_fence = reinterpret_cast<uintptr_t>(producer.guides_fence), .guide_fence_value = producer.guides_value,
              .present_id = frame.present_id,
-             .depth_policy = (frame.shared_depth_policy ? static_cast<uint32_t>(*frame.shared_depth_policy) : UINT32_MAX)},
+             .depth_policy = (frame.shared_depth_policy ? static_cast<uint32_t>(*frame.shared_depth_policy) : UINT32_MAX),
+             .fixed_view = fixed_view, .input_motion = reinterpret_cast<uintptr_t>(source_frame.motion.texture),
+             .input_depth = reinterpret_cast<uintptr_t>(source_frame.depth.texture)},
             sdk_motion.offset.x, sdk_motion.offset.y, motion_extent.x, motion_extent.y,
             {{{frame.motion.texture, frame.motion.state}, {sdk_motion.texture, sdk_motion.state},
               {sdk_depth.texture, sdk_depth.state}}});
@@ -1886,6 +1896,15 @@ class Window {
       TraceLoggingWrite(xefg_stage_timing::Provider(), "StandaloneXeFGGuideAccepted", TraceLoggingLevel(5),
           TraceLoggingUInt64(frame.source_epoch, "Epoch"), TraceLoggingUInt64(frame.source_sequence, "Sequence"),
           TraceLoggingUInt64(frame.color_version, "ColorVersion"), TraceLoggingUInt32(frame.present_id, "PresentId"),
+          TraceLoggingUInt32(static_cast<uint32_t>(frame.camera_domain), "CameraDomain"),
+          TraceLoggingFloat32(frame.constants.jitterOffsetX, "JitterX"),
+          TraceLoggingFloat32(frame.constants.jitterOffsetY, "JitterY"),
+          TraceLoggingFloat32(frame.constants.motionVectorScaleX, "ScaleX"),
+          TraceLoggingFloat32(frame.constants.motionVectorScaleY, "ScaleY"),
+          TraceLoggingUInt32(motion_extent.x, "MotionWidth"), TraceLoggingUInt32(motion_extent.y, "MotionHeight"),
+          TraceLoggingUInt32(depth_extent.x, "DepthWidth"), TraceLoggingUInt32(depth_extent.y, "DepthHeight"),
+          TraceLoggingBool(inverted_depth_, "InvertedDepth"), TraceLoggingBool(prepared.reset_history, "Reset"),
+          TraceLoggingBool(frame.nr_edited, "NrEdited"),
           TraceLoggingUInt64(reinterpret_cast<uintptr_t>(context_), "Context"),
           TraceLoggingUInt64(reinterpret_cast<uintptr_t>(source_frame.motion.texture), "InputMotion"),
           TraceLoggingUInt64(reinterpret_cast<uintptr_t>(source_frame.depth.texture), "InputDepth"),
@@ -2184,6 +2203,8 @@ class Window {
       TraceLoggingWrite(xefg_stage_timing::Provider(), "StandaloneXeFGRelayStatus", TraceLoggingLevel(5),
           TraceLoggingUInt64(reinterpret_cast<uintptr_t>(relay), "Receiver"),
           TraceLoggingUInt64(current_.source_epoch, "Epoch"), TraceLoggingUInt64(current_.source_sequence, "Sequence"),
+          TraceLoggingUInt64(current_.application.buffer_generation, "Generation"),
+          TraceLoggingUInt64(current_.application.application_attempt, "Attempt"),
           TraceLoggingUInt32(current_.present_id, "PresentId"), TraceLoggingBool(current_.resources_tagged, "Tagged"),
           TraceLoggingBool(current_.present_status_valid, "StatusValid"),
           TraceLoggingInt32(current_.present_status_result.value_or(XEFG_SWAPCHAIN_RESULT_WARNING_MISSING_PRESENT_STATUS), "StatusResult"),

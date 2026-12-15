@@ -5,7 +5,7 @@ $parseErrors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile(
     (Join-Path $PSScriptRoot '../tools/run-fg-acceptance.ps1'), [ref]$tokens, [ref]$parseErrors)
 if ($parseErrors.Count) { throw $parseErrors[0] }
-foreach ($name in @('Set-FgPresentSection','Set-StreamlineFallback','Set-XeFgUiComposition','Set-XeFgExtensionLogging','Get-ControlMaskSettings','Get-NrTestColorSettings','Get-NrEditReuseSettings','Set-WitcherFpsLimit','Get-WitcherLookReplaySettings','Set-WitcherLookReplaySettings','Restore-WitcherLookReplaySettings','Set-ModelDiagnosticSection','Set-OptiFgDisabled','Copy-ControlMaskGpuEvidence')) {
+foreach ($name in @('Set-FgPresentSection','Set-StreamlineFallback','Set-XeFgUiComposition','Set-XeFgExtensionLogging','Get-ControlMaskSettings','Get-NrTestColorSettings','Get-NrEditReuseSettings','Set-WitcherFpsLimit','Get-WitcherSrSettings','Set-WitcherGameSettings','Restore-WitcherGameSettings','Set-ModelDiagnosticSection','Set-OptiFgDisabled','Copy-ControlMaskGpuEvidence')) {
     $definition = $ast.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name}, $true)
     if ($null -eq $definition) { throw "Missing production transform: $name" }
     . ([scriptblock]::Create($definition.Extent.Text))
@@ -39,21 +39,84 @@ foreach ($invalidSession in @(@(), @('-RestoreInstallation','-InstallOnly'))) {
     }
 }
 $replayGameFixture = "[Viewport]`r`nResolution=`"3840x2160`"`r`nFullScreenMode=1`r`nHdrEnabled=true`r`nEnableDLSSRR=true`r`nDLSSGMode=1`r`nXessFrameGeneration=true`r`nFSRFramegen=1`r`nLimitFPS=120`r`n"
-$replayPlan = Get-WitcherLookReplaySettings '1920x1080' $true
-$replayEdited = Set-WitcherLookReplaySettings $replayGameFixture $replayPlan
+$replayPlan = Get-WitcherSrSettings 'Game' '1920x1080' $true
+$replayEdited = Set-WitcherGameSettings $replayGameFixture $replayPlan
 if ($replayEdited -notmatch 'Resolution="1920x1080"' -or $replayEdited -notmatch 'FullScreenMode=1' -or
         $replayEdited -notmatch 'HdrEnabled=false' -or $replayEdited -notmatch 'DLSSGMode=0' -or
         $replayEdited -notmatch 'LimitFPS=120') { throw 'Look replay changed the wrong game settings' }
-$replayRestored = Restore-WitcherLookReplaySettings $replayGameFixture $replayEdited $replayPlan
+$replayRestored = Restore-WitcherGameSettings $replayGameFixture $replayEdited $replayPlan
 if ($replayRestored.conflicts.Count -or $replayRestored.text -cne $replayGameFixture) { throw 'Look replay settings did not roundtrip' }
-$replayDrift = Restore-WitcherLookReplaySettings $replayGameFixture ($replayEdited.Replace('LimitFPS=120','LimitFPS=90').Replace('1920x1080','1600x900')) $replayPlan
+$replayDrift = Restore-WitcherGameSettings $replayGameFixture ($replayEdited.Replace('LimitFPS=120','LimitFPS=90').Replace('1920x1080','1600x900')) $replayPlan
 if ($replayDrift.conflicts -cne 'Resolution' -or $replayDrift.text -cne $replayGameFixture.Replace('LimitFPS=120','LimitFPS=90').Replace('3840x2160','1600x900')) {
     throw 'Look replay recovery overwrote unrelated/current settings'
 }
 foreach ($badSize in '3840x2160','1920x1200','0x1080') {
     $rejected = $false
-    try { Get-WitcherLookReplaySettings $badSize $true | Out-Null } catch { $rejected = $true }
+    try { Get-WitcherSrSettings 'Game' $badSize $true | Out-Null } catch { $rejected = $true }
     if (-not $rejected) { throw "Look replay accepted $badSize" }
+}
+$srFixture = $replayGameFixture + "[PostProcess]`r`nAAMode=1`r`nFSR2Quality=0`r`nXESSQuality=0`r`nDLSSQuality=0`r`n"
+$srOnly = $srFixture.Replace('EnableDLSSRR=true','EnableDLSSRR=false').Replace('DLSSGMode=1','DLSSGMode=0').
+    Replace('XessFrameGeneration=true','XessFrameGeneration=false').Replace('FSRFramegen=1','FSRFramegen=0')
+foreach ($case in @(
+    @('Game', $srOnly),
+    @('FSR', $srOnly.Replace('AAMode=1','AAMode=5').Replace('FSR2Quality=0','FSR2Quality=2')),
+    @('XeSS', $srOnly.Replace('AAMode=1','AAMode=7').Replace('XESSQuality=0','XESSQuality=4')),
+    @('DLSS', $srOnly.Replace('AAMode=1','AAMode=6').Replace('DLSSQuality=0','DLSSQuality=1'))
+)) {
+    $plan = Get-WitcherSrSettings $case[0] '' $false
+    $edited = Set-WitcherGameSettings $srFixture $plan
+    if ($edited -cne $case[1]) { throw "Wrong SR provider or unrelated configuration change: $($case[0])" }
+    $restored = Restore-WitcherGameSettings $srFixture $edited $plan
+    if ($restored.conflicts.Count -or $restored.text -cne $srFixture) { throw 'SR settings round-trip failed' }
+}
+$plan = Get-WitcherSrSettings XeSS '' $false
+foreach ($invalid in @($srFixture.Replace('XESSQuality=0',''), ($srFixture + "AAMode=6`r`n"))) {
+    $rejected = $false
+    try { Set-WitcherGameSettings $invalid $plan | Out-Null } catch { $rejected = $true }
+    if (-not $rejected) { throw 'Ambiguous or missing game SR setting accepted' }
+}
+$edited = Set-WitcherGameSettings $srFixture $plan
+$plan.LimitFPS = '0'
+$plan.HudVisibility = 'true'
+$drift = $edited.Replace('XESSQuality=4','XESSQuality=2').Replace('LimitFPS=120','LimitFPS=0') + "[Hud]`r`nHudVisibility=true`r`n"
+$restored = Restore-WitcherGameSettings $srFixture $drift $plan
+if ($restored.conflicts.Count -ne 1 -or $restored.conflicts[0] -cne 'XESSQuality' -or
+        $restored.text -cne $srFixture.Replace('XESSQuality=0','XESSQuality=2')) {
+    throw 'SR recovery lost a concurrent change or left a temporary game override'
+}
+# Run parameter binding and only the mapping/guards before any installation code.
+$srStatements = $ast.EndBlock.Statements | Where-Object { $_.Extent.Text -match '\$taskSrOverrides' -and
+    $_.Extent.StartOffset -lt $ast.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst]}, $true).Extent.StartOffset }
+$srParameters = $ast.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -in
+    @('SrProvider','SrOnly','UnifiedSr','SrPreset','SrQuality','AddonAbsentControl','StandaloneXeFg3x',
+      'RestoreInstallation','InstallOnly','NrHookPoint','NrPasses','NvidiaVfgSdkDirectory','StartNrDisabled') }
+$bindSr = [scriptblock]::Create('param(' + ($srParameters.Extent.Text -join ',') + ")`n" +
+    ($srStatements.Extent.Text -join "`n") + "`nreturn `$taskSrOverrides")
+if ((& $bindSr -SrOnly).Count -ne 0) { throw 'Default SR test changed Nexus settings' }
+$overrides = & $bindSr -SrOnly -SrProvider XeSS -UnifiedSr -SrPreset 11 -SrQuality 3
+if ($overrides.Count -ne 3 -or $overrides.NRUnifiedDLSSSR -ne 1 -or $overrides.NRDLSSSRPreset -ne 11 -or
+        $overrides.NRDLSSSRQuality -ne 3) { throw 'Nexus SR config mapping failed' }
+$xeFgSession = @{SrOnly=$true; StandaloneXeFg3x=$true; RestoreInstallation=$true; NrHookPoint=2; NrPasses=1}
+$native = & $bindSr @xeFgSession -SrProvider FSR -UnifiedSr
+if ($native.NRUnifiedDLSSSR -ne 1 -or $native.NeuralUplift -ne 1 -or $native.NRPresentGuides -ne 0 -or
+        $native.NRIndependentFG -ne 2 -or $native.NRIndependentFGBackend -ne 1 -or $native.NRIndependentXeFGFrames -ne 2 -or
+        $native.NRIndependentXeFGDynamic -ne 0 -or $native.NRTemporalGuideEstimation -ne 0) {
+    throw 'Native-only XeFG must use the fixed 3x backend with Present guides and no estimators'
+}
+foreach ($override in @(@{NrHookPoint=0},@{NrPasses=2},@{InstallOnly=$true},@{RestoreInstallation=$false},
+        @{StartNrDisabled=$true},@{NvidiaVfgSdkDirectory='synthetic'},@{SrOnly=$false})) {
+    $invalid = $xeFgSession.Clone()
+    foreach ($entry in $override.GetEnumerator()) { $invalid[$entry.Key] = $entry.Value }
+    $rejected = $false
+    try { & $bindSr @invalid | Out-Null } catch { $rejected = $true }
+    if (-not $rejected) { throw 'Incompatible native XeFG session accepted' }
+}
+foreach ($invalid in @(@{SrProvider='FSR'}, @{UnifiedSr=$true}, @{SrOnly=$true; SrPreset=9},
+        @{SrOnly=$true; SrQuality=7}, @{SrOnly=$true; UnifiedSr=$true; AddonAbsentControl=$true})) {
+    $rejected = $false
+    try { & $bindSr @invalid | Out-Null } catch { $rejected = $true }
+    if (-not $rejected) { throw 'Invalid SR option combination accepted' }
 }
 $defaultColor = Get-NrTestColorSettings -1 -1
 $displayV1 = Get-NrTestColorSettings 3 1

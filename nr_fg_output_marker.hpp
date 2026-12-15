@@ -36,6 +36,12 @@ struct Region {
   uint32_t y = 0;
   uint32_t width = kMarkerWidth;
   uint32_t height = kMarkerHeight;
+
+  constexpr bool Fits(uint32_t target_width, uint32_t target_height) const {
+    return width == kMarkerWidth && height == kMarkerHeight
+        && x <= target_width && width <= target_width - x
+        && y <= target_height && height <= target_height - y;
+  }
 };
 
 inline constexpr Region RegionFor(uint32_t width, uint32_t height) {
@@ -67,9 +73,10 @@ struct State {
 // UAV-loaded value; the caller has already established the output encoding.
 inline Result Record(ID3D12Device* device, ID3D12GraphicsCommandList* list, State* state,
                      ID3D12Resource* target, uint32_t width, uint32_t height,
-                     uint8_t hdr_mode, bool reused, uint32_t pattern_bits = kPatternBits) {
+                     uint8_t hdr_mode, bool reused, uint32_t pattern_bits = kPatternBits,
+                     const Region* requested_region = nullptr) {
   if (device == nullptr || list == nullptr || state == nullptr || target == nullptr) return Result::FAILED;
-  const auto region = RegionFor(width, height);
+  const auto region = requested_region != nullptr ? *requested_region : RegionFor(width, height);
   const auto desc = target->GetDesc();
   const bool supported_format = (hdr_mode == 1 && desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT)
       || (hdr_mode == 2 && desc.Format == DXGI_FORMAT_R10G10B10A2_UNORM);
@@ -79,8 +86,7 @@ inline Result Record(ID3D12Device* device, ID3D12GraphicsCommandList* list, Stat
       || desc.DepthOrArraySize != 1 || desc.MipLevels != 1 || desc.SampleDesc.Count != 1
       || desc.Width != width || desc.Height != height
       || (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) == 0
-      || region.x > width || region.width > width - region.x
-      || region.y > height || region.height > height - region.y) return Result::NOT_SUPPORTED;
+      || !region.Fits(width, height)) return Result::NOT_SUPPORTED;
   if (state->attempted && (state->target.Get() != target || state->width != width || state->height != height)) {
     return Result::NOT_SUPPORTED;
   }

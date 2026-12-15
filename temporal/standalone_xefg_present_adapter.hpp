@@ -1379,6 +1379,18 @@ inline WindowResult Prepare(void* context, const WindowFrameDx12* frame, WindowR
         && (owner.status.last_source_epoch != frame->source_epoch
             || owner.status.last_source_sequence != inputs.estimate_reference_sequence);
     native.constants.resetHistory = (frame->discontinuity || inputs.camera.reset_history || reference_mismatch ? 1u : 0u);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (xefg_stage_timing::Enabled()) {
+      TraceLoggingWrite(xefg_stage_timing::Provider(), "StandaloneXeFGCameraDecision", TraceLoggingLevel(5),
+          TraceLoggingUInt64(frame->source_epoch, "Epoch"), TraceLoggingUInt64(frame->source_sequence, "Sequence"),
+          TraceLoggingUInt64(frame->color_version, "ColorVersion"), TraceLoggingUInt32(native.present_id, "PresentId"),
+          TraceLoggingUInt32(static_cast<uint32_t>(owner.diagnostics.input), "InputState"),
+          TraceLoggingUInt32(static_cast<uint32_t>(inputs.camera_read.stage), "ReadStage"),
+          TraceLoggingUInt32(static_cast<uint32_t>(inputs.camera_read.fit_code), "FitCode"),
+          TraceLoggingBool(native.camera_valid, "CameraValid"),
+          TraceLoggingUInt32(static_cast<uint32_t>(native.camera_domain), "CameraDomain"));
+    }
+#endif
     PrepareResolved(&owner, native);
     *receipt = owner.receipt;
     return owner.receipt.result;

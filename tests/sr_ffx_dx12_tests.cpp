@@ -241,6 +241,14 @@ int main() {
   CHECK(create(&context, &init.header, nullptr) == 0);
   CHECK(dispatch(&context, &frame.header) == 0 && native == 11 && replaced == 6);
   CHECK(destroy(&context, nullptr) == 0 && retired_count == 4);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  const auto& counters = abi::hooks.counters;
+  CHECK(counters.installed == 1 && counters.seen_create == 4 && counters.seen_dispatch == 19);
+  CHECK(counters.last_create_type == abi::CREATE_UPSCALE && counters.last_dispatch_type == abi::DISPATCH_UPSCALE);
+  CHECK(counters.created == 3 && counters.calls == 17 && counters.forwarded == 10);
+  CHECK(counters.attempted == 9 && counters.replaced == 6 && counters.failed == 1);
+  CHECK(counters.invalid_input == 3 && counters.unknown_context == 2);
+#endif
 
   // A lost entry point invalidates the whole set. Hold one callback open
   // for the first scan and make sure retirement proceeds on the next scan

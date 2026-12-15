@@ -546,6 +546,21 @@ class StraySceneTests(unittest.TestCase):
                             self.assertIsNone(ctl.slot)
                         self.assertEqual(stdin.getvalue(), "BIND 456\n")
 
+    def test_pal7_resource_teardown_keeps_owned_exit_and_reports_forced_termination(self):
+        for cfg, grace in ((dict(pal7_engine_log="Pal7.log"), 45), ({}, 15)):
+            session = steam_game.SteamSession.__new__(steam_game.SteamSession)
+            session.window = dict(hwnd=1, pid=2, path="app.exe", created=42)
+            session.cfg, session.status = cfg, {}
+            session.automation_input_blocked = False
+            session.event = lambda *args, **kwargs: None
+            with (patch.object(steam_game.desktop, "same_process", return_value=True),
+                  patch.object(steam_game.desktop, "close_owned_or_terminate",
+                               return_value="owned_process_terminated") as close):
+                with self.assertRaisesRegex(RuntimeError, "No normal game exit"):
+                    session.shutdown_game()
+                close.assert_called_once_with(session.window, window=session.window, timeout=grace)
+                self.assertEqual(session.status["safe_exit"], "owned_process_terminated")
+
     def test_prepare_before_steam_launch_and_close_on_shutdown(self):
         session = steam_game.SteamSession.__new__(steam_game.SteamSession)
         session.cfg = dict(executable="Stray.exe", controller_prepare=True, controller_path="pad.exe",

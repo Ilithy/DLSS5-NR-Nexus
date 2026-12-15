@@ -12,6 +12,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <memory>
+#include <new>
 #include <utility>
 
 namespace renodx::addons::dlss5::temporal_backend::xefg_stage_timing {
@@ -33,6 +35,20 @@ inline TraceLoggingHProvider Provider() noexcept {
 
 inline bool Enabled() noexcept {
   return TraceLoggingProviderEnabled(Provider(), 5, 0);
+}
+
+// Only this explicit second provider opts into per-frame readback. Keep the
+// records on the normal timing provider so the same reader can join both.
+inline bool FixedGuideSamplesEnabled() noexcept {
+  TRACELOGGING_DEFINE_PROVIDER_STORAGE(
+      provider, "NRNexusXeFGGuideSampleControl",
+      (0x01a278d6, 0x0a16, 0x7368, 0xac, 0x90, 0x39, 0x5e, 0x0c, 0x45, 0x01, 0x05));
+  struct Registration {
+    Registration() noexcept { TraceLoggingRegister(&provider); }
+    ~Registration() { TraceLoggingUnregister(&provider); }
+  };
+  static const Registration registration;
+  return TraceLoggingProviderEnabled(&provider, 5, 0);
 }
 
 inline void CurrentDepthGraphSelected(ID3D12CommandQueue* queue, bool packed_attention) noexcept {
@@ -266,6 +282,9 @@ struct GuideSampleIdentity {
   uint64_t guide_fence_value = 0;
   uint32_t present_id = 0;
   uint32_t depth_policy = UINT32_MAX;
+  bool fixed_view = false;
+  uint64_t input_motion = 0;
+  uint64_t input_depth = 0;
 };
 
 struct GuideSampleResource {
@@ -282,15 +301,29 @@ class GuideSample {
       wchar_t value[2]{};
       return GetEnvironmentVariableW(L"NR_NEXUS_DEV_XEFG_GUIDE_SAMPLES", value, 2) == 1 && value[0] == L'1';
     }();
-    if (!requested || identity.reference_sequence == 0 || identity.present_id % 32 != 0 || !Enabled()
-        || width < SAMPLE_WIDTH || height < SAMPLE_HEIGHT || fence_value_ != 0) return false;
-    for (size_t plane = 0; plane < guides.size(); ++plane) {
-      if (guides[plane].texture == nullptr || guides[plane].texture->GetDesc().Format != FORMATS[plane]) return false;
+    if (identity.fixed_view) {
+      if (left || top || width != 3840 || height != 2160 || !FixedGuideSamplesEnabled()
+          || device == nullptr || FAILED(device->GetDeviceRemovedReason())) return false;
+    } else if (!requested || identity.reference_sequence == 0 || identity.present_id % 32 != 0) {
+      return false;
     }
-    if (readback_ == nullptr) {
+    if (!Enabled() || width < SAMPLE_WIDTH || height < SAMPLE_HEIGHT || fence_value_ != 0) return false;
+    for (size_t plane = 0; plane < guides.size(); ++plane) {
+      if (guides[plane].texture == nullptr) return false;
+      const auto desc = guides[plane].texture->GetDesc();
+      if (desc.Format != FORMATS[plane] || desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+          || desc.SampleDesc.Count != 1 || desc.DepthOrArraySize != 1
+          || uint64_t{left} + width > desc.Width || uint64_t{top} + height > desc.Height) return false;
+    }
+    if (identity.fixed_view && !fixed_pixels_) {
+      fixed_pixels_.reset(new (std::nothrow) FixedPixels);
+      if (!fixed_pixels_) return false;
+    }
+    const auto stride = identity.fixed_view ? FIXED_STRIDE : PLANE_STRIDE;
+    if (readback_ == nullptr || readback_->GetDesc().Width != stride * guides.size()) {
       const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_READBACK};
       const D3D12_RESOURCE_DESC buffer{.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER,
-          .Width = PLANE_STRIDE * guides.size(), .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1,
+          .Width = stride * guides.size(), .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1,
           .SampleDesc = {.Count = 1}, .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
       if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_COPY_DEST,
                                                 nullptr, IID_PPV_ARGS(&readback_)))) return false;
@@ -298,7 +331,7 @@ class GuideSample {
     const uint32_t band = (identity.present_id / 32) % 3;
     const uint32_t x = left + (width - SAMPLE_WIDTH) / 2;
     const uint32_t y = top + (height - SAMPLE_HEIGHT) * band / 2;
-    region_ = {x, y, 0, x + SAMPLE_WIDTH, y + SAMPLE_HEIGHT, 1};
+    region_ = identity.fixed_view ? FIXED_REGION : D3D12_BOX{x, y, 0, x + SAMPLE_WIDTH, y + SAMPLE_HEIGHT, 1};
     identity_ = identity;
     list_ = reinterpret_cast<uintptr_t>(list);
     for (size_t plane = 0; plane < guides.size(); ++plane) {
@@ -312,8 +345,9 @@ class GuideSample {
       }
       const D3D12_TEXTURE_COPY_LOCATION src{.pResource = guide.texture, .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
       const D3D12_TEXTURE_COPY_LOCATION dst{.pResource = readback_.Get(), .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-          .PlacedFootprint = {.Offset = PLANE_STRIDE * plane, .Footprint = {.Format = FORMATS[plane], .Width = SAMPLE_WIDTH,
-              .Height = SAMPLE_HEIGHT, .Depth = 1, .RowPitch = D3D12_TEXTURE_DATA_PITCH_ALIGNMENT}}};
+          .PlacedFootprint = {.Offset = stride * plane, .Footprint = {.Format = FORMATS[plane],
+              .Width = region_.right - region_.left, .Height = region_.bottom - region_.top,
+              .Depth = 1, .RowPitch = D3D12_TEXTURE_DATA_PITCH_ALIGNMENT}}};
       list->CopyTextureRegion(&dst, 0, 0, 0, &src, &region_);
       if (guide.state != D3D12_RESOURCE_STATE_COPY_SOURCE) {
         std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
@@ -332,23 +366,42 @@ class GuideSample {
     const auto completed = fence->GetCompletedValue();
     if (completed < fence_value_) return;
     const auto submitted = std::exchange(fence_value_, 0);
-    if (completed == UINT64_MAX || !Enabled()) return;
-    const D3D12_RANGE range{0, PLANE_STRIDE * FORMATS.size()};
+    if (completed == UINT64_MAX || !Enabled() || (identity_.fixed_view && !FixedGuideSamplesEnabled())) return;
+    const auto stride = identity_.fixed_view ? FIXED_STRIDE : PLANE_STRIDE;
+    const D3D12_RANGE range{0, stride * FORMATS.size()};
     void* data = nullptr;
     if (FAILED(readback_->Map(0, &range, &data)) || data == nullptr) return;
     // Row-major fp16 values: original motion XY, actual tagged motion XY, actual tagged depth.
-    std::array<uint16_t, 5 * SAMPLE_WIDTH * SAMPLE_HEIGHT> pixels{};
-    auto* write = pixels.data();
+    const uint32_t width = region_.right - region_.left;
+    const uint32_t height = region_.bottom - region_.top;
+    std::array<uint16_t, 5 * SAMPLE_WIDTH * SAMPLE_HEIGHT> pixels;
+    auto* write = identity_.fixed_view ? fixed_pixels_->data() : pixels.data();
     for (size_t plane = 0; plane < FORMATS.size(); ++plane) {
-      const size_t values_per_row = (plane == 2 ? SAMPLE_WIDTH : 2 * SAMPLE_WIDTH);
-      for (size_t row = 0; row < SAMPLE_HEIGHT; ++row) {
-        std::memcpy(write, static_cast<const std::byte*>(data) + plane * PLANE_STRIDE
+      const size_t values_per_row = (plane == 2 ? width : 2 * width);
+      for (size_t row = 0; row < height; ++row) {
+        std::memcpy(write, static_cast<const std::byte*>(data) + plane * stride
                                + row * D3D12_TEXTURE_DATA_PITCH_ALIGNMENT, values_per_row * sizeof(*write));
         write += values_per_row;
       }
     }
     const D3D12_RANGE no_writes{0, 0};
     readback_->Unmap(0, &no_writes);
+    if (identity_.fixed_view) {
+      TraceLoggingWrite(Provider(), "StandaloneXeFGGuidePixels", TraceLoggingLevel(5),
+          TraceLoggingUInt64(identity_.context, "Context"), TraceLoggingUInt32(identity_.present_id, "PresentId"),
+          TraceLoggingUInt64(identity_.epoch, "Epoch"), TraceLoggingUInt64(identity_.sequence, "Sequence"),
+          TraceLoggingUInt64(identity_.color_version, "ColorVersion"), TraceLoggingUInt64(list_, "TagList"),
+          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(queue), "Queue"),
+          TraceLoggingUInt64(identity_.guide_fence, "GuideFence"), TraceLoggingUInt64(identity_.guide_fence_value, "GuideFenceValue"),
+          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(fence), "TagFence"),
+          TraceLoggingUInt64(submitted, "TagFenceValue"), TraceLoggingUInt64(completed, "Completed"),
+          TraceLoggingUInt64(identity_.input_motion, "InputMotion"), TraceLoggingUInt64(identity_.input_depth, "InputDepth"),
+          TraceLoggingUInt64(resources_[0], "OriginalMotion"), TraceLoggingUInt64(resources_[1], "TaggedMotion"),
+          TraceLoggingUInt64(resources_[2], "TaggedDepth"), TraceLoggingUInt32(region_.left, "Left"),
+          TraceLoggingUInt32(region_.top, "Top"), TraceLoggingUInt32(width, "Width"), TraceLoggingUInt32(height, "Height"),
+          TraceLoggingBinary(fixed_pixels_->data(), sizeof(FixedPixels), "Pixels"));
+      return;
+    }
     TraceLoggingWrite(Provider(), "OnlyNowGuidePixels", TraceLoggingLevel(5),
         TraceLoggingUInt64(identity_.context, "Context"), TraceLoggingUInt32(identity_.present_id, "PresentId"),
         TraceLoggingUInt32(identity_.depth_policy, "DepthPolicy"),
@@ -369,10 +422,19 @@ class GuideSample {
  private:
   static constexpr uint32_t SAMPLE_WIDTH = 32;
   static constexpr uint32_t SAMPLE_HEIGHT = 3;
+  static constexpr D3D12_BOX FIXED_REGION{1376, 1096, 0, 1440, 1112, 1};
+  static constexpr uint32_t FIXED_WIDTH = FIXED_REGION.right - FIXED_REGION.left;
+  static constexpr uint32_t FIXED_HEIGHT = FIXED_REGION.bottom - FIXED_REGION.top;
   static constexpr size_t PLANE_STRIDE = 2 * D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
+  static constexpr size_t FIXED_STRIDE = FIXED_HEIGHT * D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
+  using FixedPixels = std::array<uint16_t, 5 * FIXED_WIDTH * FIXED_HEIGHT>;
+  static_assert(FIXED_WIDTH >= SAMPLE_WIDTH && FIXED_HEIGHT >= SAMPLE_HEIGHT);
+  static_assert(FIXED_WIDTH * 2 * sizeof(uint16_t) <= D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
+  static_assert(FIXED_STRIDE % D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT == 0);
   static constexpr std::array FORMATS{DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R16_FLOAT};
 
   Microsoft::WRL::ComPtr<ID3D12Resource> readback_;
+  std::unique_ptr<FixedPixels> fixed_pixels_;
   GuideSampleIdentity identity_;
   std::array<uint64_t, 3> resources_{};
   std::array<D3D12_RESOURCE_STATES, 3> states_{};

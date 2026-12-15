@@ -17,6 +17,7 @@ inline bool IsFoveatedLayoutSetting(std::string_view key) {
 inline bool Allowed(std::string_view key) {
   constexpr std::string_view base[] = {
       "NeuralUplift", "NRDisableRelease", "NRHookPoint", "NRPasses", "NRFollowInputRes", "NRResolutionScale", "NREditReuse", kSetIndependentFg.key,
+      kSetUnifiedDlssSr.key, kSetDlssSrPreset.key, kSetDlssSrQuality.key, kSetNativeGuideSingleView.key,
       kSetIndependentVfgMultiplier.key, kSetVfgPreferDriver.key, kSetIndependentFgOutputFps.key,
       kSetIndependentVfgDynamic.key, kSetIndependentVfgDynamicMaximum.key, kSetIndependentFgDynamicTarget.key,
       kSetAmdFlowRefinement.key, kSetXeFGInterpolations.key, kSetXeFGHighMultiplierPacing.key,
@@ -42,7 +43,8 @@ inline bool Allowed(std::string_view key) {
 }
 
 inline bool IsReceiptOnlySetting(std::string_view key) noexcept {
-  if (key == kSetAmdFlowRefinement.key
+  if (key == kSetAmdFlowRefinement.key || key == kSetNativeGuideSingleView.key
+      || key == kSetUnifiedDlssSr.key || key == kSetDlssSrPreset.key || key == kSetDlssSrQuality.key
       || key == kSetXeFGInterpolations.key || key == kSetXeFGHighMultiplierPacing.key
       || key == kSetIndependentXeFGDynamic.key || key == kSetIndependentXeFGDynamicMaximum.key
       || key == kSetIndependentVfgMultiplier.key || key == kSetIndependentVfgDynamic.key
@@ -872,13 +874,14 @@ inline Json Execute(const Json& request) {
     return result;
   }
   const bool marker_operation = *operation == "fg_output_marker";
+  const bool sr_marker_operation = *operation == "sr_output_marker";
   const bool consumer_operation = *operation == "fg_consumer_capture";
   const bool benchmark_operation = *operation == "sr_benchmark";
   const bool handoff_capture_operation = *operation == "present_handoff_capture";
   const bool fg_observation_operation = *operation == "fg_execution_observation";
   const auto fg_observation_action = (fg_observation_operation ? request.value("action", Json(nullptr)) : Json(nullptr));
-  const bool compact_operation = marker_operation || consumer_operation || benchmark_operation || handoff_capture_operation
-      || fg_observation_operation
+  const bool compact_operation = marker_operation || sr_marker_operation || consumer_operation || benchmark_operation
+      || handoff_capture_operation || fg_observation_operation
 #if defined(NR_NEXUS_TEST_XEFG_PRESENT_PROBE)
       || xefg_operation
 #endif
@@ -1011,6 +1014,125 @@ inline Json Execute(const Json& request) {
   const bool configuration_busy = shutting_down.load() || slider_pending != nullptr || stage_edit::pending || resolution_edit::pending
       || stage_edit_request.setting != nullptr || !resolution_edit_request.empty() || profile_ui::Busy()
       || profile_ui::pending_action != profile_ui::Action::NONE || preset_ui::manager_geometry.was_open;
+  if (sr_marker_operation) {
+    const auto action = request.value("action", Json(nullptr));
+    const auto stage = request.value("stage", Json(nullptr));
+    const bool observing = action == "status";
+    response["state"] = ProcessIdentityState();
+    response["reason"] = "invalid_sr_marker_request";
+    const auto coordinate = [&](const char* key) {
+      const auto value = request.find(key);
+      return value != request.end() && value->is_number_unsigned() && *value <= UINT32_MAX;
+    };
+    std::optional<fg_output_marker::Region> origin;
+    if (request.size() == 6 && coordinate("x") && coordinate("y")) {
+      origin = fg_output_marker::Region{.x = request["x"].get<uint32_t>(), .y = request["y"].get<uint32_t>()};
+    }
+    const bool valid = action == "arm" ? (request.size() == 4 || origin.has_value()) && (stage == "sr" || stage == "nr")
+                                       : request.size() == 3 && (observing || action == "stop");
+    if (!valid) {
+      if (observing) return response;
+      return finish();
+    }
+    {
+      RuntimeTryLock lock(runtime_mutex);
+      if (!lock.owns_lock()) {
+        response["reason"] = "runtime_busy";
+      } else {
+        auto& marker = sr_output_marker;
+        auto& window = marker.window;
+        const auto now = SteadyNowNs();
+        if (window.enabled && (now < window.armed_ns || now - window.armed_ns >= window.MAX_DURATION_NS)) {
+          window.Stop("time_limit");
+        }
+        const auto status = sr::Snapshot();
+        const auto driver = sr::DriverSnapshot();
+        if (observing) {
+          response.update({{"ok", true}, {"status", "observed"}, {"reason", "sr_status"}});
+        } else if (action == "stop") {
+          if (window.enabled) {
+            window.Stop("explicit_stop");
+          }
+          response.update({{"ok", true}, {"status", "stopped"}, {"reason", "marker_stopped"}});
+        } else if (configuration_busy || window.enabled || (fg_output_marker_window.enabled
+            && now - fg_output_marker_window.armed_ns < fg_output_marker_window.MAX_DURATION_NS)) {
+          response["reason"] = "configuration_or_marker_busy";
+        } else if (!status.active || status.api != sr::Api::DX12 || status.token == 0) {
+          response["reason"] = "no_active_dx12_sr";
+        } else if (!enabled.load() || hook_point.load() != kHookUpscaled || stack_passes.load() != 1) {
+          response["reason"] = "requires_single_upscaled_nr";
+        } else if (origin && !origin->Fits(status.output_width, status.output_height)) {
+          response["reason"] = "marker_out_of_bounds";
+        } else {
+          marker.Arm(status, stage == "nr", now, origin);
+          response.update({{"ok", true}, {"status", "armed"}, {"reason", "marker_requested"}});
+        }
+        const auto source_name = [](sr::Source source) {
+          switch (source) {
+            case sr::Source::FFX: return "FSR";
+            case sr::Source::XESS: return "XeSS";
+            default: return "DLSS";
+          }
+        };
+        const auto provider_counts = [](const sr::ProviderCounters& counters) {
+          return Json{{"installed", counters.installed.load()}, {"created", counters.created.load()},
+              {"calls", counters.calls.load()},
+              {"forwarded", counters.forwarded.load()}, {"attempted", counters.attempted.load()},
+              {"replaced", counters.replaced.load()}, {"failed", counters.failed.load()},
+              {"unknown_context", counters.unknown_context.load()}, {"invalid_input", counters.invalid_input.load()}};
+        };
+        const auto& ffx = sr::ffx::internal::hooks.counters;
+        response["ffx"] = provider_counts(ffx);
+        response["ffx"].update({{"seen_create", ffx.seen_create.load()}, {"seen_dispatch", ffx.seen_dispatch.load()},
+            {"last_create_type", ffx.last_create_type.load()}, {"last_dispatch_type", ffx.last_dispatch_type.load()}});
+        response["xess"] = provider_counts(sr::xess::internal::hooks.counters);
+        for (const auto* setting : {&kSetUnifiedDlssSr, &kSetDlssSrPreset, &kSetDlssSrQuality}) {
+          response["settings"][setting->key] = preset_ui::ReadSetting(setting->key);
+        }
+        const bool ngx_reported = status.active && status.ngx_preset > 0;
+        response["sr"] = {
+            {"token", status.token}, {"source", status.token == 0 ? "unknown" : source_name(status.source)},
+            {"active", status.active}, {"pending", status.pending},
+            {"api", status.token == 0 ? "unknown"
+                : (status.api == sr::Api::DX12 ? "DX12" : (status.api == sr::Api::DX11 ? "DX11" : "Vulkan"))},
+            {"requested", {{"enabled", status.requested.enabled}, {"preset", status.requested.preset},
+                           {"quality", status.requested.quality}}},
+            {"create_preset", status.create_preset}, {"create_quality", status.create_quality},
+            {"ngx_preset", ngx_reported ? status.ngx_preset : -1},
+            {"ngx_preset_override", ngx_reported && status.ngx_preset_override},
+            {"render_width", status.render_width}, {"render_height", status.render_height},
+            {"output_width", status.output_width}, {"output_height", status.output_height},
+            {"creates", status.creates}, {"evaluations", status.evaluations}, {"successes", status.successes},
+            {"last_result", status.last_result}};
+        response["driver"] = {
+            {"available", driver.available}, {"evaluated", driver.evaluated}, {"ambiguous", driver.ambiguous},
+            {"failed", driver.failed}, {"preset_overridden", driver.preset_overridden},
+            {"quality_overridden", driver.quality_overridden}, {"ratio_overridden", driver.ratio_overridden},
+            {"dlaa_overridden", driver.dlaa_overridden}, {"preset", driver.preset}, {"quality", driver.quality},
+            {"reported_preset", driver.reported_preset}, {"reported_mode", driver.reported_mode},
+            {"reported_ratio", driver.reported_ratio},
+            {"ratio", driver.ratio}, {"sr_mask", driver.sr_mask}, {"rr_mask", driver.rr_mask}, {"result", driver.result}};
+        const auto& upscaled = stage_telemetry[static_cast<size_t>(stage_plan::Stage::UPSCALED)];
+        response["upscaled_nr"] = {{"groups", upscaled.groups}, {"evaluations", upscaled.evaluates},
+            {"accepted", upscaled.accepted}, {"skipped", upscaled.skipped}};
+        const auto roi = marker.Region();
+        response["marker"] = {
+            {"request_generation", window.request_generation}, {"enabled", window.enabled}, {"bound", window.bound},
+            {"stopped", window.stopped}, {"reason", window.reason}, {"stage", marker.after_nr ? "nr" : "sr"},
+            {"source", marker.token == 0 ? "unknown" : source_name(marker.source)}, {"token", marker.token},
+            {"source_generation", window.binding.source_generation}, {"configuration", marker.configuration},
+            {"recorded", window.recorded}, {"first_sequence", window.first_sequence}, {"last_sequence", window.last_sequence},
+            {"sample_sequence", marker.sequence}, {"output", marker.output}, {"width", marker.width}, {"height", marker.height},
+            {"roi", roi.Fits(marker.width, marker.height) ? Json{{"x", roi.x}, {"y", roi.y},
+                {"width", roi.width}, {"height", roi.height}} : Json(nullptr)},
+            {"sr_motion", marker.sr_motion}, {"sr_depth", marker.sr_depth}, {"nr_motion", marker.nr_motion}, {"nr_depth", marker.nr_depth},
+            {"nr_evaluations", marker.evaluations}, {"nr_accepted", marker.accepted}, {"native_pairs", marker.native_pairs},
+            {"nr_copies", marker.copies}, {"evidence", "calls_and_recording_only"}};
+      }
+    }
+    if (observing) return response;
+    return finish();
+  }
   if (handoff_capture_operation) {
     const auto action = request.value("action", Json(nullptr));
     const auto capture_id = request.find("capture_id");
@@ -1273,7 +1395,8 @@ inline Json Execute(const Json& request) {
         if (*action == "stop") {
           fg_output_marker_window.Stop("explicit_stop");
           response.update({{"ok", true}, {"status", "stopped"}, {"reason", "marker_stopped"}});
-        } else if (configuration_busy) {
+        } else if (configuration_busy || (sr_output_marker.window.enabled
+            && SteadyNowNs() - sr_output_marker.window.armed_ns < sr_output_marker.window.MAX_DURATION_NS)) {
           response["reason"] = "configuration_busy";
         } else if (!enabled.load() || (spatial
             ? (!nr_foveated_enabled.load() || edit_reuse_enabled.load()) : !edit_reuse_enabled.load())) {
@@ -1480,7 +1603,9 @@ inline Json Execute(const Json& request) {
     applied = preset_ui::ReadSetting(key) == value;
   } else {
     applied = preset_ui::Apply({.metadata = Json::object(), .scope = presets::Scope::FULL, .settings = changes},
-        key == "NRDisableRelease" || setting == &kSetIndependentFg, false, &error);
+        key == "NRDisableRelease" || setting == &kSetIndependentFg || setting == &kSetNativeGuideSingleView
+            || setting == &kSetUnifiedDlssSr
+            || setting == &kSetDlssSrPreset || setting == &kSetDlssSrQuality, false, &error);
   }
   response["ok"] = applied;
   response["status"] = applied ? (unchanged ? "unchanged" : "applied") : "rejected";

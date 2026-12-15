@@ -1608,6 +1608,7 @@
     "native_ui_alpha_preflight": "UI alpha observation."
   },
   "testCommands": {
+    "sr_output_marker": "Bounded diagnostic SR or NR output marker for downstream image attribution.",
     "fg_output_marker": "Explicit diagnostic marker injection.",
     "xefg_present_probe": "Test-only XeFG output/controller probe and calibration."
   },

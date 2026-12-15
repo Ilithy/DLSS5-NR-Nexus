@@ -62,6 +62,10 @@ struct GuideReadPacket {
   // Read the queue only after observing the receipt. Its batch completion
   // covers the reader as well as the producer.
   Microsoft::WRL::ComPtr<ID3D12CommandQueue> producer_queue;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  int64_t submitted_ns = 0;
+  bool reused_resources = false;
+#endif
   std::atomic_bool forwarded_with_receipt{false};
   std::weak_ptr<GuideFrontend> frontend_owner;
   // A game may composite the SR result on one DIRECT queue and copy the

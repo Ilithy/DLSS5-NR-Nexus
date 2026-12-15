@@ -12,15 +12,20 @@ def log_start(steam_exe, name="gameprocess_log.txt"):
                 offset=identity.st_size)
 
 
-def launch_progress(marker, steam, app_id, nonce):
-    """A launch action can hold protection, but never identifies a process."""
+def log_delta(marker):
+    """Return only complete rows added to the original log during this launch."""
     with Path(marker["path"]).open("rb") as stream:
         info = os.fstat(stream.fileno())
         size = info.st_size - marker["offset"]
         if ([info.st_dev, info.st_ino] != marker["file_id"] or not 0 <= size <= 1 << 20):
-            raise RuntimeError("Steam console log rotated or exceeded its startup window")
+            raise RuntimeError("Steam log rotated or exceeded its startup window")
         stream.seek(marker["offset"])
         data = stream.read(size)
+    return data[:data.rfind(b"\n") + 1].decode("utf-8", "replace")
+
+
+def launch_progress(marker, steam, app_id, nonce):
+    """A launch action can hold protection, but never identifies a process."""
     request = re.compile(r'^ExecCommandLine:\s+"?"?' + re.escape(str(steam))
                          + r'"?\s+-applaunch\s+' + re.escape(app_id) + r'(?=[\s"]|$)', re.I)
     argument = re.compile(r'(?<!\S)(?:"' + re.escape(nonce) + r'"|' + re.escape(nonce)
@@ -29,7 +34,7 @@ def launch_progress(marker, steam, app_id, nonce):
                         + r', ActionID (\d+)\] : LaunchApp changed task to (\w+) with ".*"$')
     requested = False
     progress = None
-    for line in data[:data.rfind(b"\n") + 1].decode("utf-8", "replace").splitlines():
+    for line in log_delta(marker).splitlines():
         row = line.partition("] ")[2].strip()
         if command := request.match(row):
             if requested:

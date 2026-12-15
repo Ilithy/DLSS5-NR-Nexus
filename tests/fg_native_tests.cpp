@@ -5446,6 +5446,15 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
       const auto current = [&] {
         return native::MatchesStandaloneDx12GuideRead(capture, stream, gpu.queue.Get(), destination.Get());
       };
+#if defined(NR_NEXUS_DEV_CONTROL)
+      capture.sr_sequence = 3;
+      capture.dx12_full_sr_output = true;
+      const auto decision = [&](bool selected = false) {
+        native::Dx12GuideObservation event;
+        event.Inspect(stream, destination.Get(), gpu.queue.Get(), &capture, selected);
+        return event;
+      };
+#endif
       const auto observe = [&](ID3D12Resource* output, NVSDK_NGX_Result result) {
         auto observation = native::BeginStandaloneSrObservation(true);
         observation.Finish(result);
@@ -5462,8 +5471,16 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
       Check(stream.standalone_sr_activity.size() == 1, "DX12 AMD owner counts SR without an Intel frontend");
       capture.captured_ns = stream.application_time_ns;
       Check(!current(), "DX12 recorded-only copy is not submitted");
+#if defined(NR_NEXUS_DEV_CONTROL)
+      Check(std::strcmp(decision().reason, "buffer_not_submitted") == 0, "DEV separates pending final copy from missing SR");
+#endif
       submit();
       Check(!current(), "DX12 unrelated whole copy cannot stand in for a consumed SR output");
+#if defined(NR_NEXUS_DEV_CONTROL)
+      const auto missing = decision();
+      Check(std::strcmp(missing.reason, "missing_cross_queue_scene") == 0 && missing.submitted_writes == 1
+          && missing.game_waited && missing.forwarded && reader->submitted_ns > 0, "DEV separates private batch from SR read transition");
+#endif
       capture.sr_sequence = 3;
       capture.dx12_full_sr_output = true;
       capture.source_handle = reinterpret_cast<const NVSDK_NGX_Handle*>(key);
@@ -5523,6 +5540,11 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
         Check(!same_batch.OrderedFinalCopy(copy) && !same_batch.HasOrderedSrRead(copy),
               "DX12 same batch cannot qualify a copy ahead of postprocessing");
       }
+#if defined(NR_NEXUS_DEV_CONTROL)
+      const auto selected = decision(true);
+      Check(std::strcmp(selected.reason, "selected") == 0 && selected.single_sr && selected.ordered_scene,
+          "DEV reports actual selected DX12 source");
+#endif
       stream.temporal_source.pair.current.region.width = 4;
       Check(!current(), "DX12 a partial viewport cannot promote an intermediate");
       stream.temporal_source.pair.current.region.width = 8;
@@ -5537,6 +5559,11 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
       observe(source.Get(), NVSDK_NGX_Result_Success);
       Check(stream.standalone_sr_activity.size() == 2 && !current(),
           "DX12 AMD rejects a second successful SR even when it did not supply guides");
+#if defined(NR_NEXUS_DEV_CONTROL)
+      const auto ambiguous = decision();
+      Check(std::strcmp(ambiguous.reason, "sr_window_mismatch") == 0 && ambiguous.evaluations == 2,
+          "DEV reports both successful SRs even with a single capture");
+#endif
       stream.standalone_source_begin_ns = stream.standalone_sr_activity.front().observation.returned_ns;
       Check(!current(), "DX12 a later window cannot adopt a prior reader");
       stream.standalone_source_begin_ns = 0;

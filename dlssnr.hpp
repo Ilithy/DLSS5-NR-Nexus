@@ -1087,6 +1087,7 @@ struct FinalResources {
   mutable bool tracked_recording = false;
 #if defined(NR_NEXUS_DEV_CONTROL)
   std::shared_ptr<fg_output_marker::State> fg_output_marker;
+  std::array<std::shared_ptr<fg_output_marker::State>, 2> sr_output_markers;
 #endif
   // HDR worksets (rc5): `decoded` IS `original` (one reference each), one
   // output-size surface less (31.6-63.3 MiB at 4K).  Safe because nothing
@@ -6527,9 +6528,10 @@ inline const std::vector<const void*>& CollectWorksetGpuObjects(const FinalResou
     }
     if (res.descriptors != nullptr) objects.push_back(res.descriptors);
 #if defined(NR_NEXUS_DEV_CONTROL)
-    if (res.fg_output_marker != nullptr) {
-      objects.push_back(res.fg_output_marker.get());
-      for (auto* object : res.fg_output_marker->Objects()) {
+    for (auto* marker : {res.fg_output_marker.get(), res.sr_output_markers[0].get(), res.sr_output_markers[1].get()}) {
+      if (marker == nullptr) continue;
+      objects.push_back(marker);
+      for (auto* object : marker->Objects()) {
         if (object != nullptr) objects.push_back(object);
       }
     }
@@ -10787,6 +10789,9 @@ inline void CopyMip0(
       &locations[0], destination_x, destination_y, 0, &locations[1], source_box);
 }
 
+#if defined(NR_NEXUS_DEV_CONTROL)
+#include "sr/dev_output_marker.hpp"
+#endif
 
 // Select the normalization contract for this frame.  Absolute sources use a
 // fixed divisor derived from their calibrated unit contract.  Relative HDR
@@ -18316,6 +18321,32 @@ inline bool RecordInline(
       D3D12_RESOURCE_STATE_COPY_DEST);
   const D3D12_BOX output_box = {output_rect.x, output_rect.y, 0,
                                 output_rect.x + width, output_rect.y + height, 1};
+#if defined(NR_NEXUS_DEV_CONTROL)
+  bool witness_sr = false;
+  if (sr_output_marker.window.enabled && present == nullptr && bridge_source == nullptr
+      && successful_sr_device == device && !prepare_models_only && !adaptive.preparing && !plan.mixed
+      && requested_stack == 1 && feature.sr_sequence != 0 && feature.sr_binding.token != 0) {
+    auto& marker = sr_output_marker;
+    if (feature.sr_binding.token != marker.token || marker.configuration != configuration_generation.load()) {
+      marker.window.Stop("source_or_configuration_changed");
+    } else if (output_partial || output_rect.x != 0 || output_rect.y != 0 || output_rect.clamped) {
+      marker.window.Stop("unsupported_output_rect");
+    } else if (marker.window.Admit({.source = reinterpret_cast<uintptr_t>(handle),
+                   .source_generation = feature.source_generation}, true, SteadyNowNs())) {
+      marker.sequence = feature.sr_sequence;
+      marker.output = reinterpret_cast<uintptr_t>(output);
+      marker.sr_motion = reinterpret_cast<uintptr_t>(motion);
+      marker.sr_depth = reinterpret_cast<uintptr_t>(depth);
+      marker.nr_motion = marker.nr_depth = 0;
+      marker.width = width;
+      marker.height = height;
+      witness_sr = true;
+      if (!marker.after_nr) {
+        marker.Record(device, command_list, &res, res.original, output);
+      }
+    }
+  }
+#endif
   CopyMip0(command_list, res.original, color_input, output_partial ? &output_box : nullptr);
   Transition(
       command_list, color_input,
@@ -19223,6 +19254,17 @@ inline bool RecordInline(
                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
       }
 #if defined(NR_NEXUS_DEV_CONTROL)
+      if (witness_sr) {
+        auto& marker = sr_output_marker;
+        const auto* parameters = feature.slots[pass].parameters;
+        marker.nr_motion = reinterpret_cast<uintptr_t>(GetD3D12Resource(parameters, "DLSSNR.MVec"));
+        marker.nr_depth = reinterpret_cast<uintptr_t>(GetD3D12Resource(parameters, "DLSSNR.Depth"));
+        ++marker.evaluations;
+        if (nr_returned && NVSDK_NGX_SUCCEED(nr_result)) {
+          ++marker.accepted;
+          marker.native_pairs += marker.nr_motion == marker.sr_motion && marker.nr_depth == marker.sr_depth;
+        }
+      }
       if (benchmark_frame != nullptr) {
         const auto& slot = feature.slots[pass];
         auto& sample = benchmark_frame->passes[pass];
@@ -19238,6 +19280,27 @@ inline bool RecordInline(
         inline_capture_api_returned = nr_returned;
         inline_capture_accepted = nr_returned && NVSDK_NGX_SUCCEED(nr_result);
         inline_capture_reset_reasons = (feature.slots[pass].model_reset ? feature.slots[pass].model_reset_reasons : 0);
+      }
+      if (present != nullptr && present->temporal_fg_consumer && nr_returned
+          && temporal_backend::xefg_stage_timing::Enabled()) {
+        const auto* parameters = feature.slots[pass].parameters;
+        auto* const bound_motion = GetD3D12Resource(parameters, "DLSSNR.MVec");
+        auto* const bound_depth = GetD3D12Resource(parameters, "DLSSNR.Depth");
+        TraceLoggingWrite(temporal_backend::xefg_stage_timing::Provider(), "StandaloneXeFGNrEvaluate", TraceLoggingLevel(5),
+            TraceLoggingUInt64(present->temporal_source_generation, "Epoch"),
+            TraceLoggingUInt64(present->temporal_source_sequence, "Sequence"),
+            TraceLoggingUInt64(present->guide_serial, "SrCapture"),
+            TraceLoggingBool(present->d3d11_bridge, "DX11Bridge"),
+            TraceLoggingUInt64(present->bridge_timing_source.fence, "BridgeFence"),
+            TraceLoggingUInt64(present->bridge_timing_source.value, "BridgeValue"),
+            TraceLoggingUInt32(group.begin + pass, "Pass"), TraceLoggingUInt32(static_cast<uint32_t>(nr_result), "Result"),
+            TraceLoggingBool(NVSDK_NGX_SUCCEED(nr_result), "Accepted"),
+            TraceLoggingUInt64(reinterpret_cast<uintptr_t>(bound_motion), "BoundMotion"),
+            TraceLoggingUInt64(reinterpret_cast<uintptr_t>(bound_depth), "BoundDepth"),
+            TraceLoggingBool(present->temporal_native_current && present->temporal_native_motion
+                && !present->temporal_motion_bound && bound_motion != nullptr && bound_motion == motion, "NativeMotion"),
+            TraceLoggingBool(present->temporal_native_current && present->temporal_native_depth
+                && !present->temporal_depth_bound && bound_depth != nullptr && bound_depth == depth, "NativeDepth"));
       }
 #endif
       if (pass_control_mask_eligible) {
@@ -19577,6 +19640,14 @@ inline bool RecordInline(
       submission::TrackUse(command_list, output, submission::UseKind::kOutputColor,
           {.resource = renodx::utils::directx::NativeIdentity(output), .subresource = 0,
            .version = (present != nullptr ? present->base_frame.sequence : feature.sr_sequence)});
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (witness_sr && model_evaluated) {
+        if (sr_output_marker.after_nr) {
+          sr_output_marker.Record(device, command_list, &res, source, output);
+        }
+        ++sr_output_marker.copies;
+      }
+#endif
       Transition(command_list, output, output_rest, D3D12_RESOURCE_STATE_COPY_DEST, 0u);
       CopyMip0(command_list, output, source, nullptr, x, y);
     };
@@ -25633,6 +25704,9 @@ inline void STDMETHODCALLTYPE HookedQueueExecuteCommandLists(
         retirement_only, ordered_guide_capture, guide_order);
     if (guide_receipt && healthy_native_forward && !completion_fence.empty()) {
       appended_guide->producer_queue = queue;
+#if defined(NR_NEXUS_DEV_CONTROL)
+      appended_guide->submitted_ns = SteadyNowNs();
+#endif
       appended_guide->forwarded_with_receipt.store(true, std::memory_order_release);
       if (appended_guide->application_buffer == 0 && appended_guide->HasCurrentFrontend()) {
         // Completion callbacks on separate queues may return in reverse

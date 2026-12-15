@@ -188,6 +188,9 @@ inline bool MatchesStandaloneDx12GuideRead(const PresentGuideSet& capture, const
       && generation == tail.destination_generation;
 }
 
+#if defined(NR_NEXUS_DEV_CONTROL)
+#include "dx12_guide_observation.hpp"
+#endif
 
 inline bool ReplacesOrderedDx11Source(const PresentStream& stream, const PresentGuideSet& candidate) {
   const auto& primary = stream.dx11_ordered_sr_primary;
@@ -1381,6 +1384,11 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
       .visible_x = pair.current.region.x, .visible_y = pair.current.region.y,
       .visible_width = pair.current.region.width, .visible_height = pair.current.region.height};
   auto* native_guides = (!bridged ? SelectStandaloneNativeGuides(stream, color, native_queue, false, before_nr) : nullptr);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (!bridged && !before_nr) {
+    GuardHook([&] { TraceDx12GuideDecision(stream, color, native_queue, native_guides, "StandaloneFG"); });
+  }
+#endif
   const bool native_only = !TemporalGuideEstimationEnabled();
   if (native_only && (native_guides == nullptr || !native_guides->dx12_full_sr_output
       || !stream.temporal_fg_owner || stream.temporal_media_source.associated)) return;
@@ -2127,6 +2135,15 @@ inline bool PrepareIndependentWindow(
         TraceLoggingUInt64(stream.temporal_epoch, "Epoch"), TraceLoggingUInt64(sequence, "Sequence"),
         TraceLoggingUInt64(frame->color_version, "ColorVersion"), TraceLoggingBool(bridge_frame != nullptr, "DX11Bridge"),
         TraceLoggingBool(native_motion, "NativeMotion"), TraceLoggingBool(native_depth, "NativeDepth"),
+        TraceLoggingBool(delivery->context != nullptr && delivery->context->native_only, "NativeOnly"),
+        TraceLoggingUInt64(delivery->guides.dispatched_sources, "EstimationAllowedSources"),
+        TraceLoggingUInt64(delivery->native_pair_capture, "SrCapture"),
+        TraceLoggingUInt64(delivery->native_motion_source, "SrMotion"),
+        TraceLoggingUInt64(delivery->native_depth_source, "SrDepth"),
+        TraceLoggingBool(delivery->native_depth_inverted, "SrInvertedDepth"),
+        TraceLoggingBool(delivery->native_depth_convention_known, "DepthConventionKnown"),
+        TraceLoggingBool(frame->nr_edited, "NrEdited"),
+        TraceLoggingUInt64(stream.standalone_source.application_color, "ApplicationColor"),
         TraceLoggingUInt64(reinterpret_cast<uintptr_t>(frame->motion), "InputMotion"),
         TraceLoggingUInt64(reinterpret_cast<uintptr_t>(frame->depth), "InputDepth"),
         TraceLoggingUInt64(reinterpret_cast<uintptr_t>(delivery->fence.Get()), "GuideFence"),
@@ -2135,6 +2152,23 @@ inline bool PrepareIndependentWindow(
   if (standalone_xefg && source_frame != nullptr && trace::Enabled()) {
     const bool motion_bound = prepared && frame->enabled && frame->motion != nullptr
         && (frame->motion == delivery->guides.motion || frame->motion == delivery->standalone_estimate.motion);
+    const auto* read = (private_guides.frame == temporal_backend::standalone_xefg_camera::FrameId{stream.temporal_epoch, sequence}
+        ? private_guides.read.get() : nullptr);
+    const auto capture = std::ranges::find(present_guide_sets, read ? read->capture_serial : 0, &PresentGuideSet::serial);
+    const bool associated = read && capture != std::end(present_guide_sets) && capture->dx12_ordered_sr_output
+        && !capture->native_copy_tail.sealed;
+    const auto* copy = associated ? [&]() -> const StandaloneSceneWrite* {
+      uint64_t generation = 0;
+      UINT bytes = sizeof(generation);
+      if (!source_frame->application_color
+          || FAILED(source_frame->application_color->GetPrivateData(kAdaptiveOutputIdentityGuid, &bytes, &generation))
+          || bytes != sizeof(generation) || generation == 0) return nullptr;
+      for (const auto& write : capture->dx12_ordered_writes) {
+        if (write.resource == stream.standalone_source.application_color && write.resource_generation == generation
+            && write.recording->submitted.load()) return &write;
+      }
+      return nullptr;
+    }() : nullptr;
     TraceLoggingWrite(trace::Provider(), "StandaloneXeFGDx12Source", TraceLoggingLevel(5),
         TraceLoggingUInt64(reinterpret_cast<uintptr_t>(source_frame->application), "Frontend"),
         TraceLoggingUInt64(source_frame->buffer_generation, "BufferGeneration"),
@@ -2142,6 +2176,22 @@ inline bool PrepareIndependentWindow(
         TraceLoggingUInt64(stream.temporal_epoch, "Epoch"), TraceLoggingUInt64(sequence, "Sequence"),
         TraceLoggingUInt64(frame->color_version, "ColorVersion"),
         TraceLoggingUInt64(stream.standalone_source.application_color, "ApplicationColor"),
+        TraceLoggingUInt64(read ? read->capture_serial : 0, "SrCapture"),
+        TraceLoggingUInt64(read ? reinterpret_cast<uintptr_t>(read->motion.Get()) : 0, "SnapshotMotion"),
+        TraceLoggingUInt64(read ? reinterpret_cast<uintptr_t>(read->depth.Get()) : 0, "SnapshotDepth"),
+        TraceLoggingUInt64(read ? reinterpret_cast<uintptr_t>(read->producer_queue.Get()) : 0, "SrQueue"),
+        TraceLoggingUInt64(read ? reinterpret_cast<uintptr_t>(read->present_queue.Get()) : 0, "PresentQueue"),
+        TraceLoggingBool(read && read->game_waited.load(std::memory_order_acquire), "GameWaited"),
+        TraceLoggingBool(read && read->private_ordered, "PrivateOrdered"),
+        TraceLoggingBool(associated, "OrderedAssociation"),
+        TraceLoggingBool(associated && !copy, "SingleViewSameQueue"),
+        TraceLoggingBool(associated && copy && copy->copy_source != capture->sr_source.resource
+            && capture->CrossQueueScene(*copy), "CrossQueueScene"),
+        TraceLoggingBool(associated && copy && capture->dx12_sr_read.use != StandaloneSrRead::Use::COPY
+            && capture->HasOrderedSrRead(*copy), "SrReadTransition"),
+        TraceLoggingUInt64(read && capture != std::end(present_guide_sets) ? capture->sr_source.resource : 0, "SrOutput"),
+        TraceLoggingUInt64(copy ? copy->copy_source : 0, "FinalCopySource"),
+        TraceLoggingUInt64(copy ? copy->copy_source_generation : 0, "FinalCopyGeneration"),
         TraceLoggingUInt64(reinterpret_cast<uintptr_t>(frame->motion), "InputMotion"),
         TraceLoggingUInt32(motion_bound ? static_cast<uint32_t>(delivery->motion_source) : 0, "MotionSource"),
         TraceLoggingUInt64(motion_bound ? reinterpret_cast<uintptr_t>(delivery->fence.Get()) : 0, "GuideFence"),
@@ -3316,6 +3366,16 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
            GuardHook([&] {
              const auto value = [](const auto& field) { return field ? std::to_string(*field) : "unavailable"; };
              const auto level = (result < 0 ? reshade::log::level::warning : reshade::log::level::info);
+#if defined(NR_NEXUS_DEV_CONTROL)
+             std::string rejection;
+             if (const auto& retained = capacity.retained_factory; replacing && retained.rejection != nullptr) {
+               rejection = std::string(" retained_rejection=") + retained.rejection;
+               if (retained.field != nullptr) {
+                 rejection += std::string(" field=") + retained.field + " expected=" + std::to_string(retained.expected)
+                     + " observed=" + std::to_string(retained.observed);
+               }
+             }
+#endif
              Log(level, std::string(replacing ? "Independent XeFG replacement context" : "Independent XeFG initial context")
                  + " capacity (interpolated frames): requested=" + std::to_string(capacity.requested_interpolations)
                  + " images=" + std::string(standalone_xefg::compatibility::StateName(capacity.image_state))
@@ -3335,6 +3395,9 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
                  + (replacing ? std::string(" retained_factory=") + capacity.retained_factory.stage
                           + " retained_factory_hr=" + value(capacity.retained_factory.factory_hr)
                           + " retained_transport_hr=" + value(capacity.retained_factory.transport_hr)
+#if defined(NR_NEXUS_DEV_CONTROL)
+                          + rejection
+#endif
                       : ""));
            });
          },
@@ -3433,6 +3496,20 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
       // This resolver selects BACKBUFFER_UITEXTURE when a host UI layer is available.
       (*output)->SetPrivateData(HOST_GUI_COMPLETE_BASE_DXGI, sizeof(HOST_GUI_COMPLETE_BASE_DXGI_VERSION),
                                 &HOST_GUI_COMPLETE_BASE_DXGI_VERSION);
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (!dx11 && static_cast<standalone_xefg_present::Owner*>(*owner)->handoff != nullptr) {
+        const standalone_xefg_output::ObserveFullscreenDx12 observe = +[](bool requested, HRESULT set_result,
+                                                                          HRESULT query, BOOL actual) noexcept {
+          GuardHook([&] {
+            Log(reshade::log::level::info, std::string("Independent XeFG fullscreen requested=")
+                + (requested ? "1" : "0") + " set_result=" + std::to_string(set_result)
+                + " query_result=" + (FAILED(set_result) ? "unavailable" : std::to_string(query))
+                + " actual=" + (query != S_OK ? "unavailable" : actual ? "1" : "0"));
+          });
+        };
+        (*output)->SetPrivateData(standalone_xefg_output::OBSERVE_FULLSCREEN_DXGI, sizeof(observe), &observe);
+      }
+#endif
     } else {
       if (!retirement_deferred) ReleaseRestoredStandaloneXeFGImages();
       GuardHook([&] {

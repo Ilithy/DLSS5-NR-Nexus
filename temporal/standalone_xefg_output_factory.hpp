@@ -47,6 +47,31 @@ struct OutputChangeRouteDx12 {
 };
 inline constexpr GUID OUTPUT_CHANGE_ROUTE_DXGI{0x991c1593, 0x0638, 0x496b, {0x89, 0xb4, 0x50, 0x76, 0xea, 0x1e, 0x95, 0xaf}};
 
+struct FullscreenMode {
+  BOOL exclusive = FALSE;
+  HRESULT query = E_PENDING;
+
+  bool Windowed() const noexcept { return query == S_OK && !exclusive; }
+
+  bool DisplayPaced(UINT interval, UINT chain_flags, UINT present_flags) const noexcept {
+    return interval != 0 || exclusive || (chain_flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) == 0
+        || (present_flags & DXGI_PRESENT_ALLOW_TEARING) == 0;
+  }
+};
+inline constexpr GUID FULLSCREEN_MODE_DXGI{0xb776c6bb, 0x024b, 0x4f20, {0xa0, 0xac, 0x00, 0x54, 0xb9, 0x5a, 0x91, 0x51}};
+
+inline FullscreenMode ReadFullscreenMode(IDXGISwapChain4* chain, bool requested) noexcept {
+  // A successful fullscreen request can still leave the receiver windowed.
+  BOOL actual = FALSE;
+  const auto query = chain->GetFullscreenState(&actual, nullptr);
+  return {.exclusive = query == S_OK ? actual != FALSE : requested, .query = query};
+}
+
+#if defined(NR_NEXUS_DEV_CONTROL)
+using ObserveFullscreenDx12 = void (*)(bool requested, HRESULT set_result, HRESULT query_result, BOOL actual) noexcept;
+inline constexpr GUID OBSERVE_FULLSCREEN_DXGI{0x5cdfa23e, 0xa8f9, 0x4866, {0x97, 0x88, 0xa2, 0x2a, 0x66, 0x9b, 0x0d, 0x03}};
+#endif
+
 using BeginWindowChangeDx11 = HRESULT (*)(void*) noexcept;
 inline constexpr GUID BEGIN_WINDOW_CHANGE_DX11_DXGI{0xfe84202b, 0x79bf, 0x4635, {0x9e, 0x28, 0xc0, 0xb8, 0x05, 0xca, 0x1f, 0x46}};
 inline constexpr GUID BEGIN_EXPLICIT_RESIZE_DX11_DXGI{0xb335220f, 0x1f8b, 0x4308, {0xb0, 0x94, 0x54, 0xa8, 0xee, 0x75, 0x24, 0x61}};
@@ -121,6 +146,12 @@ struct RetainedFactoryResult {
   const char* stage = "not-entered";
   std::optional<HRESULT> factory_hr;
   std::optional<HRESULT> transport_hr;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  const char* rejection = nullptr;
+  const char* field = nullptr;
+  UINT expected = 0;
+  UINT observed = 0;
+#endif
 };
 
 class Factory final : public IDXGIFactory7 {
@@ -323,7 +354,53 @@ class Factory final : public IDXGIFactory7 {
           || FAILED(physical_output_->queue_->GetDevice(IID_PPV_ARGS(&display_device)))
           || !SameObject(producer_device.Get(), display_device.Get(), identify_)) {
         creation_.store(Creation::CLOSED);
+#if defined(NR_NEXUS_DEV_CONTROL)
+        // Report the rejected contract without retrying a COM or SDK call.
+        RetainedFactoryResult reason{.stage = "description-or-device", .factory_hr = DXGI_ERROR_INVALID_CALL};
+        const auto difference = [&](const DXGI_SWAP_CHAIN_DESC1& expected, const DXGI_SWAP_CHAIN_DESC1& observed) {
+          const auto compare = [&](const char* field, UINT before, UINT now) {
+            if (before != now && reason.field == nullptr) {
+              reason.field = field;
+              reason.expected = before;
+              reason.observed = now;
+            }
+          };
+          compare("Width", expected.Width, observed.Width);
+          compare("Height", expected.Height, observed.Height);
+          compare("Format", expected.Format, observed.Format);
+          compare("Stereo", expected.Stereo, observed.Stereo);
+          compare("SampleCount", expected.SampleDesc.Count, observed.SampleDesc.Count);
+          compare("SampleQuality", expected.SampleDesc.Quality, observed.SampleDesc.Quality);
+          compare("BufferUsage", expected.BufferUsage, observed.BufferUsage);
+          compare("BufferCount", expected.BufferCount, observed.BufferCount);
+          compare("Scaling", expected.Scaling, observed.Scaling);
+          compare("SwapEffect", expected.SwapEffect, observed.SwapEffect);
+          compare("AlphaMode", expected.AlphaMode, observed.AlphaMode);
+          compare("Flags", expected.Flags, observed.Flags);
+        };
+        if (!can_wrap) {
+          reason.rejection = "producer-or-output";
+        } else if (!can_try_display) {
+          reason.rejection = (fullscreen != nullptr && !fullscreen->Windowed ? "fullscreen" : "display-contract");
+          difference(physical_output_->request_, *description);
+        } else if (physical_output_->window_ != window) {
+          reason.rejection = "window";
+        } else if (!same_description(*description, physical_output_->request_)) {
+          reason.rejection = "sdk-request";
+          difference(physical_output_->request_, *description);
+        } else if (actual.SampleDesc.Count == 0) {
+          reason.rejection = (same_restriction ? "physical-query" : "restriction-or-query");
+        } else if (!same_description(actual, physical_output_->description_)) {
+          reason.rejection = "physical-output";
+          difference(physical_output_->description_, actual);
+        } else {
+          reason.rejection = "display-device";
+        }
+        retained_result_.store(reason, std::memory_order_relaxed);
+        return DXGI_ERROR_INVALID_CALL;
+#else
         return finish("description-or-device", DXGI_ERROR_INVALID_CALL);
+#endif
       }
       if (sdk_native_) {
         // Returning an existing DXGI target cannot change its queue. Intel

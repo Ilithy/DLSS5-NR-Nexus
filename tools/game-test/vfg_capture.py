@@ -5,6 +5,7 @@ import csv
 import ctypes as ct
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import time
@@ -32,6 +33,8 @@ OUTPUT_FPS_KEY = "NRIndependentFGOutputFps"
 PIXEL_MS = 4200
 PIXEL_BASELINE_SECONDS = .25
 FIRST_TURN_SAMPLE_SECONDS = .45
+TRACE_NOT_FOUND = 0x80300002  # PLA_E_DCS_NOT_FOUND
+TRACE_STOP_TRANSIENT = 0x80071068
 
 
 def clock(name="QueryPerformanceCounter"):
@@ -46,9 +49,67 @@ def trace_limit_mib(options, stage_count):
     return integer(options.get("trace_limit_mib", default), "trace_limit_mib", 1, 0xFFFFFFFF)
 
 
+def trace_command(out, label, *args):
+    logman = Path(os.environ["SystemRoot"]) / "System32/logman.exe"
+    result = subprocess.run([str(logman), *args], cwd=out, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, timeout=12, creationflags=subprocess.CREATE_NO_WINDOW)
+    (out / f"vfg-etw-{label}.log").write_bytes(result.stdout)
+    return result
+
+
+def trace_query_matches(data, session, out):
+    # logman localizes the labels. Compare complete field values in the
+    # requested session, including the directory and the exact ETL filename.
+    expected = (session, str(out), str(out / "vfg-display.etl"))
+    for encoding in ("utf-8", "oem"):
+        values = [row.partition(":")[2].strip().casefold()
+                  for row in data.decode(encoding, "replace").splitlines()]
+        if all(values.count(value.casefold()) == 1 for value in expected):
+            return True
+    return False
+
+
+def ensure_trace_stopped(out, owner, *, expected_session=None):
+    """Reap only this run's trace, including after the capture process failed."""
+    intent_path = out / "vfg-trace-intent.json"
+    intent = read(intent_path)
+    session = intent["session"]
+    if (not owner or not re.fullmatch(r"NexusVfg-[0-9a-f]{32}", session)
+            or (expected_session is not None and session != expected_session)
+            or any(intent[key] != owner[key] for key in ("pid", "created", "hwnd", "path"))
+            or Path(intent["etl"]) != out / "vfg-display.etl"):
+        raise RuntimeError("VFG trace intent does not match this game and capture directory")
+    proof = dict(session=session, pid=owner["pid"], intent_sha256=runner.sha(intent_path),
+                 final_query_code=TRACE_NOT_FOUND)
+    closed = out / "vfg-trace-closed.json"
+    if expected_session is None and closed.is_file():
+        recorded = read(closed)
+        if all(recorded.get(key) == value for key, value in proof.items()):
+            return
+    prefix = "recovery-" if expected_session is None else ""
+    stops = []
+    for attempt in range(4):
+        if attempt:
+            time.sleep(.2)
+        label = ("query", "closed", "closed-2", "closed-3")[attempt]
+        query = trace_command(out, prefix + label, "query", session, "-ets")
+        if query.returncode & 0xFFFFFFFF == TRACE_NOT_FOUND:
+            runner.dump(closed, dict(**proof, stop_codes=stops, recovered=bool(prefix)))
+            return
+        query.check_returncode()
+        if not trace_query_matches(query.stdout, session, out) or runner.sha(intent_path) != proof["intent_sha256"]:
+            raise RuntimeError("VFG trace session, output path or intent changed before stop")
+        if attempt == 3 or (stops and stops[-1] not in (0, TRACE_STOP_TRANSIENT)):
+            raise RuntimeError(f"VFG trace remains active after stop codes {stops}")
+        label = "stop" if not attempt else f"stop-{attempt + 1}"
+        stop = trace_command(out, prefix + label, "stop", session, "-ets")
+        # A failed stop may already have closed the session. Always query it
+        # before deciding whether to retry, and recheck ownership each time.
+        stops.append(stop.returncode & 0xFFFFFFFF)
+
+
 @contextmanager
 def trace(out, owner, size_mib):
-    logman = Path(os.environ["SystemRoot"]) / "System32/logman.exe"
     etl = out / "vfg-display.etl"
     providers = out / "vfg-providers.txt"
     providers.write_text(PROVIDERS, encoding="ascii")
@@ -57,32 +118,17 @@ def trace(out, owner, size_mib):
                    providers_sha256=runner.sha(providers), etl=str(etl), size_limit_mib=size_mib)
     runner.dump(out / "vfg-trace-intent.json", receipt)
 
-    def run(name, *args):
-        result = subprocess.run([str(logman), *args], cwd=out, stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT, timeout=12, creationflags=subprocess.CREATE_NO_WINDOW)
-        (out / f"vfg-etw-{name}.log").write_bytes(result.stdout)
-        return result
-
-    def active(name):
-        result = run(name, "query", session, "-ets")
-        if result.returncode & 0xFFFFFFFF == 0x80300002:  # PLA_E_DCS_NOT_FOUND
-            return False
-        result.check_returncode()
-        return True
-
     started = False
     try:
-        run("start", "create", "trace", session, "-ets", "-o", str(etl), "-f", "bin", "-ct", "perf",
-            "-bs", "128", "-nb", "32", "128", "-max", str(size_mib), "-pf", str(providers)).check_returncode()
+        trace_command(out, "start", "create", "trace", session, "-ets", "-o", str(etl), "-f", "bin",
+                      "-ct", "perf", "-bs", "128", "-nb", "32", "128", "-max", str(size_mib),
+                      "-pf", str(providers)).check_returncode()
         started = True
         receipt["start_qpc"] = clock()
         yield receipt
     finally:
         receipt["end_qpc"] = clock()
-        if active("query"):
-            run("stop", "stop", session, "-ets").check_returncode()
-            if active("closed"):
-                raise RuntimeError("VFG trace session still owns its ETL")
+        ensure_trace_stopped(out, owner, expected_session=session)
         receipt["stopped"] = True
         if started and etl.is_file() and etl.stat().st_size:
             receipt["etl_sha256"] = runner.sha(etl)

@@ -455,6 +455,11 @@ struct StandaloneSrRead {
   std::shared_ptr<submission::RecordingStatus> recording;
   uint64_t operation = 0;
   Use use = Use::NONE;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  uint32_t before = UINT_MAX, after = UINT_MAX, flags = UINT_MAX;
+  uintptr_t game_resource = 0;
+  bool early = false;
+#endif
 };
 
 struct PresentGuideSet {
@@ -825,6 +830,9 @@ struct PresentStream {
     temporal_backend::standalone_xefg_camera::FrameId frame;
     std::shared_ptr<const native_guide_queue::GuideReadPacket> read;
   } standalone_dx12_guides;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  std::pair<uint64_t, uint64_t> dx12_guide_decision{};
+#endif
   bool temporal_game_reset = false;
   temporal_backend::standalone_camera_source::DeviceQueue standalone_camera_source;
   uint64_t standalone_camera_token = 0;
@@ -1033,6 +1041,10 @@ struct PresentStream {
 inline PresentGuideSet* SelectStandaloneNativeGuides(const PresentStream& stream, IUnknown* color,
                                                    IUnknown* queue, bool d3d11, bool dlaa_source = false);
 inline bool OrderStandaloneDx12GuideRead(const PresentGuideSet& capture, ID3D12CommandQueue* queue);
+#if defined(NR_NEXUS_DEV_CONTROL)
+inline void TraceDx12GuideDecision(PresentStream& stream, ID3D12Resource* color, ID3D12CommandQueue* queue,
+                                   const PresentGuideSet* selected, const char* consumer);
+#endif
 
 struct PresentRetired {
   IUnknown* object = nullptr;
@@ -1100,6 +1112,9 @@ struct StandaloneSrWatch {
         && pending.recording && pending.recording != capture.sr_recording
         && !pending.recording->submitted.load() && !pending.recording->closed.load()) {
       capture.dx12_sr_read = pending;
+#if defined(NR_NEXUS_DEV_CONTROL)
+      capture.dx12_sr_read.early = true;
+#endif
     }
     pending = {};
     generation = capture.sr_source.resource_generation;
@@ -2900,6 +2915,9 @@ inline void RegisterPresentGuideRead(PresentGuideSet* capture, ID3D12GraphicsCom
     read->reader = previous->reader;
     read->motion = previous->motion;
     read->depth = previous->depth;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    read->reused_resources = true;
+#endif
     if (submission::RegisterGuideRead(*capture->sr_recording, read)) capture->dx12_guide_read = std::move(read);
     return;
   }
@@ -5971,6 +5989,13 @@ inline void ObserveStandaloneSrAccess(ID3D12GraphicsCommandList* list, ID3D12Res
       || capture.sr_source.resource != reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(resource))
       || capture.sr_source.resource_generation != AdaptiveResourceGeneration(resource)) return;
   StandaloneSrRead read{.returned_state = capture.dx12_sr_read.returned_state, .use = use};
+#if defined(NR_NEXUS_DEV_CONTROL)
+  read.before = before;
+  read.after = after;
+  read.flags = flags;
+  read.game_resource = reinterpret_cast<uintptr_t>(resource);
+  if (!capture.dx12_sr_read.recording) capture.dx12_sr_read = read;
+#endif
   // The adapter's own restoration of an incoming SRV state cannot qualify.
   // An unpredicated full copy is itself a game read of the observed input.
   if (!completed || (use == StandaloneSrRead::Use::COPY
@@ -8220,6 +8245,9 @@ inline void RunPresentPath(
       && stream.temporal_fg_owner && stream.temporal_source_new && stream.fg_multiplier == 1) {
     renodx::utils::directx::NativeFromReShadeProxy(&native_queue);
     auto* current = SelectStandaloneNativeGuides(stream, back, native_queue, false);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    GuardHook([&] { TraceDx12GuideDecision(stream, back, native_queue, current, "PresentNR"); });
+#endif
     // The final copy was submitted after this private reader. The app has
     // already ordered the two queues; never wait for an unrelated producer.
     if (current != nullptr && current->dx12_ordered_sr_output && !current->native_copy_tail.sealed

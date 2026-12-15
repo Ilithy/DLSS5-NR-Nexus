@@ -24,6 +24,10 @@ import bridge_curse_scene
 
 
 PROFILES = {
+    "luto": {
+        "app_id": "1729740", "install_dir": "Luto", "exe": "Luto/Binaries/Win64/Luto-Win64-Shipping.exe",
+        "save_dir": "Luto/Saved/SaveGames", "save_glob": "*.sav", "scenes": ("main-title",),
+    },
     "ffxv": {
         "app_id": "637650", "install_dir": "FINAL FANTASY XV", "exe": "ffxv_s.exe",
         "direct_steam_environment": True, "direct_window_prefix": "FINAL FANTASY XV",
@@ -112,6 +116,9 @@ def has_flag(command, flag):
 
 def find_owned(cfg, launch):
     """The launch nonce, real Windows creation time and executable identify the child."""
+    if cfg.get("luto_launcher"):
+        import luto_steam
+        return luto_steam.find_owned(cfg, launch)
     if launch.get("bg3_broker"):
         import bg3_steam
         return bg3_steam.find_owned(cfg, launch)
@@ -330,6 +337,10 @@ class SteamSession(runner.Session):
             flag = "-NRNexusGameplayDiag=" + secrets.token_hex(12)
             argv = [self.cfg["steam"], "-applaunch", self.cfg["app_id"], flag, *self.cfg["steam_args"]]
             proof = dict(nonce=flag, steam_console=steam_tracking.log_start(self.cfg["steam"], "console_log.txt"))
+            if self.cfg.get("luto_launcher"):
+                import luto_steam
+                proof.update(luto_broker=luto_steam.broker(self.cfg),
+                             steam_log=steam_tracking.log_start(self.cfg["steam"]))
         launch = dict(time=runner.stamp(), command=argv, deadline=deadline,
                       after=time.time_ns() // 100 + FILETIME_EPOCH, **proof)
         runner.dump(self.out / "startup-pending.json", launch)
@@ -350,12 +361,17 @@ class SteamSession(runner.Session):
                     windows = [window for window in windows if self.bg3_window_title(window)]
                 if self.cfg.get("game") == "mhr":
                     windows = [window for window in windows if window["title"].strip() == "Monster Hunter Rise"]
+                if self.cfg.get("luto_launcher"):
+                    windows = [window for window in windows if window["title"].strip().casefold() == "luto"
+                               and desktop.window_alive(window)]
                 if len(windows) > 1:
                     raise RuntimeError("Multiple windows belong to this game; refusing input")
                 if windows:
                     self.window.update(windows[0])
                     runner.dump(self.out / "owned-process.json", self.window)
-                    self.status["startup"] = ("steam_bg3_ancestry_and_window_confirmed"
+                    self.status["startup"] = ("steam_luto_registration_and_window_confirmed"
+                                              if self.cfg.get("luto_launcher") else
+                                              "steam_bg3_ancestry_and_window_confirmed"
                                               if self.cfg.get("bg3_launcher") else
                                               "steam_app_tracking_and_window_confirmed" if self.cfg.get("steam_uri")
                                               else "steam_nonce_and_window_confirmed")
@@ -640,6 +656,20 @@ class SteamSession(runner.Session):
         # BG3 observes and may rebind its initial Vulkan HWND before any input.
         if self.cfg["steam_scene"] != "continue-save":
             self.activate()
+        if self.cfg["steam_scene"] == "main-title":
+            import luto_scene
+
+            review = self.out / runner.output_lifecycle.CAPTURE_REVIEW
+            review.mkdir(exist_ok=True)
+            receipt = luto_scene.confirm_owned_title(self, time.monotonic() + self.cfg["load_timeout"])
+            (self.out / "luto-title-before.png").rename(review / "luto-title-before.png")
+            runner.dump(self.out / "scene.json", dict(time=runner.stamp(), **receipt))
+            self.verify_module()
+            self.capture_hold()
+            luto_scene.confirm_owned_title(self, time.monotonic() + 12, phase="after")
+            (self.out / "luto-title-after.png").rename(review / "luto-title-after.png")
+            self.status["functionality"] = "luto_title_confirmed_at_both_boundaries"
+            return
         if self.cfg["steam_scene"] == "continue":
             scene = bridge_curse_scene.navigate(
                 self.window, self.out, bridge_curse_scene.load_references(self.cfg["reference_dir"]),
@@ -738,7 +768,10 @@ class SteamSession(runner.Session):
             self.status["safe_exit"] = "protected_recovery_required_no_game_input"
             return
         window = self.window if self.window.get('hwnd') else None
-        method = desktop.close_owned_or_terminate(self.window, window=window)
+        # PAL7 can still be freeing D3D12 resources after its window and
+        # add-ons have shut down. Keep ownership and file locks until exit.
+        grace = 45 if self.cfg.get("pal7_engine_log") else 15
+        method = desktop.close_owned_or_terminate(self.window, window=window, timeout=grace)
         self.status["safe_exit"] = method
         self.event("steam_exit", method=method)
         if method != "normal_exit_confirmed":
@@ -875,6 +908,19 @@ def resolve_target(args):
                    direct_window_titles=profile.get("direct_window_titles", ()))
     if args.game == "ffxv":
         configure_ffxv(cfg, args)
+    if args.game == "luto":
+        if args.launch_arg:
+            raise ValueError("Luto main-title uses the installed Steam launch options")
+        launcher = (install / "Luto.exe").resolve(strict=True)
+        if not launcher.is_file() or launcher.parent != install:
+            raise ValueError("Unexpected Luto bootstrapper")
+        settings = savedir.parent / "Config/Windows"
+        if not saves or not all((settings / name).is_file() for name in ("GameUserSettings.ini", "Engine.ini")):
+            raise ValueError("Luto requires existing user saves and configuration")
+        cfg.update(luto_launcher=str(launcher), luto_settings=str(settings))
+        cfg["lock_files"].extend(str(path) for path in sorted(settings.glob("*.ini")))
+        cfg["lock_files"].extend(str(path) for path in sorted(savedir.iterdir())
+                                 if path.is_file() and path not in saves)
     if args.game == "bg3-vulkan":
         import bg3_scene
         import bg3_steam
@@ -1037,7 +1083,8 @@ def main():
         if runner.process_inventory(cfg["executable"]):
             raise RuntimeError("An existing game session cannot be adopted")
         output = runner.local_output_root(args.output_root)
-        if (args.game, args.scene) in (("bg3-vulkan", "continue-save"), ("mhr", "title-probe")):
+        if (args.game, args.scene) in (("bg3-vulkan", "continue-save"), ("mhr", "title-probe"),
+                                      ("luto", "main-title")):
             cfg["ocr_executable"] = runner.prepare_ocr(cfg, output)
         out = output / (datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + secrets.token_hex(3))
         return runner.run_trials(cfg, out, retries=0)

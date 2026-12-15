@@ -203,6 +203,12 @@ int main() {
   CHECK(destroy(&a) == 0 && retirements == 4);
   CHECK(replaced == 8 && failures == 1 && bypass == 2);
   const auto fallback = native_calls;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  const auto& counters = sdk::hooks.counters;
+  CHECK(counters.created == 2 && counters.calls == 16 && counters.attempted == 11);
+  CHECK(counters.replaced == replaced && counters.failed == failures && counters.forwarded == fallback);
+  CHECK(counters.unknown_context == 1 && counters.invalid_input == 2);
+#endif
   sr::xess::Uninstall();
   enabled = true;
   CHECK(execute(&a, commands, &input) == 0 && unmodified && native_calls == fallback + 1 && replaced == 8);

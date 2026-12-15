@@ -25,6 +25,13 @@ struct ProviderCallScope {
   ~ProviderCallScope() { inside = nested; }
 };
 
+struct ProviderCounters {
+  std::atomic_uint64_t installed{0}, seen_create{0}, seen_dispatch{0};
+  std::atomic_uint64_t last_create_type{0}, last_dispatch_type{0};
+  std::atomic_uint64_t created{0}, calls{0}, forwarded{0}, attempted{0}, replaced{0}, failed{0};
+  std::atomic_uint64_t unknown_context{0}, invalid_input{0};
+};
+
 // An SR input needs all three exports: context creation, dispatch and
 // destruction. Games can load more than one copy of a provider, or both a
 // forwarding loader and its provider. Each needs its own original functions.
@@ -98,6 +105,17 @@ struct ModuleHooks {
   std::shared_mutex mutex;
   std::array<Slot, MAX_MODULES> slots;
   uint64_t generation = 0;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  ProviderCounters counters;
+#endif
+
+  void Count(std::atomic_uint64_t ProviderCounters::* event) noexcept {
+#if defined(NR_NEXUS_DEV_CONTROL)
+    (counters.*event).fetch_add(1, std::memory_order_relaxed);
+#else
+    (void)event;
+#endif
+  }
 
   // Called from the periodic module scan, including scans on which no SR
   // library remains. An unloaded provider has no Destroy callback to wait for.
@@ -195,6 +213,7 @@ struct ModuleHooks {
     try {
       size_t failed = 0;
       if (detour_guard::AttachAll(slot.hooks, &failed) == slot.hooks.size()) {
+        Count(&ProviderCounters::installed);
         return true;
       }
     } catch (...) {

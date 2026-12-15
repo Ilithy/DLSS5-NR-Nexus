@@ -25,7 +25,7 @@
   复用已实机用过的游戏直启和手柄进 05 存档流程。需要通过本地存档、配置、参考图和手柄工具预检。`window` 仅检查窗口入口；迁入版尚待正式实机验证。
 - **仙剑奇侠传 7 Steam／DX12**：`./tools/game-test/run-steam-game.ps1 -Game pal7 -Scene continue-103 -Preflight`。
   `window` 核验实际主窗口；`continue-103` 用 4K 菜单模板确认「继续」，核对 103 号存档加载到 Level_001，然后可采集。
-  见 [PAL7 运行方法及旧 110 对照](PAL7.md)。迁入组合已做无启动预检，首次实机待验。
+  `continue-103` 已完成中文安装路径下的 4K 实机采集、正常退出及受保护恢复。见 [PAL7 运行方法及旧 110 对照](PAL7.md)。
 - **森林之子 Steam／DX11**：`./tools/game-test/run-steam-game.ps1 -Game forest -Scene day-00 -Preflight`。
   窗口或 4K 简中 Day 00 现场均可选；保护原档，逐阶段点击后，用现场图与新增 Unity 日志一起确认进场。见 [森林之子入口](FOREST.md)。固定 Steam 确权组合首次实机待验。
 - **四海兄弟：最终版 Steam／DX11**：`./tools/game-test/run-steam-game.ps1 -Game mafia-de -Scene window -Preflight`。
@@ -35,7 +35,8 @@
 - **如龙 8 Xbox／4K**：见 [如龙 8 手动 02 存档入口](LAD8.md)。已有受保护进程可复用分阶段载档校验；按实际菜单与存档选中项移动，历史画面回放通过，新导航待实机验证。独立 Xbox 启动入口仍待确权验证。
 - **怪物猎人：崛起 Steam／DX12**：`./tools/game-test/run-steam-game.ps1 -Game mhr -Scene window -Preflight`。
   `title-probe` 可自动识别真实标题并读回一次虚拟手柄 A；这是输入验证，暂未验按键实际推进到菜单或进档。没有安装 Nexus 时，窗口预检可核当前已安装的游戏 RenoDX add-on，不会安装或替换任何东西。
-- **Luto**：见 [Luto 标题采集入口](LUTO.md)。受保护的现有会话可直接确认采集前后的主菜单，也可离线核旧证；无人值守启动、进档尚未接入。
+- **Luto Steam／DX12**：`./tools/game-test/run-steam-game.ps1 -Game luto -Scene main-title -Preflight`。
+  [Luto 标题采集入口](LUTO.md)已实机核验 Steam 双注册、启动归属、采集前后主菜单、正常退出及恢复。未接入自动进档。
 - 新场景优先扩展现有入口、参数或独立采集脚本。游戏导航优先采用已经验证的虚拟手柄，
   保留证明更可靠的专用入口（例如巫师3脚本桥）。Nexus 业务设置走 DEV 命令；
   菜单导航输入和 Nexus 配置操作是两件事。
@@ -104,6 +105,9 @@
 
 Smoke 必须每轮传 -Save 和当前存档文件名；游戏通过 ListSavedGames 按唯一完整文件名载入，runner 先核对该存档 SHA-256，再连续两次确认 GetLoadGameProgress 非错误且玩家对象有效，才记为游戏态就绪。菜单退出调用游戏 API 并等待所属进程退出。首次启动观察／输入及 CaptureScript 采集边界均核对 HWND、PID、创建时间、路径和真实前台。确定性脚本错误立即失败，不拖到整段超时；默认自动重试为 0。
 
+《巫师 3》脚本 smoke 在进档稳定后、采集前查询一次游戏当前的超分和补帧状态。仅当游戏公开脚本包含所需查询函数且未预装同名桥时，runner 才把只读 [查询脚本](mods/NRNXTestUpscaler.ws) 加入本次临时桥，随桥一起校验和移除。`target.json` 中 `witcher_upscaler_probe` 表示是否启用查询。
+`game-upscaler.json` 的 `enabled` 记录游戏报告的 DLSS、FSR、XeSS、TAA、RR、各自的补帧和 PT／RT 开关，`fsr_version` 保留游戏报告的版本或空串，`graphics_aa_mode` 为 Graphics 菜单返回值。用 `request_id` 关联 `events.jsonl` 中的桥接回执。游戏所选的入口和 Nexus 接管后实际执行的超分分别核对。
+
 片头跳过只使用实际识别到的“跳过”提示及现有 Space 输入；没有提示时继续在原预算内等待，不安装或依赖强制跳过片头的 Mod。
 
 两个 PowerShell 入口接受 `-CaptureScript 指向 tools/ 或 tmp/ 下的 Python 脚本`，同时指定非零 `-CaptureHoldSeconds`。入口在安装前校验参数，普通桌面上下文重启保留该绝对路径。runner 预检记录脚本 SHA256，在 `CAPTURE_READY` 后复核并仅启动一次，调用形式为同一 Python 的 `-B <脚本> <本次运行目录>`，输出写 `automatic-capture.log`。该选项不能与 `ManualImeSession` 或 `InstallOnly` 搭配。
@@ -142,6 +146,8 @@ NVIDIA VFG 倍率可用 `Client.set("NRIndependentVFGMultiplier", 3)` 调整。�
 
 同一局比较多个倍率时，传入 `"multipliers": [2, 3], "cap_fps_by_multiplier": {"2": [116, 70], "3": [130, 110]}`。每档先采 0 上限，再依次采该档指定的上限。`vfg-cap-stages.json` 保留所有有限档的时间窗、实际读回和对应同倍率 0 上限起点。
 若已有同场 ETL 大小可作依据，可用 `trace_limit_mib` 单独设置本次跟踪文件的大小上限（MiB）。回执记录实际申请值。准备磁盘空间时应分别计入游戏原件备份、ETL 和选用的转镜原始图像。按原 ETL 的丢失计数和采集起止核验各次结果。
+
+跟踪启动前，`vfg-trace-intent.json` 记录进程、会话和 ETL 路径。每次停止前都要重新核对游戏身份、唯一会话名、查询返回的根目录及完整 ETL 路径。若 `logman stop` 返回 `0x80071068` 或返回成功后仍查到同一会话，单次收尾最多再试两次。仅查询返回 `0x80300002`（会话已不存在）后写入 `vfg-trace-closed.json`，其中 `stop_codes` 保存各次停止返回码。采集脚本退出时若缺少对应的关闭回执，父级按同一规则复核和收尾。仍无法确认时，`guard-complete.json` 的 `collectors_stopped` 为 `false`，保留备份并核对 `trace_stop_error` 和 `vfg-etw-*.log`。
 
 启用像素采样时，采集器在既有采样时间内先留转镜前画面。每个方向的第一笔输入与后续同方向输入间隔 450 ms，供首响应归因。`vfg-stages.json` 的 `missing_pre_turn_frame` 表示本段仍保留转镜输入和 ETL，像素样本缺少可用于首响应对照的转镜前画面。
 
@@ -223,6 +229,26 @@ native颜色记录包含Backbuffer、HUDLess、UI及UIAlpha的身份。XeFG区�
 `observation.json` 保存 `Client.fg_execution_observation('status')` 的完整 JSON 回执，包含 `state.pid` 和 `state.edit_reuse.fg_observation`。工具核对进程身份后关联提交；溢出、缺字段和无法唯一关联的结果保留为未知。SDK 区间末次启用状态与完整区间的状态覆盖分别记录，缺状态样本时不估算整窗 SDK 帧率或倍率。
 `NRGpuTimers=1` 的 DEV 版在 `NRNexusXeFGGpu` 提供者启用时记录 `Dx11NrBridgeGpuStages`。该事件来自已完成的单次命令列表读回，保存同帧来源、桥返回围栏及值、GPU 时钟校准，以及整个 NR 链和各遍 Evaluate 的原始时戳。用 `SourceGeneration / SourceSequence` 关联同窗 `Dx11ApplicationPresent`，用桥返回围栏值和实际等待对象核对 DXGI 侧。Evaluate 区间含驱动调度和该遍标记之间的工作，实际颜色写回与扫描另取凭据。
 
+排查启动期的 `DXGI_ERROR_INVALID_CALL` 时，从首次 Present 前开启同一提供者。对同一 `Receiver`，用 `StandaloneXeFGRelayStatus` 的 `Generation / Attempt` 关联 `Dx11ApplicationPresent`，用 `Epoch / Sequence / PresentId` 关联导引和 Intel 回执。若出现 `StandaloneXeFGRelaySourceRejected`，对照同名的 `Previous` 字段核对倒序、重复或切换时钟。新前端按缓冲代次和应用尝试号核序，旧前端两项均为零时仍按逻辑源号核序。此事件只覆盖应用源顺序检查。
+
+在 DEV 版采集同一提供者的 `StandaloneXeFG*` 事件时，按同进程、同窗口、`Epoch / Sequence` 和非零 `SrCapture` 关联本次 SR 的运动与深度。用 `NrEvaluate` 的 `Accepted / NativeMotion / NativeDepth` 和 `BoundMotion / BoundDepth` 核对各遍 NGX 调用的实际绑定。DX11 另核 `NrCopy11` 的 `TwinMotion / TwinDepth`、`BridgeFence / BridgeValue`、`ApplicationColor` 和桥 GPU 完成记录。DX12 用 `Dx12Source` 的 `SrCapture`、`SnapshotMotion / SnapshotDepth` 对照私有快照与实际 NR 绑定。`SrQueue / PresentQueue` 不同须核对 `GameWaited`（游戏已有 Signal / Wait）与 `PrivateOrdered`（消费前私有快照已完成或已安排队列同步）。`OrderedAssociation` 表示同窗有序关联。`SrOutput` 与 `FinalCopySource` 不同还要看 `SrReadTransition`，它只证明读状态转换，不能判定后处理的逐像素来源。用 `GuideSource` 的 `SrMotion / SrDepth` 追溯原始输入，并用 `ColorVersion`、`InputMotion / InputDepth` 和导引围栏与 `GuideAccepted` 对齐。后者记录 Intel 接纳的资源、运动比例、有效尺寸、抖动、深度方向和重置。前者的 `NativeOnly=1` 表示使用原生专用适配器，`EstimationAllowedSources` 为该上下文重置后允许估算的源累计数，不能换算成估算调用次数。`CameraDecision` 中仅在 `CameraValid` 时解读 `CameraDomain`，0 为场景相机，1 为原生 SR 输入配近似相机，2 为估算输入配虚拟相机。`ReadStage / FitCode` 保留相机读取结果。按 `PresentId` 继续核对 Intel 回执和实际显示事件，资源接纳本身不计上屏。
+
+同一提供者的 `StandaloneXeFGDx12GuideDecision` 在每个应用源首次由独立 FG 或 Present NR 查询 DX12 导引时记录一次。按 `Frontend / Epoch / Sequence` 关联后续交付。非零 `SrCapture` 是实际选中的捕获；拒绝时 `Candidate` 仅指同设备最新捕获，`Reason` 给出该候选首个缺失条件。先比较 `WindowEvaluations / WindowCaptures` 和 `SrHandle / SrGeneration / SrSequence`，再检查 `ReaderForwarded / ObservedSignals / GameWaited`、`SrReadTransition`、`BufferWrites / SubmittedWrites`、`FullCopy / OrderedCapture`。时间字段 `WindowBeginNs / WindowEndNs / LastSrNs / CapturedNs / ReaderSubmittedNs` 使用进程单调时钟，零为未观察到，提交时间取自 CPU 获得私有读票时。此事件发生在实际消费之前，继续用 `NrEvaluate / Dx12Source / GuideAccepted` 核对绑定与接纳。
+
+如需核对实际交给 Intel 的运动和深度，在 DEV 测试中同时以 5 级启用 `NRNexusXeFGGpu` 和 `NRNexusXeFGGuideSampleControl`（`{01A278D6-0A16-7368-AC90-395E0C450105}`）。后者只控制采样。对零偏移、同尺寸 3840×2160 的原生输入，前者在标记命令的围栏完成后发出 `StandaloneXeFGGuidePixels`。以 `Epoch / Sequence / ColorVersion / Context / PresentId` 以及资源和围栏与 `GuideAccepted` 匹配。`Pixels` 依次是从 (1376,1096) 起 64×16 的归一化运动、标记运动和标记深度，分别用小端 FP16 双通道、双通道、单通道紧密排列。运动乘 `ScaleX / ScaleY` 后与相邻底帧的反向位移对照。没有样本时先检查格式、范围和采集窗口。此开关与估算路径已有的 `NR_NEXUS_DEV_XEFG_GUIDE_SAMPLES=1` 和 `OnlyNowGuidePixels` 相互独立。
+
+`Association=direct` 表示同一资源或直接复制，`ordered_postprocess` 表示游戏对 SR 输出有读取记录且后处理按序提交。
+使用 DEV 的 `client.set("NRNativeGuideSingleView", True, confirm=True)` 可通过玩家设置启用 DX12 单视图匹配，默认关闭。
+仅在打开时，`cross_queue_scene` 可用游戏跨队同步关联同窗唯一的完整 SR，核对 `SrBatchEnd < MatchedSignal < CopyBatchBegin`、`GameWaited=1`、`OrderedCapture=SrCapture` 与 `Dx12Source.CrossQueueScene`。
+`single_view_same_queue` 用于没有整图复制记录的同队列应用缓冲，核对 `BufferGeneration`、`ApplicationAttempt`、`ReaderForwarded` 和 `Dx12Source.SingleViewSameQueue`。该缓冲可以没有显式复制所用的 `ResourceGeneration`。
+两种单视图匹配均属场景推断。判断图像来源另用受控的 SR 输出图案与成像结果。
+
+`ReaderReused=1` 表示本次读票沿用已退役捕获槽的分配器、拷贝列表及私有纹理。该值只统计存储复用，本次提交仍须核对独立的 `ReaderForwarded` 和捕获序号。
+
+若 `Reason=missing_sr_read_transition`，对照 `SrReturnedState`（交还游戏的 DX12 状态）、`WatchedNative / WatchedAlias`（原生地址与调用方地址）、`GameReadResource`（应用读取所用的资源接口地址）和 `GameStateBefore / GameStateAfter / GameBarrierFlags`。后面三项在普通转换时为 D3D12 状态和标志，在增强转换时将 UAV 前态换算为普通状态，后态为原始 AccessAfter，`UINT_MAX` 表示未观察到或不适用。SDK 自身恢复和单独的 split BEGIN 均不计入游戏读取。
+
+`GameReadKind` 的 0 至 3 依次表示未观察到、普通转换、增强转换和游戏整图读取复制。`GameReadRecordedEarly` 表示工作线程提前录制读取，`GameReadOrdered` 才确认它按序提交。若为 `unordered_sr_read`，对照 `SrList / GameReadList / GameCopyList` 及两队同步，检查读取是否在 SR 之后且在最终复制之前提交。同一录制内多次从不同来源整图覆盖后备缓冲时，非直接关联以 `conflicting_copies` 拒绝。
+
 在 DEV 版使用同一 `NRNexusXeFGGpu` 提供者可采集 `StandaloneVfgDx12Present`。按进程、线程、`PhysicalSwapChain`、`WindowGeneration` 和提交 QPC 区间关联同次 DXGI Present，再使用该物理链的显示事件确认实际翻转。`SourceEpoch / SourceSequence` 标识右端基础帧，`ReferenceSequence` 标识生成图的左端，`Phase=0` 表示基础帧，生成图的目标相位是 `Phase / Multiplier`。`ImageReadyQpc` 记录生成图已可读的时点，`CopyFence / CopyFenceValue` 用于关联背缓复制退休。`OnlinePixelWitnessAvailable=false` 表示该构建没有实时像素见证，缺字段保留为未知。像素见证缺失时仍可用唯一的 DXGI 与显示事件分别核对接纳和实显。判断图像内容须另有同图像素，缺显示事件则实显状态未知。
 
 在同一 DEV 会话中，`StandaloneVfgDynamicGroup` 记录每个动态源组真正承诺的倍率、请求代、真实物理成功掩码和驱动排帧掩码；`BasePresentOrdinal` 为末 B 的实际提交号（零为缺少可归属序号，是否接纳看掩码与返回）。`Preparation`、`RefusedModes` 与 `BaseResult` 用于区别暖机、拒绝和仅基础帧。`StandaloneVfgDynamicWindow` 记录已结的两段同工况统计，`AcceptedFps`、基础帧龄和间隔均以唯一物理接纳为代理；实扫仍从同窗 Present ordinal 关联显示事件。普通构建不需要打开采集。
@@ -275,6 +301,34 @@ native在游戏本次已知版本的On选项中加入官方生成帧显示标志
 原 DEV 操作可显式传 `mode=foveated`，只给当前原生 DLSS-G 游戏的本机超分后 FP16 空间单 Pass 写回加标记。标记对应 SR 基础帧序号，与下方真实 SDK 读回配对；空间回退时无标记。原有 x2 操作不变。
 SDK成功和标记录制不等于屏幕像素确认，XeFG生成失败还可能显示应用帧。软件像素验证沿用
 `tools/run-tests.ps1 -Suite fg-native -NativeCase nr-fg-output-marker -SoftwareOnly -UiPreview None`，使用当前生成的shader；不运行游戏或模型。
+
+统一 DLSS SR 的 DEV 核验沿用 `tools/dev_control.py` 的 `Client`。用 `set` 可单独提交
+`NRUnifiedDLSSSR`（布尔）、`NRDLSSSRPreset`（0 或 10–13）和 `NRDLSSSRQuality`（0–6），
+在写入回执的 `state.settings` 读回本项。`client.sr_output_marker()` 只读，返回三项保存值 `settings`、`sr` 的来源、创建编号、
+创建参数、实际输入／输出尺寸和执行计数，`driver` 的进程级覆盖反馈，以及 `upscaled_nr` 的本阶段累计计数。
+`sr.requested.quality` 为创建时解码后的 NGX 编号（−1 表示继承），`create_preset` 是送入创建调用的提示。
+`sr.ngx_preset` 是同次创建的 NGX Core 回调报告，`ngx_preset_override` 标明该回调是否确认已覆盖。仅在成功执行后使用。游戏管理的回调、缺失或冲突的报告保留 −1。
+驱动值 −1 表示未确认，`ambiguous` 表示与 RR 共用的字段不能单独归属 SR。`reported_preset`、
+`reported_mode` 和 `reported_ratio` 保留驱动原始字段。用 `sr.successes` 的增量核对执行，
+再核对驱动是否有效、无歧义及相应覆盖标志。重建后 `driver.evaluated` 可能清零，不能单凭该位排除覆盖。
+对照 `ffx` 或 `xess` 的相邻快照，`installed` 为本进程装钩成功次数，`created` 为超分创建或初始化成功次数。
+`calls` 为外层超分调用，`forwarded` 为原实现，`attempted` 为尝试交给 DLSS，
+`replaced` 为接管成功，`failed` 为接管失败。`ffx.seen_create`、`ffx.seen_dispatch` 覆盖所有描述符类型的
+外层调用，`last_create_type` 和 `last_dispatch_type` 记录最近类型。计数可在一次调用执行中采到，须留意采样边界。
+
+要核对游戏是否使用超分及 NR 写回，在 DX12、单 Pass、Upscaled、有效整幅 RGBA16F 或 HDR10 输出下，
+先采无图案的画面。调用 `client.sr_output_marker("arm", stage="sr")`，在实际 DLSS 成功后把图案写到游戏超分输出，
+再由正常 NR 复制读入。另一次使用 `stage="nr"`，只在模型执行成功且即将写回游戏输出的末级 NR 颜色上标记。
+两窗均最多 128 个标记或 3 秒，调用 `client.sr_output_marker("stop")` 后保留最后状态，再采干净画面。
+图案起点默认为有效宽度的 1/4、高度的 1/3。高光裁剪时可在两窗使用同一组非负整数像素原点，
+例如 `client.sr_output_marker("arm", stage="sr", x=600, y=900)`。命令行沿用进程身份参数，
+在 `tools/dev_control.py` 后传 `--pid <PID> --process-created <FILETIME> sr-output-marker arm --stage sr --x 600 --y 900`，
+用 `sr-output-marker status` 或 `sr-output-marker stop` 查询或停止。坐标必须成对，越界时返回
+`marker_out_of_bounds`，有效输出变小导致越界会停止写入。采样以 `marker.recorded > 0` 后
+`marker.roi` 的 `x,y,width,height` 为准。图案为 8×4 格，每格 16×16 像素。每行低位在左，
+SR 四行是 `B3 4E D6 99`，NR 为反码。`marker` 中 `recorded`、`nr_accepted`、`native_pairs`、`nr_copies`
+分别记录标记、NR 接纳、接纳时实绑本次 SR 运动及深度、NR 写回录制。用相同的 `token` 核对来源；
+屏幕前后对照、GPU 完成及生成帧显示另取证。上方 WARP 用例同时核对这两个时点的像素。
 
 普通DEV另有一次性`fg_consumer_capture`：`action=arm`要求当前NR开启、native FG环境和Upscaled入口，
 提供绝对`output_directory`、1–80位ASCII字母数字／下划线／连字符的`capture_id`及`roi={x,y,width,height}`（最多256×192）；`action=status`读取终态。
@@ -383,6 +437,8 @@ Windows 入口在替换安装文件前只读核对 `LocalAppData` 与已存在�
 `nr-nexus-dev-isolated-output`。没有该目录的 DEV 和普通构建沿用现有路径；非法 DEV 目录不会回退写入玩家路径。该目录不重定向
 游戏存档、Steam 或 ReShade 自身的文件。只在原文件受保护、完成恢复可核验时临时设置 BasePath；定向测试为
 `tools/run-tests.ps1 -Suite lastgasp -DevControlMode Off|On`（两种模式分别执行）。
+发生异常时按本轮 PID 核对 `RenoDX-DLSS5-crash.log` 的 `[crash]` 和 `[stack]`。普通构建最多记录 16 帧，DEV 最多记录 48 帧。DEV 在达到帧数上限或行长不足时追加 `(truncated)`。同时核对退出时刻和模块注销顺序，栈顶模块只标识出错位置。
+
 ## 不启动游戏的回归
 
 在仓库根运行，`$pythonPath` 为已核验的解释器绝对路径：
@@ -472,8 +528,23 @@ IME 等交互专项可在 `menu` 场景显式传 `-CaptureHoldSeconds 900`，只
 例如 `-NrHookPoint 1 -NrPass2Stage 2 -NrPasses 2 -NrPreset 1 -NrPass2Preset 2`
 请求 Render A → 游戏 SR → Upscaled B。Stage 参数同样只允许完整恢复的受保护会话，
 不能与 `-InstallOnly` 合用；新增参数不授权恢复已暂停的无人流程。
-巫师3的 P0 SR 定向可加 `-SrOnly`，在完整备份的游戏配置中临时请求关闭 RR、DLSS FG、
-XeFG 和 FSR FG；保持 HDR／分辨率。退出后完整恢复，日志须另外确认真实源 Feature 与运行路径。
+《巫师 3》定向超分测试使用 `tools/run-fg-acceptance.ps1 -RestoreInstallation -SrOnly`，另传候选、目标目录、存档和采集脚本。
+该组合在备份后临时请求关闭游戏的 RR、DLSS FG、XeFG 和 FSR FG，默认保持 HDR、分辨率和游戏原来的超分设置。
+`-SrProvider Game` 为默认值。指定 `FSR`、`XeSS` 或 `DLSS` 时，切换游戏的超分入口并选择该入口的质量档。
+例如 `-SrProvider XeSS -UnifiedSr -SrPreset 11 -SrQuality 3` 请求由 Nexus 用 DLSS SR 接管 XeSS，采用 K 预设和质量模式。
+`-UnifiedSr:$false` 可显式关闭统一入口做对照。预设值 0／10／11／12／13 分别为继承、J、K、L、M。
+`-SrQuality` 的 0–6 分别为继承、性能、平衡、质量、超级性能、超级质量和 DLAA。未传的 Nexus 选项维持原值。
+退出后核对 `receipt.json` 的 `sr_test` 请求和游戏配置恢复哈希。实际执行者、设置生效值以及游戏使用的输出需另查运行回执。
+
+在上述任一超分入口追加 `-StandaloneXeFg3x -NrHookPoint 2 -NrPasses 1`，冷启动时开启单 Pass Present NR 和 Nexus 独立 XeFG 固定 3×。
+仅用游戏的运动与深度，关闭估算和动态倍率。即便游戏内补帧关闭，DLSS-G 插件仍可能参与交换链创建。核对启动日志的 `outcome` 和显示事件，游戏仍持有交换链时独立后端让行。该选项不能与 `-StartNrDisabled` 或独立 VFG 同用。
+候选清单须提供 `candidate_temporal_companion.sha256`。候选和已安装的 `nexus-temporal/` 中均需有伴件、`libxess_fg.dll` 和 `libxell.dll`。
+入口按仓库锁定哈希核对候选 Intel DLL，已安装的同字节文件直接复用，其他版本在备份后临时替换并恢复。查看 `standalone_xefg_3x.intel_runtime`，再核对实际加载路径、原生输入标记与插帧显示。
+
+DEV 版的 `ReShade.log` 在独立 XeFG DX12 接收器切换全屏时记录 `Independent XeFG fullscreen`。`requested` 是游戏请求，`actual` 是物理交换链返回的独占状态，`set_result` 和 `query_result` 分别是设置和读回结果，无法读回时显示 `unavailable`。
+如记录 `Independent XeFG replacement context` 且 `retained_factory=description-or-device`，查看 `retained_rejection` 定位接收器重建时被拒的条件。
+其中 `sdk-request` 对比 SDK 创建请求，`physical-output` 对比物理交换链实况。若有差异，`field`、`expected` 和 `observed` 分别是首个不匹配字段、已保留的值和本次读取的值。
+
 同场若配置了 OptiScaler，可追加 `-DisableOptiScalerFg` 仅临时关闭其 `[FrameGen] Enabled`，不隔离其他 add-on、设置或文件。这个覆盖必须与 `-RestoreInstallation` 同用；工具在已验证的原文件备份上生成测试设置，退出后核对并恢复。
 
 《巫师 3》的独立 NVIDIA VFG 诊断可在 `run-fg-acceptance.ps1` 追加 `-RestoreInstallation -NvidiaVfgSdkDirectory <已安装的 SDK 根目录> -NvidiaVfgMultiplier 2`。临时配置选择 NVIDIA VFG 和指定倍率，关闭光流与深度估算。模型档用 `-NvidiaVfgModel` 选择，0、1、2 分别为 Low、Medium、High，默认 Medium。可组合 `-StartNrDisabled -SrOnly -DisableOptiScalerFg`，关闭 Nexus NR、游戏帧生成和 OptiScaler 帧生成，保留游戏原超分及 OptiScaler 其余配置。按显示容量需要，可加 `-NvidiaVfgSourceFps 30` 暂调游戏基础帧上限。`receipt.json` 的 `nvidia_vfg_test` 记录请求档。

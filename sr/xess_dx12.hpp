@@ -91,6 +91,7 @@ int32_t Init(void* context, const Configuration* config) noexcept {
   const ProviderCallScope scope;
   const auto result = original(context, config);
   if (call.ready && !scope.nested && result >= 0) {
+    hooks.Count(&ProviderCounters::created);
     Retire(reinterpret_cast<uintptr_t>(context), slot.retire);
   }
   return result;
@@ -120,7 +121,10 @@ int32_t Execute(void* context, ID3D12GraphicsCommandList* commands, const Execut
   const ProviderCallScope scope;
   if (!call.ready || scope.nested) return original(context, commands, input);
 
+  hooks.Count(&ProviderCounters::calls);
   if (!context || !commands || !input) {
+    hooks.Count(&ProviderCounters::invalid_input);
+    hooks.Count(&ProviderCounters::forwarded);
     return original(context, commands, input);
   }
   const uintptr_t key = reinterpret_cast<uintptr_t>(context);
@@ -132,6 +136,7 @@ int32_t Execute(void* context, ID3D12GraphicsCommandList* commands, const Execut
     tracked = false;
   }
   const auto fallback = [&] {
+    hooks.Count(&ProviderCounters::forwarded);
     if (previous.last == DispatchResult::BYPASS) return original(context, commands, input);
     auto restart = *input;
     restart.reset = 1;
@@ -162,6 +167,7 @@ int32_t Execute(void* context, ID3D12GraphicsCommandList* commands, const Execut
       || (!get_jitter && slot.optional[4]) || (get_jitter && get_jitter(context, &jitter_x, &jitter_y) != 0)
       || (!get_motion && slot.optional[5]) || (get_motion && get_motion(context, &scale_x, &scale_y) != 0)
       || (!get_exposure && slot.optional[6]) || (get_exposure && get_exposure(context, &multiplier) != 0)) {
+    hooks.Count(&ProviderCounters::unknown_context);
     return fallback();
   }
   const bool automatic = (config.flags & AUTO_EXPOSURE) != 0;
@@ -172,6 +178,7 @@ int32_t Execute(void* context, ID3D12GraphicsCommandList* commands, const Execut
   if (!input->color || !input->motion || !input->depth || !input->output
       || (textured && !input->exposure) || (masked && !input->mask)
       || !std::isfinite(multiplier) || multiplier <= 0.f) {
+    hooks.Count(&ProviderCounters::invalid_input);
     return fallback();
   }
   const bool low_res = (config.flags & HIGH_RES_MOTION) == 0;
@@ -204,6 +211,7 @@ int32_t Execute(void* context, ID3D12GraphicsCommandList* commands, const Execut
   constexpr auto READ = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
   // XeSS's scalar, texture and automatic exposure are mutually exclusive.
   // The separate context multiplier applies to all three modes.
+  hooks.Count(&ProviderCounters::attempted);
   const auto result = slot.dispatch({
       .source = Source::XESS,
       .context = key,
@@ -237,8 +245,10 @@ int32_t Execute(void* context, ID3D12GraphicsCommandList* commands, const Execut
     history.modify_if(key, [result](auto& entry) { entry.second.last = result; });
   }
   if (result == DispatchResult::SUCCESS) {
+    hooks.Count(&ProviderCounters::replaced);
     return 0;
   }
+  hooks.Count(&ProviderCounters::failed);
   return ERROR_UNKNOWN;
 }
 

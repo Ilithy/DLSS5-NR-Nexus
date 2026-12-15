@@ -425,6 +425,23 @@ inline DispatchResult DispatchDx12(const FrameDx12& input) noexcept {
         }
       }
       if (!hooked) return stream->Report("awaiting_ngx_hooks");
+#if defined(NR_NEXUS_DEV_CONTROL)
+      auto* native_commands = frame.command_list;
+      auto* native_device = device.Get();
+      const bool proxy_commands = NativeFromReShadeProxy(&native_commands);
+      const bool proxy_device = NativeFromReShadeProxy(&native_device);
+      std::ostringstream diagnostics;
+      diagnostics << "DLSS SR Create source=" << (frame.source == Source::FFX ? "FFX" : "XeSS")
+                  << " session=" << (runtime->initialized_here ? "owned" : "borrowed")
+                  << " input_list=" << frame.command_list << " list_proxy=" << proxy_commands
+                  << " recording_list=" << commands
+                  << " input_device=" << device.Get() << " device_proxy=" << proxy_device
+                  << " create_device=" << runtime->device.Get()
+                  << " native_list=" << native_commands << " native_device=" << native_device
+                  << " restore_list=" << state.command_list
+                  << " shadow_proxy=" << nexus::cmd_hooks_on_reshade_proxy.load(std::memory_order_relaxed);
+      nexus::Log(reshade::log::level::info, diagnostics.str());
+#endif
       status = native_dlaa::ContextDx12::Create(runtime, {
           .width = frame.render_width, .height = frame.render_height, .hdr = frame.hdr,
           .depth_inverted = frame.depth_inverted, .motion_low_resolution = frame.motion_low_res,

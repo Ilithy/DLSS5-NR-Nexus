@@ -549,6 +549,51 @@
   rate::ReleaseXeFGOutput(sdk_output);
   check(set("EnableHooks", 0)["reason"] == "invalid_setting", "startup hook policy stays outside the control whitelist");
   {
+    namespace sr = renodx::addons::dlss5::sr;
+    const auto read_sr = [](const char* id) {
+      return control::Execute({{"id", id}, {"op", "sr_output_marker"}, {"action", "status"}});
+    };
+    const auto before = read_sr("sr-before").at("settings");
+    const auto requested = set("NRUnifiedDLSSSR", true);
+    const auto preset = set("NRDLSSSRPreset", 11u);
+    const auto quality = set("NRDLSSSRQuality", 3u);
+    const auto settings = read_sr("sr-updated").at("settings");
+    check(requested["ok"] && preset["ok"] && quality["ok"]
+              && requested["state"]["settings"]["NRUnifiedDLSSSR"] == true
+              && preset["state"]["settings"]["NRDLSSSRPreset"] == 11u
+              && quality["state"]["settings"]["NRDLSSSRQuality"] == 3u
+              && settings["NRUnifiedDLSSSR"] == true
+              && settings["NRDLSSSRPreset"] == 11u && settings["NRDLSSSRQuality"] == 3u,
+          "the development channel reads saved compatibility settings in each receipt and the compact SR query");
+    check(set("NRUnifiedDLSSSR", 1)["reason"] == "invalid_value"
+              && set("NRDLSSSRPreset", 9u)["reason"] == "invalid_value"
+              && set("NRDLSSSRQuality", 7u)["reason"] == "invalid_value",
+          "the development channel rejects a non-Boolean switch, a reserved preset and an unknown quality");
+    sr::Binding binding{.token = 1, .source = sr::Source::XESS, .requested = sr::ReadSettings(),
+                        .create_preset = 11, .create_quality = 2};
+    sr::ObserveEvaluation(binding, nullptr, NVSDK_NGX_Result_Success);
+    const auto missing = read_sr("sr-no-ngx-report").at("sr");
+    check(missing["active"] && missing["create_preset"] == 11 && missing["ngx_preset"] == -1
+              && !missing["ngx_preset_override"].get<bool>(),
+          "a creation hint never substitutes for an absent NGX report");
+    ++binding.token;
+    binding.ngx_preset = 13;
+    binding.ngx_preset_override = true;
+    sr::ObserveEvaluation(binding, nullptr, NVSDK_NGX_Result_Success);
+    const auto reported = read_sr("sr-ngx-override").at("sr");
+    check(reported["active"] && reported["create_preset"] == 11 && reported["ngx_preset"] == 13
+              && reported["ngx_preset_override"].get<bool>(),
+          "the NGX override is attributed to the successfully evaluated feature");
+    sr::ObserveEvaluation(binding, nullptr, NVSDK_NGX_Result_FAIL_UnableToInitializeFeature);
+    const auto failed = read_sr("sr-failed-evaluation").at("sr");
+    check(!failed["active"].get<bool>() && failed["ngx_preset"] == -1 && !failed["ngx_preset_override"].get<bool>(),
+          "a failed evaluation cannot expose creation feedback as a live report");
+    sr::Forget(binding);
+    for (const auto* key : {"NRDLSSSRQuality", "NRDLSSSRPreset", "NRUnifiedDLSSSR"}) {
+      check(set(key, before.at(key))["ok"], "restore the original SR request");
+    }
+  }
+  {
     const auto previous = runtime::amd_flow_refinement.load();
     const auto next = (previous == 0u ? 1u : 0u);
     const auto set_refinement = set("NRAmdFlowRefinement", next);
@@ -597,6 +642,13 @@
     check(set("NRIndependentFG", previous)["ok"] && runtime::independent_fg_enabled.load() == previous
             && runtime::history_reset_epoch.load() == history,
         "round-tripping the FG request preserves the NR history");
+    const auto match = runtime::native_guide_single_view.load();
+    const auto changed = set("NRNativeGuideSingleView", !match);
+    check(changed["ok"] && changed["state"]["settings"]["NRNativeGuideSingleView"] == !match
+            && runtime::native_guide_single_view.load() == !match
+            && set("NRNativeGuideSingleView", 1)["reason"] == "invalid_value"
+            && set("NRNativeGuideSingleView", match)["ok"] && runtime::native_guide_single_view.load() == match,
+        "single-view matching accepts only the per-game boolean and round trips independently");
   }
   {
     const auto& count = runtime::kSetXeFGInterpolations;
@@ -1072,6 +1124,7 @@
     std::printf("Native gateway summary bytes=%zu; full status plus receipt bytes=%zu\n",
         native_evaluate.dump().size(), maximum.dump().size());
     for (const auto* setting : {&runtime::kSetXeFGInterpolations, &runtime::kSetXeFGHighMultiplierPacing,
+             &runtime::kSetUnifiedDlssSr, &runtime::kSetDlssSrPreset, &runtime::kSetDlssSrQuality,
              &runtime::kSetFoveatedEnabled, &runtime::kSetLookUpsample}) {
       const auto value = runtime::preset_ui::ReadSetting(setting->key);
       const Json set_request{{"id", std::string("maximum-status-") + setting->key},
@@ -1084,6 +1137,7 @@
       const auto bytes = status.dump().size();
       std::printf("Maximum status plus %s receipt bytes=%zu; events=%zu\n", setting->key, bytes, event_size);
       check(receipt["ok"] && receipt["state"]["settings"][setting->key] == value && status["receipt"] == receipt
+                && !settings.contains(setting->key)
                 && !settings.contains(runtime::kSetXeFGInterpolations.key)
                 && !settings.contains(runtime::kSetXeFGHighMultiplierPacing.key)
                 && !settings.contains(runtime::kSetFoveatedEnabled.key) && !settings.contains(runtime::kSetLookUpsample.key)
@@ -1109,6 +1163,11 @@
             && marker_combined.dump().size() < renodx::addons::dlss5::dev_control_pipe::internal::MAX_FRAME_BYTES
             && marker_combined["state"]["edit_reuse"]["fg_observation"]["events"].size() == serialized_events,
         "maximum marker scalars and the complete existing status trace fit without duplicating or truncating events");
+    const auto sr_projection = control::Execute({{"id", "sr-marker-budget"}, {"op", "sr_output_marker"}, {"action", "status"}});
+    marker_combined["receipt"] = sr_projection;
+    check(sr_projection["ffx"].contains("seen_dispatch") && sr_projection["ffx"].contains("last_create_type")
+              && sr_projection["xess"].contains("installed") && marker_combined.dump().size() < frame_limit,
+          "SR status exposes the provider counters and fits alongside a full FG trace");
     runtime::edit_reuse_fg_experiment = false;
     check(!control::Snapshot()["edit_reuse"].contains("native_evaluate"),
         "disabling the experiment removes the additional diagnostics without clearing retained observations");

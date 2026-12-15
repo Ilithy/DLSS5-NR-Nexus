@@ -117,10 +117,10 @@ def acceptance_owner_is_parent(owner_pid):
     if parent == owner_pid:
         return True
     # Windows venv redirectors and the supported py.exe launcher can add one process.
-    command = (f'Get-CimInstance Win32_Process -Filter "ProcessId={parent}" | '
-               'Select-Object ParentProcessId,ExecutablePath | ConvertTo-Json -Compress')
-    result = subprocess.run(PS + [command], capture_output=True, encoding='utf-8', timeout=20, check=True)
-    launcher = json.loads(result.stdout) if result.stdout.strip() else {}
+    rows = query_processes(f'ProcessId={parent}')
+    if len(rows) != 1 or rows[0]['ProcessId'] != parent:
+        return False
+    launcher = rows[0]
     executable = Path(launcher.get('ExecutablePath') or '')
     return (launcher.get('ParentProcessId') == owner_pid
             and (executable == Path(sys.executable) or executable.name.lower() == 'py.exe'))
@@ -178,17 +178,29 @@ def protected_game_files(cfg):
 
 def wait_for_fixture_exit(cfg, out, not_before=0):
     waiting = False
+    error_recorded = False
     while True:
         if time.monotonic() < not_before:
             time.sleep(2)
             continue
         try:
-            if not process_inventory(cfg['executable']) and not process_inventory('CrashReporter.exe'):
+            if (not process_inventory(cfg['executable']) and not process_inventory('CrashReporter.exe')
+                    and (not cfg.get('luto_launcher') or not process_inventory(cfg['luto_launcher']))):
                 return
-        except (OSError, subprocess.SubprocessError, ValueError):
-            pass  # An unknown process state cannot authorize release of file locks.
+        except Exception as error:
+            # An unreadable inventory cannot authorize release of the locks.
+            if not error_recorded:
+                try:
+                    dump(out / 'exit-inventory-error.json', dict(time=stamp(), error=repr(error),
+                         traceback=traceback.format_exc(), state='waiting_with_original_file_locks_held'))
+                    error_recorded = True
+                except OSError:
+                    pass
         if not waiting:
-            print('HUMAN_INTERVENTION_REQUIRED=' + str(out), flush=True)
+            try:
+                print('HUMAN_INTERVENTION_REQUIRED=' + str(out), flush=True)
+            except OSError:
+                pass  # A disconnected supervisor cannot release protection.
             waiting = True
         time.sleep(2)
 
@@ -203,6 +215,38 @@ def pending_startup_deadline(out, owned):
         pass  # An unverifiable receipt cannot skip the startup window.
     pending = json.loads(pending_path.read_text(encoding='utf-8'))
     return pending['deadline']
+
+
+def recovery_owner(cfg, out, owned, final):
+    try:
+        receipt = out / 'owned-process.json'
+        if receipt.exists():
+            owned = json.loads(receipt.read_text(encoding='utf-8'))
+        if cfg.get('steam_scene') and not owned:
+            from steam_game import recover_launch
+            owned = recover_launch(cfg, out, owned)
+    except Exception as error:
+        # A broken attribution probe must not unwind the file guard. Leave
+        # unowned processes untouched and retain the original failure.
+        final.update(startup_attribution_error=repr(error), startup_attribution_traceback=traceback.format_exc())
+    return owned
+
+
+def confirm_game_exit(cfg, out, owned, startup_deadline):
+    if owned and startup_deadline is None:
+        try:
+            if not desktop.same_process(owned):
+                return True
+        except OSError:
+            pass
+    # The worker could have issued the launch request before it failed to
+    # identify the child. Only an actual empty inventory can settle that case.
+    try:
+        dump(out / 'ownership-unverified.json', dict(time=stamp(),
+            state='no_verified_process_exit', last_receipt=owned))
+    finally:
+        wait_for_fixture_exit(cfg, out, not_before=startup_deadline or 0)
+    return True
 
 
 @contextmanager
@@ -223,7 +267,7 @@ def protected_game_run(cfg, out, protected):
         try:
             yield guard
         finally:
-            if fixture:
+            if fixture or (cfg.get('luto_launcher') and (out / 'startup-pending.json').exists()):
                 wait_for_fixture_exit(cfg, out)
 
 def resolve_target(game, platform, save, addon_absent_control=False, target_path=None, control_backend='script'):
@@ -365,13 +409,20 @@ def process_inventory(exe):
 
 
 def query_processes(filter_expression):
-    command = ('Get-CimInstance Win32_Process -Filter "' + filter_expression
-               + '" | Select-Object ProcessId,ParentProcessId,ExecutablePath,CreationDate,CommandLine | ConvertTo-Json -Compress')
-    result = subprocess.run(PS + [command], capture_output=True, encoding='utf-8', timeout=20, check=True)
-    if not result.stdout.strip():
-        return []
-    data = json.loads(result.stdout)
-    return data if isinstance(data, list) else [data]
+    # A Steam launch may inherit a legacy console code page, even under
+    # pwsh. Decode the bytes explicitly so decoding errors reach the guard.
+    command = ("$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); "
+               '$rows = @(Get-CimInstance Win32_Process -Filter "' + filter_expression
+               + '" | Select-Object ProcessId,ParentProcessId,ExecutablePath,CreationDate,CommandLine); '
+               'ConvertTo-Json -InputObject $rows -Compress')
+    result = subprocess.run(PS + [command], capture_output=True, timeout=20, check=True)
+    if not isinstance(result.stdout, bytes) or not result.stdout.strip():
+        raise ValueError('Process query returned no JSON inventory')
+    data = json.loads(result.stdout.decode('utf-8-sig'))
+    if not isinstance(data, list) or any(not isinstance(row, dict)
+            or type(row.get('ProcessId')) is not int or row['ProcessId'] <= 0 for row in data):
+        raise ValueError('Invalid process inventory')
+    return data
 
 def crash_reports():
     root = Path(os.environ['LOCALAPPDATA']) / 'REDEngine/ReportQueue'
@@ -455,6 +506,25 @@ def stage_script_mod(cfg, source_root):
         return None, []
     lease = temporary_mod.TemporaryScriptMod(cfg['install'], source_root)
     return lease, lease.install()
+
+
+def supports_upscaler_probe(cfg):
+    if (cfg.get('game') != 'witcher3' or cfg.get('scenario') != 'smoke'
+            or cfg.get('control_backend') != 'script'):
+        return False
+    install = Path(cfg['install'])
+    if (install / 'Mods/modNRNexusTestBridge').exists():
+        # An already-installed base bridge must remain byte-identical and reusable.
+        return False
+    scripts = install / 'content/content0/scripts'
+    try:
+        api = b'\n'.join((scripts / path).read_bytes() for path in
+                         ('engine/game.ws', 'game/commonGame.ws', 'game/inGameConfigWrapper.ws'))
+    except OSError:
+        return False
+    probe = (HERE / 'mods/NRNXTestUpscaler.ws').read_bytes()
+    declared = set(re.findall(rb'\bimport\s+final\s+function\s+(\w+)\s*\(', api))
+    return set(re.findall(rb'\.(Get\w+)\(', probe)) <= declared
 
 
 class Session:
@@ -1051,6 +1121,17 @@ class Session:
         else:
             self.status['visual_quality'] = 'not_tested_no_visual_capture_requested'
         self.scene_health()
+        if self.control_backend == 'script' and self.cfg.get('witcher_upscaler_probe'):
+            fields = self.bridge_call('NRNX_TestBridgeUpscaler')
+            names = ('dlss', 'fsr', 'xess', 'taa', 'rr', 'dlss_fg', 'fsr_fg', 'xess_fg', 'pt', 'rt')
+            flags = {'true': True, 'false': False, '1': True, '0': False}
+            if (len(fields) != len(names) + 3 or fields[0] != 'upscaler'
+                    or any(value.lower() not in flags for value in fields[1:-2])):
+                raise RuntimeError('script_upscaler_receipt_invalid:' + repr(fields))
+            dump(self.out / 'game-upscaler.json', dict(
+                time=stamp(), pid=self.window['pid'], request_id=self.last_script_bridge_request['request_id'],
+                enabled={key: flags[value.lower()] for key, value in zip(names, fields[1:-2])},
+                graphics_aa_mode=fields[-2], fsr_version=fields[-1]))
         self.capture_hold()
         if self.control_backend == 'script':
             self.status['functionality'] = 'script_bridge_save_load_and_exit_confirmed_mod_features_not_tested'
@@ -1499,6 +1580,19 @@ def worker(out):
         dump(out / 'result.json', session.status)
     return 0 if session.status['result'] != 'failed' else 1
 
+def confirm_capture_shutdown(out, owned, capture_process_stopped, final):
+    if not capture_process_stopped:
+        return False
+    if (out / 'vfg-trace-intent.json').exists():
+        try:
+            from vfg_capture import ensure_trace_stopped
+            ensure_trace_stopped(out, owned)
+        except Exception as error:
+            final['trace_stop_error'] = repr(error)
+            return False
+    return True
+
+
 def recover_owned(cfg, out, owned, *, capture_stopped=False):
     """Do not release original-file locks while the owned game may still be alive."""
     if not owned:
@@ -1660,6 +1754,7 @@ def finish_artifacts(out, final, *, collectors_stopped, game_exited, originals_r
 def run_attempt(cfg, out):
     acceptance_parent = acceptance_capture_parent(out)
     out = output_lifecycle.open_game_capture(ROOT, out, outer_owner=acceptance_parent[1] if acceptance_parent else None)
+    cfg = dict(cfg, witcher_upscaler_probe=supports_upscaler_probe(cfg))
     dump(out / 'target.json', dict(cfg, capture_outputs=output_lifecycle.game_capture_layout()))
     source = out / 'source'
     source.mkdir()
@@ -1675,11 +1770,16 @@ def run_attempt(cfg, out):
             worker_sources += ('forest_scene.py',)
         if cfg.get('game') == 'bg3-vulkan':
             worker_sources += ('bg3_scene.py', 'bg3_steam.py')
+        if cfg.get('game') == 'luto':
+            worker_sources += ('luto_scene.py', 'luto_steam.py')
     for name in worker_sources:
         shutil.copyfile(HERE / name, source / name)
         sources.append(dict(name=name, sha256=sha(source / name)))
     bridge_source = HERE / 'mods' / 'modNRNexusTestBridge'
     shutil.copytree(bridge_source, source / 'mods' / bridge_source.name)
+    if cfg['witcher_upscaler_probe']:
+        shutil.copyfile(HERE / 'mods/NRNXTestUpscaler.ws',
+                        source / 'mods' / bridge_source.name / 'content/scripts/local/NRNXTestUpscaler.ws')
     for bridge_file in sorted((source / 'mods' / bridge_source.name).rglob('*.ws')):
         sources.append(dict(name=str(bridge_file.relative_to(source)), sha256=sha(bridge_file)))
     shutil.copyfile(Path(output_lifecycle.__file__), source / 'output_lifecycle.py')
@@ -1694,7 +1794,9 @@ def run_attempt(cfg, out):
     capture_started = False
     capture_spawned = False
     capture_exited_without_stop_request = False
+    capture_process_stopped = False
     capture_stopped = False
+    game_exited = False
     mod_restored = True
     hang_capture_reason = None
     crashes_before = crash_reports()
@@ -1848,7 +1950,7 @@ def run_attempt(cfg, out):
                         elif capture_stop_errors:
                             best_effort_capture_receipt('capture-stop-error.json', dict(
                                 time=stamp(), capture_pid=capture_child.pid, errors=capture_stop_errors))
-                    capture_stopped = capture_child is None or not capture_is_alive()
+                    capture_process_stopped = capture_child is None or not capture_is_alive()
                     if capture_log is not None:
                         capture_log.close()
                     if child and child.poll() is None:
@@ -1870,16 +1972,9 @@ def run_attempt(cfg, out):
                         print('HUMAN_INTERVENTION_REQUIRED=' + str(out), flush=True)
                         while child.poll() is None:
                             time.sleep(2)
-                    ownership = out / 'owned-process.json'
-                    if ownership.exists():
-                        owned = json.loads(ownership.read_text(encoding='utf-8'))
-                    if cfg.get('steam_scene') and not owned:
-                        from steam_game import recover_launch
-                        try:
-                            owned = recover_launch(cfg, out, owned)
-                        except (OSError, RuntimeError, subprocess.SubprocessError, ValueError) as error:
-                            final['startup_attribution_error'] = str(error)
-                            problem = problem or 'startup_attribution_failed'
+                    owned = recovery_owner(cfg, out, owned, final)
+                    if 'startup_attribution_error' in final:
+                        problem = problem or 'startup_attribution_failed'
                     startup_deadline = pending_startup_deadline(out, owned)
                     if hang_capture_reason and owned:
                         try:
@@ -1899,14 +1994,11 @@ def run_attempt(cfg, out):
                         except Exception as error:
                             final['diagnostic_error'] = str(error)
                             problem = problem or 'diagnostic_collection_failed'
+                    capture_stopped = confirm_capture_shutdown(out, owned, capture_process_stopped, final)
+                    if not capture_stopped:
+                        problem = problem or 'capture_stop_failed'
                     recovery_method = recover_owned(cfg, out, owned, capture_stopped=capture_stopped)
-                    # Process recovery never requires a live HWND. When startup
-                    # itself was still incomplete, retain protection and rescan
-                    # after the remaining launch window as well.
-                    if startup_deadline is not None:
-                        dump(out / 'ownership-unverified.json', dict(time=stamp(),
-                            state='no_live_attached_window', last_receipt=owned))
-                        wait_for_fixture_exit(cfg, out, not_before=startup_deadline)
+                    game_exited = confirm_game_exit(cfg, out, owned, startup_deadline)
 
                     if recovery_method:
                         problem = problem or 'worker_left_owned_process'
@@ -1957,9 +2049,8 @@ def run_attempt(cfg, out):
                      finished=stamp())
         if problem or not originals_restored or (child and child.returncode):
             final.update(result='failed', parent_problem=problem)
-        game_exited = not owned or not desktop.same_process(owned)
-        # A CaptureScript reaps its own collectors before returning, even on
-        # failure. A runner-forced or unverified stop cannot establish that.
+        # A failed script can leave an independent ETW session alive. Its
+        # shutdown proof and the script's own exit are both required.
         external_hold = (cfg.get('capture_hold_seconds') and not cfg.get('capture_script')
                          and (out / 'capture-ready.json').exists())
         external_stopped = not external_hold or (owned is not None and capture_complete(out, owned['pid']))

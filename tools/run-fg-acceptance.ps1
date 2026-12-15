@@ -15,6 +15,11 @@ param(
     [switch]$StartNrDisabled,
     [switch]$EnableStreamlineFallback,
     [switch]$SrOnly,
+    [ValidateSet('Game','FSR','XeSS','DLSS')][string]$SrProvider = 'Game',
+    [switch]$UnifiedSr,
+    [ValidateSet(0,10,11,12,13)][int]$SrPreset = -1,
+    [ValidateRange(0,6)][int]$SrQuality = -1,
+    [switch]$StandaloneXeFg3x,
     [switch]$DisableOptiScalerFg,
     [switch]$PassThroughOptiScalerFg,
     [string]$NvidiaVfgSdkDirectory,
@@ -59,6 +64,29 @@ param(
     [string]$UpdatePreferencesPath
 )
 $ErrorActionPreference = 'Stop'
+$taskSrOverrides = [ordered]@{}
+if ($PSBoundParameters.ContainsKey('UnifiedSr')) { $taskSrOverrides.NRUnifiedDLSSSR = [int][bool]$UnifiedSr }
+if ($SrPreset -ge 0) { $taskSrOverrides.NRDLSSSRPreset = $SrPreset }
+if ($SrQuality -ge 0) { $taskSrOverrides.NRDLSSSRQuality = $SrQuality }
+if ($StandaloneXeFg3x) {
+    if (-not $SrOnly -or -not $RestoreInstallation -or $InstallOnly -or $NrHookPoint -ne 2 -or $NrPasses -ne 1 -or
+            $NvidiaVfgSdkDirectory -or $StartNrDisabled) {
+        throw 'StandaloneXeFg3x requires -RestoreInstallation -SrOnly -NrHookPoint 2 -NrPasses 1, with NR on and no VFG.'
+    }
+    $taskSrOverrides.NeuralUplift = 1
+    $taskSrOverrides.NRPresentGuides = 0
+    $taskSrOverrides.NRTemporalGuideEstimation = 0
+    $taskSrOverrides.NRIndependentFG = 2
+    $taskSrOverrides.NRIndependentFGBackend = 1
+    $taskSrOverrides.NRIndependentXeFGFrames = 2
+    $taskSrOverrides.NRIndependentXeFGDynamic = 0
+}
+if (($SrProvider -ne 'Game' -or $taskSrOverrides.Count) -and -not $SrOnly) {
+    throw 'SR overrides require -SrOnly and -RestoreInstallation.'
+}
+if ($taskSrOverrides.Count -and $AddonAbsentControl) {
+    throw 'Nexus SR settings require the add-on to be present.'
+}
 if ($PSBoundParameters.ContainsKey('UpdatePreferencesPath') -and (-not $RestoreInstallation -or $InstallOnly)) {
     throw '-UpdatePreferencesPath requires -RestoreInstallation and a game run; -InstallOnly is not supported.'
 }
@@ -201,10 +229,11 @@ function Get-FgAcceptanceRuntimePlan {
     }
 }
 function Get-FgAcceptanceCompanionPlan {
-    param($Expected, [string]$CandidatePath, [string]$GameDirectory, [bool]$CanRestore)
+    param($Expected, [string]$CandidatePath, [string]$GameDirectory, [bool]$CanRestore,
+          [ValidateSet('nexus-temporal.dll','libxess_fg.dll','libxell.dll')][string]$FileName = 'nexus-temporal.dll')
     if ($null -eq $Expected) { return $null }
     if (-not $CanRestore) { throw 'A temporal companion fixture requires a protected game run with -RestoreInstallation.' }
-    $relative = 'nexus-temporal/nexus-temporal.dll'
+    $relative = "nexus-temporal/$FileName"
     $source = Join-Path (Split-Path -LiteralPath $CandidatePath) $relative
     $installed = Join-Path $GameDirectory $relative
     if ($Expected.sha256 -notmatch '^[A-Fa-f0-9]{64}$') { throw 'The candidate temporal companion needs its SHA-256.' }
@@ -215,7 +244,7 @@ function Get-FgAcceptanceCompanionPlan {
                 $directory.Attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) { throw 'Invalid temporal companion file or directory.' }
     }
     $plan = Get-FgAcceptanceRuntimePlan $source $installed
-    if ($plan.sha256 -ne $Expected.sha256) { throw 'Frozen candidate temporal companion hash mismatch.' }
+    if ($plan.sha256 -ne $Expected.sha256) { throw "Frozen candidate temporal companion hash mismatch: $FileName" }
     return $plan
 }
 
@@ -361,19 +390,27 @@ function Set-WitcherFpsLimit([string]$Text, [uint32]$Limit) {
     }
     return [regex]::Replace($Text, '(?m)^LimitFPS=[0-9]+(?=\r?$)', "LimitFPS=$Limit")
 }
-function Get-WitcherLookReplaySettings([string]$Resolution, [bool]$RequestSdr) {
-    $size = [regex]::Match($Resolution, '^([1-9][0-9]{2,3})x([1-9][0-9]{2,3})$')
-    if (-not $size.Success -or [int]$size.Groups[1].Value -gt 1920 -or [int]$size.Groups[2].Value -gt 1080) {
-        throw 'Look replay source resolution must fit each capture plane within 1920x1080.'
-    }
+function Get-WitcherSrSettings([string]$Provider, [string]$Resolution, [bool]$RequestSdr) {
     $settings = [ordered]@{
-        Resolution='"' + $Resolution + '"'
         EnableDLSSRR='false'; DLSSGMode='0'; XessFrameGeneration='false'; FSRFramegen='0'
+    }
+    # graphics.xml stores PostProcess values independently of the UI option indices.
+    switch ($Provider) {
+        'FSR'  { $settings.AAMode = '5'; $settings.FSR2Quality = '2' }
+        'XeSS' { $settings.AAMode = '7'; $settings.XESSQuality = '4' }
+        'DLSS' { $settings.AAMode = '6'; $settings.DLSSQuality = '1' }
+    }
+    if ($Resolution) {
+        $size = [regex]::Match($Resolution, '^([1-9][0-9]{2,3})x([1-9][0-9]{2,3})$')
+        if (-not $size.Success -or [int]$size.Groups[1].Value -gt 1920 -or [int]$size.Groups[2].Value -gt 1080) {
+            throw 'Look replay source resolution must fit each capture plane within 1920x1080.'
+        }
+        $settings.Resolution = '"' + $Resolution + '"'
     }
     if ($RequestSdr) { $settings.HdrEnabled = 'false' }
     return $settings
 }
-function Set-WitcherLookReplaySettings([string]$Text, $Settings) {
+function Set-WitcherGameSettings([string]$Text, $Settings) {
     foreach ($setting in $Settings.GetEnumerator()) {
         $pattern = '(?m)^' + [regex]::Escape($setting.Key) + '=([^\r\n]+)(?=\r?$)'
         if ([regex]::Matches($Text, $pattern).Count -ne 1) {
@@ -383,13 +420,24 @@ function Set-WitcherLookReplaySettings([string]$Text, $Settings) {
     }
     return $Text
 }
-function Restore-WitcherLookReplaySettings([string]$Original, [string]$Current, $Settings) {
+function Restore-WitcherGameSettings([string]$Original, [string]$Current, $Settings) {
     $conflicts = @()
     foreach ($setting in $Settings.GetEnumerator()) {
         $pattern = '(?m)^' + [regex]::Escape($setting.Key) + '=([^\r\n]+)(?=\r?$)'
         $before = [regex]::Matches($Original, $pattern)
         $after = [regex]::Matches($Current, $pattern)
-        if ($before.Count -ne 1 -or $after.Count -ne 1) {
+        if ($setting.Key -eq 'HudVisibility' -and $before.Count -eq 0 -and $after.Count -le 1) {
+            # The HUD option may have been inserted into a file that omits defaults.
+            if ($after.Count -eq 0) { continue }
+            if ($after[0].Groups[1].Value -cne $setting.Value) {
+                $conflicts += $setting.Key
+                continue
+            }
+            $Current = [regex]::Replace($Current, '(?m)^HudVisibility=true(?:\r?\n|$)', '')
+            if ($Original -notmatch '(?m)^\[Hud\]\r?$') {
+                $Current = [regex]::Replace($Current, '(?m)^\[Hud\](?:\r?\n)?\z', '')
+            }
+        } elseif ($before.Count -ne 1 -or $after.Count -ne 1) {
             $conflicts += $setting.Key
         } elseif ($after[0].Groups[1].Value -ceq $setting.Value) {
             $Current = $Current.Substring(0, $after[0].Index) + $before[0].Value + $Current.Substring($after[0].Index + $after[0].Length)
@@ -738,7 +786,19 @@ $taskGameConfig = Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'The W
 $taskBackupFiles = @($taskDll, $taskConfig)
 $taskCompanionPlan = Get-FgAcceptanceCompanionPlan $taskManifest.candidate_temporal_companion $taskCandidate.path $taskGame (
     $RestoreInstallation -and -not $InstallOnly -and -not $AddonAbsentControl)
-if ($taskCompanionPlan -and -not $taskCompanionPlan.reused) { $taskBackupFiles += $taskCompanionPlan.installed_path }
+$taskIntelPlans = @()
+if ($StandaloneXeFg3x) {
+    if (-not $taskCompanionPlan) { throw 'StandaloneXeFg3x requires candidate_temporal_companion in the manifest.' }
+    $taskLock = Get-Content -LiteralPath (Join-Path $taskRoot 'host/temporal-lock.json') -Raw | ConvertFrom-Json
+    foreach ($taskLibrary in 'libxess_fg.dll','libxell.dll') {
+        $taskExpected = @($taskLock.redistributables | Where-Object package -eq "nexus-temporal/$taskLibrary")
+        if ($taskExpected.Count -ne 1) { throw "Missing or ambiguous Intel runtime lock: $taskLibrary" }
+        $taskIntelPlans += Get-FgAcceptanceCompanionPlan $taskExpected[0] $taskCandidate.path $taskGame $RestoreInstallation $taskLibrary
+    }
+}
+foreach ($taskPlan in @($taskCompanionPlan) + $taskIntelPlans) {
+    if ($taskPlan -and -not $taskPlan.reused) { $taskBackupFiles += $taskPlan.installed_path }
+}
 $taskExtensionConfig = $null
 if ($XeFgExtensionLogging) {
     $taskExtensionConfig = Join-Path $taskGame 'OptiScaler/plugins/XeFGUnlock.ini'
@@ -767,10 +827,10 @@ if ($SdrGameOutput -or $ShowGameHud -or $SrOnly -or $null -ne $taskGameFpsLimit)
     if (-not (Test-Path -LiteralPath $taskGameConfig -PathType Leaf)) { throw 'Missing game HDR settings file' }
     $taskBackupFiles += $taskGameConfig
 }
-$taskLookReplaySettings = $null
-if ($LookReplaySourceResolution) {
-    $taskLookReplaySettings = Get-WitcherLookReplaySettings $LookReplaySourceResolution ([bool]$SdrGameOutput)
-    $null = Set-WitcherLookReplaySettings ([IO.File]::ReadAllText($taskGameConfig)) $taskLookReplaySettings
+$taskSrSettings = $null
+if ($SrOnly) {
+    $taskSrSettings = Get-WitcherSrSettings $SrProvider $LookReplaySourceResolution ([bool]$SdrGameOutput)
+    $null = Set-WitcherGameSettings ([IO.File]::ReadAllText($taskGameConfig)) $taskSrSettings
 }
 if ($SdrGameOutput) {
     $taskHdrMatches = [regex]::Matches([IO.File]::ReadAllText($taskGameConfig), '(?m)^HdrEnabled=(true|false)\r?$')
@@ -834,6 +894,7 @@ $taskReceipt = [ordered]@{
     nr_color_test=(Get-NrTestColorSettings $NrCodecMode $NrFeedMode)
     nr_runtime_test=$taskRuntimePlan
     temporal_companion_test=$taskCompanionPlan
+    standalone_xefg_3x=$(if ($StandaloneXeFg3x) { @{intel_runtime=$taskIntelPlans} } else { $null })
     nr_stage_test=@{hook=$NrHookPoint; pass2=$NrPass2Stage; pass3=$NrPass3Stage; pass4=$NrPass4Stage}
     nr_edit_reuse_test=$(if ($NrEditReuse -ge 0) { Get-NrEditReuseSettings $NrEditReuse } else { $null })
     control_mask_case=$ControlMaskCase
@@ -845,11 +906,12 @@ $taskReceipt = [ordered]@{
     control_mask_gpu_capture=@{target_valid_samples=$ControlMaskGpuSamples; seconds=$ControlMaskGpuSeconds; warmup_seconds=$ControlMaskGpuWarmupSeconds}
     xefg_gpu_capture=[bool]$XeFgGpuCapture
     xefg_extension_logging=[bool]$XeFgExtensionLogging
-    look_replay_game_settings=$taskLookReplaySettings
+    look_replay_game_settings=$(if ($LookReplaySourceResolution) { $taskSrSettings } else { $null })
     temporary_game_sdr=[bool]$SdrGameOutput
     game_fps_limit=$(if ($null -ne $taskGameFpsLimit) { @{original=$taskOriginalFpsLimit; requested=$taskGameFpsLimit; configured=$false} } else { $null })
     start_nr_disabled=[bool]$StartNrDisabled
     requested_sr_only=[bool]$SrOnly
+    sr_test=$(if ($SrOnly) { @{provider=$SrProvider; game_settings=$taskSrSettings; nexus_settings=$taskSrOverrides} } else { $null })
     nvidia_vfg_test=$(if ($NvidiaVfgSdkDirectory) { @{multiplier=$NvidiaVfgMultiplier; model=$NvidiaVfgModel} } else { $null })
     pass_through_optiscaler_fg_requested=[bool]$PassThroughOptiScalerFg
     clean_environment=[bool]$CleanEnvironment
@@ -904,10 +966,13 @@ if ($DisableOptiScalerFg -or $PassThroughOptiScalerFg) {
     }
 }
 $taskChanged = $false
+$taskCompanionAttempts = @()
 try {
-    if ($taskCompanionPlan -and -not $taskCompanionPlan.reused) {
-        $taskCompanionOriginal = $taskOriginal | Where-Object { $_.path -eq $taskCompanionPlan.installed_path }
-        Set-FgAcceptanceCompanionFixture $taskCompanionPlan $taskCompanionOriginal
+    foreach ($taskPlan in @($taskCompanionPlan) + $taskIntelPlans) {
+        if (-not $taskPlan -or $taskPlan.reused) { continue }
+        $taskCompanionOriginal = $taskOriginal | Where-Object { $_.path -eq $taskPlan.installed_path }
+        $taskCompanionAttempts += $taskCompanionOriginal
+        Set-FgAcceptanceCompanionFixture $taskPlan $taskCompanionOriginal
     }
     $taskChanged = $true
     if ($taskExtensionConfig) {
@@ -988,6 +1053,9 @@ try {
     $taskSectionText = Set-XeFgDetourSetting $taskSectionText (-not [bool]$DisableXeFGSdkDetours)
     if ($EnableStreamlineFallback) { $taskSectionText = Set-StreamlineFallback $taskSectionText }
     $taskModelSettings = Get-NrTestColorSettings $NrCodecMode $NrFeedMode
+    foreach ($taskSetting in $taskSrOverrides.GetEnumerator()) {
+        $taskModelSettings[$taskSetting.Key] = $taskSetting.Value
+    }
     if ($NvidiaVfgSdkDirectory) {
         $taskModelSettings.NRIndependentFG = 1
         $taskModelSettings.NRIndependentFGBackend = 2
@@ -1004,7 +1072,7 @@ try {
     if ($NrPass2Stage -ge 0) { $taskModelSettings.NRPass2Stage = $NrPass2Stage }
     if ($NrPass3Stage -ge 0) { $taskModelSettings.NRPass3Stage = $NrPass3Stage }
     if ($NrPass4Stage -ge 0) { $taskModelSettings.NRPass4Stage = $NrPass4Stage }
-    if ($taskLookReplaySettings) {
+    if ($LookReplaySourceResolution) {
         # Keep the title labels visible to the game runner; the original INI is restored afterward.
         foreach ($taskSetting in @{
             UiMonitorVisible=0; NeuralUplift=1; NRFollowInputRes=0; NRResolutionScale=1; NRPass2ResolutionMode=0
@@ -1081,13 +1149,13 @@ try {
     } else {
         [IO.File]::WriteAllText($taskConfig, $taskConfigText, [Text.UTF8Encoding]::new($false))
     }
-    if ($taskLookReplaySettings) {
+    if ($taskSrSettings) {
         $taskGameConfigText = [IO.File]::ReadAllText($taskGameConfig)
-        $taskReplayOriginal = $taskOriginal | Where-Object { $_.path -eq $taskGameConfig }
-        if ((Get-FileHash -LiteralPath $taskGameConfig).Hash -ne $taskReplayOriginal.sha256) {
-            throw 'Look replay game configuration changed after backup'
+        $taskGameOriginal = $taskOriginal | Where-Object { $_.path -eq $taskGameConfig }
+        if ((Get-FileHash -LiteralPath $taskGameConfig).Hash -ne $taskGameOriginal.sha256) {
+            throw 'SR game configuration changed after backup'
         }
-        [IO.File]::WriteAllText($taskGameConfig, (Set-WitcherLookReplaySettings $taskGameConfigText $taskLookReplaySettings),
+        [IO.File]::WriteAllText($taskGameConfig, (Set-WitcherGameSettings $taskGameConfigText $taskSrSettings),
             [Text.UTF8Encoding]::new($false))
         $taskReceipt.test_game_config_sha256 = (Get-FileHash -LiteralPath $taskGameConfig).Hash
     } elseif ($SdrGameOutput) {
@@ -1104,6 +1172,7 @@ try {
             throw 'Requested game FPS limit was not written'
         }
         $taskReceipt.game_fps_limit.configured = $true
+        if ($taskSrSettings) { $taskSrSettings.LimitFPS = [string]$taskGameFpsLimit }
         $taskReceipt.test_game_config_sha256 = (Get-FileHash -LiteralPath $taskGameConfig).Hash
     }
     if ($ShowGameHud) {
@@ -1118,19 +1187,7 @@ try {
             $taskGameConfigText = $taskGameConfigText.TrimEnd() + "`r`n[Hud]`r`nHudVisibility=true`r`n"
         }
         [IO.File]::WriteAllText($taskGameConfig, $taskGameConfigText, [Text.UTF8Encoding]::new($false))
-        $taskReceipt.test_game_config_sha256 = (Get-FileHash -LiteralPath $taskGameConfig).Hash
-    }
-    if ($SrOnly -and -not $taskLookReplaySettings) {
-        $taskGameConfigText = [IO.File]::ReadAllText($taskGameConfig)
-        foreach ($taskMode in @{EnableDLSSRR='false'; DLSSGMode='0'; XessFrameGeneration='false'; FSRFramegen='0'}.GetEnumerator()) {
-            $taskModePattern = '(?m)^' + $taskMode.Key + '=[^\r\n]*'
-            if ([regex]::Matches($taskGameConfigText, $taskModePattern).Count -ne 1) {
-                throw "Expected one game mode setting: $($taskMode.Key)"
-            }
-            $taskGameConfigText = [regex]::Replace($taskGameConfigText, $taskModePattern,
-                $taskMode.Key + '=' + $taskMode.Value)
-        }
-        [IO.File]::WriteAllText($taskGameConfig, $taskGameConfigText, [Text.UTF8Encoding]::new($false))
+        if ($taskSrSettings) { $taskSrSettings.HudVisibility = 'true' }
         $taskReceipt.test_game_config_sha256 = (Get-FileHash -LiteralPath $taskGameConfig).Hash
     }
     $taskReceipt.test_config_sha256 = (Get-FileHash -LiteralPath $taskConfig).Hash
@@ -1151,6 +1208,11 @@ try {
         $taskReceipt.test_exit_code = $LASTEXITCODE
     }
 } finally {
+    if (-not $taskChanged -and $taskCompanionAttempts.Count) {
+        # A later DLL can fail after an earlier one was replaced. Other files are still untouched.
+        $taskOriginal = $taskCompanionAttempts
+        $taskChanged = $true
+    }
     if (-not $InstallOnly) {
         foreach ($taskLog in @('ReShade.log','OptiScaler.log','RenoDX-DLSS5-crash.log')) {
             $taskPath = Join-Path $taskGame $taskLog
@@ -1193,7 +1255,8 @@ try {
         }
         $taskRestoreIssues = @()
         foreach ($taskFile in $taskOriginal) {
-            $taskProtectedPlan = @($taskCompanionPlan, $taskOptiPlan) | Where-Object { $_ -and $_.installed_path -eq $taskFile.path }
+            $taskProtectedPlan = @($taskCompanionPlan, $taskOptiPlan) + $taskIntelPlans |
+                Where-Object { $_ -and $_.installed_path -eq $taskFile.path }
             if ($taskProtectedPlan) {
                 $taskName = Split-Path -Leaf $taskFile.path
                 try {
@@ -1205,30 +1268,34 @@ try {
                 }
                 continue
             }
-            if ($taskLookReplaySettings -and $taskFile.path -eq $taskGameConfig) {
+            if ($taskSrSettings -and $taskFile.path -eq $taskGameConfig) {
                 if ((Get-FileHash -LiteralPath $taskFile.backup).Hash -ne $taskFile.sha256) {
-                    throw 'Look replay game configuration backup mismatch'
+                    throw 'SR game configuration backup mismatch'
                 }
                 $currentHash = (Get-FileHash -LiteralPath $taskGameConfig).Hash
                 if ($currentHash -eq $taskReceipt.test_game_config_sha256) {
                     Copy-Item -LiteralPath $taskFile.backup -Destination $taskGameConfig
-                    if ((Get-FileHash -LiteralPath $taskGameConfig).Hash -ne $taskFile.sha256) { throw 'Look replay restore hash mismatch' }
+                    if ((Get-FileHash -LiteralPath $taskGameConfig).Hash -ne $taskFile.sha256) { throw 'SR game configuration restore hash mismatch' }
                 } elseif ($currentHash -ne $taskFile.sha256 -and $taskReceipt.test_game_config_sha256) {
                     $current = [IO.File]::ReadAllText($taskGameConfig)
-                    $restore = Restore-WitcherLookReplaySettings ([IO.File]::ReadAllText($taskFile.backup)) $current $taskLookReplaySettings
+                    $restore = Restore-WitcherGameSettings ([IO.File]::ReadAllText($taskFile.backup)) $current $taskSrSettings
                     if ((Get-FileHash -LiteralPath $taskGameConfig).Hash -ne $currentHash) {
-                        $taskRestoreIssues += 'Game configuration changed during look replay restoration; retained untouched.'
+                        $taskRestoreIssues += 'Game configuration changed during SR restoration; retained untouched.'
                     } else {
                         if ($current -cne $restore.text) {
                             [IO.File]::WriteAllText($taskGameConfig, $restore.text, [Text.UTF8Encoding]::new($false))
                         }
                         if ($restore.conflicts.Count) {
-                            $taskRestoreIssues += ('Game configuration changed outside look replay: ' + ($restore.conflicts -join ', '))
+                            $taskRestoreIssues += ('Game configuration changed outside the SR test: ' + ($restore.conflicts -join ', '))
                         }
                     }
                 }
-                $taskReceipt.look_replay_game_config_restored_sha256 = (Get-FileHash -LiteralPath $taskGameConfig).Hash
-                $taskReceipt.look_replay_original_bytes_restored = ($taskReceipt.look_replay_game_config_restored_sha256 -eq $taskFile.sha256)
+                $taskReceipt.sr_test.restored_sha256 = (Get-FileHash -LiteralPath $taskGameConfig).Hash
+                $taskReceipt.sr_test.original_bytes_restored = ($taskReceipt.sr_test.restored_sha256 -eq $taskFile.sha256)
+                if ($LookReplaySourceResolution) {
+                    $taskReceipt.look_replay_game_config_restored_sha256 = $taskReceipt.sr_test.restored_sha256
+                    $taskReceipt.look_replay_original_bytes_restored = $taskReceipt.sr_test.original_bytes_restored
+                }
                 continue
             }
             if ($taskUpdatePreferences -and $taskFile.path -eq $taskConfig) {

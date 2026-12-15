@@ -1,10 +1,84 @@
 from contextlib import nullcontext
+import subprocess
 import tempfile
 from pathlib import Path
 import unittest
 from unittest import mock
 
 import vfg_capture
+
+
+class VfgTraceShutdownTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[2] / "tmp")
+        self.addCleanup(directory.cleanup)
+        self.out = Path(directory.name)
+        self.owner = dict(pid=12, created=34, hwnd=56, path="fixture.exe")
+        self.session = "NexusVfg-" + "a" * 32
+        self.etl = self.out / "vfg-display.etl"
+        self.intent = self.out / "vfg-trace-intent.json"
+        self.closed = self.out / "vfg-trace-closed.json"
+        vfg_capture.runner.dump(self.intent, dict(session=self.session, etl=str(self.etl), **self.owner))
+        self.active = self.result(0, f"名称: {self.session}\r\n根路径: {self.out}\r\n输出位置: {self.etl}\r\n")
+        self.gone = self.result(vfg_capture.TRACE_NOT_FOUND - 2**32)
+        self.failed = self.result(vfg_capture.TRACE_STOP_TRANSIENT)
+        self.run = self.enterContext(mock.patch.object(vfg_capture, "trace_command"))
+        self.enterContext(mock.patch.object(vfg_capture.time, "sleep"))
+
+    @staticmethod
+    def result(code=0, data=""):
+        return subprocess.CompletedProcess([], code, stdout=data.encode("utf-8"))
+
+    def commands(self):
+        return [call.args[2] for call in self.run.call_args_list]
+
+    def test_transient_failure_rechecks_the_same_session_and_closes_before_sealing(self):
+        self.run.side_effect = [self.result(), self.active, self.failed, self.active, self.result(), self.gone]
+        with (mock.patch.object(vfg_capture, "clock", return_value=123),
+              mock.patch.object(vfg_capture.uuid, "uuid4", return_value=mock.Mock(hex="a" * 32))):
+            with vfg_capture.trace(self.out, self.owner, 10) as receipt:
+                self.etl.write_bytes(b"fixture")
+        self.assertEqual(self.commands(), ["create", "query", "stop", "query", "stop", "query"])
+        self.assertTrue(receipt["stopped"])
+        self.assertIn("etl_sha256", receipt)
+        proof = vfg_capture.read(self.closed)
+        self.assertEqual(proof["stop_codes"], [vfg_capture.TRACE_STOP_TRANSIENT, 0])
+        self.assertEqual(proof["final_query_code"], vfg_capture.TRACE_NOT_FOUND)
+        self.etl.rename(self.out / "review.etl")
+        self.assertTrue(vfg_capture.runner.confirm_capture_shutdown(self.out, self.owner, True, {}))
+        self.assertEqual(self.run.call_count, 6)
+
+    def test_failed_stop_followed_by_absence_is_not_repeated(self):
+        self.run.side_effect = [self.active, self.failed, self.gone]
+        self.assertTrue(vfg_capture.runner.confirm_capture_shutdown(self.out, self.owner, True, {}))
+        self.assertTrue(vfg_capture.read(self.closed)["recovered"])
+        self.assertEqual(self.commands(), ["query", "stop", "query"])
+
+    def test_changed_output_or_owner_never_authorizes_a_stop(self):
+        for key, replacement in (("pid", 1), ("created", 1), ("hwnd", 1), ("path", "other.exe")):
+            with self.subTest(key=key):
+                self.assertFalse(vfg_capture.runner.confirm_capture_shutdown(
+                    self.out, self.owner | {key: replacement}, True, {}))
+        self.assertFalse(vfg_capture.runner.confirm_capture_shutdown(self.out, self.owner, False, {}))
+        self.run.assert_not_called()
+        wrong = self.result(0, f"Name: {self.session}\nRoot: {self.out}\nOutput: {self.etl}.other")
+        self.run.side_effect = [self.active, self.failed, wrong]
+        final = {}
+        self.assertFalse(vfg_capture.runner.confirm_capture_shutdown(self.out, self.owner, True, final))
+        self.assertIn("trace_stop_error", final)
+        self.assertEqual(self.commands(), ["query", "stop", "query"])
+        self.assertFalse(self.closed.exists())
+
+    def test_repeated_failures_or_unknown_query_never_prove_cleanup(self):
+        self.run.side_effect = [self.active, self.failed] * 3 + [self.active]
+        self.assertFalse(vfg_capture.runner.confirm_capture_shutdown(self.out, self.owner, True, {}))
+        self.assertEqual(self.commands().count("stop"), 3)
+        self.assertFalse(self.closed.exists())
+        self.run.side_effect = [self.result(5)]
+        self.assertFalse(vfg_capture.runner.confirm_capture_shutdown(self.out, self.owner, True, {}))
+        self.assertFalse(self.closed.exists())
+        self.intent.unlink()
+        self.assertTrue(vfg_capture.runner.confirm_capture_shutdown(self.out, self.owner, True, {}))
 
 
 class VfgCapCaptureTests(unittest.TestCase):

@@ -64,6 +64,38 @@ class ClientTests(unittest.TestCase):
         self.assertNotEqual(*[r['id'] for r in self.transport.requests])
         self.assertEqual(dev.NamedPipeTransport(42).path, r'\\.\pipe\nr-nexus-dev-42')
 
+    def test_sr_output_marker_has_explicit_stage_and_read_only_default(self):
+        client = self.client()
+        client.sr_output_marker()
+        for stage in ('sr', 'nr'):
+            client.sr_output_marker('arm', stage=stage)
+            client.sr_output_marker('stop')
+        requests = self.transport.requests
+        self.assertTrue(all(request['op'] == 'sr_output_marker' for request in requests))
+        self.assertEqual([(r['action'], r.get('stage')) for r in requests],
+                         [('status', None), ('arm', 'sr'), ('stop', None), ('arm', 'nr'), ('stop', None)])
+        for action, stage in [('arm', None), ('arm', 'other'), ('status', 'sr'), ('stop', 'nr'), ('unknown', None)]:
+            with self.assertRaises(ValueError):
+                client.sr_output_marker(action, stage=stage)
+        self.assertEqual(len(requests), 5)
+
+    def test_sr_marker_origin_requires_a_complete_nonnegative_pixel_pair(self):
+        client = self.client()
+        args = ['dev_control.py', '--pid', '42', '--process-created', '123', 'sr-output-marker', 'arm',
+                '--stage', 'nr', '--x', '0', '--y', '128']
+        with (mock.patch.object(dev, 'Client', return_value=client),
+              mock.patch.object(sys, 'argv', args), redirect_stdout(io.StringIO())):
+            self.assertEqual(dev.main(), 0)
+        request = self.transport.requests[0]
+        self.assertEqual((request['stage'], request['x'], request['y']), ('nr', 0, 128))
+        for x, y in ((0, None), (None, 0), (-1, 0), (True, 0), (0.5, 0), (0, 1 << 32)):
+            with self.subTest(x=x, y=y), self.assertRaises(ValueError):
+                client.sr_output_marker('arm', stage='sr', x=x, y=y)
+        for action in ('status', 'stop'):
+            with self.assertRaises(ValueError):
+                client.sr_output_marker(action, x=0, y=0)
+        self.assertEqual(len(self.transport.requests), 1)
+
     def test_online_update_uses_production_commands_with_no_nr_setting_write(self):
         client = self.client()
         client.online_update()

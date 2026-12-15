@@ -2364,6 +2364,13 @@ inline int RunNativeFactoryOwnershipCase() {
                  && competing_chain == nullptr && !stale_description_factory->Attached()
                  && physical->CanPresent(base_writer) && fixture.creations == 1 && *wraps == 0,
              "a replacement cannot reuse the pre-resize description")) return 1;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  const auto stale = stale_description_factory->ReadRetainedResult();
+  if (!check(stale.rejection != nullptr && std::string_view(stale.rejection) == "sdk-request"
+                 && stale.field != nullptr && std::string_view(stale.field) == "Width"
+                 && stale.expected == resized.Width && stale.observed == description.Width,
+             "report the exact retained contract that stopped the replacement")) return 1;
+#endif
   stale_description_factory.Reset();
   auto wrong_count_factory = open_factory(true);
   if (!check(open_chain(wrong_count_factory.Get(), physical->DisplayQueue(), game, &competing_chain)

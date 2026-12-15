@@ -149,6 +149,35 @@ void TestSyntheticOverflow() {
         "stack overflow bypasses crash formatting, file, mirror and dump");
 }
 
+#if defined(_M_X64)
+void TestStackLineLimit() {
+  // Bare addresses have no unwind entry, so each synthetic leaf pops one slot.
+  DWORD64 leaves[48];
+  for (auto& leaf : leaves) leaf = 0x1234;
+  CONTEXT context{};
+  context.Rip = leaves[0];
+  context.Rsp = reinterpret_cast<DWORD64>(leaves);
+  char line[2048]{};
+  const auto length = reporter::FormatStackLine(line, context);
+  std::string frames;
+  for (int i = 0; i < reporter::kStackFrames; ++i) frames += " 0x1234";
+#if defined(NR_NEXUS_DEV_CONTROL)
+  Check(reporter::kStackFrames == 48 && std::string(line, length).ends_with(frames + " (truncated)\n"),
+        "DEV stack names all 48 leaves and marks the frame limit");
+  const auto* saved = reporter::addon_version;
+  const std::string long_version(1950, 'v');
+  reporter::addon_version = long_version.c_str();
+  const auto bytes = reporter::FormatStackLine(line, context);
+  reporter::addon_version = saved;
+  Check(bytes < sizeof(line) && line[bytes] == '\0' && std::string(line, bytes).ends_with(" 0x1234 (truncated)\n"),
+        "DEV byte limit preserves complete frames and the terminated truncation marker");
+#else
+  Check(reporter::kStackFrames == 16 && std::string(line, length).ends_with(frames + "\n"),
+        "ordinary stack retains its original 16-frame format");
+#endif
+}
+#endif
+
 void TestOrdinaryAndReentry() {
   ResetFixture();
   reporter::addon_version = "lastgasp-test";
@@ -237,6 +266,9 @@ int main(int argc, char** argv) {
     Check(reporter::crash_file != INVALID_HANDLE_VALUE, "open synthetic crash file in test cwd");
     reporter::write_minidump = ObserveDump;
     TestSyntheticOverflow();
+#if defined(_M_X64)
+    TestStackLineLimit();
+#endif
     if (argc == 1 || std::strcmp(argv[1], "--synthetic-stack") != 0) {
       TestOrdinaryAndReentry();
       TestRealOverflow();

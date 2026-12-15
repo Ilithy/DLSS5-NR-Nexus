@@ -97,11 +97,18 @@ uint32_t Create(void** context, Header* description, const void* allocator) {
   const auto original = reinterpret_cast<CreateFn>(slot.real[0]);
   if (original == nullptr) return RUNTIME_ERROR;
   const ProviderCallScope scope;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (call.ready && !scope.nested && description != nullptr) {
+    hooks.Count(&ProviderCounters::seen_create);
+    hooks.counters.last_create_type.store(description->type, std::memory_order_relaxed);
+  }
+#endif
   const auto result = original(context, description, allocator);
   if (result != 0 || scope.nested || !call.ready || context == nullptr || *context == nullptr
       || description == nullptr || description->type != CREATE_UPSCALE) {
     return result;
   }
+  hooks.Count(&ProviderCounters::created);
   CreateInfo request;
   std::memcpy(&request, description, sizeof(request));
   if ((request.flags & NONLINEAR_COLOR) != 0) return result;
@@ -139,16 +146,25 @@ uint32_t Dispatch(void** context, const Header* description) {
   const auto original = reinterpret_cast<DispatchApiFn>(slot.real[1]);
   if (original == nullptr) return RUNTIME_ERROR;
   const ProviderCallScope scope;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (call.ready && !scope.nested && description != nullptr) {
+    hooks.Count(&ProviderCounters::seen_dispatch);
+    hooks.counters.last_dispatch_type.store(description->type, std::memory_order_relaxed);
+  }
+#endif
   if (!call.ready || scope.nested || description == nullptr || description->type != DISPATCH_UPSCALE
       || context == nullptr || *context == nullptr) {
     return original(context, description);
   }
+  hooks.Count(&ProviderCounters::calls);
   const auto forward = [&](const Header* input) {
+    hooks.Count(&ProviderCounters::forwarded);
     return original(context, input);
   };
   const Key key{slot.generation, *context};
   Context entry;
   if (!contexts.if_contains(key, [&](const auto& pair) { entry = pair.second; })) {
+    hooks.Count(&ProviderCounters::unknown_context);
     return forward(description);
   }
   const bool requested = slot.enabled();
@@ -218,7 +234,10 @@ uint32_t Dispatch(void** context, const Header* description) {
     // A one-pixel dummy mask does not describe the render area. The FFX
     // composition mask has no equivalent input in DLSS SR.
     bind(request.reactive, render, &frame.bias);
+    hooks.Count(&ProviderCounters::attempted);
     result = slot.dispatch(frame);
+  } else if (requested) {
+    hooks.Count(&ProviderCounters::invalid_input);
   }
   uint32_t status = (result == DispatchResult::FAILED ? RUNTIME_ERROR : 0);
   if (result == DispatchResult::BYPASS) {
@@ -231,6 +250,8 @@ uint32_t Dispatch(void** context, const Header* description) {
     // An NGX failure is latched by the runtime until teardown or a settings
     // change. The reset above repairs FSR history without clearing that latch.
     if (entry.previous == DispatchResult::SUCCESS) slot.retire(Source::FFX, entry.lifetime);
+  } else {
+    hooks.Count(result == DispatchResult::SUCCESS ? &ProviderCounters::replaced : &ProviderCounters::failed);
   }
   if (entry.previous != result) {
     contexts.modify_if(key, [&](auto& pair) {

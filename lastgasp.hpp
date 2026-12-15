@@ -608,11 +608,27 @@ inline size_t FormatFaultLine(char (&line)[2048], const char* tag,
 // line with "(walk faulted)", inside expected_fault_depth so the
 // first-chance recorder skips it.  Its own function: a __try frame cannot
 // unwind C++ objects.
+#if defined(NR_NEXUS_DEV_CONTROL)
+// A device teardown can spend the first 16 frames entirely inside drivers.
+inline constexpr int kStackFrames = 48;
+#else
 inline constexpr int kStackFrames = 16;
+#endif
 inline size_t FormatStackLine(char (&line)[2048], const CONTEXT& fault) noexcept {
   volatile size_t used = 0;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  constexpr char kTruncated[] = " (truncated)";
+  bool truncated = false;
+#endif
   const auto appendf = [&](const char* fmt, auto... args) {
     const int length = snprintf(line + used, sizeof(line) - used, fmt, args...);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    // Drop a partial frame and leave space for the marker, newline and NUL.
+    if (length < 0 || static_cast<size_t>(length) > sizeof(line) - used - sizeof(kTruncated) - 1) {
+      truncated = true;
+      return;
+    }
+#endif
     if (length > 0) used += std::min<size_t>(length, sizeof(line) - 2 - used);
   };
   appendf("[stack] %s pid=%lu tid=%lu", addon_version != nullptr ? addon_version : "unknown",
@@ -634,6 +650,12 @@ inline size_t FormatStackLine(char (&line)[2048], const CONTEXT& fault) noexcept
       } else {
         appendf(" 0x%llx", static_cast<unsigned long long>(context.Rip));
       }
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (truncated || frame + 1 == kStackFrames) {
+        truncated = true;
+        break;
+      }
+#endif
       DWORD64 image_base = 0;
       const PRUNTIME_FUNCTION function = RtlLookupFunctionEntry(context.Rip, &image_base, nullptr);
       if (function == nullptr) {
@@ -652,6 +674,12 @@ inline size_t FormatStackLine(char (&line)[2048], const CONTEXT& fault) noexcept
     appendf(" (walk faulted)");
   }
   --expected_fault_depth;
+#endif
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (truncated) {
+    memcpy(line + used, kTruncated, sizeof(kTruncated) - 1);
+    used += sizeof(kTruncated) - 1;
+  }
 #endif
   line[used] = '\n';
   line[used + 1] = '\0';

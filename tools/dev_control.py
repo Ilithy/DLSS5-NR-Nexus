@@ -392,6 +392,24 @@ class Client:
             return self._request(request, deadline)
         return self._mutation(request, deadline)
 
+    def sr_output_marker(self, action='status', *, stage=None, x=None, y=None, deadline=None):
+        """Read the SR and driver report, or mark the pre-NR SR or final NR surface briefly."""
+        if action == 'arm':
+            if stage not in ('sr', 'nr'):
+                raise ValueError('arm requires stage sr or nr')
+            if (x is not None or y is not None) and not all(type(v) is int and 0 <= v <= 0xffffffff for v in (x, y)):
+                raise ValueError('marker x and y must be supplied together as nonnegative 32-bit integers')
+        elif action not in ('status', 'stop') or stage is not None or x is not None or y is not None:
+            raise ValueError('sr_output_marker requires status, stop, or arm with stage')
+        request = dict(id=str(uuid.uuid4()), op='sr_output_marker', action=action)
+        if action == 'arm':
+            request['stage'] = stage
+            if x is not None:
+                request.update(x=x, y=y)
+        deadline = deadline if deadline is not None else time.monotonic() + self.timeout
+        if action == 'status':
+            return self._request(request, deadline)
+        return self._mutation(request, deadline)
 
     def upscaled_replay_capture(self, action, *, output_directory=None, frames=None, deadline=None):
         """Arm a bounded replay in an existing project D: tmp directory; observe or cancel it."""
@@ -423,11 +441,14 @@ def main():
     parser.add_argument('--confirm', action='store_true', help='Explicitly approve a returned configuration proposal')
     parser.add_argument('--tail-frames', type=int, help='inline-restore-roi only: capture 2–48 consecutive evaluations at the character ROI')
     parser.add_argument('--frames', type=int, help='upscaled-replay-capture arm only: 24 to 48 source frames')
+    parser.add_argument('--stage', choices=('sr', 'nr'), help='sr-output-marker arm only: output stage')
+    parser.add_argument('--x', type=int, help='sr-output-marker arm only: optional left pixel, requires --y')
+    parser.add_argument('--y', type=int, help='sr-output-marker arm only: optional top pixel, requires --x')
     parser.add_argument('--capture-id', help='Present handoff capture batch ID, required for arm and stop')
     parser.add_argument('--start-on-real-guides', action='store_true',
                         help='Wait up to 60 seconds for a Present with confirmed real guides')
     parser.add_argument('op', choices=('status', 'set', 'online-update', 'reset-nr', 'inline-restore-roi', 'present-handoff-capture',
-                                       'upscaled-replay-capture'))
+                                       'upscaled-replay-capture', 'sr-output-marker'))
     parser.add_argument('key', nargs='?')
     parser.add_argument('value', nargs='?', help='JSON typed value')
     args = parser.parse_args()
@@ -439,6 +460,8 @@ def main():
         parser.error('capture options require present-handoff-capture')
     if args.frames is not None and (args.op != 'upscaled-replay-capture' or args.key != 'arm'):
         parser.error('--frames requires upscaled-replay-capture arm')
+    if any(v is not None for v in (args.stage, args.x, args.y)) and (args.op != 'sr-output-marker' or args.key != 'arm'):
+        parser.error('--stage, --x and --y require sr-output-marker arm')
     journal_file = open(args.journal, 'x', encoding='utf-8') if args.journal else None
 
     def journal(kind, **values):
@@ -489,6 +512,13 @@ def main():
             if args.key != 'arm' and args.value is not None:
                 parser.error('output directory applies to arm only')
             response = client.upscaled_replay_capture(args.key, output_directory=args.value, frames=args.frames)
+        elif args.op == 'sr-output-marker':
+            if args.value is not None or args.query_id is not None or args.confirm:
+                parser.error('sr-output-marker accepts only status, stop, or arm with --stage and optional --x --y')
+            try:
+                response = client.sr_output_marker(args.key or 'status', stage=args.stage, x=args.x, y=args.y)
+            except ValueError as error:
+                parser.error(str(error))
         elif args.op == 'reset-nr':
             if args.key is not None or args.value is not None or args.query_id is not None or args.confirm:
                 parser.error('reset-nr accepts no setting, query or confirmation')

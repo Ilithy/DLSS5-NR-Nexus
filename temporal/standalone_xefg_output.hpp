@@ -733,6 +733,24 @@ class SwapChain final : public IDXGISwapChain4 {
     }
     const RelayAdmission admission{source, application};
     if (last_relay_admission_ && !admission.Follows(*last_relay_admission_)) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (xefg_stage_timing::Enabled()) {
+        const auto& previous = *last_relay_admission_;
+        TraceLoggingWrite(xefg_stage_timing::Provider(), "StandaloneXeFGRelaySourceRejected", TraceLoggingLevel(5),
+            TraceLoggingUInt64(reinterpret_cast<uintptr_t>(this), "Receiver"),
+            TraceLoggingUInt64(previous.source.epoch, "PreviousEpoch"),
+            TraceLoggingUInt64(previous.source.sequence, "PreviousSequence"),
+            TraceLoggingUInt32(previous.source.present_id, "PreviousPresentId"),
+            TraceLoggingUInt64(previous.application.buffer_generation, "PreviousGeneration"),
+            TraceLoggingUInt64(previous.application.application_attempt, "PreviousAttempt"),
+            TraceLoggingUInt64(application.buffer_generation, "Generation"),
+            TraceLoggingUInt64(application.application_attempt, "Attempt"),
+            TraceLoggingUInt64(source.epoch, "Epoch"), TraceLoggingUInt64(source.sequence, "Sequence"),
+            TraceLoggingUInt32(source.present_id, "PresentId"),
+            TraceLoggingUInt64(base.color_version, "ColorVersion"),
+            TraceLoggingInt32(DXGI_ERROR_INVALID_CALL, "Result"));
+      }
+#endif
       return DXGI_ERROR_INVALID_CALL;
     }
     try {

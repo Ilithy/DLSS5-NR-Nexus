@@ -94,7 +94,7 @@ class UpdatePreferencesFixtureTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.validate()
         with (mock.patch.object(runner.os, 'getppid', return_value=os.getppid() + 1),
-              mock.patch.object(runner.subprocess, 'run', return_value=mock.Mock(stdout=''))):
+              mock.patch.object(runner.subprocess, 'run', return_value=mock.Mock(stdout=b'[]'))):
             with self.assertRaisesRegex(ValueError, 'active acceptance wrapper'):
                 self.validate()
         self.config.unlink()
@@ -104,9 +104,10 @@ class UpdatePreferencesFixtureTests(unittest.TestCase):
 
     def test_acceptance_owner_allows_known_windows_python_launcher(self):
         owner_pid = os.getppid()
-        process = dict(ParentProcessId=owner_pid, ExecutablePath=sys.executable)
+        process = dict(ProcessId=owner_pid + 1, ParentProcessId=owner_pid, ExecutablePath=sys.executable)
         with (mock.patch.object(runner.os, 'getppid', return_value=owner_pid + 1),
-              mock.patch.object(runner.subprocess, 'run', return_value=mock.Mock(stdout=json.dumps(process)))):
+              mock.patch.object(runner.subprocess, 'run',
+                                return_value=mock.Mock(stdout=json.dumps([process]).encode('utf-8')))):
             self.assertTrue(runner.acceptance_owner_is_parent(owner_pid))
             self.assertFalse(runner.acceptance_owner_is_parent(owner_pid + 2))
 
@@ -1205,6 +1206,62 @@ with (patch.object(runner.normal_process, 'require_normal_context', report_conte
 
 
 class SteamLaunchTests(unittest.TestCase):
+    def test_process_inventory_preserves_non_ascii_paths_without_reader_thread_decoding(self):
+        process = dict(ProcessId=42, ParentProcessId=41, ExecutablePath=r'D:\游戏\仙剑七\Game.exe',
+                       CommandLine='"D:\\游戏\\仙剑七\\Game.exe" -nonce')
+        raw = json.dumps([process], ensure_ascii=False).encode('utf-8')
+        with mock.patch.object(runner.subprocess, 'run', return_value=mock.Mock(stdout=raw)) as query:
+            self.assertEqual(runner.process_inventory(process['ExecutablePath']), [process])
+        command = query.call_args.args[0][-1]
+        self.assertIn('[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)', command)
+        self.assertIn("$ErrorActionPreference = 'Stop'", command)
+        self.assertIn('ConvertTo-Json -InputObject $rows', command)
+        self.assertNotIn('encoding', query.call_args.kwargs)
+        self.assertNotIn('text', query.call_args.kwargs)
+        self.assertTrue(query.call_args.kwargs['check'])
+
+    def test_process_inventory_accepts_only_an_explicit_empty_list_as_no_process(self):
+        for raw in (None, b'', b'  ', b'null', b'{}', b'[{}]', '仙剑'.encode('gbk')):
+            with self.subTest(raw=raw), mock.patch.object(runner.subprocess, 'run',
+                    return_value=mock.Mock(stdout=raw)), self.assertRaises(ValueError):
+                runner.query_processes('ProcessId=42')
+        with mock.patch.object(runner.subprocess, 'run', return_value=mock.Mock(stdout=b'[]\r\n')):
+            self.assertEqual(runner.query_processes('ProcessId=42'), [])
+
+    def test_broken_steam_recovery_retains_original_error_and_waits_for_verified_absence(self):
+        import steam_game
+
+        with project_temporary_directory() as temp:
+            out = Path(temp)
+            cfg, final = dict(executable='Game.exe', steam_scene='continue-103'), {}
+            runner.dump(out / 'startup-pending.json', dict(deadline=20))
+            with mock.patch.object(steam_game, 'recover_launch', side_effect=AttributeError('reader failure')):
+                owned = runner.recovery_owner(cfg, out, None, final)
+            self.assertIsNone(owned)
+            self.assertIn('AttributeError', final['startup_attribution_error'])
+            self.assertIn('reader failure', final['startup_attribution_traceback'])
+            deadline = runner.pending_startup_deadline(out, owned)
+            with (mock.patch.object(runner.time, 'monotonic', side_effect=[19, 20, 22, 24]),
+                  mock.patch.object(runner.time, 'sleep') as delay,
+                  mock.patch.object(runner, 'process_inventory',
+                      side_effect=[ValueError('invalid process bytes'), [dict(ProcessId=42)], [], []]) as inventory,
+                  mock.patch.object(runner.desktop, 'same_process') as same,
+                  mock.patch('builtins.print') as report):
+                self.assertTrue(runner.confirm_game_exit(cfg, out, owned, deadline))
+            self.assertEqual(inventory.call_count, 4)
+            self.assertEqual(delay.call_count, 3)
+            same.assert_not_called()
+            report.assert_called_once_with('HUMAN_INTERVENTION_REQUIRED=' + str(out), flush=True)
+            error = json.loads((out / 'exit-inventory-error.json').read_text(encoding='utf-8'))
+            self.assertIn('invalid process bytes', error['traceback'])
+            self.assertIn('ValueError', error['error'])
+
+    def test_attached_process_exit_does_not_delay_for_another_inventory(self):
+        with (mock.patch.object(runner.desktop, 'same_process', return_value=False),
+              mock.patch.object(runner, 'wait_for_fixture_exit') as wait):
+            self.assertTrue(runner.confirm_game_exit({}, Path('.'), dict(pid=42), None))
+            wait.assert_not_called()
+
     def test_only_verified_ancestry_can_be_claimed(self):
         root = dict(pid=10, created=100)
         game = dict(ProcessId=12, ParentProcessId=11)
@@ -1408,6 +1465,52 @@ class RecoveryTests(unittest.TestCase):
 
 
 class ScriptBackendTests(unittest.TestCase):
+    def test_upscaler_probe_requires_smoke_and_game_getters_without_a_preinstalled_bridge(self):
+        with project_temporary_directory() as directory:
+            root = Path(directory)
+            cfg = dict(game='witcher3', install=directory, scenario='smoke', control_backend='script')
+            self.assertFalse(runner.supports_upscaler_probe(cfg))
+            scripts = root / 'content/content0/scripts'
+            (scripts / 'engine').mkdir(parents=True)
+            (scripts / 'game').mkdir()
+            (scripts / 'game/commonGame.ws').write_text('import final function GetInGameConfigWrapper();')
+            (scripts / 'game/inGameConfigWrapper.ws').write_text('import final function GetVarValue();')
+            engine = scripts / 'engine/game.ws'
+            engine.write_text(''.join('import final function Get' + name + 'Enabled();' for name in
+                                      ('DLSS', 'FSR', 'XESS', 'TAA', 'DLSSRR', 'DLSSG', 'FSRFramegen', 'XESSFG', 'PT', 'RT')))
+            self.assertFalse(runner.supports_upscaler_probe(cfg))
+            engine.write_text(engine.read_text() + 'import final function GetFSRVersion();')
+            self.assertTrue(runner.supports_upscaler_probe(cfg))
+            for change in (dict(scenario='menu'), dict(control_backend='desktop'), dict(game='stray')):
+                self.assertFalse(runner.supports_upscaler_probe({**cfg, **change}))
+            (root / 'Mods/modNRNexusTestBridge').mkdir(parents=True)
+            self.assertFalse(runner.supports_upscaler_probe(cfg))
+
+    def test_script_smoke_upscaler_receipt_precedes_capture_and_preserves_empty_version(self):
+        with project_temporary_directory() as directory:
+            root = Path(directory)
+            session = runner.Session(dict(executable=str(root / 'game.exe'), logs=[],
+                                          control_backend='script', witcher_upscaler_probe=True), root)
+            session.window = dict(pid=27)
+            session.script_bridge_endpoint_recorded = True
+            report = root / 'game-upscaler.json'
+            session.capture_hold = mock.Mock(side_effect=lambda: self.assertTrue(report.is_file()))
+            for method in ('main_menu', 'check_mod', 'load_save', 'wait_scene', 'scene_health', 'request_exit'):
+                setattr(session, method, mock.Mock())
+            with mock.patch.object(session.debugger, 'exec_bridge',
+                    side_effect=lambda _, token: 'NRNX|' + token + '|upscaler|false|0|TRUE|0|false|0|0|0|0|1|3|') as call:
+                session.smoke()
+                observed = json.loads(report.read_text())
+                self.assertEqual(observed['pid'], 27)
+                self.assertEqual(observed['enabled'], dict(dlss=False, fsr=False, xess=True, taa=False,
+                                 rr=False, dlss_fg=False, fsr_fg=False, xess_fg=False, pt=False, rt=True))
+                self.assertEqual((observed['graphics_aa_mode'], observed['fsr_version']), ('3', ''))
+                call.assert_called_once_with('NRNX_TestBridgeUpscaler', observed['request_id'])
+                session.capture_hold.assert_called_once_with()
+                session.cfg['witcher_upscaler_probe'] = False
+                session.smoke()
+                call.assert_called_once()
+
     def test_manual_ime_uses_legacy_backend_without_script_mod_staging(self):
         with mock.patch.object(runner.temporary_mod, 'TemporaryScriptMod') as mod:
             lease, files = runner.stage_script_mod(

@@ -633,7 +633,12 @@ inline int Run(const char* project_id_path, const wchar_t* ffx_path = nullptr, c
         }
         gpu.Transition(output.Get(), OUTPUT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         const auto previous = sr::Snapshot();
+#if defined(NR_NEXUS_DEV_CONTROL)
+        const auto forwards = hooks.counters.forwarded.load();
+        const auto replacements = hooks.counters.replaced.load();
+#else
         (void)hooks;
+#endif
         auto owner = dlss::SessionDx12::ForDevice(identity);
         auto* runtime = owner != nullptr ? owner->Read(nullptr) : nullptr;
         Check(runtime != nullptr, "the live SR device session is available");
@@ -646,6 +651,11 @@ inline int Run(const char* project_id_path, const wchar_t* ffx_path = nullptr, c
         Check(observed.evaluations == previous.evaluations + translated && observed.successes == previous.successes + translated
                   && (!translated || (observed.active && observed.source == source && observed.create_preset == 11))
                   && (step < 4 || observed.creates == previous.creates), "one selected SR writer, no retry of the failed feature");
+#if defined(NR_NEXUS_DEV_CONTROL)
+        Check(hooks.counters.forwarded.load() == forwards + (!translated && !rejected)
+                  && hooks.counters.replaced.load() == replacements + translated,
+              "no dispatch of the original after starting DLSS evaluation");
+#endif
         gpu.Transition(output.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, OUTPUT);
         for (auto* input : {color.Get(), motion.Get(), depth.Get()}) {
           gpu.Transition(input, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, INPUT);

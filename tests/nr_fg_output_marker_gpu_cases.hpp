@@ -15,6 +15,7 @@
 #include <cstring>
 #include <filesystem>
 #include <iostream>
+#include <memory>
 #include <vector>
 
 #include <nr_fg_output_marker.hpp>
@@ -88,12 +89,56 @@ inline int Run() {
     runtime::nr_foveated_enabled = false;
     std::cout << "PASS Foveated marker command scope CPU+MOCK\n";
 
+    namespace sr = renodx::addons::dlss5::sr;
+    constexpr uint32_t width = 256, height = 192;
+    constexpr marker::Region shifted{.x = 0, .y = height - marker::kMarkerHeight};
+    const control::Json arm_sr{{"id", "sr-arm"}, {"op", "sr_output_marker"}, {"action", "arm"}, {"stage", "sr"}};
+    Check(control::Execute(arm_sr)["reason"] == "no_active_dx12_sr", "SR marker requires an actual SR observation");
+    const sr::Binding binding{.token = 20, .source = sr::Source::XESS, .api = sr::Api::DX12,
+        .requested = {.enabled = true, .preset = 11}, .create_preset = 11, .create_quality = 2,
+        .output_width = width, .output_height = height};
+    sr::ObserveEvaluation(binding, nullptr, NVSDK_NGX_Result_Success);
+    auto arm_valid = arm_sr;
+    arm_valid["id"] = "sr-valid";
+    const auto sr_begin = control::Execute(arm_valid);
+    const auto sr_status = control::Execute({{"id", "sr-query"}, {"op", "sr_output_marker"}, {"action", "status"}});
+    Check(sr_begin["ok"] && sr_status["sr"]["source"] == "XeSS" && sr_status["sr"]["create_preset"] == 11
+              && sr_status["marker"]["recorded"] == 0 && sr_status["marker"]["token"] == 20
+              && sr_status["marker"]["roi"]["x"] == width / 4 && sr_status["marker"]["roi"]["y"] == height / 3
+              && sr_status["driver"].contains("preset_overridden") && control::Execute(arm_valid) == sr_begin,
+          "SR control identifies the selected invocation, distinguishes requests and driver evidence, and replays receipts");
+    Check(control::Execute({{"id", "sr-invalid"}, {"op", "sr_output_marker"}, {"action", "arm"}, {"stage", "fg"}})["reason"]
+              == "invalid_sr_marker_request", "SR marker refuses unknown stages");
+    Check(control::Execute({{"id", "sr-stop"}, {"op", "sr_output_marker"}, {"action", "stop"}})["marker"]["stopped"],
+          "SR marker stops independently of frame generation");
+    unsigned serial = 0;
+    const auto positioned = [&](control::Json coordinates) {
+      auto request = arm_sr;
+      request["id"] = "sr-origin-" + std::to_string(++serial);
+      request.update(coordinates);
+      return control::Execute(request);
+    };
+    Check(positioned({{"x", 0u}})["reason"] == "invalid_sr_marker_request"
+              && positioned({{"x", -1}, {"y", 0u}})["reason"] == "invalid_sr_marker_request"
+              && positioned({{"x", 1.5}, {"y", 0u}})["reason"] == "invalid_sr_marker_request"
+              && positioned({{"x", 1ull << 32}, {"y", 0u}})["reason"] == "invalid_sr_marker_request",
+          "marker coordinates require two unsigned pixel indices without truncation");
+    Check(positioned({{"x", UINT32_MAX}, {"y", 0u}})["reason"] == "marker_out_of_bounds"
+              && positioned({{"x", 0u}, {"y", shifted.y + 1}})["reason"] == "marker_out_of_bounds",
+          "out-of-bounds markers cannot wrap into the target");
+    const auto origin = positioned({{"x", shifted.x}, {"y", shifted.y}});
+    Check(origin["ok"] && origin["marker"]["roi"] == control::Json{{"x", shifted.x}, {"y", shifted.y},
+              {"width", shifted.width}, {"height", shifted.height}},
+          "marker may touch the exact output edge and reports its rectangle");
+    Check(control::Execute({{"id", "sr-origin-stop"}, {"op", "sr_output_marker"}, {"action", "stop"}})
+              ["marker"]["roi"] == origin["marker"]["roi"], "stopping preserves the recorded origin");
+    sr::Forget(binding);
+
     ComPtr<ID3D12Debug> debug;
     if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)))) debug->EnableDebugLayer();
     Gpu gpu(false);
     ComPtr<ID3D12InfoQueue> info;
     gpu.device.As(&info);
-    constexpr uint32_t width = 256, height = 192;
     const auto texture = [&](DXGI_FORMAT format, D3D12_RESOURCE_FLAGS flags) {
       const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
       const D3D12_RESOURCE_DESC desc{.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -175,6 +220,65 @@ inline int Run() {
         Check(submission::ResourceReleasable(object), "completed and retired marker recording releases GPU objects");
       }
     }
+    auto scratch = texture(DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    auto workset = std::make_unique<runtime::FinalResources>();
+    workset->hdr_mode = 1;
+    runtime::SrOutputMarker witness;
+    witness.Arm(binding, false, runtime::SteadyNowNs(), shifted);
+    witness.sequence = 1;
+    gpu.Transition(target.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
+    gpu.UploadTexture(target.Get(), transfer, reinterpret_cast<const uint8_t*>(original.data()),
+        original.size() * sizeof(uint16_t), width * 8);
+    gpu.Transition(target.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    gpu.Transition(scratch.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+    witness.Record(gpu.device.Get(), gpu.list.Get(), workset.get(), scratch.Get(), target.Get());
+    runtime::CopyMip0(gpu.list.Get(), scratch.Get(), target.Get());
+    gpu.Transition(scratch.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    gpu.RecordTextureReadback(scratch.Get(), transfer);
+    gpu.Submit();
+    std::vector<uint8_t> translated(refresh.size());
+    std::memcpy(translated.data(), original.data(), translated.size());
+    for (uint32_t y = 0; y < shifted.height; ++y) {
+      for (uint32_t x = 0; x < shifted.width; ++x) {
+        const auto src = ((region.y + y) * width + region.x + x) * 8;
+        const auto dst = ((shifted.y + y) * width + shifted.x + x) * 8;
+        std::memcpy(translated.data() + dst, refresh.data() + src, 6);
+      }
+    }
+    Check(gpu.ReadTexture(transfer) == translated && witness.window.recorded == 1,
+          "NR copy-in reads the translated RGB marker from the actual SR output and keeps the original alpha");
+    witness.window.Stop("explicit_stop");
+    witness.Arm(binding, true, runtime::SteadyNowNs(), shifted);
+    witness.sequence = 2;
+    witness.Record(gpu.device.Get(), gpu.list.Get(), workset.get(), scratch.Get(), target.Get());
+    gpu.Transition(target.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+    runtime::CopyMip0(gpu.list.Get(), target.Get(), scratch.Get());
+    gpu.Transition(target.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    gpu.RecordTextureReadback(target.Get(), transfer);
+    gpu.Submit();
+    const auto marked = gpu.ReadTexture(transfer);
+    Check(marked.size() == refresh.size() && witness.window.request_generation == 2 && witness.window.recorded == 1,
+          "the NR copy-back records an independent final marker");
+    for (uint32_t y = 0; y < height; ++y) {
+      for (uint32_t x = 0; x < width; ++x) {
+        const auto offset = (static_cast<size_t>(y) * width + x) * 8;
+        const bool inside = x >= shifted.x && x < shifted.x + shifted.width
+            && y >= shifted.y && y < shifted.y + shifted.height;
+        Check((std::memcmp(marked.data() + offset, translated.data() + offset, 6) != 0) == inside
+                  && std::memcmp(marked.data() + offset + 6, translated.data() + offset + 6, 2) == 0,
+              "the inverse post-NR code changes only ROI RGB while retaining every alpha");
+      }
+    }
+    for (const auto& stamp : workset->sr_output_markers) {
+      Check(stamp != nullptr && stamp->target.Get() == scratch.Get() && submission::ResourceReleasable(stamp.get()),
+            "markers retire by recording and retain only workset scratch");
+    }
+    witness.height = height - 1;
+    witness.Record(gpu.device.Get(), gpu.list.Get(), workset.get(), scratch.Get(), target.Get());
+    Check(witness.window.stopped && witness.window.recorded == 1
+              && std::string_view(witness.window.reason) == "marker_out_of_bounds",
+          "revalidate the effective height before another GPU write");
+    std::cout << "PASS SR and NR marker evidence=WARP translated pre-copy and post-copy pixels\n";
     auto pq_target = texture(DXGI_FORMAT_R10G10B10A2_UNORM, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
     auto pq_transfer = gpu.CreateTextureTransfer(pq_target.Get());
     std::vector<uint32_t> pq_original(static_cast<size_t>(width) * height);

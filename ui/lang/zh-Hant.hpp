@@ -35,8 +35,6 @@ inline constexpr Translation kZhHant[] = {
     {"Scaling ratio", "縮放比例"},
     {"With estimation off, only frames with game motion and depth can generate extra frames.", "關閉光流估算時，只有遊戲同時提供動態向量和深度的影格才能補幀。"},
     {"Match single-view guides", "按單一視圖比對引導"},
-    {"Try this in DX12 games with one full-screen view if post-processing prevents matching the game's motion vectors and depth to the displayed frame.", "適用於只有一個全螢幕視圖的 DX12 遊戲。如果後製處理導致遊戲提供的動態向量和深度無法與顯示影格配對，可嘗試開啟。"},
-    {"Multiple views, off-screen rendering or menus can cause a wrong match. Turn this off to require a verified match.", "多視角、離屏算繪或選單可能導致配對錯誤。關閉後只使用能確認與顯示影格對應的引導。"},
     {"Optical flow estimation", "光流估算"},
     {"Enable optical flow estimation to use independent frame generation.", "需開啟光流估算開關"},
     {"Estimate motion with Nexus optical flow when game motion vectors are unavailable.", "遊戲未提供可用的動作向量時，使用 Nexus 光流估算動作。"},

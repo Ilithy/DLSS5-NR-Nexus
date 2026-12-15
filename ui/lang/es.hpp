@@ -35,8 +35,6 @@ inline constexpr Translation kEs[] = {
     {"Scaling ratio", "Factor de escala"},
     {"With estimation off, only frames with game motion and depth can generate extra frames.", "Sin estimación, solo se generan fotogramas adicionales si el juego proporciona profundidad y vectores de movimiento."},
     {"Match single-view guides", "Asociar datos de una sola vista"},
-    {"Try this in DX12 games with one full-screen view if post-processing prevents matching the game's motion vectors and depth to the displayed frame.", "Pruébalo en juegos DX12 con una sola vista a pantalla completa si el posprocesado impide asociar los vectores de movimiento y la profundidad del juego al fotograma mostrado."},
-    {"Multiple views, off-screen rendering or menus can cause a wrong match. Turn this off to require a verified match.", "Varias vistas, el renderizado fuera de pantalla o los menús pueden provocar una asociación incorrecta. Desactívalo para exigir una coincidencia verificada."},
     {"Optical flow estimation", "Estimación por flujo óptico"},
     {"Enable optical flow estimation to use independent frame generation.", "Activa la estimación por flujo óptico para usar la generación de fotogramas independiente."},
     {"Estimate motion with Nexus optical flow when game motion vectors are unavailable.", "Estima el movimiento mediante el flujo óptico de Nexus si el juego no proporciona vectores de movimiento."},

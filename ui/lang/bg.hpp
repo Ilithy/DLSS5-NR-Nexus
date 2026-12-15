@@ -35,8 +35,6 @@ inline constexpr Translation kBg[] = {
     {"Scaling ratio", "Коефициент на мащабиране"},
     {"With estimation off, only frames with game motion and depth can generate extra frames.", "При изключена оценка допълнителни кадри се генерират само ако играта подава вектори на движение и дълбочина."},
     {"Match single-view guides", "Съпоставяне при един изглед"},
-    {"Try this in DX12 games with one full-screen view if post-processing prevents matching the game's motion vectors and depth to the displayed frame.", "Опитайте в DX12 игри с един изглед на цял екран, ако последващата обработка пречи векторите на движение и дълбочината от играта да се свържат с показания кадър."},
-    {"Multiple views, off-screen rendering or menus can cause a wrong match. Turn this off to require a verified match.", "Няколко изгледа, рендиране извън екрана или менюта могат да доведат до грешен избор. Изключете за стриктна проверка на съответствието."},
     {"Optical flow estimation", "Оценка чрез оптичен поток"},
     {"Enable optical flow estimation to use independent frame generation.", "Включете оценката чрез оптичен поток, за да използвате независимо генериране на кадри."},
     {"Estimate motion with Nexus optical flow when game motion vectors are unavailable.", "Оценява движението чрез оптичния поток на Nexus, когато няма вектори от играта."},

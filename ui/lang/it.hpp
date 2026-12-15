@@ -35,8 +35,6 @@ inline constexpr Translation kIt[] = {
     {"Scaling ratio", "Fattore di scala"},
     {"With estimation off, only frames with game motion and depth can generate extra frames.", "Con la stima disattivata è possibile generare fotogrammi aggiuntivi solo quando il gioco fornisce vettori di movimento e profondità."},
     {"Match single-view guides", "Associa dati di una vista singola"},
-    {"Try this in DX12 games with one full-screen view if post-processing prevents matching the game's motion vectors and depth to the displayed frame.", "Prova nei giochi DX12 con una sola vista a schermo intero se la post-elaborazione impedisce di associare i vettori di movimento e la profondità del gioco al fotogramma visualizzato."},
-    {"Multiple views, off-screen rendering or menus can cause a wrong match. Turn this off to require a verified match.", "Più viste, rendering fuori schermo o menu possono causare abbinamenti errati. Disattiva per richiedere una corrispondenza verificata."},
     {"Optical flow estimation", "Stima del flusso ottico"},
     {"Enable optical flow estimation to use independent frame generation.", "Attiva la stima del flusso ottico per usare la generazione indipendente dei fotogrammi."},
     {"Estimate motion with Nexus optical flow when game motion vectors are unavailable.", "Stima il movimento con il flusso ottico di Nexus quando mancano i vettori di movimento del gioco."},

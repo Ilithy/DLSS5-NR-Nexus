@@ -255,6 +255,19 @@ the AMD and Intel SDKs listed above. They use local ABI declarations to
 read calls to the game's existing runtimes. No game DLL, Intel XeSS-SR
 binary or third-party upscaler implementation is included with these adapters.
 
+The standalone FSR 2 adapters in `sr/fsr2*.hpp` use local declarations of
+the public x64 interfaces documented in [FSR 2.0.1](https://github.com/GPUOpen-Effects/FidelityFX-FSR2/tree/v2.0.1/src/ffx-fsr2-api)
+through [FSR 2.2.1](https://github.com/GPUOpen-Effects/FidelityFX-FSR2/tree/v2.2.1/src/ffx-fsr2-api)
+([MIT license](https://github.com/GPUOpen-Effects/FidelityFX-FSR2/blob/v2.2.1/LICENSE.txt),
+Copyright (c) 2022-2023 Advanced Micro Devices, Inc. All rights reserved.)
+and AMD's [DX11 backend interface](https://github.com/GPUOpen-Effects/FidelityFX-FSR2-Unity-URP/blob/main/src/patch/0001-fsr-2.2-dx11-backend.patch)
+([MIT license](https://github.com/GPUOpen-Effects/FidelityFX-FSR2-Unity-URP/blob/main/LICENSE),
+Copyright (c) 2023 Advanced Micro Devices, Inc. All Rights Reserved.).
+These are interface references. The adapters read the game's descriptors
+and translate supported calls to DLSS. The DX11 render graph matcher uses
+shader checksums and resource bindings observed at runtime. No FSR 2 SDK
+source, shader bytecode, engine plug-in or game assets are bundled.
+
 ### NVIDIA Maxine Video Frame Generation
 
 The local Nexus candidate with NVIDIA VFG includes the unmodified Windows x64

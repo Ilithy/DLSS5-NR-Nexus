@@ -35,8 +35,6 @@ inline constexpr Translation kTr[] = {
     {"Scaling ratio", "Ölçeklendirme oranı"},
     {"With estimation off, only frames with game motion and depth can generate extra frames.", "Tahmin kapalıyken yalnızca oyundan hareket vektörleri ve derinlik alınan kareler için ek kareler üretilebilir."},
     {"Match single-view guides", "Tek görünüm verilerini eşleştir"},
-    {"Try this in DX12 games with one full-screen view if post-processing prevents matching the game's motion vectors and depth to the displayed frame.", "Tek tam ekran görünümü olan DX12 oyunlarında son işleme, oyunun hareket vektörlerini ve derinliğini gösterilen kareyle eşleştirmeyi engelliyorsa deneyin."},
-    {"Multiple views, off-screen rendering or menus can cause a wrong match. Turn this off to require a verified match.", "Birden fazla görünüm, ekran dışı işleme veya menüler yanlış eşleştirmeye yol açabilir. Yalnızca doğrulanmış eşleşmeleri kullanmak için kapatın."},
     {"Optical flow estimation", "Optik akış tahmini"},
     {"Enable optical flow estimation to use independent frame generation.", "Bağımsız kare üretimi için optik akış tahminini etkinleştirin."},
     {"Estimate motion with Nexus optical flow when game motion vectors are unavailable.", "Oyun hareket vektörleri yoksa Nexus optik akışıyla hareketi tahmin eder."},

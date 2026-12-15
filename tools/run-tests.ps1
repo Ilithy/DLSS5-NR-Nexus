@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('all','update','update-lifecycle','report','branding','ui','dev-control','presets','unicode-input','native','lastgasp','sdr-policy','hdr-policy','scope','config','constants','control-mask','control-mask-execution','vulkan-control-mask','vulkan-look-accumulation','foveated-nr','fg-xefg','fg-native','look-motion-ring','lifecycle','bridge-motion','dx11-present-native','stage-plan','edit-reuse-policy','present-frame-policy','capability-policy','adaptive-resolution','copy-slots','temporal-guides','standalone-camera','standalone-xefg','standalone-vfg','standalone-depth-dx11','host-gui-dx12','temporal-submission','temporal-media','temporal-opti-ffx','temporal-ffx-vulkan','sr-policy','sr-driver','sr-ffx-dx12','sr-xess-dx12')]
+    [ValidateSet('all','update','update-lifecycle','report','branding','ui','dev-control','presets','unicode-input','native','lastgasp','sdr-policy','hdr-policy','scope','config','constants','control-mask','control-mask-execution','vulkan-control-mask','vulkan-look-accumulation','foveated-nr','fg-xefg','fg-native','look-motion-ring','lifecycle','bridge-motion','dx11-present-native','stage-plan','edit-reuse-policy','present-frame-policy','capability-policy','adaptive-resolution','copy-slots','temporal-guides','standalone-camera','standalone-xefg','standalone-vfg','standalone-depth-dx11','host-gui-dx12','temporal-submission','temporal-media','temporal-opti-ffx','temporal-ffx-vulkan','sr-policy','sr-driver','sr-ffx-dx12','sr-fsr2-dx12','sr-fsr2-dx11','sr-compute-batch-dx11','sr-fsr2-rhi-dx11','sr-xess-dx12')]
     [string[]]$Suite = @('all'),
     [string]$SourceRoot = (Split-Path $PSScriptRoot -Parent),
     [string]$HostRoot = (Join-Path (Split-Path $PSScriptRoot -Parent) '.local/renodx'),
@@ -30,7 +30,7 @@ param(
     [string]$NativeNgxSrRuntimePath,
     [ValidateNotNullOrEmpty()][string]$NativeFfxSrRuntimePath,
     [ValidateNotNullOrEmpty()][string]$NativeXessSrRuntimePath,
-    [ValidateSet('dlaa','sr','stage-resolution','same-stage-resolution','render-stage-resolution','present-stage-resolution','ordinary-watchdog','ordinary-present-watchdog','ordinary-present-prequeue','edit-reuse-production','foveated-upscaled','foveated-upscaled-sdr-dual','adaptive','adaptive-hardware','adaptive-native-ngx','adaptive-native-snippet')][string[]]$BridgeCase = @(),
+    [ValidateSet('dlaa','sr','stage-resolution','same-stage-resolution','render-stage-resolution','present-stage-resolution','ordinary-watchdog','ordinary-present-watchdog','ordinary-present-prequeue','edit-reuse-production','foveated-upscaled','foveated-upscaled-sdr-dual','adaptive','adaptive-hardware','adaptive-native-ngx','adaptive-native-snippet','sr-runtime-dx11')][string[]]$BridgeCase = @(),
     [switch]$BuildOnly,
     [ValidateSet('Standard','Full','Acceptance')][string]$RetentionMode = $(if ($env:NR_NEXUS_TEST_RETENTION) { $env:NR_NEXUS_TEST_RETENTION } else { 'Standard' }),
     [switch]$SoftwareOnly
@@ -90,11 +90,15 @@ $sources = [ordered]@{
     'sr-policy'='sr_policy_tests'
     'sr-driver'='sr_driver_tests'
     'sr-ffx-dx12'='sr_ffx_dx12_tests'
+    'sr-fsr2-dx12'='sr_fsr2_dx12_tests'
+    'sr-fsr2-dx11'='sr_fsr2_dx11_tests'
+    'sr-compute-batch-dx11'='sr_compute_batch_dx11_tests'
+    'sr-fsr2-rhi-dx11'='sr_fsr2_rhi_dx11_tests'
     'sr-xess-dx12'='sr_xess_dx12_tests'
 }
 $executionPolicySuites = @('edit-reuse-policy','present-frame-policy','capability-policy')
 $dependencyCheckedSuites = $executionPolicySuites + @('adaptive-resolution')
-$macroSuites = @('fg-native','look-motion-ring','bridge-motion','dx11-present-native','adaptive-resolution','vulkan-control-mask','update','update-lifecycle','lastgasp','temporal-guides','temporal-submission','standalone-camera','standalone-xefg','standalone-vfg','temporal-media','temporal-opti-ffx','temporal-ffx-vulkan','sr-policy','sr-driver','sr-ffx-dx12','sr-xess-dx12')
+$macroSuites = @('fg-native','look-motion-ring','bridge-motion','dx11-present-native','adaptive-resolution','vulkan-control-mask','update','update-lifecycle','lastgasp','temporal-guides','temporal-submission','standalone-camera','standalone-xefg','standalone-vfg','temporal-media','temporal-opti-ffx','temporal-ffx-vulkan','sr-policy','sr-driver','sr-ffx-dx12','sr-fsr2-dx12','sr-fsr2-dx11','sr-compute-batch-dx11','sr-fsr2-rhi-dx11','sr-xess-dx12')
 if ($Suite -contains 'all') {
     $Suite = @($sources.Keys | Where-Object { $_ -notin @('vulkan-look-accumulation','dx11-present-native') -or $Suite -contains $_ })
 }
@@ -177,8 +181,8 @@ if ($VulkanNativeNgx -and $SoftwareOnly) { throw '-VulkanNativeNgx requires a na
 $bridgeCases = if ($BridgeCase.Count) { $BridgeCase }
     elseif ($SoftwareOnly) { @('', 'ordinary-present-prequeue') }
     else { @('') }
-$bridgeNativeNgx = @($bridgeCases | Where-Object { $_ -in @('adaptive-native-ngx','adaptive-native-snippet') }).Count -gt 0
-if ($SoftwareOnly -and @($BridgeCase | Where-Object { $_ -in @('adaptive-hardware','adaptive-native-ngx','adaptive-native-snippet') }).Count) {
+$bridgeNativeNgx = @($bridgeCases | Where-Object { $_ -in @('adaptive-native-ngx','adaptive-native-snippet','sr-runtime-dx11') }).Count -gt 0
+if ($SoftwareOnly -and @($BridgeCase | Where-Object { $_ -in @('adaptive-hardware','adaptive-native-ngx','adaptive-native-snippet','sr-runtime-dx11') }).Count) {
     throw 'Explicit Bridge hardware cases conflict with -SoftwareOnly; no hardware or WARP fallback is permitted.'
 }
 $nativeNgxCases = @('control-mask-native-ngx','control-mask-native-ngx-toggle','control-mask-native-ngx-toggle-rgb',
@@ -322,9 +326,10 @@ foreach ($item in $Suite) {
         $arguments += "/I$HostRoot/external/reshade/include"
     }
     $link = $libraries
+    if ($item -in @('sr-compute-batch-dx11','sr-fsr2-rhi-dx11')) { $link += 'd3dcompiler.lib' }
     if ($item -in @('temporal-ffx-vulkan','sr-policy','sr-driver')) { $link = @() }
     if ($item -eq 'sr-policy') { $arguments += "/I$HostRoot/external/DLSS/include" }
-    if ($item -in @('sr-ffx-dx12','sr-xess-dx12')) {
+    if ($item -in @('sr-fsr2-rhi-dx11','sr-ffx-dx12','sr-fsr2-dx12','sr-fsr2-dx11','sr-xess-dx12')) {
         $arguments += @('/DWIN32=1', "/I$HostRoot/external/gtl/include")
         $link += 'user32.lib'
     }
@@ -511,7 +516,7 @@ foreach ($item in $Suite) {
                 $bridgeArguments = @()
                 $suffix = ''
                 if ($case) { $bridgeArguments += "--$case"; $suffix = "-$case" }
-                if ($case -in @('adaptive-native-ngx','adaptive-native-snippet')) {
+                if ($case -in @('adaptive-native-ngx','adaptive-native-snippet','sr-runtime-dx11')) {
                     $runtimeLink = Join-Path $directory 'nvngx_dlssnr.dll'
                     $srRuntimeLink = Join-Path $directory 'nvngx_dlss.dll'
                     if ((Test-Path -LiteralPath $runtimeLink) -or (Test-Path -LiteralPath $srRuntimeLink)) {

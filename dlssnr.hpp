@@ -110,6 +110,8 @@
 #include "runtime_image.hpp"
 #include "sr/driver.hpp"
 #include "sr/ffx_dx12.hpp"
+#include "sr/fsr2.hpp"
+#include "sr/rhi_dx11.hpp"
 #include "sr/xess_dx12.hpp"
 #include "nr_model.hpp"
 #include "stage_plan.hpp"
@@ -1657,6 +1659,11 @@ inline bool original_nr_face_verified = false;  // Guarded by runtime_mutex.
 // Distinguishes local original-runtime Init lifetimes even if its image and
 // recording face survive. Guarded by runtime_mutex.
 inline uint64_t original_nr_init_generation = 0;
+// Only an independent factory device belongs exclusively to the D3D11
+// bridge. The bridge holds this native face, and a successful ordinary NR
+// Init on it owns just that device context. Both are under runtime_mutex.
+inline ID3D12Device* independent_bridge_device = nullptr;
+inline uint64_t bridge_nr_init_generation = 0;
 inline std::array<NrSignedCreateKey, 8> nr_signed_create_routes{};
 inline uint32_t nr_signed_create_route_next = 0;
 // The same device with ReShade's wrapper peeled off, for IDENTITY only.
@@ -2602,7 +2609,6 @@ inline constexpr PreSrSelection nr_before_upscale{};
 // The Present hook point's settings (defaults:: explains each).
 inline std::atomic_uint32_t present_guides = defaults::kPresentGuides;
 inline std::atomic_uint32_t independent_fg_enabled{0};
-inline std::atomic_bool native_guide_single_view{false};
 inline std::atomic_uint32_t native_dlaa_enabled{0};
 inline std::atomic_bool temporal_guide_estimation_enabled{false};
 
@@ -2657,7 +2663,7 @@ inline std::atomic_bool standalone_xefg_present_pacing{defaults::kStandaloneXeFG
 inline std::atomic_bool standalone_xefg_dx11_copy_order{defaults::kStandaloneXeFGDx11CopyOrder};
 inline std::atomic_bool standalone_xefg_high_priority_display_queue{defaults::kStandaloneXeFGHighPriorityDisplayQueue};
 inline std::atomic_uint32_t standalone_xefg_high_multiplier_pacing{defaults::kStandaloneXeFGHighMultiplierPacing};
-inline constexpr std::array<std::string_view, 39> independent_temporal_parameters{
+inline constexpr std::array<std::string_view, 38> independent_temporal_parameters{
     "NRNativeDlaa", "NRMotionEstimator", "NRAmdAnalysisDetail", "NRAmdAnalysisSize",
     "NRAmdAnalysisWidth", "NRAmdAnalysisPercent", "NRAmdFlowRefinement", "NRNvofPreset", "NRNvofOutputGrid",
     "NRNvofAnalysisWidth", "NRNvofTemporalHints", "NRNvofAnalysisSize", "NRNvofSourcePercent",
@@ -2672,8 +2678,7 @@ inline constexpr std::array<std::string_view, 39> independent_temporal_parameter
     ui::independent_fg_panel::kVfgDynamicKey, ui::independent_fg_panel::kVfgDynamicMaximumKey,
     ui::independent_fg_panel::kDynamicTargetFpsKey,
     ui::independent_fg_panel::kXeFGDynamicKey, ui::independent_fg_panel::kXeFGDynamicMaximumKey,
-    ui::independent_fg_panel::kVfgTargetLimitKey, ui::independent_fg_panel::kXeFGTargetLimitKey,
-    ui::independent_fg_panel::kNativeGuideSingleViewKey};
+    ui::independent_fg_panel::kVfgTargetLimitKey, ui::independent_fg_panel::kXeFGTargetLimitKey};
 inline constexpr size_t kMotionPersistenceCount = 14;
 inline constexpr std::array independent_fg_config_keys{
     "NRIndependentFG", "NRIndependentFGBackend", "NRPresentBlockHudless", "EnableHooks",
@@ -5620,6 +5625,7 @@ inline void ObserveOriginalNrContextFailure(bool via_core, NVSDK_NGX_Result resu
     // the addon permission to shut down or unload the shared SDK.
     direct_runtime_failed = true;
     original_nr_face_verified = false;
+    bridge_nr_init_generation = 0;
   }
 }
 
@@ -7432,6 +7438,42 @@ inline bool CanReuseActivePrivateRuntime(ID3D12Device* native_device) {
       && direct_api.module != native_runtime_failed_instance;
 }
 
+// Under runtime_mutex, after the recording proof and feature retirement.
+// An independent bridge can own a context in the original module without
+// owning that image. Only the isolated provider can authorize an unmap.
+inline bool ShutdownOwnedNrContext() {
+  if (direct_api.borrowed_core_context || (!direct_api.private_instance && bridge_nr_init_generation == 0)) {
+    return true;
+  }
+  if (direct_device == nullptr || direct_api.shutdown == nullptr
+      || (!direct_api.private_instance && (direct_device != independent_bridge_device
+          || bridge_nr_init_generation != original_nr_init_generation || !CurrentOriginalNrApi()))) {
+    Log(reshade::log::level::error, "NR Shutdown1 retained the binding because its device or runtime changed");
+    return false;
+  }
+  // Vendor callbacks must bypass the detour's non-recursive runtime lock.
+  DirectCallScope ngx_direct_call;
+  auto result = NVSDK_NGX_Result_Fail;
+  try {
+    result = direct_api.shutdown(direct_device);
+  } catch (...) {
+    Log(reshade::log::level::error, "NR Shutdown1 raised an exception");
+  }
+  if (direct_api.private_instance) native_runtime_unload_safe = NVSDK_NGX_SUCCEED(result);
+  if (NVSDK_NGX_FAILED(result)) {
+    last_result = static_cast<uint32_t>(result);
+    direct_runtime_failed = true;
+    Log(reshade::log::level::error, "NR Shutdown1 failed with " + std::to_string(static_cast<uint32_t>(result))
+        + ", retaining the device, API, image and caller identity");
+    return false;
+  }
+  if (!direct_api.private_instance) {
+    bridge_nr_init_generation = 0;
+    Log(reshade::log::level::info, "D3D11 bridge: Shutdown1 completed on its independent NR device");
+  }
+  return true;
+}
+
 // `decline`, when given, is set to the terminal of an evaluate the runtime
 // passes through while it waits to switch device or face (v8, LIFE-12), and
 // left as the caller set it for every other failure.
@@ -7712,21 +7754,9 @@ inline bool EnsureDirectRuntime(ID3D12GraphicsCommandList* command_list,
       RetireAllWorksets();
       FlushRetiredResources();
     }
-    // Guard re-entrancy like create/evaluate/release do: this runs under
-    // runtime_mutex, and if the signed runtime called back into a detoured
-    // NGX export the wrapper would try to re-lock the (non-recursive) mutex
-    // on this thread and deadlock.
-    if (direct_api.private_instance && !direct_api.borrowed_core_context) {
-      DirectCallScope ngx_direct_call;
-      const auto shutdown_result = direct_api.shutdown(direct_device);
-      native_runtime_unload_safe = NVSDK_NGX_SUCCEED(shutdown_result);
-      if (!native_runtime_unload_safe) {
-        last_result = static_cast<uint32_t>(shutdown_result);
-        direct_runtime_failed = true;
-        Log(reshade::log::level::error, "private NR Shutdown failed; retaining its device, API and caller identity; provider switch declined");
-        device->Release();
-        return false;
-      }
+    if (!ShutdownOwnedNrContext()) {
+      device->Release();
+      return false;
     }
     direct_device->Release();
     direct_device = nullptr;
@@ -7876,6 +7906,9 @@ inline bool EnsureDirectRuntime(ID3D12GraphicsCommandList* command_list,
   direct_runtime_failed = false;
   if (CurrentOriginalNrApi()) {
     ++original_nr_init_generation;
+    if (device == independent_bridge_device && !parameter_runtime_via_core.load()) {
+      bridge_nr_init_generation = original_nr_init_generation;
+    }
   }
   Log(reshade::log::level::info,
       "DLSSNR " + (direct_runtime_requirements.file_version.empty()
@@ -27828,6 +27861,7 @@ inline std::optional<std::string> ReadPresentRestoreRaw(const char* key);
 
 // The translated SR entry reuses the same NGX call observers, command state
 // and submission tracking as the game's own SuperSampling features.
+#include "sr/runtime_dx11.hpp"
 #include "sr/runtime_dx12.hpp"
 
 namespace renodx::addons::dlss5 {
@@ -28020,6 +28054,7 @@ inline void InstallHooks(bool initializing_dx12 = false) {
   bool opti_ffx_seen = false;
   if (do_full_scan) {
     sr::ffx::Sweep();
+    sr::fsr2::Sweep();
     sr::xess::Sweep();
     // NRCrashDump's dbghelp, loaded here: outside DllMain (the full scan's
     // own condition) and before any crash needs it.
@@ -28061,7 +28096,12 @@ inline void InstallHooks(bool initializing_dx12 = false) {
         const bool ffx_sr = w == L"amd_fidelityfx_loader_dx12.dll" || w == L"amd_fidelityfx_upscaler_dx12.dll"
             || w == L"amd_fidelityfx_dx12.dll"
             || (me.hModule == executable && GetProcAddress(executable, "ffxDispatch") != nullptr);
-        if ((ffx_sr || w == L"libxess.dll") && (initializing_dx12 || d3d12_device_seen.load(std::memory_order_acquire))) {
+        const bool fsr2_sr = (w.starts_with(L"ffx_fsr2_api") && w.ends_with(L".dll"))
+            || (me.hModule == executable && (GetProcAddress(executable, "ffxFsr2ContextDestroy") != nullptr
+                || GetProcAddress(executable, "?ffxFsr2ContextDestroy@@YAHPEAUFfxFsr2Context@@@Z") != nullptr));
+        const bool dx12_sr = initializing_dx12 || d3d12_device_seen.load(std::memory_order_acquire);
+        if ((dx12_sr && (ffx_sr || fsr2_sr || w == L"libxess.dll"))
+            || (fsr2_sr && d3d11_swapchain_seen.load(std::memory_order_acquire) && Dx11NativeRoute())) {
           // The snapshot itself holds no module references. Keep this exact
           // image loaded while resolving and installing its export table.
           HMODULE module = nullptr;
@@ -28073,11 +28113,17 @@ inline void InstallHooks(bool initializing_dx12 = false) {
                 && hooks_enabled.load(std::memory_order_acquire)
                 && !shutting_down.load(std::memory_order_acquire) && !InsideDirectCall();
           };
-          if (ffx_sr) {
+          if (fsr2_sr) {
+            if (d3d11_swapchain_seen.load(std::memory_order_acquire) && Dx11NativeRoute()) {
+              sr::fsr2::SetObserver(sr::rhi11::Observe);
+            }
+            sr::fsr2::Install(module, sr::DispatchDx12, sr::RetireDx12, requested, sr::DispatchDx11, sr::RetireDx11);
+          }
+          if (dx12_sr && ffx_sr) {
             if (!temporal_backend::opti_ffx::OwnsPublicUpscaleEntry(module)) {
               sr::ffx::Install(module, sr::DispatchDx12, sr::RetireDx12, requested);
             }
-          } else {
+          } else if (dx12_sr && w == L"libxess.dll") {
             sr::xess::Install(module, sr::DispatchDx12, sr::RetireDx12, requested);
           }
         }
@@ -32745,6 +32791,7 @@ inline void OnPresent(
   if (shutting_down.load(std::memory_order_acquire)) return;
   const auto api = (swapchain != nullptr && swapchain->get_device() != nullptr
       ? swapchain->get_device()->get_api() : reshade::api::device_api{});
+  if (api == reshade::api::device_api::d3d11) sr::rhi11::PresentBoundary();
   if (api == reshade::api::device_api::d3d11 || api == reshade::api::device_api::d3d12) {
     auto* chain = reinterpret_cast<IDXGISwapChain*>(swapchain->get_native());
     temporal_backend::ApplicationFrameIdentityDxgi retry;
@@ -32956,6 +33003,7 @@ inline void OnPresent(
   overlay_lock.unlock();
   InstallHooks();
   InstallStreamlineHooks(true);
+  sr::CollectDx11();
   sr::CollectDx12();
   sr::PumpDriverRefresh();
   // The present path is already the addon's designated place for loader work
@@ -33426,7 +33474,6 @@ inline std::optional<double> ParseIndependentTemporalParameterValue(size_t index
       && (number == 0 || number > ui::independent_fg_panel::kMaxSavedXeFGInterpolations)) return {};
   if ((key == presets::XEFG_PRESENT_PACING_KEY || key == presets::XEFG_DX11_COPY_ORDER_KEY
        || key == ui::independent_fg_panel::kXeFGTensorCoreKey || key == ui::independent_fg_panel::kXeFGStreamlineKey
-       || key == ui::independent_fg_panel::kNativeGuideSingleViewKey
        || key == presets::XEFG_DISPLAY_QUEUE_PRIORITY_KEY || key == ui::independent_fg_panel::kVfgPreferDriverKey) && number > 1) return {};
   if (key == presets::XEFG_HIGH_MULTIPLIER_PACING_KEY
       && number > static_cast<uint32_t>(temporal_backend::standalone_xefg::PacingMode::NEXUS_SOFTWARE)) return {};
@@ -33796,7 +33843,7 @@ struct Setting {
       return value >= 0.f && value <= static_cast<float>(temporal_backend::standalone_xefg::PacingMode::NEXUS_SOFTWARE)
              && std::floor(value) == value;
     }
-    if (u == &sr::preset || u == &sr::quality_mode || b == &sr::enabled || b == &native_guide_single_view
+    if (u == &sr::preset || u == &sr::quality_mode || b == &sr::enabled
         || u == &independent_fg_enabled || u == &independent_dxgi_backend || u == &independent_vfg_multiplier || u == &independent_vfg_model
         || u == &independent_fg_output_fps || u == &independent_xefg_dynamic || u == &independent_xefg_dynamic_maximum
         || u == &independent_vfg_dynamic_target_limit || u == &independent_xefg_dynamic_target_limit) {
@@ -33867,8 +33914,6 @@ inline constexpr Setting kSetPresentGuides{
     SettingEffect::kHistory};
 inline constexpr Setting kSetIndependentFg{
     "NRIndependentFG", &independent_fg_enabled, 0u, SettingEffect::kNone};
-inline constexpr Setting kSetNativeGuideSingleView{
-    ui::independent_fg_panel::kNativeGuideSingleViewKey, &native_guide_single_view, false, SettingEffect::kNone};
 inline constexpr Setting kSetIndependentDxgiBackend{
     "NRIndependentFGBackend", &independent_dxgi_backend, defaults::kIndependentDxgiBackend, SettingEffect::kNone};
 inline constexpr Setting kSetIndependentVfgMultiplier{
@@ -34548,7 +34593,7 @@ inline constexpr const Setting* kHookPointSettings[] = {
     &kSetNvofOutputGrid, &kSetNvofInputWidth, &kSetNvofTemporalHints, &kSetNvofAnalysisSize, &kSetNvofSourcePercent,
     &kSetPresentWhite, &kSetPresentUiCorrection, &kSetPresentSdrRestorePolicy};
 inline constexpr const Setting* kFrameGenerationSettings[] = {
-    &kSetIndependentFg, &kSetIndependentDxgiBackend, &kSetNativeGuideSingleView, &kSetPresentFrames,
+    &kSetIndependentFg, &kSetIndependentDxgiBackend, &kSetPresentFrames,
     &kSetPresentFgSource, &kSetPresentBlockHudless,
     &kSetIndependentVfgMultiplier, &kSetIndependentVfgModel, &kSetVfgPreferDriver,
     &kSetIndependentVfgDynamic, &kSetIndependentVfgDynamicMaximum, &kSetIndependentFgDynamicTarget,
@@ -36601,19 +36646,6 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     ImGui::TextWrapped("%s", text.Tr("Enable optical flow estimation to use independent frame generation."));
   } else if (native_only) {
     ImGui::TextWrapped("%s", text.Tr("With estimation off, only frames with game motion and depth can generate extra frames."));
-  }
-  // The DX11 bridge's private DX12 device is not the presenting device.
-  if ((xefg_controls || fsr_controls) && display_device != nullptr
-      && display_device->get_api() == reshade::api::device_api::d3d12) {
-    ToggleSetting(text, kSetNativeGuideSingleView, "Match single-view guides",
-        "Try this in DX12 games with one full-screen view if post-processing prevents matching "
-        "the game's motion vectors and depth to the displayed frame.", /*wrap_label=*/true);
-    if (native_guide_single_view.load(std::memory_order_relaxed)) {
-      ui::StyleScope notice;
-      notice.Color(ImGuiCol_Text, ui::CurrentTheme().warn);
-      ImGui::TextWrapped("%s", text.Tr(
-          "Multiple views, off-screen rendering or menus can cause a wrong match. Turn this off to require a verified match."));
-    }
   }
   settings.enabled.requested = independent_fg_enabled.load(std::memory_order_relaxed);
   settings.xefg_single_color.requested = present_block_hudless.load() ? 1u : 0u;
@@ -40947,7 +40979,6 @@ inline void LoadConfiguration() {
   bool saved_pre_upscale = defaults::kPreSr;
   uint32_t saved_present_guides = defaults::kPresentGuides;
   uint32_t saved_native_dlaa = 0;
-  bool saved_native_guide_single_view = false;
   uint32_t saved_motion_estimator = defaults::kMotionEstimator;
   uint32_t saved_amd_analysis_detail = defaults::kAmdAnalysisDetail;
   uint32_t saved_amd_analysis_size = defaults::kAmdAnalysisSize;
@@ -41108,7 +41139,6 @@ inline void LoadConfiguration() {
     return true;
   };
   read_temporal_setting(kSetNativeDlaa, &saved_native_dlaa);
-  read_temporal_setting(kSetNativeGuideSingleView, &saved_native_guide_single_view);
   read_temporal_setting(kSetMotionEstimator, &saved_motion_estimator);
   read_temporal_setting(kSetAmdAnalysisDetail, &saved_amd_analysis_detail);
   read_temporal_setting(kSetAmdAnalysisSize, &saved_amd_analysis_size);
@@ -42077,7 +42107,6 @@ inline void LoadConfiguration() {
     setting->u->store(value, std::memory_order_relaxed);
   }
   native_dlaa_enabled = SanitizeEnumKey(saved_native_dlaa, 0u, 0u, 1u, kSetNativeDlaa.key);
-  native_guide_single_view.store(saved_native_guide_single_view, std::memory_order_relaxed);
   motion_estimator = SanitizeEnumKey(saved_motion_estimator, defaults::kMotionEstimator, 0u, 1u, kSetMotionEstimator.key);
   amd_analysis_detail = SanitizeEnumKey(saved_amd_analysis_detail, defaults::kAmdAnalysisDetail, 0u, 1u, kSetAmdAnalysisDetail.key);
   amd_analysis_size = SanitizeEnumKey(saved_amd_analysis_size, defaults::kAmdAnalysisSize, 0u, 4u, kSetAmdAnalysisSize.key);
@@ -42617,14 +42646,20 @@ inline void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize) 
   temporal_backend::client::GuideSubmission::CollectRetired();
   temporal_backend::StandaloneDepthDx11::PollRetired(depth_section && depth_section->OwnsSection() ? bridge.context_native : nullptr);
   destroy_swapchain_events.fetch_add(1, std::memory_order_relaxed);
+  if (device && device->get_api() == reshade::api::device_api::d3d11) {
+    sr::rhi11::Finish(renodx::utils::directx::NativeIdentity(reinterpret_cast<IUnknown*>(device->get_native())));
+  }
   // The bridge can hold its private device before NR itself ever
   // initialized on it (no evaluate reached the runtime yet).
   const bool bridge_live = bridge_device_live.load(std::memory_order_acquire);
   // Translated SR can own a live NGX session even when NR has never run.
   // Its own device references can prevent a destroy_device callback.
-  const bool sr_only = direct_device == nullptr && device != nullptr
-      && device->get_api() == reshade::api::device_api::d3d12
-      && sr::HasDeviceDx12(renodx::utils::directx::NativeIdentity(reinterpret_cast<IUnknown*>(device->get_native())));
+  const bool sr_only = direct_device == nullptr && device != nullptr && [&] {
+    const auto api = device->get_api();
+    if (api != reshade::api::device_api::d3d11 && api != reshade::api::device_api::d3d12) return false;
+    auto* identity = renodx::utils::directx::NativeIdentity(reinterpret_cast<IUnknown*>(device->get_native()));
+    return api == reshade::api::device_api::d3d11 ? sr::HasDeviceDx11(identity) : sr::HasDeviceDx12(identity);
+  }();
   if (direct_device == nullptr && !bridge_live && !sr_only) return;
   // P4 A2 (row 25 gap 2, plan 4.3): the D3D11 branch, AHEAD of the d3d12
   // gate below (which early-returns on a D3D11 device).  In a foreign
@@ -42648,8 +42683,8 @@ inline void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize) 
           != bridge_device11_identity.load(std::memory_order_acquire)) {
         return;
       }
-    } else if (!d3d11_present_seen.load(std::memory_order_relaxed)
-               || d3d12_present_seen.load(std::memory_order_relaxed)) {
+    } else if (!sr_only && (!d3d11_present_seen.load(std::memory_order_relaxed)
+               || d3d12_present_seen.load(std::memory_order_relaxed))) {
       // Foreign route: NR lives on the other tool's D3D12 device, so there
       // is no D3D11 identity to match; the session's shape decides.
       return;
@@ -42660,7 +42695,9 @@ inline void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize) 
     const bool deferred =
         foreign_teardown_due_ns.exchange(0, std::memory_order_acq_rel) != 0;
     Log(reshade::log::level::info,
-        bridge_live
+        sr_only && !bridge_live
+            ? "the D3D11 swapchain is being destroyed; releasing translated SR for re-arm"
+        : bridge_live
             ? "the D3D11 swapchain is being destroyed; releasing NR state for"
               " re-arm (Direct3D 11 bridge)"
         : deferred
@@ -42757,7 +42794,10 @@ inline void DetachLite(bool terminating) {
   // table lock. Only a live add-on unload needs to unhook those exports.
   if (!terminating) {
     sr::ffx::Uninstall();
+    sr::fsr2::Uninstall();
     sr::xess::Uninstall();
+  } else {
+    sr::rhi11::AbandonAtProcessExit();
   }
   UnhookMixedPresentCopyHooks();
   UnhookCommandListStateHooks();
@@ -42865,20 +42905,23 @@ inline bool Shutdown(bool proof_gated) {
   // swapchain teardown keeps it, hooks included: a later teardown, or the
   // same device's next evaluate, proceeds from it, and a device that is gone
   // for good keeps it until process exit - a leak, never a crash.
+  sr::rhi11::Finish();
   const bool bridge_drained = DrainBridgeQueue();
+  const bool sr11_drained = sr::DrainDx11();
   const bool queues_finished = WaitForTrackedQueues();
   bool present_finished = false;
   {
     RuntimeLock lock(runtime_mutex);
     present_finished = PresentRingComplete();
   }
-  if (!bridge_drained || !queues_finished || !present_finished) {
+  if (!bridge_drained || !sr11_drained || !queues_finished || !present_finished) {
     const uint64_t kept =
         teardown_unproven.fetch_add(1, std::memory_order_relaxed) + 1;
     if (kept <= kTeardownUnprovenLogCap) {
       Log(reshade::log::level::warning,
           std::string("teardown: NR state is KEPT, not released: ")
               + (!bridge_drained ? "the D3D11 bridge's Direct3D 12 queue"
+                 : !sr11_drained ? "the D3D11 translated SR queue"
                  : !present_finished ? "the Present command-list ring"
                                      : "a tracked queue")
               + " had not finished its submitted work, so NR's work is not"
@@ -42992,18 +43035,10 @@ inline bool Shutdown(bool proof_gated) {
     telemetry_probe_lease = GpuLease{};
     telemetry_probe_taken = false;
     if (direct_device != nullptr) {
-      if (direct_api.private_instance && !direct_api.borrowed_core_context && direct_api.shutdown != nullptr) {
-        DirectCallScope ngx_direct_call;
-        const auto shutdown_result = direct_api.shutdown(direct_device);
-        native_runtime_unload_safe = NVSDK_NGX_SUCCEED(shutdown_result);
-        if (!native_runtime_unload_safe) {
-          last_result = static_cast<uint32_t>(shutdown_result);
-          direct_runtime_failed = true;
-          queue_tracking_active.store(true, std::memory_order_release);
-          shutting_down.store(false, std::memory_order_release);
-          Log(reshade::log::level::error, "private NR Shutdown failed; its device, API, image and caller identity remain active");
-          return false;
-        }
+      if (!ShutdownOwnedNrContext()) {
+        queue_tracking_active.store(true, std::memory_order_release);
+        shutting_down.store(false, std::memory_order_release);
+        return false;
       }
       direct_device->Release();
       direct_device = nullptr;
@@ -43024,10 +43059,9 @@ inline bool Shutdown(bool proof_gated) {
           "private NR runtime retirement was not proven; leaving its image mapped");
     }
     if (symbols.nr_module != nullptr) {
-      // The game's Core can share the same device key and internal context.
-      // Our successful Init is not ownership of that context or its lifetime.
+      // A successful Init on a game-visible device cannot prove ownership.
       Log(reshade::log::level::info,
-          "shared NR runtime retained without Shutdown; the game owns its context lifetime");
+          "shared NR runtime remains mapped, game-owned contexts are left untouched");
     }
     direct_api = {};
     ngx_core_module = nullptr;
@@ -43063,6 +43097,7 @@ inline bool Shutdown(bool proof_gated) {
   // Outside runtime_mutex, still refusing new work: drop the resolved symbols
   // and unmap the runtime if this session owns the reference.
   lastgasp::Phase("shutdown:unmap-runtime", true);
+  sr::ShutdownDx11();
   sr::ShutdownDx12();
   sr::InvalidateDriverStatus();
   ReleaseNgxLoaderSymbols(unload);
@@ -43127,6 +43162,11 @@ inline void RegisterReShadeCallbacks() {
         });
       });
   reshade::register_event<reshade::addon_event::init_pipeline>(internal::native_renderer::OnHostPipeline);
+  sr::rhi11::Install(sr::DispatchDx11, sr::RetireDx11, []() noexcept {
+    return sr::enabled.load(std::memory_order_relaxed) && internal::hooks_enabled.load(std::memory_order_acquire)
+        && !internal::shutting_down.load(std::memory_order_acquire) && internal::Dx11NativeRoute()
+        && !InsideDirectCall();
+  });
   reshade::register_event<reshade::addon_event::init_resource_view>(internal::RememberMediaColorView);
   reshade::register_event<reshade::addon_event::destroy_resource>(
       +[](reshade::api::device* device, reshade::api::resource resource) {

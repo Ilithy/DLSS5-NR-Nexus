@@ -108,6 +108,7 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE module, HMODULE reshade_
 extern "C" __declspec(dllexport) void AddonUninit(HMODULE module, HMODULE reshade_module) {
   nr::internal::frame_contract_writer.Stop();
   if (!addon_registered) return;
+  nr::sr::rhi11::Uninstall();
   nr::internal::OnTemporalHostUnload();
   nr::internal::vk::StopPresentWindowAcceptedOutputSampling();
   nr::update::OnHostUnload();

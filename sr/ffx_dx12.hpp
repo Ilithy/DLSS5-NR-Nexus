@@ -88,7 +88,6 @@ struct Context {
 inline ModuleHooks<> hooks;
 using Key = std::pair<uint64_t, void*>;
 inline renodx::utils::data::ParallelFlatHashMap<Key, Context, std::shared_mutex> contexts;
-inline std::atomic_uintptr_t next_lifetime{1};
 
 template <size_t Index>
 uint32_t Create(void** context, Header* description, const void* allocator) {
@@ -121,7 +120,7 @@ uint32_t Create(void** context, Header* description, const void* allocator) {
     if (device == nullptr) return result;
     // FFX has no public query for creation flags. Track creation even
     // while disabled so that a later toggle preserves the motion grid.
-    const Context entry{.lifetime = next_lifetime.fetch_add(1, std::memory_order_relaxed),
+    const Context entry{.lifetime = next_ffx_lifetime.fetch_add(1, std::memory_order_relaxed),
                         .device = reinterpret_cast<uintptr_t>(device), .flags = request.flags,
                         .max_render = request.max_render, .max_output = request.max_output};
     uintptr_t retired = 0;

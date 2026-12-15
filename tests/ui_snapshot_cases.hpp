@@ -516,7 +516,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                                      &runtime::kSetIndependentFgDynamicTarget,
                                      &runtime::kSetIndependentXeFGDynamic, &runtime::kSetIndependentXeFGDynamicMaximum,
                                      &runtime::kSetIndependentVfgTargetLimit, &runtime::kSetIndependentXeFGTargetLimit,
-                                     &runtime::kSetXeFGTensorCore, &runtime::kSetXeFGStreamline, &runtime::kSetNativeGuideSingleView,
+                                     &runtime::kSetXeFGTensorCore, &runtime::kSetXeFGStreamline,
                                      &runtime::kSetAmdFlowRefinement};
     const size_t fg_setting_count = fg_settings.size() - (amd_flow_snapshot ? 0 : 1);
     const bool nvof_requested = fg_panel_snapshot && scenario.language == 1;
@@ -527,7 +527,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                                           runtime::kSetIndependentVfgMultiplier.fallback, runtime::kSetIndependentVfgModel.fallback,
                                           0.f, runtime::kSetIndependentVfgDynamicMaximum.fallback, 0.f,
                                           0.f, runtime::kSetIndependentXeFGDynamicMaximum.fallback, 0.f, 0.f,
-                                          0.f, 0.f, 0.f, 0.f};
+                                          0.f, 0.f, 0.f};
     std::array<float, fg_settings.size()> saved_fg_settings{};
     std::array<std::array<char, 32>, fg_settings.size()> saved_fg_ini{};
     std::optional<std::string> saved_xefg_multiplier_ini;
@@ -1387,27 +1387,11 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                 && !shows(cap_guidance) && !shows(vfg_guidance)
                 && shows(ui::Tr("With estimation off, only frames with game motion and depth can generate extra frames.")),
             "without estimation the player can explicitly request native-only FG");
-      const auto& single_view = runtime::kSetNativeGuideSingleView;
-      const auto match_id = toggle_id(single_view);
-      const auto* match_warning = ui::Tr(
-          "Multiple views, off-screen rendering or menus can cause a wrong match. Turn this off to require a verified match.");
-      check(items.contains(match_id) && !items.at(match_id).disabled && shows(ui::Tr("Match single-view guides"))
-                && !shows(match_warning) && single_view.Get() == 0.f,
-            "standalone DX12 FSR starts with strict guide matching");
-      click(Item(items.at(match_id)));
-      check(shows(match_warning) && runtime::ReadPresentRestoreRaw(single_view.key) == "1"
-                && !runtime::RequestedIndependentFgEnabled() && !runtime::TemporalGuideEstimationEnabled(),
-            "opting into single-view matching shows the risk without changing the other switches");
-      fg_runtime->device.api = reshade::api::device_api::d3d11;
-      settle();
-      check(!items.contains(match_id) && !shows(match_warning) && single_view.Get() == 1.f,
-            "a DX11 display hides the option even when a DX12 device has been seen");
-      fg_runtime->device.api = reshade::api::device_api::d3d12;
-      settle();
+      const auto match_id = ImHashStr("##value", 0, ImHashStr("NRNativeGuideSingleView", 0, fg_window->ID));
+      check(!items.contains(match_id) && !shows(ui::Tr("Match single-view guides")),
+            "standalone FSR does not offer manual guide matching");
       {
         choose_engine(fg_panel::Engine::NVIDIA_VFG, "AMD FSR");
-        check(!items.contains(match_id) && !shows(match_warning) && single_view.Get() == 1.f,
-              "VFG hides the guide option without overwriting its value");
         const auto& pacing = runtime::kSetVfgPreferDriver;
         const auto& multiplier = runtime::kSetIndependentVfgMultiplier;
         const auto driver_option = multiplier_option_id(fg_window, pacing, "Prefer NVIDIA driver");
@@ -1476,10 +1460,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       check(!shows("Depth estimator") && !shows("深度估算器") && !shows("DA2 input resolution") && !shows("DA2 推理分辨率"),
             "the generation page omits the retired depth estimator controls");
       choose_engine(fg_panel::Engine::INTEL_XEFG, "NVIDIA VFG");
-      check(items.contains(match_id) && shows(match_warning), "standalone DX12 XeFG shares the same guide option");
-      click(Item(items.at(match_id)));
-      check(!shows(match_warning) && runtime::ReadPresentRestoreRaw(single_view.key) == "0",
-            "the XeFG switch restores strict guide matching");
+      check(!items.contains(match_id) && !shows(ui::Tr("Match single-view guides")),
+            "standalone XeFG does not offer manual guide matching");
       check(shows(restart_line) && shows(cap_guidance) && !shows(vfg_guidance),
             "selecting XeSS-FG shows its driver cap tip and the visible restart warning");
       click(find("open_motion_settings"));

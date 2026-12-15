@@ -35,8 +35,6 @@ inline constexpr Translation kFr[] = {
     {"Scaling ratio", "Facteur d’échelle"},
     {"With estimation off, only frames with game motion and depth can generate extra frames.", "Sans estimation, seules les images avec vecteurs de mouvement et profondeur fournis par le jeu permettent de générer des images supplémentaires."},
     {"Match single-view guides", "Associer les données d’une vue unique"},
-    {"Try this in DX12 games with one full-screen view if post-processing prevents matching the game's motion vectors and depth to the displayed frame.", "À essayer dans les jeux DX12 à vue unique en plein écran si le post-traitement empêche d’associer les vecteurs de mouvement et la profondeur du jeu à l’image affichée."},
-    {"Multiple views, off-screen rendering or menus can cause a wrong match. Turn this off to require a verified match.", "Avec plusieurs vues, un rendu hors écran ou des menus, l’association peut être incorrecte. Désactivez cette option pour exiger une correspondance vérifiée."},
     {"Optical flow estimation", "Estimation par flux optique"},
     {"Enable optical flow estimation to use independent frame generation.", "Activez l’estimation par flux optique pour utiliser la génération d’images indépendante."},
     {"Estimate motion with Nexus optical flow when game motion vectors are unavailable.", "Estime les mouvements par flux optique Nexus quand les vecteurs du jeu sont indisponibles."},

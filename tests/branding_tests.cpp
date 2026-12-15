@@ -186,10 +186,6 @@ int main() {
       "NGX preset report", "Override applied", "Not reported", "NGX and the driver reported different presets.",
       "The driver reported an override error.", "No driver override reported.",
       "Scaling ratio", "With estimation off, only frames with game motion and depth can generate extra frames.",
-      "Match single-view guides",
-      "Try this in DX12 games with one full-screen view if post-processing prevents matching "
-      "the game's motion vectors and depth to the displayed frame.",
-      "Multiple views, off-screen rendering or menus can cause a wrong match. Turn this off to require a verified match.",
       "Use game motion and depth when available. Restart the game after enabling frame generation for the first time.",
       "Monitor",
       "Position",

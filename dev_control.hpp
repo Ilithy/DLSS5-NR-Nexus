@@ -17,7 +17,7 @@ inline bool IsFoveatedLayoutSetting(std::string_view key) {
 inline bool Allowed(std::string_view key) {
   constexpr std::string_view base[] = {
       "NeuralUplift", "NRDisableRelease", "NRHookPoint", "NRPasses", "NRFollowInputRes", "NRResolutionScale", "NREditReuse", kSetIndependentFg.key,
-      kSetUnifiedDlssSr.key, kSetDlssSrPreset.key, kSetDlssSrQuality.key, kSetNativeGuideSingleView.key,
+      kSetUnifiedDlssSr.key, kSetDlssSrPreset.key, kSetDlssSrQuality.key,
       kSetIndependentVfgMultiplier.key, kSetVfgPreferDriver.key, kSetIndependentFgOutputFps.key,
       kSetIndependentVfgDynamic.key, kSetIndependentVfgDynamicMaximum.key, kSetIndependentFgDynamicTarget.key,
       kSetAmdFlowRefinement.key, kSetXeFGInterpolations.key, kSetXeFGHighMultiplierPacing.key,
@@ -43,7 +43,7 @@ inline bool Allowed(std::string_view key) {
 }
 
 inline bool IsReceiptOnlySetting(std::string_view key) noexcept {
-  if (key == kSetAmdFlowRefinement.key || key == kSetNativeGuideSingleView.key
+  if (key == kSetAmdFlowRefinement.key
       || key == kSetUnifiedDlssSr.key || key == kSetDlssSrPreset.key || key == kSetDlssSrQuality.key
       || key == kSetXeFGInterpolations.key || key == kSetXeFGHighMultiplierPacing.key
       || key == kSetIndependentXeFGDynamic.key || key == kSetIndependentXeFGDynamicMaximum.key
@@ -1603,8 +1603,7 @@ inline Json Execute(const Json& request) {
     applied = preset_ui::ReadSetting(key) == value;
   } else {
     applied = preset_ui::Apply({.metadata = Json::object(), .scope = presets::Scope::FULL, .settings = changes},
-        key == "NRDisableRelease" || setting == &kSetIndependentFg || setting == &kSetNativeGuideSingleView
-            || setting == &kSetUnifiedDlssSr
+        key == "NRDisableRelease" || setting == &kSetIndependentFg || setting == &kSetUnifiedDlssSr
             || setting == &kSetDlssSrPreset || setting == &kSetDlssSrQuality, false, &error);
   }
   response["ok"] = applied;

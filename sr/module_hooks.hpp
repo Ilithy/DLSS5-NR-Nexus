@@ -10,6 +10,7 @@
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
+#include <type_traits>
 #include <utility>
 
 #include "../detour_guard.hpp"
@@ -32,19 +33,19 @@ struct ProviderCounters {
   std::atomic_uint64_t unknown_context{0}, invalid_input{0};
 };
 
-// An SR input needs all three exports: context creation, dispatch and
-// destruction. Games can load more than one copy of a provider, or both a
-// forwarding loader and its provider. Each needs its own original functions.
-template <size_t OptionalCount = 0>
+// Each loaded copy needs its own dispatch and context lifetime. Backends
+// that also identify resources via a factory must attach that export in
+// the same transaction.
+template <size_t OptionalCount = 0, size_t PrimaryCount = 3, typename Dispatch = DispatchFn>
 struct ModuleHooks {
   static constexpr size_t MAX_MODULES = 8;
 
   struct Table {
     HMODULE module = nullptr;
     uint64_t generation = 0;
-    std::array<void*, 3> real{};
+    std::array<void*, PrimaryCount> real{};
     std::array<FARPROC, OptionalCount> optional{};
-    DispatchFn dispatch = nullptr;
+    Dispatch dispatch = nullptr;
     RetireFn retire = nullptr;
     EnabledFn enabled = nullptr;
   };
@@ -68,9 +69,9 @@ struct ModuleHooks {
     Table table;
     std::atomic_uint32_t active{0};
     uint64_t image = 0;
-    std::array<void*, 3> exports{};
-    std::array<detour_guard::Record, 3> records{};
-    std::array<detour_guard::Hook, 3> hooks{};
+    std::array<void*, PrimaryCount> exports{};
+    std::array<detour_guard::Record, PrimaryCount> records{};
+    std::array<detour_guard::Hook, PrimaryCount> hooks{};
 
     // Snapshot the complete table before releasing the lock. Never hold a
     // lock across an SDK call, which can reenter through another module.
@@ -98,7 +99,7 @@ struct ModuleHooks {
       }
       // A wrapper reached just before detach can still enter after the
       // write lock is released. Forward it without touching SR state.
-      table = {.real = (same_image ? exports : std::array<void*, 3>{})};
+      table = {.real = (same_image ? exports : std::array<void*, PrimaryCount>{})};
     }
   };
 
@@ -119,8 +120,8 @@ struct ModuleHooks {
 
   // Called from the periodic module scan, including scans on which no SR
   // library remains. An unloaded provider has no Destroy callback to wait for.
-  template <typename ContextMap, typename Identify>
-  void Sweep(ContextMap* contexts, Source source, Identify identify) noexcept {
+  template <typename ContextMap, typename Identify, typename SelectRetire = std::nullptr_t>
+  void Sweep(ContextMap* contexts, Source source, Identify identify, SelectRetire select_retire = nullptr) noexcept {
     std::array<std::pair<uint64_t, RetireFn>, MAX_MODULES> dropped{};
     size_t count = 0;
     {
@@ -151,20 +152,23 @@ struct ModuleHooks {
         });
         if (!stale) break;
         uintptr_t retired = 0;
+        RetireFn release = retire;
         contexts->erase_if(*stale, [&](const auto& entry) {
           const auto [owner, context] = identify(entry);
           if (owner != unloaded) return false;
           retired = context;
+          // A shared core DLL may own both D3D11 and D3D12 contexts.
+          if constexpr (!std::is_same_v<SelectRetire, std::nullptr_t>) release = select_retire(entry);
           return true;
         });
-        if (retired != 0) retire(source, retired);
+        if (retired != 0) release(source, retired);
       }
     }
   }
 
   template <typename FindDetours>
-  bool Install(HMODULE module, DispatchFn dispatch, RetireFn retire, EnabledFn enabled,
-               const std::array<const char*, 3>& names, const std::array<const char*, OptionalCount>& optional_names,
+  bool Install(HMODULE module, Dispatch dispatch, RetireFn retire, EnabledFn enabled,
+               const std::array<const char*, PrimaryCount>& names, const std::array<const char*, OptionalCount>& optional_names,
                FindDetours find_detours) noexcept {
     if (module == nullptr || dispatch == nullptr || retire == nullptr || enabled == nullptr) return false;
     const uint64_t image = detour_guard::ImageIdentity(module);

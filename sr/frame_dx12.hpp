@@ -3,11 +3,16 @@
 
 #include <d3d12.h>
 
+#include <atomic>
 #include <cstdint>
 
 #include "source.hpp"
 
 namespace renodx::addons::dlss5::sr {
+
+// The standalone FSR2 and FidelityFX APIs can coexist in one game. Both
+// address streams by (Source::FFX, context), including after address reuse.
+inline std::atomic_uintptr_t next_ffx_lifetime{1};
 
 // Map nominal input sizes to NGX PerfQuality. The SDK-independent provider
 // adapters use these values too. The runtime checks them against the SDK.

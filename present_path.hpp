@@ -462,6 +462,10 @@ struct StandaloneSrRead {
 #endif
 };
 
+template <typename T>
+inline void RetirePresentResource(T** resource);
+#include "native_view_match.hpp"
+
 struct PresentGuideSet {
   bool mixed_predecessor = false;
   ID3D12Resource* motion = nullptr;
@@ -511,6 +515,8 @@ struct PresentGuideSet {
   bool dx11_ordered_depth = false;
   bool dx12_full_sr_output = false;
   output_framerate::OutputIdentity dx12_ordered_sr_output;
+  DXGI_FORMAT dx12_sr_format = DXGI_FORMAT_UNKNOWN;
+  native_view::Rows dx12_view_rows;
   StandaloneSrRead dx12_sr_read;
   std::vector<submission::SceneOverwrite> dx12_sr_overwrites;
   std::vector<StandaloneSceneWrite> dx12_ordered_writes;
@@ -594,7 +600,7 @@ struct PresentGuideSet {
     return read == write.recording ? dx12_sr_read.operation < write.operation : transition.Precedes(copy);
   }
   bool SingleViewPacket() const {
-    if (!native_guide_single_view.load(std::memory_order_relaxed) || !serial || !dx12_ordered_sr_output
+    if (!serial || !dx12_ordered_sr_output
         || !dx12_full_sr_output || comparison_request || !sr_sequence || !source_handle
         || sr_source.handle != reinterpret_cast<uintptr_t>(source_handle) || !sr_source.generation
         || !sr_source.resource || !sr_source.resource_generation || sr_source.device != reinterpret_cast<uintptr_t>(device_identity)
@@ -607,7 +613,7 @@ struct PresentGuideSet {
         && native_motion_source && native_depth_source && contract.has_jitter;
   }
   // A renderer can shade the swapchain directly without issuing a final copy.
-  // This opt-in association has no read boundary at which to stop checking
+  // This candidate has no read boundary at which to stop checking
   // overwrites. The caller still verifies the application window and buffer.
   bool SingleViewSameQueueScene(uintptr_t application_buffer) const {
     if (!SingleViewPacket() || !application_buffer || application_buffer == sr_source.resource
@@ -645,7 +651,7 @@ struct PresentGuideSet {
         && copy.queue == packet.present_queue.Get() && producer.end && producer.end < signal
         && signal < copy.begin && copy.end && write.recording->ordered_guide_capture.load(std::memory_order_acquire) == serial;
   }
-  bool HasOrderedScene(uintptr_t resource, uint64_t generation) const {
+  bool HasOrderedScene(uintptr_t resource, uint64_t generation, bool image_association = false) const {
     if (!dx12_ordered_sr_output || serial == 0 || generation == 0) return false;
     if (!dx12_prior_buffer_writes.empty()) {
       const std::lock_guard lock(submission::tracker_mutex);
@@ -660,7 +666,10 @@ struct PresentGuideSet {
           || write.copy_source == native_depth_source) return false;
       if (write.copy_source == sr_source.resource) {
         if (write.copy_source_generation != sr_source.resource_generation) return false;
-      } else if (write.conflicting_copies || !(dx12_sr_read.recording ? HasOrderedSrRead(write) : CrossQueueScene(write))) {
+      } else if (write.conflicting_copies || !image_association
+                 || !(dx12_sr_read.recording ? HasOrderedSrRead(write) : CrossQueueScene(write))) {
+        // A transition makes SR readable. It does not identify the scene
+        // written to a different texture by a subsequent draw.
         return false;
       }
       if (write.recording == sr_recording) {
@@ -816,7 +825,10 @@ struct PresentStream {
   Microsoft::WRL::ComPtr<ID3D12CommandQueue> standalone_dx12_queue;
   uint64_t standalone_dx12_buffer_generation = 0;
   std::shared_ptr<native_guide_queue::GuideFrontend> standalone_dx12_guide_frontend;
+  native_view::Window dx12_view;
   void RetireDx12GuideFrontend() {
+    dx12_view.Reset();
+    dx12_view.display = {};
     if (standalone_dx12_guide_frontend != nullptr) {
       standalone_dx12_guide_frontend->current.store(false, std::memory_order_release);
       standalone_dx12_guide_frontend.reset();
@@ -1038,8 +1050,13 @@ struct PresentStream {
   std::vector<ColourOverwrite> colour_overwrites;
 };
 
+enum class GuideSelection { CONSUME, OBSERVE_VIEW };
+inline bool MatchesStandaloneDx12GuideRead(const PresentGuideSet& capture, const PresentStream& stream,
+                                           IUnknown* queue, IUnknown* application_color,
+                                           GuideSelection selection = GuideSelection::CONSUME);
 inline PresentGuideSet* SelectStandaloneNativeGuides(const PresentStream& stream, IUnknown* color,
-                                                   IUnknown* queue, bool d3d11, bool dlaa_source = false);
+                                                   IUnknown* queue, bool d3d11, bool dlaa_source = false,
+                                                   GuideSelection selection = GuideSelection::CONSUME);
 inline bool OrderStandaloneDx12GuideRead(const PresentGuideSet& capture, ID3D12CommandQueue* queue);
 #if defined(NR_NEXUS_DEV_CONTROL)
 inline void TraceDx12GuideDecision(PresentStream& stream, ID3D12Resource* color, ID3D12CommandQueue* queue,
@@ -2276,6 +2293,8 @@ inline bool RetireIdlePresentPath(bool keep_source_observation = false) {
     }
     RetirePresentResource(&set.motion);
     RetirePresentResource(&set.depth);
+    RetirePresentResource(&set.dx12_view_rows.buffer);
+    set.dx12_view_rows.serial = 0;
     ReleaseCom(set.motion11);
     ReleaseCom(set.depth11);
     if (source_only) {
@@ -2324,6 +2343,7 @@ inline bool ReleasePresentPath() {
     ClearStandaloneCopy(&set);
     ReleaseCom(set.motion);
     ReleaseCom(set.depth);
+    ReleaseCom(set.dx12_view_rows.buffer);
     ReleaseCom(set.motion11);
     ReleaseCom(set.depth11);
     set = {};
@@ -2591,21 +2611,27 @@ inline std::shared_ptr<const StreamlineCameraFrame> StandaloneStreamlineCamera(
   if (native_guides == nullptr || application_color == nullptr || !stream.standalone_source.complete_scene) return {};
   const auto& camera = native_guides->streamline_camera;
   const auto& current = stream.temporal_source.pair.current;
-  uint64_t color_generation = 0;
-  UINT identity_size = sizeof(color_generation);
   if (!camera || !camera->confirmed || !camera->constants || camera->pending_write
       || camera->captured_ns <= stream.standalone_source_begin_ns || camera->captured_ns > native_guides->captured_ns
       || camera->configuration != configuration_generation.load(std::memory_order_relaxed)
       || native_guides->motion == nullptr || native_guides->native_motion_source == 0
-      || FAILED(application_color->GetPrivateData(kAdaptiveOutputIdentityGuid, &identity_size, &color_generation))
-      || identity_size != sizeof(color_generation) || color_generation == 0
-      || (native_guides->native_copy_tail.sealed ? native_guides->native_copy_tail.destination_generation != color_generation
-          : native_guides->sr_source.resource_generation != color_generation
-              && !native_guides->HasOrderedScene(stream.standalone_source.application_color, color_generation))
       || stream.standalone_source.source_epoch != stream.temporal_epoch
       || stream.standalone_source.source_sequence != current.source.sequence
       || current.region.x != 0 || current.region.y != 0
       || current.region.width != native_guides->output_width || current.region.height != native_guides->output_height) return {};
+  if (!native_guides->native_copy_tail.sealed && native_guides->dx12_ordered_sr_output) {
+    // A render-only swapchain may have no copy or private texture ID.
+    // Recheck the exact consumer receipt, including this application buffer.
+    if (native_guides->dx12_ordered_sr_output != stream.application_output ||
+        !MatchesStandaloneDx12GuideRead(*native_guides, stream, stream.standalone_dx12_queue.Get(), application_color)) return {};
+  } else {
+    const auto expected = native_guides->native_copy_tail.sealed ? native_guides->native_copy_tail.destination_generation
+                                                                : native_guides->sr_source.resource_generation;
+    uint64_t color_generation = 0;
+    UINT identity_size = sizeof(color_generation);
+    if (!expected || FAILED(application_color->GetPrivateData(kAdaptiveOutputIdentityGuid, &identity_size, &color_generation))
+        || identity_size != sizeof(color_generation) || expected != color_generation) return {};
+  }
   return camera;
 }
 
@@ -2636,6 +2662,7 @@ inline void StampPresentCapture(PresentGuideSet* set, const FeatureState& contra
   set->dx11_ordered_depth = false;
   set->dx12_full_sr_output = false;
   set->dx12_ordered_sr_output = {};
+  set->dx12_sr_format = DXGI_FORMAT_UNKNOWN;
   set->dx12_sr_read = {};
   set->dx12_sr_overwrites.clear();
   set->dx12_ordered_writes.clear();
@@ -3339,6 +3366,13 @@ inline void CapturePresentGuides(
       RegisterPresentGuideRead(target, native_list, *copy_owner, 0, retired_read.get());
       if (native_pair && target->dx12_guide_read && target->dx12_guide_read->motion && target->dx12_guide_read->depth) {
         target->dx12_ordered_sr_output = copy_owner->application_output;
+        auto& rows = target->dx12_view_rows;
+        target->dx12_sr_format = output_desc.Format;
+        // A finished capture can be recycled before the CPU has inspected
+        // its image. Preserve that strip until the next application window.
+        if (copy_owner->dx12_view.pending.rows != &rows && copy_owner->dx12_view.WantsRows(target->sr_source)) {
+          rows.Record(command_list, output, output_desc, device_identity, target->serial);
+        }
         if (const auto* provider = sr::SourceScope::current) target->dx12_sr_read.returned_state = provider->output_state;
         standalone_sr_watch.Watch(*target, output);
         // A worker may have recorded the final copy before the SR list was

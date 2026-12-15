@@ -35,8 +35,6 @@ inline constexpr Translation kKo[] = {
     {"Scaling ratio", "배율"},
     {"With estimation off, only frames with game motion and depth can generate extra frames.", "추정이 꺼져 있으면 게임에서 모션 벡터와 깊이를 모두 제공하는 프레임에만 추가 프레임을 생성합니다."},
     {"Match single-view guides", "단일 뷰 가이드 연결"},
-    {"Try this in DX12 games with one full-screen view if post-processing prevents matching the game's motion vectors and depth to the displayed frame.", "전체 화면 뷰가 하나인 DX12 게임에서 후처리 때문에 게임의 모션 벡터와 깊이를 표시 프레임에 연결할 수 없을 때 사용해 보세요."},
-    {"Multiple views, off-screen rendering or menus can cause a wrong match. Turn this off to require a verified match.", "여러 뷰, 오프스크린 렌더링 또는 메뉴에서는 잘못 연결될 수 있습니다. 이 옵션을 끄면 일치가 확인된 데이터만 사용합니다."},
     {"Optical flow estimation", "광학 흐름 추정"},
     {"Enable optical flow estimation to use independent frame generation.", "독립 프레임 생성을 사용하려면 광학 흐름 추정을 켜세요."},
     {"Estimate motion with Nexus optical flow when game motion vectors are unavailable.", "게임 모션 벡터가 없을 때 Nexus 광학 흐름으로 모션을 추정합니다."},

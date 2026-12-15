@@ -5325,9 +5325,97 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
     if (r3_warp) {
       namespace guide_queue = renodx::addons::dlss5::native_guide_queue;
       namespace rate = renodx::addons::dlss5::output_framerate;
+      namespace view = native::native_view;
       const auto saved_fg = native::independent_fg_enabled.exchange(1);
-      const auto saved_single_view = native::native_guide_single_view.exchange(true);
-      Check(!saved_single_view, "DX12 unverified single-view association defaults off");
+      view::Agreement measured;
+      {
+        // A unit-valued scene in unsigned 11/11/10 floats, the alternative
+        // to the FP16 path exercised below.
+        const uint32_t unit = (15u << 6) | (15u << 17) | (15u << 27);
+        Check(std::abs(view::Luminance(reinterpret_cast<const uint8_t*>(&unit), DXGI_FORMAT_R11G11B10_FLOAT) - 1.f) < 1e-5f,
+              "DX12 packed HDR SR colors preserve luminance");
+        // Exercise the real sparse copy and the two readback completions.
+        // Supply a nonlinear display transform and an overlaid HUD tile.
+        ComPtr<ID3D12Resource> rgb;
+        Check(native::CreateScratchTexture(gpu.device.Get(), 16, 16, DXGI_FORMAT_R16G16B16A16_FLOAT,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST,
+            &rgb, L"Native guide view sample"), "DX12 create sparse SR source");
+        std::array<std::array<uint16_t, 4>, 256> pixels{};
+        view::Grid app{}, reversed{};
+        for (UINT i = 0; i < 256; ++i) {
+          const UINT tile = (i / 32) * 8 + (i % 16) / 2;
+          const auto value = static_cast<float>((tile * 37 + 9) % 64) / 32.f;
+          pixels[i].fill(DirectX::PackedVector::XMConvertFloatToHalf(value));
+          app[tile] = std::pow(value / (value + 1.f), 1.f / 2.2f);
+          reversed[tile] = 1.f - app[tile];
+        }
+        app[0] = 1.f;
+        auto upload = gpu.CreateTextureTransfer(rgb.Get());
+        gpu.UploadTexture(rgb.Get(), upload, reinterpret_cast<const uint8_t*>(pixels.data()), sizeof(pixels), 16 * 8);
+        gpu.Transition(rgb.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        view::Rows rows;
+        view::Window probe;
+        auto body = gpu.Buffer(sizeof(app), D3D12_HEAP_TYPE_READBACK);
+        auto values = gpu.Buffer(sizeof(app), D3D12_HEAP_TYPE_UPLOAD);
+        void* mapped = nullptr;
+        Check(SUCCEEDED(values->Map(0, nullptr, &mapped)), "DX12 map synthetic display luminance");
+        std::memcpy(mapped, app.data(), sizeof(app));
+        values->Unmap(0, nullptr);
+        const auto identity = renodx::utils::directx::NativeIdentity(gpu.device.Get());
+        for (uint64_t serial = 1; serial <= 2; ++serial) {
+          const auto recording = submission::ObserveRecording(gpu.list.Get());
+          submission::SetRecordingOwner(gpu.list.Get(), submission::RecordingOwner::kBorrowedGame);
+          submission::TrackUse(gpu.list.Get(), &probe, submission::UseKind::kIndependentGuide);
+          auto* previous = rows.buffer;
+          Check(rows.Record(gpu.list.Get(), rgb.Get(), rgb->GetDesc(), identity, serial)
+              && (!previous || previous == rows.buffer), "DX12 sparse SR rows reused only after retirement");
+          gpu.list->CopyBufferRegion(body.Get(), 0, values.Get(), 0, sizeof(app));
+          probe.history.current = {.capture = serial, .sequence = serial, .buffer = 91};
+          probe.pending = {probe.history.current, &rows, recording, &probe};
+          probe.display.fence = gpu.fence;
+          probe.display.value = gpu.serial + 1;
+          probe.display.guides.body_readback = body.Get();
+          probe.display.guides.media_body = {.resource = 91, .sample = serial};
+          probe.Poll();
+          Check(probe.pending.rows && probe.history.compared < serial, "DX12 no CPU read from an unsubmitted pair");
+          submit();
+          probe.Poll();
+          Check(probe.history.compared == serial && probe.history.agreement.Matches(),
+                "DX12 GPU-complete SR and display have matching spatial tone order");
+        }
+        measured = probe.history.agreement;
+        view::Grid sr{};
+        Check(rows.Read(sr) && !view::Compare(sr, reversed).Matches() && !view::Compare(sr, {}).Matches(),
+              "DX12 unrelated or blank images cannot qualify the guides");
+        for (size_t i = 0; i < sr.size(); ++i) {
+          const auto gradient = static_cast<float>(i / 8) / 8.f;
+          sr[i] = gradient + (i % 2 ? .01f : 0.f);
+          app[i] = gradient + (i % 3 ? 0.f : .01f);
+        }
+        const auto smooth = view::Compare(sr, app);
+        Check(smooth.global >= 80 && !smooth.Matches(),
+              "DX12 a common vertical gradient cannot substitute for two-dimensional scene detail");
+        native::ReleaseCom(rows.buffer);
+      }
+      {
+        view::Window rotation;
+        std::array<bool, 6> covered{};
+        unsigned samples = 0;
+        for (uint64_t seq = 1; seq <= 36; ++seq) {
+          const rate::SourceIdentity source{.resource = 1 + seq % 2, .resource_generation = 1};
+          const bool sample = rotation.WantsRows(source);
+          auto& history = rotation.history;
+          history.current = {.source = source, .capture = seq, .sequence = seq, .buffer = 10 + seq % 3};
+          if (sample) {
+            history.Complete(history.current, measured);
+            if (seq > 4) covered[(seq % 2) * 3 + seq % 3] = true;
+            ++samples;
+          }
+          if (seq > 4) Check(history.Verified(), "DX12 sparse revalidation keeps both SR targets current");
+        }
+        Check(samples <= 13 && std::ranges::all_of(covered, [](bool seen) { return seen; }),
+              "DX12 sparse samples cover each rotating SR and application buffer pair after warmup");
+      }
       const auto saved_estimation = native::temporal_guide_estimation_enabled.exchange(true);
       const auto saved_engine = native::independent_dxgi_backend.exchange(
           static_cast<uint32_t>(renodx::addons::dlss5::ui::independent_fg_panel::Engine::AMD_FSR));
@@ -5487,16 +5575,55 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
       capture.sr_source.handle = key;
       capture.sr_source.generation = 7;
       capture.sr_source.device = reinterpret_cast<uintptr_t>(capture.device_identity);
-      native::native_guide_single_view.store(false);
+      const auto prove_view = [&] {
+        auto& history = stream.dx12_view.history;
+        stream.dx12_view.Reset();
+        history.route = {.output = stream.application_output, .frontend = stream.temporal_frontend,
+            .buffers = stream.standalone_source.buffer_generation, .epoch = stream.temporal_epoch};
+        history.current = {.source = capture.sr_source, .capture = capture.serial,
+            .sequence = stream.standalone_source.source_sequence, .sr_sequence = capture.sr_sequence,
+            .attempt = stream.standalone_source.application_attempt, .buffer = stream.standalone_source.application_color};
+        auto first = history.current;
+        first.capture -= 2;
+        first.sequence -= 2;
+        history.Complete(first, measured);
+        Check(!history.Verified(), "DX12 one image cannot admit another application frame");
+        ++first.capture;
+        ++first.sequence;
+        history.Complete(first, measured);
+        Check(history.Verified(), "DX12 two completed image comparisons corroborate a continuing view");
+        auto following = history.current;
+        ++following.capture;
+        ++following.sequence;
+        ++following.sr_sequence;
+        ++following.attempt;
+        auto other = history.route;
+        ++other.epoch;
+        Check(history.Continues(history.route, following) && !history.Continues(other, following),
+              "DX12 a new source epoch invalidates pending image matches");
+        ++following.attempt;
+        Check(!history.Continues(history.route, following), "DX12 a gap cannot inherit the previous view");
+        ++history.current.source.resource_generation;
+        Check(!history.Verified(), "DX12 rotating SR targets must each establish correspondence");
+        --history.current.source.resource_generation;
+        history.current.sequence += view::History::kMaxAge;
+        Check(!history.Verified(), "DX12 expired image evidence cannot qualify a retained SR target");
+        history.current.sequence -= view::History::kMaxAge;
+      };
       Check(!current(), "DX12 a game wait and full copy alone cannot establish SR use by default");
-      native::native_guide_single_view.store(true);
+      Check(native::MatchesStandaloneDx12GuideRead(capture, stream, gpu.queue.Get(), destination.Get(),
+          native::GuideSelection::OBSERVE_VIEW), "DX12 game dependency is only eligible for image observation");
+      prove_view();
       Check(current(), "DX12 a uniquely identified full scene can cross queues without an explicit SRV transition");
       Check(!capture.SingleViewSameQueueScene(buffer), "DX12 a different producer queue needs the observed game dependency");
       reader->game_waited.store(false);
       Check(!current(), "DX12 an unrelated whole copy without the actual game wait cannot qualify");
       reader->game_waited.store(true);
       capture.dx12_sr_read.recording = std::move(application_read);
-      native::native_guide_single_view.store(false);
+      stream.dx12_view.Reset();
+      Check(!current() && native::MatchesStandaloneDx12GuideRead(capture, stream, gpu.queue.Get(), destination.Get(),
+          native::GuideSelection::OBSERVE_VIEW), "DX12 an SRV transition cannot identify unrelated final copy pixels");
+      prove_view();
       const auto signal_begin = reader->matched_signal_begin.exchange(1);
       Check(!current(), "DX12 a read after the observed Signal cannot qualify the final copy");
       reader->matched_signal_begin.store(signal_begin);
@@ -5732,15 +5859,29 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
       const auto rendered_current = [&] {
         return native::MatchesStandaloneDx12GuideRead(capture, stream, gpu.queue.Get(), rendered.Get());
       };
-      native::native_guide_single_view.store(true);
       Check(!rendered_current(), "DX12 unsubmitted single-view scene cannot lend private guides");
       gpu.queue->ExecuteCommandLists(1, batch);
       submit();
-      native::native_guide_single_view.store(false);
+      stream.dx12_view.Reset();
       Check(!rendered_current(), "DX12 untagged render target cannot qualify by default");
-      native::native_guide_single_view.store(true);
+      prove_view();
       Check(rendered_current() && native::StandaloneDx12GuideSubmission(capture).second != 0,
             "DX12 same-queue render-only scene has a current private ticket");
+      auto camera = std::make_shared<native::StreamlineCameraFrame>();
+      camera->confirmed = true;
+      camera->captured_ns = capture.captured_ns;
+      camera->configuration = native::configuration_generation.load();
+      camera->constants = native::StreamlineCameraConstants{};
+      capture.streamline_camera = camera;
+      Check(native::StandaloneStreamlineCamera(stream, &capture, rendered.Get()) == camera
+                && !native::StandaloneStreamlineCamera(stream, &capture, destination.Get()),
+            "DX12 render-only camera follows the confirmed motion and application buffer");
+      stream.dx12_view.history.Complete(stream.dx12_view.history.current, {});
+      Check(!rendered_current(), "DX12 image mismatch immediately withdraws view confidence");
+      Check(!native::StandaloneStreamlineCamera(stream, &capture, rendered.Get()),
+            "DX12 render-only camera cannot outlive the matching scene");
+      capture.streamline_camera.reset();
+      prove_view();
       Check(!native::MatchesStandaloneDx12GuideRead(capture, stream, producer.Get(), rendered.Get())
           && !native::MatchesStandaloneDx12GuideRead(capture, stream, gpu.queue.Get(), destination.Get()),
           "DX12 render-only association requires the actual queue and application buffer");
@@ -5777,11 +5918,11 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
       Check(!capture.HasOrderedScene(buffer, generation), "DX12 a replay supersedes the new direct backbuffer copy");
       capture.dx12_ordered_writes.clear();
       Check(!capture.SingleViewSameQueueScene(buffer), "DX12 replay alone cannot promote a render-only scene");
-      native::native_guide_single_view.store(saved_single_view);
       stream.standalone_dx12_guides = {.frame = {13, 3}, .read = reader};
       stream.RetireDx12GuideFrontend();
       Check(!reader->HasCurrentFrontend() && !stream.standalone_dx12_guides.read
-          && stream.standalone_sr_activity.empty(), "DX12 frontend retires the old delivery and source window");
+          && stream.standalone_sr_activity.empty() && !stream.dx12_view.history.Verified(),
+          "DX12 frontend retires the old delivery and source window");
       stream.temporal_fg_owner = false;
       observe(source.Get(), NVSDK_NGX_Result_Success);
       Check(stream.standalone_sr_activity.empty(), "DX12 ordinary NR cannot inherit an independent FG observation");
@@ -5797,7 +5938,7 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
       native::independent_dxgi_backend.store(saved_engine);
       native::standalone_xefg_frontend.store(saved_xefg);
       std::cout << "PASS DX12 private native M+D reader, ordered cross-queue whole-copy source and stale rejection\n";
-      std::cout << "PASS DX12 single-view native guides default off, same-queue render and cross-queue copy with overwrite rejection\n";
+      std::cout << "PASS DX12 automatic native guide scene matching with same-queue render, cross-queue copy and overwrite rejection\n";
     }
     const UINT width = native_ngx ? 960u : 8u;
     const UINT height = native_ngx ? 540u : 8u;

@@ -642,13 +642,10 @@
     check(set("NRIndependentFG", previous)["ok"] && runtime::independent_fg_enabled.load() == previous
             && runtime::history_reset_epoch.load() == history,
         "round-tripping the FG request preserves the NR history");
-    const auto match = runtime::native_guide_single_view.load();
-    const auto changed = set("NRNativeGuideSingleView", !match);
-    check(changed["ok"] && changed["state"]["settings"]["NRNativeGuideSingleView"] == !match
-            && runtime::native_guide_single_view.load() == !match
-            && set("NRNativeGuideSingleView", 1)["reason"] == "invalid_value"
-            && set("NRNativeGuideSingleView", match)["ok"] && runtime::native_guide_single_view.load() == match,
-        "single-view matching accepts only the per-game boolean and round trips independently");
+    check(set("NRNativeGuideSingleView", true)["reason"] == "invalid_setting"
+              && set("NRNativeGuideSingleView", false)["reason"] == "invalid_setting"
+              && !control::Snapshot()["settings"].contains("NRNativeGuideSingleView"),
+          "DEV cannot use the retired preference to bypass automatic guide matching");
   }
   {
     const auto& count = runtime::kSetXeFGInterpolations;

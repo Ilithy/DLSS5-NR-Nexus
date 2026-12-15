@@ -17,7 +17,7 @@ $OutputDirectory = Initialize-TestOutput $OutputDirectory
 $previousCl = $env:CL
 $outcome = 'Failed'
 $policySuites = @('edit-reuse-policy','present-frame-policy','capability-policy','adaptive-resolution')
-$srSuites = @('sr-policy','sr-driver','sr-ffx-dx12','sr-xess-dx12')
+$srSuites = @('sr-policy','sr-driver','sr-ffx-dx12','sr-fsr2-dx12','sr-fsr2-dx11','sr-compute-batch-dx11','sr-fsr2-rhi-dx11','sr-xess-dx12')
 $suites = @('native','sdr-policy','hdr-policy','scope','config','constants','stage-plan') +
     $policySuites + $srSuites + @('copy-slots','temporal-guides','temporal-submission','standalone-camera','standalone-xefg','standalone-vfg','temporal-media','temporal-opti-ffx','temporal-ffx-vulkan','lifecycle','fg-native','look-motion-ring','update','update-lifecycle')
 $explicitOffSuites = $srSuites + @('fg-native','look-motion-ring','adaptive-resolution','update','update-lifecycle','temporal-guides','temporal-submission','standalone-camera','standalone-xefg','standalone-vfg','temporal-media','temporal-opti-ffx','temporal-ffx-vulkan')

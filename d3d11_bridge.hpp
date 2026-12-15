@@ -1086,6 +1086,7 @@ inline void ReleaseBridgeObjects() {
   {
     RuntimeLock lock(runtime_mutex);
     multithread = std::exchange(bridge.multithread, nullptr);
+    independent_bridge_device = nullptr;
     bridge.dlaa_session.reset();
   }
   ReleaseCom(multithread);
@@ -1437,6 +1438,7 @@ inline NrDeclineReason EnsureBridgeUp(ID3D11DeviceContext* context, bool need_nr
   {
     RuntimeLock lock(runtime_mutex);
     bridge.multithread = multithread;
+    independent_bridge_device = independent_device ? bridge.device12 : nullptr;
     bridge_attempts = 0;
     bridge_next_attempt_present = 0;
   }

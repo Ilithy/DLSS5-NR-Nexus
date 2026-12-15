@@ -35,8 +35,6 @@ inline constexpr Translation kSl[] = {
     {"Scaling ratio", "Faktor povečave"},
     {"With estimation off, only frames with game motion and depth can generate extra frames.", "Ko je ocenjevanje izklopljeno, so dodatne sličice mogoče le, če igra zagotovi vektorje gibanja in globino."},
     {"Match single-view guides", "Ujemanje podatkov enega pogleda"},
-    {"Try this in DX12 games with one full-screen view if post-processing prevents matching the game's motion vectors and depth to the displayed frame.", "Poskusite v igrah DX12 z enim celozaslonskim pogledom, če naknadna obdelava preprečuje povezavo vektorjev gibanja in globine igre s prikazano sličico."},
-    {"Multiple views, off-screen rendering or menus can cause a wrong match. Turn this off to require a verified match.", "Več pogledov, izris zunaj zaslona ali meniji lahko povzročijo napačno ujemanje. Izklopite, če želite le preverjena ujemanja."},
     {"Optical flow estimation", "Ocena optičnega toka"},
     {"Enable optical flow estimation to use independent frame generation.", "Za neodvisno ustvarjanje sličic vklopite oceno optičnega toka."},
     {"Estimate motion with Nexus optical flow when game motion vectors are unavailable.", "Oceni gibanje z optičnim tokom Nexus, kadar vektorji gibanja igre niso na voljo."},

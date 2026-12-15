@@ -35,8 +35,6 @@ inline constexpr Translation kRu[] = {
     {"Scaling ratio", "Коэффициент масштабирования"},
     {"With estimation off, only frames with game motion and depth can generate extra frames.", "При выключенной оценке дополнительные кадры создаются только при наличии векторов движения и глубины от игры."},
     {"Match single-view guides", "Сопоставление для одного вида"},
-    {"Try this in DX12 games with one full-screen view if post-processing prevents matching the game's motion vectors and depth to the displayed frame.", "Попробуйте в играх DX12 с одним полноэкранным видом, если постобработка мешает связать векторы движения и глубину игры с показанным кадром."},
-    {"Multiple views, off-screen rendering or menus can cause a wrong match. Turn this off to require a verified match.", "При нескольких видах, закадровом рендеринге или в меню возможен неверный выбор. Отключите, чтобы использовать только подтверждённые соответствия."},
     {"Optical flow estimation", "Оценка оптического потока"},
     {"Enable optical flow estimation to use independent frame generation.", "Включите оценку оптического потока, чтобы использовать независимую генерацию кадров."},
     {"Estimate motion with Nexus optical flow when game motion vectors are unavailable.", "Оценивает движение по оптическому потоку Nexus при отсутствии векторов движения игры."},

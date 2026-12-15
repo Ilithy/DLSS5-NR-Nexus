@@ -51,7 +51,6 @@ inline constexpr char kXeFGDynamicKey[] = "NRIndependentXeFGDynamic";
 inline constexpr char kXeFGDynamicMaximumKey[] = "NRIndependentXeFGDynamicMaxMultiplier";
 inline constexpr char kXeFGTensorCoreKey[] = "NRIndependentXeFGTensorCore";
 inline constexpr char kXeFGStreamlineKey[] = "NRIndependentXeFGStreamline";
-inline constexpr char kNativeGuideSingleViewKey[] = "NRNativeGuideSingleView";
 inline constexpr char kDynamicTargetFpsKey[] = "NRIndependentFGDynamicTargetFps";
 inline constexpr char kVfgTargetLimitKey[] = "NRIndependentVFGDynamicTargetLimit";
 inline constexpr char kXeFGTargetLimitKey[] = "NRIndependentXeFGDynamicTargetLimit";
@@ -70,7 +69,7 @@ inline constexpr uint32_t kDefaultVfgModel = 1;
 inline constexpr std::array kVfgModelNames{"Low", "Medium", "High"};
 
 constexpr bool OwnsSetting(std::string_view key) {
-  return key == "NRIndependentFG" || key == "NRIndependentFGBackend" || key == kNativeGuideSingleViewKey || key == "NRPresentFrames"
+  return key == "NRIndependentFG" || key == "NRIndependentFGBackend" || key == "NRPresentFrames"
       || key == "NRPresentFgSource" || key == "NRPresentBlockHudless" || key == kVfgMultiplierKey || key == kVfgModelKey
       || key == kVfgPreferDriverKey || key == kVfgDynamicKey || key == kVfgDynamicMaximumKey || key == kDynamicTargetFpsKey
       || key == kVfgTargetLimitKey || key == kXeFGTargetLimitKey

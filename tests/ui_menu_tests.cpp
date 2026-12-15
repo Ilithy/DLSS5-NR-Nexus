@@ -714,28 +714,35 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
         namespace presets = renodx::addons::dlss5::presets;
         namespace panel = ui::independent_fg_panel;
         namespace adapter = runtime::preset_ui;
-        const auto& match = runtime::kSetNativeGuideSingleView;
-        const auto index = runtime::IndependentTemporalParameterIndex(match.key);
-        const auto* rule = presets::FindRule(match.key);
-        check(match.Get() == 0.f && match.fallback == 0.f && index
-                  && !runtime::ParseIndependentTemporalParameterValue(*index, "1x")
-                  && !runtime::ParseIndependentTemporalParameterValue(*index, "2")
-                  && rule && rule->category == presets::FieldRule::COMPATIBILITY
-                  && adapter::ValidateValue(*rule, true) && !adapter::ValidateValue(*rule, 1)
-                  && !runtime::profile_ui::Managed(match.key),
-              "older settings keep strict matching and presets require an explicit compatibility boolean");
-        match.Commit(1.f);
-        match.Store(0.f);
-        runtime::LoadConfiguration();
+        constexpr const char* retired = "NRNativeGuideSingleView";
+        const auto* rule = presets::FindRule(retired);
+        check(rule && rule->category == presets::FieldRule::EXCLUDED && !adapter::FindSetting(retired)
+                  && !runtime::IndependentTemporalParameterIndex(retired) && !panel::OwnsSetting(retired),
+              "the old single-view key is recognized only for legacy preset previews");
+        for (const auto* value : {"0", "1x", "1"}) {
+          check(WritePrivateProfileStringA(runtime::kConfigSection, retired, value, ".\\ReShade.ini") != FALSE,
+                "seed the old preference in the isolated INI");
+          runtime::LoadConfiguration();
+          check(runtime::ReadPresentRestoreRaw(retired) == value && !runtime::RequestedIndependentFgEnabled()
+                    && !runtime::TemporalGuideEstimationEnabled(),
+                "loading a legacy preference preserves its bytes without activating FG or estimation");
+        }
+        const presets::Document legacy{.scope = presets::Scope::FULL,
+                                       .settings = {{retired, false}, {"NRIndependentFG", 0u}}};
+        const auto preview = adapter::Preview(legacy, true);
+        std::string error;
+        check(std::ranges::any_of(preview, [&](const auto& row) {
+                return row.key == retired && !row.apply && std::string_view(row.status) == "Unsupported";
+              }) && adapter::Apply(legacy, true, false, &error) && runtime::kSetIndependentFg.Get() == 0.f
+                  && runtime::ReadPresentRestoreRaw(retired) == "1",
+              "legacy presets flag the retired key as unsupported and still apply supported FG preferences");
+        runtime::kSetIndependentFg.Commit(1.f);
         const auto full = adapter::Capture(presets::Scope::FULL, adapter::Json::object());
         const auto page = adapter::DefaultsDocument(static_cast<int>(panel::Page::FRAME_GENERATION));
-        check(runtime::native_guide_single_view.load() && full.settings.at(match.key) == true
-                  && page.settings.at(match.key) == false && !adapter::DefaultsDocument(2).settings.contains(match.key)
-                  && !runtime::RequestedIndependentFgEnabled() && !runtime::TemporalGuideEstimationEnabled(),
-              "single-view matching survives reload, resets with frame generation and cannot enable it");
-        match.Commit(0.f);
-        check(runtime::ReadPresentRestoreRaw(match.key) == "0", "strict matching can be restored independently");
-        std::puts("PASS DX12 single-view guide matching is explicit and game-specific");
+        check(!full.settings.contains(retired) && !page.settings.contains(retired)
+                  && !adapter::DefaultsDocument(2).settings.contains(retired),
+              "exports and resets omit the retired preference");
+        std::puts("PASS retired single-view setting cannot override automatic guide matching");
       }
       check(runtime::RequestedFfxPacing() == temporal::ffx_pacing::Settings{
           .safety_margin_ms = 0.25f, .variance_factor = 0.5f, .hybrid_sleep = true,

@@ -136,7 +136,7 @@ template <typename Create>
 inline NVSDK_NGX_Result CallCreate(Api api, NVSDK_NGX_Feature feature, NVSDK_NGX_Parameter* parameters,
                                    NVSDK_NGX_Handle** output_handle, Binding* binding, Create&& real) {
   const auto invoke = [&](Binding* request) {
-    internal::NgxCreateReport report(api == Api::DX12 && request != nullptr);
+    internal::NgxCreateReport report((api == Api::DX12 || api == Api::DX11) && request != nullptr);
     const auto result = real();
     if (request != nullptr && !report.ambiguous && report.preset > 0) {
       request->ngx_preset = report.preset;

@@ -35,8 +35,6 @@ inline constexpr Translation kJa[] = {
     {"Scaling ratio", "拡大率"},
     {"With estimation off, only frames with game motion and depth can generate extra frames.", "推定がオフの場合、ゲームからモーションベクトルと深度の両方が渡された場合のみフレームを生成します。"},
     {"Match single-view guides", "単一ビューのガイドを照合"},
-    {"Try this in DX12 games with one full-screen view if post-processing prevents matching the game's motion vectors and depth to the displayed frame.", "全画面のビューが 1 つだけの DX12 ゲームで、後処理によりゲームのモーションベクトルと深度を表示フレームに対応付けられない場合にお試しください。"},
-    {"Multiple views, off-screen rendering or menus can cause a wrong match. Turn this off to require a verified match.", "複数のビュー、オフスクリーン描画、メニューでは誤って照合することがあります。オフにすると、対応を確認できた場合にのみ使用します。"},
     {"Optical flow estimation", "オプティカルフロー推定"},
     {"Enable optical flow estimation to use independent frame generation.", "独立フレーム生成を使うには、オプティカルフロー推定を有効にしてください。"},
     {"Estimate motion with Nexus optical flow when game motion vectors are unavailable.", "ゲームからモーションベクトルが得られない場合に Nexus のオプティカルフローで動きを推定します。"},

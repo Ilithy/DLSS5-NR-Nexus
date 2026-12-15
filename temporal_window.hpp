@@ -135,7 +135,8 @@ inline bool HasSingleStandaloneSr(const PresentGuideSet& capture, const PresentS
 }
 
 inline bool MatchesStandaloneDx12GuideRead(const PresentGuideSet& capture, const PresentStream& stream,
-                                           IUnknown* queue, IUnknown* application_color) {
+                                           IUnknown* queue, IUnknown* application_color,
+                                           GuideSelection selection) {
   const auto& read = capture.dx12_guide_read;
   const auto& source = stream.standalone_source;
   const auto& tail = capture.native_copy_tail;
@@ -172,11 +173,13 @@ inline bool MatchesStandaloneDx12GuideRead(const PresentGuideSet& capture, const
         && current.region.height == capture.output_height && capture.native_motion_source != 0
         && capture.native_depth_source != 0 && capture.contract.has_jitter && read->motion && read->depth;
     if (!same_scene) return false;
-    if (capture.HasOrderedScene(application_buffer, generation)) return true;
+    const bool image_association = selection == GuideSelection::OBSERVE_VIEW
+        || stream.dx12_view.Matches(capture.serial, capture.sr_source, source);
+    if (capture.HasOrderedScene(application_buffer, generation, image_association)) return true;
     // A game may draw its final composite directly to the application buffer.
     // Its frontend owns the buffer generation even without a tracked copy.
-    // Opting into a single-view association never overrides a known write.
-    if (!stream.temporal_fg_owner || !source.complete_scene || !source.application_attempt
+    // Image correspondence never overrides a known conflicting write.
+    if (!image_association || !stream.temporal_fg_owner || !source.complete_scene || !source.application_attempt
         || !source.buffer_generation || source.buffer_generation != stream.standalone_dx12_buffer_generation
         || !capture.SingleViewSameQueueScene(application_buffer)) return false;
     const auto desc = color->GetDesc();
@@ -199,7 +202,8 @@ inline bool ReplacesOrderedDx11Source(const PresentStream& stream, const Present
 }
 
 inline PresentGuideSet* SelectStandaloneNativeGuides(const PresentStream& stream, IUnknown* color,
-                                                   IUnknown* queue, bool d3d11, bool dlaa_source) {
+                                                   IUnknown* queue, bool d3d11, bool dlaa_source,
+                                                   GuideSelection selection) {
   if ((!stream.temporal_fg_owner && !dlaa_source) || !stream.standalone_source.complete_scene
       || color == nullptr || queue == nullptr) return nullptr;
   const auto resource = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(color));
@@ -255,7 +259,7 @@ inline PresentGuideSet* SelectStandaloneNativeGuides(const PresentStream& stream
       }
     } else {
       if (stream.temporal_fg_owner && !candidate.dx12_full_sr_output) continue;
-      if (candidate.dx12_guide_read_required && !MatchesStandaloneDx12GuideRead(candidate, stream, queue, color)) continue;
+      if (candidate.dx12_guide_read_required && !MatchesStandaloneDx12GuideRead(candidate, stream, queue, color, selection)) continue;
       const auto [fence, value] = StandaloneDx12GuideSubmission(candidate);
       if (value == 0) continue;
       std::shared_lock completions(queue_completion_mutex);
@@ -280,6 +284,62 @@ inline PresentGuideSet* SelectStandaloneNativeGuides(const PresentStream& stream
   // The previous Present closes the interval, so an independent snapshot
   // cannot be offered to a later source. The direct proof remains preferred.
   return live == 1 ? ordered : nullptr;
+}
+
+// Run once before NR and other effects can change the application image.
+// OBSERVE_VIEW is restricted to sampling. Every actual consumer repeats the
+// source checks with CONSUME, including the current private reader receipt.
+inline void ObserveStandaloneView(PresentStream& stream, ID3D12Resource* color, reshade::api::color_space space) {
+  auto& view = stream.dx12_view;
+  auto* queue = stream.standalone_dx12_queue.Get();
+  const auto& source = stream.standalone_source;
+  if (view.display.fence) stream.temporal_body_submission.RetireCompleted(nullptr);
+  const auto* capture = SelectStandaloneNativeGuides(stream, color, queue, false, false, GuideSelection::OBSERVE_VIEW);
+  if (!capture || !capture->dx12_ordered_sr_output || !capture->dx12_guide_read || capture->native_copy_tail.sealed
+      || MatchesStandaloneDx12GuideRead(*capture, stream, queue, color)) {
+    view.Reset();
+    return;
+  }
+  const auto& rows = capture->dx12_view_rows;
+  const auto desc = color->GetDesc();
+  const auto encoding = (space == reshade::api::color_space::hdr10_pq ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+                        : space == reshade::api::color_space::scrgb ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
+                                                                      : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+  const native_view::Route route{.output = stream.application_output, .frontend = source.frontend,
+      .handle = capture->sr_source.handle, .buffers = source.buffer_generation, .epoch = source.source_epoch,
+      .configuration = capture->sr_configuration, .generation = capture->sr_source.generation,
+      .producer = capture->dx12_guide_read->producer_queue.Get(), .sr_format = capture->dx12_sr_format,
+      .display_format = desc.Format, .encoding = encoding, .width = capture->output_width, .height = capture->output_height};
+  const native_view::Observation frame{.source = capture->sr_source, .capture = capture->serial,
+      .sequence = source.source_sequence, .sr_sequence = capture->sr_sequence,
+      .attempt = source.application_attempt, .buffer = source.application_color};
+  if (!native_view::PixelSize(route.sr_format) || desc.Width != route.width || desc.Height != route.height
+      || desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.DepthOrArraySize != 1 || desc.SampleDesc.Count != 1
+      || (desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)) {
+    view.Reset();
+    view.reason = "view_incompatible";
+    return;
+  }
+  if (capture->contract.frame_reset || !stream.temporal_source.pair.continuous || !view.history.Continues(route, frame)) {
+    view.Reset();
+    view.reason = "view_warming";
+  }
+  view.history.route = route;
+  view.history.current = frame;
+  view.Poll();
+  if (!view.history.current.capture || view.pending.rows || rows.serial != frame.capture) return;
+  // This is the existing one-group luminance pass, on its own Delivery.
+  // Do not publish a media observation or request a motion/depth estimate.
+  const InjectedCommandScope injected;
+  if (stream.temporal_body_submission.Submit(queue,
+          {.color = color, .color_space = encoding, .visible_width = route.width, .visible_height = route.height,
+           .media_body = {.resource = frame.buffer, .sample = frame.capture, .observed_ns = stream.application_time_ns}},
+          {.data = __temporal_guides.data(), .size = __temporal_guides.size()}, &view.display)) {
+    view.pending = {frame, &rows, capture->sr_recording, capture->marker};
+  } else {
+    view.Reset();
+    view.reason = "view_submit_failed";
+  }
 }
 
 inline bool CanEstimateStandaloneFrame(const PresentStream& stream, const void* device, bool d3d11) {
@@ -844,8 +904,12 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     stream.standalone_camera.reset();
     // No estimator/consumer is available, but this same normal DXGI window
     // still carries its startup and external-owner status into the UI.
-    if (module == nullptr) return;
+    if (module == nullptr) {
+      stream.dx12_view.Reset();
+      return;
+    }
     if (!source_size) {
+      stream.dx12_view.Reset();
       stream.temporal_source.Reset();
       stream.temporal_source_new = false;
       return;
@@ -915,6 +979,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
       stream.temporal_media_route.reset();
       if (const auto media = temporal_media::registry.Inspect(media_resource);
           media && !media->metadata.public_pts && !media->body_evidence) {
+        stream.dx12_view.Reset();
         stream.temporal_source_new = false;
         stream.temporal_source_pending = true;
         ForgetStandaloneCameraSource(stream.standalone_camera_source);
@@ -979,6 +1044,9 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
           .buffer_generation = application_identity.buffer_generation,
           .application_attempt = application_identity.application_attempt,
           .source_epoch = stream.temporal_epoch, .source_sequence = sequence, .complete_scene = complete};
+    }
+    if (stream.standalone_dx12_guide_frontend) {
+      ObserveStandaloneView(stream, reinterpret_cast<ID3D12Resource*>(color.handle), space);
     }
     namespace camera_source = temporal_backend::standalone_camera_source;
     const auto camera_queue = camera_source::SourceIdentity(queue);

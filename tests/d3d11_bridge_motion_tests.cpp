@@ -433,8 +433,14 @@ std::vector<unsigned char> Read12(ID3D12Resource* texture, UINT pixel_bytes,
 #define NR_NEXUS_TEST_OUTPUT_RUNTIME_ONLY
 #include "adaptive_ui_cases.hpp"
 #undef NR_NEXUS_TEST_OUTPUT_RUNTIME_ONLY
+#if defined(NR_NEXUS_TEST_NATIVE_NGX)
+#include "sr_runtime_dx11_cases.hpp"
+#endif
 int main(int argc, char** argv) {
   try {
+#if defined(NR_NEXUS_TEST_NATIVE_NGX)
+    if (argc == 3 && std::strcmp(argv[1], "--sr-runtime-dx11") == 0) return sr_runtime_dx11_cases::Run(argv[2]);
+#endif
 #if defined(NR_NEXUS_DEV_CONTROL)
     constexpr int dev = 1;
 #else

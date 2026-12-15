@@ -35,8 +35,6 @@ inline constexpr Translation kDe[] = {
     {"Scaling ratio", "Skalierungsfaktor"},
     {"With estimation off, only frames with game motion and depth can generate extra frames.", "Bei deaktivierter Schätzung können nur Frames mit Bewegungsvektoren und Tiefe aus dem Spiel zusätzliche Frames erzeugen."},
     {"Match single-view guides", "Zuordnung bei einer Ansicht"},
-    {"Try this in DX12 games with one full-screen view if post-processing prevents matching the game's motion vectors and depth to the displayed frame.", "Bei DX12-Spielen mit einer Vollbildansicht ausprobieren, wenn die Nachbearbeitung die Zuordnung der Bewegungsvektoren und Tiefendaten zum angezeigten Bild verhindert."},
-    {"Multiple views, off-screen rendering or menus can cause a wrong match. Turn this off to require a verified match.", "Mehrere Ansichten, Offscreen-Rendering oder Menüs können zu einer falschen Zuordnung führen. Ausschalten, um eine bestätigte Zuordnung zu verlangen."},
     {"Optical flow estimation", "Optische Flussschätzung"},
     {"Enable optical flow estimation to use independent frame generation.", "Aktiviere die optische Flussschätzung für die unabhängige Frame-Generierung."},
     {"Estimate motion with Nexus optical flow when game motion vectors are unavailable.", "Schätzt die Bewegung per optischem Fluss, wenn keine Bewegungsvektoren vom Spiel verfügbar sind."},

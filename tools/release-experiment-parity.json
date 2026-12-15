@@ -5,13 +5,14 @@
       "state": "ready",
       "intent": ["NRUnifiedDLSSSR", "NRDLSSSRPreset", "NRDLSSSRQuality"],
       "commands": [],
-      "producer": "The game supplies the native NGX creation parameters or a DX12 FFX or XeSS dispatch with its own output resource and dimensions.",
-      "consumer": "The original native call and translated DLSS SR share the same creation policy. A translated evaluation writes the caller's output on its command list.",
+      "producer": "The game supplies native NGX parameters, a DX12 FFX or XeSS dispatch, a legacy FSR 2 DX11 or DX12 backend, or a matching DX11 FSR 2 graph with verified resource edges.",
+      "consumer": "The original native call and translated DLSS SR share the same creation policy. A translated evaluation writes the caller's output on the original command list or immediate context.",
       "success": "A supported dispatch selects a single writer. The active feature reports its creation request separately from verified driver override feedback.",
       "refusal": "A failed evaluation cannot trigger a second writer. Missing, stale or ambiguous driver feedback cannot establish an effective preset.",
       "fallback": "Disabled or unsupported translation retains the original upscaler. Returning from DLSS restarts the original history. OptiScaler keeps ownership of its public FFX entry.",
       "sources": [
         ["dlssnr.hpp", "sr::ffx::Install("],
+        ["dlssnr.hpp", "sr::fsr2::Install("],
         ["dlssnr.hpp", "if (!temporal_backend::opti_ffx::OwnsPublicUpscaleEntry(module))"],
         ["dlssnr.hpp", "sr::xess::Install("],
         ["dlssnr.hpp", "sr::CallCreate(sr::Api::DX12,"],
@@ -21,6 +22,15 @@
         ["sr/policy.hpp", "inline void ObserveEvaluation("],
         ["sr/driver.hpp", "inline DriverStatus ReadOverride("],
         ["sr/ffx_dx12.hpp", "result = slot.dispatch("],
+        ["sr/fsr2.hpp", "return evaluate(frame);"],
+        ["sr/fsr2_dx11.hpp", "inline bool MapFrame("],
+        ["sr/fsr2_dx12.hpp", "inline bool MapFrame("],
+        ["sr/fsr2_clock.hpp", "float Observe("],
+        ["sr/rhi_dx11.hpp", "const auto result = dispatch(frame);"],
+        ["sr/rhi_passes_dx11.hpp", "bool Resolve("],
+        ["sr/compute_batch_dx11.hpp", "bool Replay()"],
+        ["sr/ordered_compute_events_dx11.hpp", "inline void Register("],
+        ["sr/runtime_dx11.hpp", "const auto result = api.evaluate("],
         ["sr/xess_dx12.hpp", "result = slot.dispatch("],
         ["sr/runtime_dx12.hpp", "const auto result = dlss->EvaluateFeature("],
         ["sr/runtime_dx12.hpp", ".output = frame.output.resource"]
@@ -56,6 +66,38 @@
           "scenarios": ["ffx-dispatch"],
           "expect": {
             "ffx-dispatch": "^SR FFX PASS replaced=6 fallback=13 failed=2 retired=5$"
+          }
+        },
+        {
+          "suite": "sr-fsr2-dx12", "name": "test", "log": "test", "existingTrace": true,
+          "receipt": "^SR FSR2 PASS .+$",
+          "scenarios": ["legacy-fsr2-dx12"],
+          "expect": {
+            "legacy-fsr2-dx12": "^SR FSR2 PASS replaced=4 fallback=12 failed=1 retired=6$"
+          }
+        },
+        {
+          "suite": "sr-fsr2-dx11", "name": "test", "log": "test", "existingTrace": true,
+          "receipt": "^SR FSR2 DX11 PASS .+$",
+          "scenarios": ["legacy-fsr2-dx11"],
+          "expect": {
+            "legacy-fsr2-dx11": "^SR FSR2 DX11 PASS replaced=3 fallback=10 failed=1 retired=3 readback=1$"
+          }
+        },
+        {
+          "suite": "sr-compute-batch-dx11", "name": "test", "log": "test", "existingTrace": true,
+          "receipt": "^PASS case=sr-compute-batch-dx11 evidence=WARP$",
+          "scenarios": ["dx11-prefix-replay"],
+          "expect": {
+            "dx11-prefix-replay": "^PASS case=sr-compute-batch-dx11 evidence=WARP$"
+          }
+        },
+        {
+          "suite": "sr-fsr2-rhi-dx11", "name": "test", "log": "test", "existingTrace": true,
+          "receipt": "^SR FSR2 RHI DX11 PASS .+$",
+          "scenarios": ["legacy-graph-dx11"],
+          "expect": {
+            "legacy-graph-dx11": "^SR FSR2 RHI DX11 PASS evaluations=6 replay=6 failed=1 readback=1$"
           }
         },
         {
@@ -424,7 +466,6 @@
       "state": "ready",
       "intent": [
         "NRTemporalGuideEstimation",
-        "NRNativeGuideSingleView",
         "NRNativeDlaa",
         "NRIndependentFfxFenceEvent",
         "NRIndependentFfxHybridSleep",
@@ -442,7 +483,8 @@
       "sources": [
         ["temporal_window.hpp", "StandaloneDxgiOutputFps(frontend, ui::independent_fg_panel::Owner::NEXUS_FSR)"],
         ["temporal_window.hpp", "capture.SingleViewSameQueueScene(application_buffer)"],
-        ["present_path.hpp", "native_guide_single_view.load("],
+        ["temporal_window.hpp", "stream.dx12_view.Matches(capture.serial, capture.sr_source, source)"],
+        ["native_view_match.hpp", "inline Agreement Compare("],
         ["dlssnr.hpp", "request == ui::independent_fg_panel::kNativeFgRequest"],
         ["temporal/fg_dx12.hpp", "output_limit_clock.Deadline("],
         ["temporal/vk_sdk_native.hpp", "owner->output_limit.BeforePresent()"],
@@ -473,13 +515,13 @@
             "dlaa-and-pacing-requests",
             "guide-estimation-master",
             "native-without-estimation",
-            "single-view-setting"
+            "retired-single-view-setting"
           ],
           "expect": {
             "dlaa-and-pacing-requests": "^(?<trace>PASS production DLAA and FSR pacing request mapping)$",
             "guide-estimation-master": "^(?<trace>PASS production guide estimation master configuration and effective requests)$",
             "native-without-estimation": "^PASS NRIndependentFG=2 enables native DXGI guides without turning on estimation$",
-            "single-view-setting": "^PASS DX12 single-view guide matching is explicit and game-specific$"
+            "retired-single-view-setting": "^PASS retired single-view setting cannot override automatic guide matching$"
           }
         },
         {
@@ -488,10 +530,10 @@
           "log": "present-guide-models",
           "existingTrace": true,
           "receipt": "^PASS ordinary Present master Off retains native and neutral bindings and records NR; On admits estimation$",
-          "scenarios": ["guide-estimation-master-present", "dx12-single-view-association"],
+          "scenarios": ["guide-estimation-master-present", "dx12-automatic-view-association"],
           "expect": {
             "guide-estimation-master-present": "^(?<trace>PASS ordinary Present master Off retains native and neutral bindings and records NR; On admits estimation)$",
-            "dx12-single-view-association": "^PASS DX12 single-view native guides default off, same-queue render and cross-queue copy with overwrite rejection$"
+            "dx12-automatic-view-association": "^PASS DX12 automatic native guide scene matching with same-queue render, cross-queue copy and overwrite rejection$"
           }
         },
         {
@@ -1590,6 +1632,7 @@
     "ini": { "count": 166, "sha256": "E976A04C0D674732F8B4C8333CBF251D33F2570786685E268CE4C904E9C48F85" }
   },
   "nonGameplaySettings": {
+    "NRNativeGuideSingleView": { "catalogs": ["presets"], "purpose": "Recognize the retired view matching option without applying it to automatic matching." },
     "NRMissingDepthPolicy": { "catalogs": ["presets"], "purpose": "Recognize a retired key in legacy presets without applying it." },
     "NRDepthModelInput": { "catalogs": ["presets"], "purpose": "Recognize a retired DA2 input size in legacy presets without applying it." },
     "AutoCheck": { "catalogs": ["ini"], "purpose": "Startup release checks in the independent RenoDX.DLSS5.Update section." },

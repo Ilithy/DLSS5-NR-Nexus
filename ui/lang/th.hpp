@@ -35,8 +35,6 @@ inline constexpr Translation kTh[] = {
     {"Scaling ratio", "อัตราการปรับขนาด"},
     {"With estimation off, only frames with game motion and depth can generate extra frames.", "เมื่อปิดการประมาณ จะสร้างเฟรมเพิ่มได้เฉพาะเฟรมที่เกมส่งทั้งเวกเตอร์การเคลื่อนไหวและข้อมูลความลึกมาให้"},
     {"Match single-view guides", "จับคู่ข้อมูลมุมมองเดียว"},
-    {"Try this in DX12 games with one full-screen view if post-processing prevents matching the game's motion vectors and depth to the displayed frame.", "ลองใช้ในเกม DX12 ที่มีมุมมองเต็มจอเพียงมุมเดียว หากการประมวลผลภายหลังทำให้จับคู่เวกเตอร์การเคลื่อนไหวและความลึกของเกมกับเฟรมที่แสดงไม่ได้"},
-    {"Multiple views, off-screen rendering or menus can cause a wrong match. Turn this off to require a verified match.", "หลายมุมมอง การเรนเดอร์นอกจอ หรือเมนูอาจทำให้จับคู่ผิด ปิดตัวเลือกนี้เพื่อใช้เฉพาะการจับคู่ที่ยืนยันแล้ว"},
     {"Optical flow estimation", "การประมาณโฟลว์เชิงแสง"},
     {"Enable optical flow estimation to use independent frame generation.", "เปิดการประมาณโฟลว์เชิงแสงเพื่อใช้การสร้างเฟรมแบบอิสระ"},
     {"Estimate motion with Nexus optical flow when game motion vectors are unavailable.", "ใช้โฟลว์เชิงแสงของ Nexus ประมาณการเคลื่อนไหวเมื่อเกมไม่มีเวกเตอร์การเคลื่อนไหว"},

@@ -35,8 +35,6 @@ inline constexpr Translation kPtBr[] = {
     {"Scaling ratio", "Fator de escala"},
     {"With estimation off, only frames with game motion and depth can generate extra frames.", "Com a estimativa desativada, só é possível gerar quadros extras quando o jogo fornece vetores de movimento e profundidade."},
     {"Match single-view guides", "Associar dados de uma única vista"},
-    {"Try this in DX12 games with one full-screen view if post-processing prevents matching the game's motion vectors and depth to the displayed frame.", "Experimente em jogos DX12 com uma única vista em tela cheia se o pós-processamento impedir que os vetores de movimento e a profundidade do jogo sejam associados ao quadro exibido."},
-    {"Multiple views, off-screen rendering or menus can cause a wrong match. Turn this off to require a verified match.", "Várias vistas, renderização fora da tela ou menus podem causar uma associação incorreta. Desative para exigir uma correspondência verificada."},
     {"Optical flow estimation", "Estimativa por fluxo óptico"},
     {"Enable optical flow estimation to use independent frame generation.", "Ative a estimativa por fluxo óptico para usar a geração independente de quadros."},
     {"Estimate motion with Nexus optical flow when game motion vectors are unavailable.", "Estima o movimento com o fluxo óptico do Nexus quando o jogo não fornece vetores de movimento."},

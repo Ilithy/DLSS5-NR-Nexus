@@ -111,10 +111,12 @@ extern "C" __declspec(dllexport) void AddonUninit(HMODULE module, HMODULE reshad
 #endif
   nr::internal::frame_contract_writer.Stop();
   if (!addon_registered) return;
+  if (nr::internal::hooks_enabled.load(std::memory_order_acquire)) {
 #if defined(NR_NEXUS_DEV_CONTROL)
-  nr::sr::dev_compute_dx11::Uninstall();
+    nr::sr::dev_compute_dx11::Uninstall();
 #endif
-  nr::sr::rhi11::Uninstall();
+    nr::sr::rhi11::Uninstall();
+  }
   nr::internal::OnTemporalHostUnload();
   nr::internal::vk::StopPresentWindowAcceptedOutputSampling();
   nr::update::OnHostUnload();

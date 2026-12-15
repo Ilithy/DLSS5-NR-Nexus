@@ -168,6 +168,9 @@ void StartRuntime(const AddonApi& addon, VulkanDevice* device) {
           && host.events[Event::reshade_overlay].size() == 1
           && host.overlays.size() == 1,
       "expected the device, runtime, present and permanent host GUI callbacks");
+  const auto dispatch = host.events.find(Event::dispatch);
+  Check(dispatch == host.events.end() || dispatch->second.empty(),
+      "safe mode registered a compute dispatch hook");
   uint64_t before = 0;
   Check(addon.read_callbacks(&before) == 0, "previous runtime still registered");
   const auto device_baseline = host.events;

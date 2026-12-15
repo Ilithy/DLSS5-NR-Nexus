@@ -43203,14 +43203,16 @@ inline void RegisterReShadeCallbacks() {
         });
       });
   reshade::register_event<reshade::addon_event::init_pipeline>(internal::native_renderer::OnHostPipeline);
-  sr::rhi11::Install(sr::DispatchDx11, sr::RetireDx11, []() noexcept {
-    return sr::enabled.load(std::memory_order_relaxed) && internal::hooks_enabled.load(std::memory_order_acquire)
-        && !internal::shutting_down.load(std::memory_order_acquire) && internal::Dx11NativeRoute()
-        && !InsideDirectCall();
-  });
+  if (internal::hooks_enabled.load(std::memory_order_acquire)) {
+    sr::rhi11::Install(sr::DispatchDx11, sr::RetireDx11, []() noexcept {
+      return sr::enabled.load(std::memory_order_relaxed) && internal::hooks_enabled.load(std::memory_order_acquire)
+          && !internal::shutting_down.load(std::memory_order_acquire) && internal::Dx11NativeRoute()
+          && !InsideDirectCall();
+    });
 #if defined(NR_NEXUS_DEV_CONTROL)
-  sr::dev_compute_dx11::Install();
+    sr::dev_compute_dx11::Install();
 #endif
+  }
   reshade::register_event<reshade::addon_event::init_resource_view>(internal::RememberMediaColorView);
   reshade::register_event<reshade::addon_event::destroy_resource>(
       +[](reshade::api::device* device, reshade::api::resource resource) {

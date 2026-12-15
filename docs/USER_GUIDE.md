@@ -76,18 +76,26 @@ The modern layout has **Quality**, **Multi-Pass**, **Frame generation**, **Diagn
 | Start again | [Restore defaults](#en-reset), then enable the effects you want individually. |
 
 <a id="en-unified-sr"></a>
-#### Use DLSS with the game's FSR, XeSS or DLSS setting
+#### Unified DLSS SR for FSR, XeSS and native DLSS
 
-**Development build, off by default.** In **Quality → Processing & compatibility**, turn on **Unified DLSS SR**. Keep the upscaler selected in the game. For a compatible DX12 FSR or XeSS call, DLSS writes the image the game uses next. Native DLSS keeps its own call. You can use this with NR off.
+**Unreleased development build 1.4.0-dev.3 · off by default.** In **Quality → Processing & compatibility**, turn on **Unified DLSS SR**. Keep your chosen upscaler selected in the game. On supported paths, DLSS replaces FSR or XeSS and writes the image the game uses next. Native DLSS uses the game's existing call, with no extra upscaling pass. NR can stay off.
 
 - **DLSS SR preset** chooses a model hint. **Auto** keeps the original choice. Pick **J**, **K**, **L** or **M** to request a specific preset.
 - **DLSS SR mode** sets the quality mode sent to DLSS. **Auto** follows the game or the source upscaler’s scale. Change the game's own quality setting to change render resolution. Choosing **DLAA** here does not force native resolution.
 - **Last DLSS SR call** shows the source and resolutions. **At creation** shows the preset and mode submitted to DLSS. For a pending native change, turn the game's upscaler off and on or restart the game.
-- Check **NGX preset report** for the model reported by that DLSS feature. **Driver override** applies to the game process. For example, you might request K and see the driver apply M. If the model is unconfirmed, some games include `[SuperSampling] Override Reported: ModelPreset` in their own log. Values 10–13 correspond to J–M. `Applied: Yes` means the override took effect.
+- Check **NGX preset report** for the preset NGX reported when it created this DLSS feature. **Driver override** applies to the game process. For example, you might request K and see the driver apply M. If the preset is unconfirmed, some games include `[SuperSampling] Override Reported: ModelPreset` in their own log. Values 10–13 correspond to J–M. `Applied: Yes` means the override took effect.
 
 ![XeSS input, DLSS creation settings and a driver override](images/ui/dlss-sr.webp)
 
-Tested on DX12 with **Luto** using FSR Quality in the title scene, and **The Witcher 3** using XeSS or native DLSS in gameplay. The FSR path needs a compatible FidelityFX Upscale interface. The Witcher 3's FSR 2 path stayed on FSR. Startup frames and calls with unsuitable inputs can stay on the original upscaler. FSR and XeSS replacement is limited to DX12. The same settings were tested on native DLSS in **Sword and Fairy 7** and on DX11 with **Stray** and Luma. Vulkan settings still need an in-game check. Ray Reconstruction and frame generation have separate controls.
+| Game setting | Supported paths and in-game checks |
+| --- | --- |
+| FSR 2 on DX11 or DX12 | DLSS took over in **The Bridge Curse: Road to Salvation** on both APIs. In **The Witcher 3** on DX12, FSR 2 stayed active. |
+| FidelityFX Upscale or XeSS on DX12 | DLSS took over for FSR Quality in the **Luto** title scene and for XeSS during gameplay in **The Witcher 3**. |
+| Native DLSS | The same controls were tested in **The Witcher 3** and **Sword and Fairy 7** on DX12 and in **Stray** with Luma on DX11. Vulkan settings still need an in-game check. |
+
+**FSR 2 compatibility.** Nexus supports recognized public DX11 and DX12 backends for standalone FSR 2.0, 2.1 and 2.2. On DX11 it also supports one Unreal Engine FSR 2.0 implementation using Shader Model 5 (SM5), HDR, auto exposure, render-resolution motion vectors and a final RCAS sharpening pass. DLSS does not inherit the RCAS sharpening strength.
+
+Unsupported variants and unsuitable inputs keep the original upscaler. Startup frames can also use the original upscaler. Ray Reconstruction and frame generation have separate controls.
 
 <a id="en-estimated-guides-and-fg"></a>
 #### Estimate missing inputs or turn on independent frame generation
@@ -126,9 +134,11 @@ Compatible DX11 Bridge and DX12 windows default to **Intel XeSS-FG**. Vulkan use
 
 **Using the game’s motion and depth (development build).** With estimation off, select Intel XeSS-FG or AMD FSR on DirectX and turn on **Independent frame generation**. A saved choice from an older build may need to be turned on again. Only frames with matching game motion and depth are eligible. Enable estimation if you want Nexus to fill gaps. On earlier releases, turn on estimation first for these engines. NVIDIA VFG uses two consecutive color frames and needs neither input.
 
-On DX12, try **Match single-view guides** when post-processing makes it hard to match game motion vectors and depth to the final picture. This option is off by default. Use it with one full-screen view. Menus, split screens and off-screen views can supply the wrong motion. Turn it off if you see smearing or repeated edges.
+On DX12, Nexus automatically matches the game’s motion and depth to the main view. If post-processing hides the connection, Nexus checks the image from the same frame. With estimation off, an unconfirmed match leaves you with the original game frame.
 
-Independent XeSS-FG displayed extra frames using game motion and depth in **Sword and Fairy 7** with this option and in **Stray** with Luma on DX11. In Stray, fast camera turns can leave trails or gaps around characters in generated frames. A driver error during game exit also occurred with this setup.
+In **The Bridge Curse: Road to Salvation** on DX12, DLSS replaced FSR 2, NR used the game’s motion and depth, and independent Intel XeSS-FG (XeMFG) displayed generated frames using those inputs. Independent XeSS-FG also displayed generated frames using game motion and depth in **Sword and Fairy 7** on DX12 and **Stray** with Luma on DX11.
+
+In **Stray**, both XeSS-FG implementations tested sometimes left trails or gaps around characters in generated frames during fast camera turns. Turn off frame generation if this is distracting. A driver error on exit also occurred when using Luma DLSS without Nexus.
 
 If extra frames are missing, check **This window** and **Motion vectors**. Use windowed or borderless mode for XeSS-FG. In exclusive fullscreen, Nexus keeps the base frames. Even with in-game FG off, a game plug-in may still control presentation. For example, The Witcher 3 can keep its DLSS-G plug-in attached. Leave only one frame generator in control.
 
@@ -497,7 +507,7 @@ Upsampling is shared, reconstructing NR below output size. Inspect detail and st
 
 ![Result editor](images/ui/results.webp)
 
-*Basic adjustments, limits and detail/halo controls. The screenshot shows the earlier stability controls.*
+*NR temporal stabilization can stay on when Adjust NR’s look is off. It uses the motion data already available for the frame.*
 
 | Group / control | Default | Range | Meaning |
 | --- | --- | --- | --- |
@@ -817,18 +827,26 @@ Full reset retains support policies EnableHooks/DX11Source/ForeignNr, exception 
 | 调乱后重新开始 | 使用[恢复默认](#zh-reset)，再逐项启用需要的效果。 |
 
 <a id="zh-unified-sr"></a>
-#### 在游戏选用 FSR、XeSS 或 DLSS 时统一使用 DLSS 超分
+#### 为 FSR、XeSS 和原生 DLSS 统一设置 DLSS 超分
 
-**开发版功能，默认关闭。** 在**画质 → 处理与兼容性**开启**统一 DLSS 超分**，保留游戏内选用的超分方式。兼容的 DX12 FSR 或 XeSS 调用会由 DLSS 直接写入游戏后续读取的图像。游戏原生 DLSS 沿用原来的调用。关闭 NR 也能使用。
+**开发版 1.4.0-dev.3 尚未发布，此功能默认关闭。** 在**画质 → 处理与兼容性**开启**统一 DLSS 超分**，保留游戏内选用的超分方式。在支持的游戏中，DLSS 会代替 FSR 或 XeSS，将结果写入游戏后续读取的图像。游戏原生 DLSS 沿用原来的调用，只执行一次超分。关闭 NR 也能使用。
 
 - **DLSS 超分预设**用于选择模型。**自动**保留原选项，也可以指定 **J、K、L 或 M**。
 - **DLSS 超分档位**决定传给 DLSS 的画质档位。**自动**沿用游戏选择或根据原超分比例匹配。要改变渲染分辨率，请调游戏自己的画质档位。在这里选 **DLAA** 不会强制游戏按原生分辨率渲染。
 - **上次超分**显示来源和分辨率。**创建时的设置**显示交给 DLSS 的预设和档位。若原生 DLSS 提示等待生效，请在游戏内关闭再开启超分，或重启游戏。
-- **NGX 报告的预设**显示这次 DLSS 返回的模型。**驱动已覆盖**针对整个游戏进程，例如请求 K 时，驱动可能实际指定 M。若模型未确认，部分游戏会在自己的日志中记录 `[SuperSampling] Override Reported: ModelPreset`。数值 10–13 对应 J–M，`Applied: Yes` 表示覆盖已生效。
+- **NGX 报告的预设**显示 NGX 创建当前 DLSS 功能时报告的预设。**驱动已覆盖**针对整个游戏进程，例如请求 K 时，驱动可能实际指定 M。若预设未确认，部分游戏会在自己的日志中记录 `[SuperSampling] Override Reported: ModelPreset`。数值 10–13 对应 J–M，`Applied: Yes` 表示覆盖已生效。
 
 ![XeSS 输入、创建时的 DLSS 设置与驱动覆盖提示](images/ui/dlss-sr-zh.webp)
 
-DX12 已在《Luto》标题场景验证 FSR 质量档，在《巫师 3》游戏场景验证 XeSS 和原生 DLSS。FSR 接管需要兼容的 FidelityFX 超分接口，《巫师 3》的 FSR 2 路径仍由 FSR 执行。启动准备期间或输入不兼容时，原超分可继续工作。FSR 和 XeSS 接管仅支持 DX12。同一套设置还在《仙剑奇侠传七》的原生 DLSS 和《迷失》的 DX11 Luma 路径实测过。Vulkan 设置仍待实机核验。光线重建和补帧各有独立设置。
+| 游戏内设置 | 支持范围和实测结果 |
+| --- | --- |
+| DX11 或 DX12 下的 FSR 2 | 《女鬼桥：开魂路》在两种接口下均已由 DLSS 接管。《巫师 3》在 DX12 下选用 FSR 2 时仍由 FSR 执行。 |
+| DX12 下的 FidelityFX Upscale 或 XeSS | DLSS 已在《Luto》标题场景接管 FSR 质量档，在《巫师 3》游戏场景接管 XeSS。 |
+| 原生 DLSS | 同一套设置已在 DX12 的《巫师 3》《仙剑奇侠传七》和 DX11 使用 Luma 的《迷失》中实测。Vulkan 设置仍待实机核验。 |
+
+**FSR 2 兼容范围。** Nexus 支持独立版 FSR 2.0、2.1 和 2.2 中已识别的公开 DX11、DX12 后端。DX11 还支持虚幻引擎中一种特定的 FSR 2.0 实现，使用 Shader Model 5（SM5）、HDR、自动曝光和渲染分辨率的运动矢量，最后执行 RCAS 锐化。DLSS 不继承原有的 RCAS 锐化强度。
+
+遇到未适配的变体或不兼容的输入时，游戏继续使用原超分。启动期间也可能暂时使用原超分。光线重建和补帧各有独立设置。
 
 <a id="zh-estimated-guides-and-fg"></a>
 #### 使用估算输入或开启独立帧生成
@@ -867,9 +885,11 @@ DX12 已在《Luto》标题场景验证 FSR 质量档，在《巫师 3》游戏�
 
 **使用游戏的运动矢量和深度（开发版）。** 使用 DirectX 时，先关闭估算，再选 Intel XeSS-FG 或 AMD FSR，开启**独立帧生成**。旧版保存的开关可能需要重新开启。此时只有运动矢量和深度都与画面匹配的帧才能补帧。希望 Nexus 补足缺失输入时，开启估算。早期发行版使用这两种引擎时，请先开启估算。NVIDIA VFG 使用前后两张颜色图，无需运动矢量和深度。
 
-DX12 游戏的后处理可能让插件难以把游戏提供的运动矢量和深度对应到最终画面。这时可尝试**按单一视图匹配引导**。此项默认关闭，仅建议用于单个全屏视图。菜单、分屏或离屏画面可能导致运动矢量错配，出现拖影或重影时请关闭。
+DX12 下，Nexus 会自动将游戏提供的运动矢量和深度与主画面匹配。如果后处理让对应关系难以追踪，Nexus 会核对同一帧的画面内容。关闭估算后，匹配无法确认时只显示游戏原帧。
 
-《仙剑奇侠传七》开启此项后，以及《迷失》使用 DX11 Luma 时，独立 XeSS-FG 均已用游戏的运动矢量和深度生成并显示插帧。《迷失》快速转动镜头时，插帧中的角色边缘可能出现拖影或缺损。该组合也曾在游戏退出时出现驱动异常。
+《女鬼桥：开魂路》在 DX12 下已由 DLSS 接管 FSR 2，NR 使用了游戏提供的运动矢量和深度，独立 Intel XeSS-FG（XeMFG）也用这两项输入生成并显示了插帧。在 DX12 的《仙剑奇侠传七》和 DX11 使用 Luma 的《迷失》中，独立 XeSS-FG 也已用游戏的运动矢量和深度生成并显示插帧。
+
+在**《迷失》**中快速转动镜头时，两种实测的 XeSS-FG 实现都可能让插帧中的角色边缘出现拖影或缺损。若影响观感，可关闭补帧。使用 Luma DLSS 且未加载 Nexus 时，也曾在退出游戏时出现驱动异常。
 
 如果没有补帧，请查看**当前窗口**和**运动矢量**。使用 XeSS-FG 时请选窗口或无边框模式，独占全屏时 Nexus 保留基础帧。即使关闭了游戏内补帧，游戏插件仍可能负责出画。例如《巫师 3》的 DLSS-G 插件可能继续占用交换链。请只让一个补帧引擎负责出画。
 
@@ -1238,7 +1258,7 @@ F6 立即提示开关操作，随后状态更新为正在检查、正常运行�
 
 ![结果编辑器](images/ui/results-zh.webp)
 
-*基础调整、限制、细节与光晕。图中的稳定控件为旧版界面。*
+*关闭「调整 NR 的外观」后，仍可使用「NR 时域稳定」。它会复用当前帧已有的运动数据。*
 
 | 分组／控件 | 默认 | 范围 | 含义 |
 | --- | --- | --- | --- |

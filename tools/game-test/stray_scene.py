@@ -5,7 +5,7 @@ from statistics import median
 import struct
 import time
 
-from PIL import Image
+from PIL import Image, ImageStat
 
 # At a normalized 1280×720, the masks isolate the focused menu controls and
 # the stable landmarks in the Slot 1 save. Use references from the same scene,
@@ -133,12 +133,22 @@ def matches_slot2(stage, frame, references):
 def navigate_slot2(references, observe, press, record, seconds, *, tick=time.monotonic, sleep=time.sleep):
     """Prove each Stray menu step and the unpaused Slot 2 view before capture."""
     deadline = tick() + seconds
+    previous_title = None
     for stage, button in (("start-game", "A"), ("left-focus", "RIGHT"), ("middle-focus", "A"),
                           ("continue", "A"), ("gameplay", None)):
         stable = 0
         while tick() < deadline:
             with observe() as frame:
                 qualified, result = matches_slot2(stage, frame, references)
+                if stage == "start-game" and qualified:
+                    # Normalized correlation also matches during fade-in. Compare
+                    # adjacent frames so a consistently dim title remains valid.
+                    stats = ImageStat.Stat(frame.crop(SLOT2_REGIONS[stage][0][0]))
+                    title = stats.mean[0], stats.stddev[0]
+                    if previous_title and not all(math.isclose(a, b, rel_tol=.05)
+                                                  for a, b in zip(previous_title, title)):
+                        stable = 0
+                    previous_title = title
                 stable = stable + 1 if qualified else 0
                 if stable >= 2:
                     record(stage, frame, result)

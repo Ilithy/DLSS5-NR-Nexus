@@ -405,6 +405,35 @@ class StraySceneTests(unittest.TestCase):
                                       sleep=lambda seconds: now.__setitem__(0, now[0] + seconds))
         self.assertEqual(actions, ["start-game", "A", "left-focus", "RIGHT", "middle-focus", "A", "continue", "A", "gameplay"])
 
+    def test_slot2_title_waits_for_fade_to_settle_at_either_exposure(self):
+        roi = stray_scene.SLOT2_REGIONS["start-game"][0][0]
+
+        def title(dark, contrast):
+            frame = Image.new("L", (1280, 720), dark)
+            frame.paste(dark + contrast, (roi[0], roi[1], (roi[0] + roi[2]) // 2, roi[3]))
+            return frame
+
+        with title(10, 175) as reference:
+            refs = {stage: [stray_scene.vector(reference, box) for box, _ in masks]
+                    for stage, masks in stray_scene.SLOT2_REGIONS.items()}
+        for scale in (1, .55):
+            with self.subTest(scale=scale):
+                now, presses = [0.], []
+                # All frames match the normalized template. The contrast rises
+                # from ~52 to ~86, then brightness changes at constant contrast.
+                frames = iter([(44, 104), (10, 172), (30, 172), (31, 173)])
+
+                def observe():
+                    dark, contrast = next(frames, (31, 173))
+                    return title(round(dark * scale), round(contrast * scale))
+
+                with self.assertRaisesRegex(TimeoutError, "left-focus"):
+                    stray_scene.navigate_slot2(refs, observe, lambda key: presses.append((key, now[0])),
+                                              lambda *_: None, 1.3, tick=lambda: now[0],
+                                              sleep=lambda seconds: now.__setitem__(0, now[0] + seconds))
+                self.assertEqual([key for key, _ in presses], ["A"])
+                self.assertAlmostEqual(presses[0][1], 1.05)
+
     def test_slot2_focus_and_continue_use_relative_exposure(self):
         def menu(borders, continued=False):
             frame = Image.new("L", (1280, 720), 12)

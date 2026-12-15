@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cmath>
 #include <limits>
+#include <string>
 #include <thread>
 #include <tuple>
 #include <type_traits>
@@ -927,6 +928,9 @@ void PublishOriginalFgRuntimeMock() {
 #endif
 
 #include "late_bridge_present_cases.hpp"
+#if defined(NR_NEXUS_TEST_NATIVE_NGX)
+#include "sr_runtime_dx12_cases.hpp"
+#endif
 
 namespace core_parameter_family_cases { int Run(); }
 #if defined(NR_NEXUS_TEST_FOVEATED_NR_NATIVE)
@@ -1064,6 +1068,21 @@ int main(int argc, char** argv) {
 #endif
   if (argc == 3 && std::strcmp(argv[1], "--adaptive-resource-strategy-native") == 0) {
     return adaptive_resource_strategy_cases::RunNative(argv[2]);
+  }
+  if (argc == 3 && std::strcmp(argv[1], "--sr-runtime-dx12") == 0) {
+    const auto provider_path = [](const wchar_t* name) {
+      const DWORD required = GetEnvironmentVariableW(name, nullptr, 0);
+      if (required == 0) return std::wstring{};
+      std::wstring path(required, L'\0');
+      Check(GetEnvironmentVariableW(name, path.data(), required) == required - 1, "read optional SR runtime path");
+      path.resize(required - 1);
+      return path;
+    };
+    const auto ffx = provider_path(L"NR_NEXUS_TEST_FFX_SR_PATH");
+    const auto xess = provider_path(L"NR_NEXUS_TEST_XESS_SR_PATH");
+    const auto host_path = provider_path(L"NR_NEXUS_TEST_RESHADES_DLL");
+    return sr_runtime_dx12_cases::Run(argv[2], ffx.empty() ? nullptr : ffx.c_str(), xess.empty() ? nullptr : xess.c_str(),
+                                      host_path.empty() ? nullptr : host_path.c_str());
   }
   if (argc == 3 && std::strcmp(argv[1], "--nr-edit-reuse-present-native") == 0) {
     return RunNrEditReusePresentContracts(argv[2]);
@@ -5289,7 +5308,7 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
       }
       auto* const first_reserve = &native::present_guide_sets[native::kRegularPresentGuideSets];
       Check(native::NextPresentCaptureSet() == nullptr && native::NextPresentCaptureSet(true) == first_reserve,
-            "only ordinary DX12 NR can use spare slots while the regular producer is replayable");
+            "DX12 guide consumers can reserve spare slots while the regular producer is replayable");
       for (size_t index = native::kRegularPresentGuideSets; index < markers.size(); ++index) {
         hold(index);
       }
@@ -5302,6 +5321,456 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
         set.marker = nullptr;
       }
       std::cout << "PASS ordinary DX12 capture reserve protects replayable slots and reclaims retired regular slots\n";
+    }
+    if (r3_warp) {
+      namespace guide_queue = renodx::addons::dlss5::native_guide_queue;
+      namespace rate = renodx::addons::dlss5::output_framerate;
+      const auto saved_fg = native::independent_fg_enabled.exchange(1);
+      const auto saved_single_view = native::native_guide_single_view.exchange(true);
+      Check(!saved_single_view, "DX12 unverified single-view association defaults off");
+      const auto saved_estimation = native::temporal_guide_estimation_enabled.exchange(true);
+      const auto saved_engine = native::independent_dxgi_backend.exchange(
+          static_cast<uint32_t>(renodx::addons::dlss5::ui::independent_fg_panel::Engine::AMD_FSR));
+      const auto saved_xefg = native::standalone_xefg_frontend.exchange(0);
+      Check(native::TracksNativeGuideQueue(gpu.queue.Get()), "DX12 guide queue observer");
+      ComPtr<ID3D12CommandQueue> producer;
+      ComPtr<ID3D12CommandAllocator> producer_allocator;
+      ComPtr<ID3D12GraphicsCommandList> producer_list;
+      ComPtr<ID3D12Fence> game, gate;
+      D3D12_COMMAND_QUEUE_DESC desc{};
+      Check(SUCCEEDED(gpu.device->CreateCommandQueue(&desc, IID_PPV_ARGS(&producer)))
+          && SUCCEEDED(gpu.device->CreateCommandAllocator(desc.Type, IID_PPV_ARGS(&producer_allocator)))
+          && SUCCEEDED(gpu.device->CreateCommandList(0, desc.Type, producer_allocator.Get(), nullptr, IID_PPV_ARGS(&producer_list)))
+          && SUCCEEDED(gpu.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&game)))
+          && SUCCEEDED(gpu.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate))), "DX12 second DIRECT queue");
+      auto motion = gpu.Texture(8, 8, DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+      auto depth = gpu.Texture(8, 8, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+      auto source = gpu.Texture(8, 8, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_STATE_COPY_SOURCE);
+      auto destination = gpu.Texture(8, 8, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_STATE_COPY_DEST);
+      native::PresentGuideSet capture;
+      auto& stream = native::present_streams[&capture];
+      stream.temporal_fg_owner = true;
+      stream.temporal_frontend = 31;
+      stream.standalone_dx12_queue = gpu.queue;
+      stream.standalone_dx12_buffer_generation = 19;
+      stream.standalone_dx12_guide_frontend = std::make_shared<guide_queue::GuideFrontend>(31, 19);
+      capture.serial = 47;
+      capture.device_identity = renodx::utils::directx::NativeIdentity(gpu.device.Get());
+      capture.sr_configuration = native::configuration_generation.load();
+      capture.sr_recording = submission::ObserveRecording(producer_list.Get());
+      capture.observes_scene_writes = true;
+      capture.dx12_guide_read_required = true;
+      capture.marker = &capture;
+      capture.motion = motion.Get();
+      capture.depth = depth.Get();
+      const auto buffer = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(destination.Get()));
+      const auto generation = native::AdaptiveResourceGeneration(destination.Get());
+      const auto key = reinterpret_cast<uintptr_t>(&capture);
+      rate::RegisterPresentOutput(key, reinterpret_cast<uintptr_t>(capture.device_identity), key, std::array{buffer});
+      stream.application_output = rate::MatchPresentOutput(key, buffer);
+      capture.dx12_ordered_sr_output = stream.application_output;
+      capture.native_motion_source = reinterpret_cast<uintptr_t>(motion.Get());
+      capture.native_depth_source = reinterpret_cast<uintptr_t>(depth.Get());
+      capture.output_width = capture.output_height = 8;
+      capture.contract.has_jitter = true;
+      stream.temporal_source_new = true;
+      stream.temporal_epoch = 13;
+      stream.temporal_source.pair.current = {.output = stream.application_output,
+          .source = {.kind = native::present_frame_policy::SourceKind::APPLICATION, .source = key,
+              .generation = stream.application_output.generation, .sequence = 3},
+          .time = {.ticks = 101}, .region = {.width = 8, .height = 8}};
+      stream.standalone_source = {.frontend = stream.temporal_frontend, .application_color = buffer,
+          .buffer_generation = 19, .application_attempt = 7, .source_epoch = 13, .source_sequence = 3, .complete_scene = true};
+      submission::SetRecordingOwner(producer_list.Get(), submission::RecordingOwner::kBorrowedGame);
+      submission::TrackUse(producer_list.Get(), &capture, submission::UseKind::kIndependentGuide);
+      native::RegisterPresentGuideRead(&capture, producer_list.Get(), stream, 0);
+      const auto& reader = capture.dx12_guide_read;
+      Check(reader && reader->motion && reader->depth && SUCCEEDED(producer_list->Close()), "DX12 native pair registered");
+      ComPtr<ID3D12GraphicsCommandList> postprocess;
+      ComPtr<ID3D12Resource> sr_output;
+      Check(SUCCEEDED(gpu.device->CreateCommandList(0, desc.Type, producer_allocator.Get(), nullptr, IID_PPV_ARGS(&postprocess)))
+          && native::CreateScratchTexture(gpu.device.Get(), 8, 8, DXGI_FORMAT_R8G8B8A8_UNORM,
+              D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+              &sr_output, L"Game SR intermediate"), "DX12 game postprocess list and SR output");
+      capture.sr_source.resource = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(sr_output.Get()));
+      capture.sr_source.resource_generation = native::AdaptiveResourceGeneration(sr_output.Get());
+      native::standalone_sr_watch.Watch(capture, sr_output.Get());
+      D3D12_RESOURCE_BARRIER transition{.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+          .Transition = {sr_output.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                         D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE}};
+      {
+        namespace sr = renodx::addons::dlss5::sr;
+        const sr::SourceScope scope(sr::Source::FFX, {}, transition.Transition.StateAfter);
+        native::ObserveStandaloneSrTransition(postprocess.Get(), transition);
+        Check(!capture.dx12_sr_read.recording, "DX12 provider state restore cannot prove a game read");
+      }
+      transition.Flags = D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY;
+      native::ObserveStandaloneSrTransition(postprocess.Get(), transition);
+      postprocess->ResourceBarrier(1, &transition);
+      Check(!capture.dx12_sr_read.recording, "DX12 split begin does not grant a reader");
+      transition.Flags = D3D12_RESOURCE_BARRIER_FLAG_END_ONLY;
+      native::ObserveStandaloneSrTransition(postprocess.Get(), transition);
+      postprocess->ResourceBarrier(1, &transition);
+      capture.dx12_sr_read = {};
+      native::standalone_sr_watch.Watch(capture, sr_output.Get());
+      auto application_read = std::move(capture.dx12_sr_read.recording);
+      native::standalone_sr_watch.Reset();
+      Check(application_read && SUCCEEDED(postprocess->Close()), "DX12 game read on a separate command list");
+      // Hold the producer so the observed app Signal cannot be confused with
+      // an already-completed or CPU-signalled value.
+      struct ReleaseGate {
+        ID3D12Fence* gate;
+        ~ReleaseGate() { if (gate) gate->Signal(1); }
+      } release{gate.Get()};
+      Check(SUCCEEDED(producer->Wait(gate.Get(), 1)), "DX12 hold producer");
+      ID3D12CommandList* batch[]{producer_list.Get(), postprocess.Get()};
+      producer->ExecuteCommandLists(2, batch);
+      Check(reader->forwarded_with_receipt.load() && reader->producer_queue == producer
+          && guide_queue::intermediate.load().lock() == reader, "DX12 private reader forwarded on actual producer");
+      Check(SUCCEEDED(producer->Signal(game.Get(), 2)) && SUCCEEDED(gpu.queue->Wait(game.Get(), 1))
+          && !reader->game_waited.load() && !native::OrderStandaloneDx12GuideRead(capture, gpu.queue.Get()),
+          "DX12 mismatched wait cannot order an intermediate source");
+      Check(SUCCEEDED(gpu.queue->Wait(game.Get(), 2)) && reader->game_waited.load(), "DX12 exact game Signal/Wait");
+      Check(!reader->private_ordered && !native::OrderStandaloneDx12GuideRead(capture, producer.Get())
+          && native::OrderStandaloneDx12GuideRead(capture, gpu.queue.Get()) && reader->private_ordered,
+          "DX12 application dependency alone cannot substitute for the producer's private fence");
+      Check(SUCCEEDED(gate->Signal(1)), "DX12 release producer");
+      release.gate = nullptr;
+      const auto writer = submission::ObserveRecording(gpu.list.Get());
+      submission::TrackUse(gpu.list.Get(), writer.get());
+      gpu.list->CopyResource(destination.Get(), source.Get());
+      capture.dx12_ordered_writes.push_back({.output = capture.dx12_ordered_sr_output,
+          .resource = buffer, .resource_generation = generation, .recording = writer, .full_copy = true,
+          .copy_source = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(source.Get())),
+          .copy_source_generation = native::AdaptiveResourceGeneration(source.Get())});
+      const auto current = [&] {
+        return native::MatchesStandaloneDx12GuideRead(capture, stream, gpu.queue.Get(), destination.Get());
+      };
+      const auto observe = [&](ID3D12Resource* output, NVSDK_NGX_Result result) {
+        auto observation = native::BeginStandaloneSrObservation(true);
+        observation.Finish(result);
+        renodx::addons::dlss5::bridge::OwnedParameters parameters;
+        parameters.Set(NVSDK_NGX_Parameter_Output, output);
+        const renodx::addons::dlss5::RuntimeLock lock(native::runtime_mutex);
+        const native::SuccessfulSrCoreScope scope(gpu.list.Get());
+        native::ObserveSuccessfulD3D12SrOutput(nullptr, &parameters, true, observation);
+        stream.application_time_ns = native::SteadyNowNs();
+      };
+      observe(source.Get(), NVSDK_NGX_Result_Fail);
+      Check(stream.standalone_sr_activity.empty(), "DX12 failed SR does not consume a source window");
+      observe(source.Get(), NVSDK_NGX_Result_Success);
+      Check(stream.standalone_sr_activity.size() == 1, "DX12 AMD owner counts SR without an Intel frontend");
+      capture.captured_ns = stream.application_time_ns;
+      Check(!current(), "DX12 recorded-only copy is not submitted");
+      submit();
+      Check(!current(), "DX12 unrelated whole copy cannot stand in for a consumed SR output");
+      capture.sr_sequence = 3;
+      capture.dx12_full_sr_output = true;
+      capture.source_handle = reinterpret_cast<const NVSDK_NGX_Handle*>(key);
+      capture.sr_source.handle = key;
+      capture.sr_source.generation = 7;
+      capture.sr_source.device = reinterpret_cast<uintptr_t>(capture.device_identity);
+      native::native_guide_single_view.store(false);
+      Check(!current(), "DX12 a game wait and full copy alone cannot establish SR use by default");
+      native::native_guide_single_view.store(true);
+      Check(current(), "DX12 a uniquely identified full scene can cross queues without an explicit SRV transition");
+      Check(!capture.SingleViewSameQueueScene(buffer), "DX12 a different producer queue needs the observed game dependency");
+      reader->game_waited.store(false);
+      Check(!current(), "DX12 an unrelated whole copy without the actual game wait cannot qualify");
+      reader->game_waited.store(true);
+      capture.dx12_sr_read.recording = std::move(application_read);
+      native::native_guide_single_view.store(false);
+      const auto signal_begin = reader->matched_signal_begin.exchange(1);
+      Check(!current(), "DX12 a read after the observed Signal cannot qualify the final copy");
+      reader->matched_signal_begin.store(signal_begin);
+      Check(current() && !capture.HasOrderedScene(buffer, generation + 1)
+          && !capture.HasOrderedScene(buffer + 1, generation), "DX12 exact buffer and generation through retirement");
+      auto& final_copy = capture.dx12_ordered_writes.front();
+      const auto first_copy = final_copy;
+      auto other_copy = first_copy;
+      ++other_copy.copy_source_generation;
+      final_copy.ObserveNextWrite(other_copy);
+      Check(!current(), "DX12 conflicting whole copies in one recording cannot identify a postprocessed scene");
+      final_copy = first_copy;
+      final_copy.copy_source = capture.sr_source.resource;
+      final_copy.copy_source_generation = capture.sr_source.resource_generation;
+      final_copy.operation = 6;
+      capture.dx12_sr_overwrites.push_back({std::make_shared<submission::RecordingStatus>(), 1});
+      Check(current(), "DX12 an unsubmitted overwrite cannot replace the SR version");
+      capture.dx12_sr_overwrites.push_back({writer, 7});
+      Check(current(), "DX12 game reuses SR storage after the final copy");
+      capture.dx12_sr_overwrites.push_back({writer, 5});
+      Check(!current(), "DX12 an overwrite before the final copy invalidates the SR version");
+      capture.dx12_sr_overwrites.clear();
+      final_copy = first_copy;
+      {
+        native::PresentGuideSet same_batch;
+        same_batch.serial = 51;
+        same_batch.sr_recording = std::make_shared<submission::RecordingStatus>();
+        same_batch.dx12_guide_read = std::make_shared<guide_queue::GuideReadPacket>();
+        same_batch.dx12_guide_read->producer_queue = same_batch.dx12_guide_read->present_queue = gpu.queue;
+        same_batch.dx12_guide_read->capture_serial = same_batch.serial;
+        same_batch.dx12_guide_read->forwarded_with_receipt.store(true);
+        same_batch.dx12_sr_read.recording = std::make_shared<submission::RecordingStatus>();
+        same_batch.dx12_sr_read.recording->commands_closed.store(true);
+        native::StandaloneSceneWrite copy{.recording = std::make_shared<submission::RecordingStatus>()};
+        same_batch.sr_recording->guide_order = {gpu.queue.Get(), 8, 9, 0};
+        same_batch.dx12_sr_read.recording->guide_order = {gpu.queue.Get(), 8, 9, 1};
+        copy.recording->guide_order = {gpu.queue.Get(), 8, 9, 2};
+        Check(same_batch.OrderedFinalCopy(copy) && same_batch.HasOrderedSrRead(copy),
+              "DX12 same DIRECT batch honors SR, postprocess and final copy positions");
+        copy.recording->guide_order.position = 0;
+        Check(!same_batch.OrderedFinalCopy(copy) && !same_batch.HasOrderedSrRead(copy),
+              "DX12 same batch cannot qualify a copy ahead of postprocessing");
+      }
+      stream.temporal_source.pair.current.region.width = 4;
+      Check(!current(), "DX12 a partial viewport cannot promote an intermediate");
+      stream.temporal_source.pair.current.region.width = 8;
+      stream.temporal_source_new = false;
+      Check(!current(), "DX12 repeated source is not a new application frame");
+      stream.temporal_source_new = true;
+      const auto other = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(motion.Get()));
+      rate::RegisterPresentOutput(other, reinterpret_cast<uintptr_t>(capture.device_identity), other, std::array{other});
+      observe(motion.Get(), NVSDK_NGX_Result_Success);
+      Check(current(), "DX12 an explicitly different output does not taint this source");
+      rate::DestroyPresentOutput(other);
+      observe(source.Get(), NVSDK_NGX_Result_Success);
+      Check(stream.standalone_sr_activity.size() == 2 && !current(),
+          "DX12 AMD rejects a second successful SR even when it did not supply guides");
+      stream.standalone_source_begin_ns = stream.standalone_sr_activity.front().observation.returned_ns;
+      Check(!current(), "DX12 a later window cannot adopt a prior reader");
+      stream.standalone_source_begin_ns = 0;
+      stream.standalone_sr_activity.pop_back();
+      Check(current(), "DX12 the original one-source window still matches");
+      capture.dx12_ordered_writes.front().full_copy = false;
+      Check(!current(), "DX12 a partial copy cannot promote an intermediate");
+      capture.dx12_ordered_writes.front().full_copy = true;
+      {
+        auto alternate = gpu.Texture(8, 8, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_STATE_COPY_DEST);
+        ComPtr<ID3D12GraphicsCommandList> overwrite;
+        Check(SUCCEEDED(gpu.device->CreateCommandList(0, desc.Type, producer_allocator.Get(), nullptr,
+            IID_PPV_ARGS(&overwrite))), "DX12 create pre-recorded game overwrite");
+        auto& watch = native::standalone_sr_watch;
+        watch.Watch(capture, sr_output.Get());
+        const auto record = [&](ID3D12GraphicsCommandList* list) {
+          list->CopyResource(alternate.Get(), source.Get());
+          native::ObserveStandaloneSceneWrite(list, alternate.Get());
+        };
+        record(overwrite.Get());
+        record(overwrite.Get());
+        Check(SUCCEEDED(overwrite->Close()) && capture.dx12_sr_overwrites.empty(),
+              "DX12 writes to the next SR target do not invalidate the current one");
+        native::PresentGuideSet rotated;
+        rotated.serial = 81;
+        rotated.output_width = rotated.output_height = 8;
+        rotated.captured_ns = capture.captured_ns + 1;
+        rotated.sr_source.resource = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(alternate.Get()));
+        rotated.sr_source.resource_generation = native::AdaptiveResourceGeneration(alternate.Get());
+        rotated.dx12_guide_read = reader;
+        rotated.sr_recording = submission::ObserveRecording(gpu.list.Get());
+        submission::TrackUse(gpu.list.Get(), &rotated);
+        gpu.list->CopyResource(alternate.Get(), source.Get());
+        watch.Watch(rotated, alternate.Get());
+        Check(rotated.dx12_sr_overwrites.size() == 1, "DX12 rotated SR inherits a pre-recorded overwrite only once");
+        submit();
+        ID3D12CommandList* writes[]{overwrite.Get()};
+        gpu.queue->ExecuteCommandLists(1, writes);
+        const auto copy_from_rotated = [&] {
+          const auto recorded = submission::ObserveRecording(gpu.list.Get());
+          submission::TrackUse(gpu.list.Get(), recorded.get());
+          gpu.Transition(alternate.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+          gpu.list->CopyResource(destination.Get(), alternate.Get());
+          gpu.Transition(alternate.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+          submit();
+          return native::StandaloneSceneWrite{.recording = recorded, .copy_source = rotated.sr_source.resource,
+              .copy_source_generation = rotated.sr_source.resource_generation, .operation = guide_queue::NextOperation()};
+        };
+        const auto copied = copy_from_rotated();
+        Check(rotated.SrVersionOverwritten(copied), "DX12 pre-recorded copy overwrites rotated SR before its final copy");
+        watch.Watch(rotated, alternate.Get());
+        Check(!rotated.SrVersionOverwritten(copied), "DX12 prior submissions alone do not poison the next SR version");
+        gpu.queue->ExecuteCommandLists(1, writes);
+        Check(rotated.SrVersionOverwritten(copy_from_rotated()), "DX12 replay invalidates the next SR version");
+        Check(SUCCEEDED(overwrite->Reset(producer_allocator.Get(), nullptr)) && SUCCEEDED(overwrite->Close()),
+              "DX12 retire game overwrite");
+        stream.standalone_source_begin_ns = rotated.captured_ns;
+        for (int i = 0; i < 4; ++i) {
+          record(gpu.list.Get());
+          std::weak_ptr<submission::RecordingStatus> previous = submission::ObserveRecording(gpu.list.Get());
+          submit();
+          Check(rotated.dx12_sr_overwrites.empty() && previous.expired(),
+                "DX12 a retained target cannot grow the retired SR window after disabling SR");
+        }
+        watch.Watch(rotated, alternate.Get());
+        Check(rotated.dx12_sr_overwrites.empty(), "DX12 discarded game writes cannot move into a fresh source window");
+        stream.standalone_source_begin_ns = 0;
+        watch.Reset();
+      }
+      Check(!native::TakeRetiredGuideRead(capture), "DX12 a replayable producer still owns its private reader");
+      Check(SUCCEEDED(producer_list->Reset(producer_allocator.Get(), nullptr)), "DX12 retire first producer recording");
+      const auto prune = [] {
+        const renodx::addons::dlss5::RuntimeLock lock(native::runtime_mutex);
+        native::PruneCompletedSubmissionUses();
+      };
+      prune();
+      {
+        auto other_reader = reader;
+        Check(!native::TakeRetiredGuideRead(capture), "DX12 an outstanding reader prevents private storage reuse");
+      }
+      auto replacement = gpu.Texture(8, 8, DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+      capture.motion = replacement.Get();
+      Check(!native::TakeRetiredGuideRead(capture), "DX12 matching extents cannot replace clone identity");
+      capture.motion = motion.Get();
+      auto retired = native::TakeRetiredGuideRead(capture);
+      Check(retired && !reader, "DX12 retired producer releases only its private storage");
+      constexpr auto read_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+      for (auto* clone : {motion.Get(), depth.Get()}) {
+        gpu.Transition(clone, read_state, D3D12_RESOURCE_STATE_COMMON);
+        gpu.Write(clone, clone == motion.Get() ? 0x35 : 0x63);
+        gpu.Transition(clone, D3D12_RESOURCE_STATE_COMMON, read_state);
+      }
+      submit();
+      ++capture.serial;
+      capture.sr_recording = submission::ObserveRecording(producer_list.Get());
+      submission::SetRecordingOwner(producer_list.Get(), submission::RecordingOwner::kBorrowedGame);
+      submission::TrackUse(producer_list.Get(), capture.marker, submission::UseKind::kIndependentGuide);
+      native::RegisterPresentGuideRead(&capture, producer_list.Get(), stream, 0, retired.get());
+      Check(reader && reader != retired && reader->reader == retired->reader && reader->allocator == retired->allocator
+          && reader->motion == retired->motion && reader->depth == retired->depth
+          && !reader->forwarded_with_receipt.load() && !reader->game_waited.load() && !reader->private_ordered,
+          "DX12 stable private storage with a fresh receipt");
+      retired.reset();
+      Check(SUCCEEDED(producer_list->Close()), "DX12 close second producer");
+      producer->ExecuteCommandLists(1, batch);
+      Check(reader->forwarded_with_receipt.load() && SUCCEEDED(producer->Signal(game.Get(), 3))
+          && SUCCEEDED(gpu.queue->Wait(game.Get(), 3)), "DX12 second private reader submitted");
+      for (auto* snapshot : {reader->motion.Get(), reader->depth.Get()}) {
+        const auto transfer = gpu.CreateTextureTransfer(snapshot);
+        gpu.Transition(snapshot, read_state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        gpu.RecordTextureReadback(snapshot, transfer);
+        gpu.Transition(snapshot, D3D12_RESOURCE_STATE_COPY_SOURCE, read_state);
+        submit();
+        const auto bytes = gpu.ReadTexture(transfer);
+        const auto expected = snapshot == reader->motion.Get() ? 0x35 : 0x63;
+        Check(!bytes.empty() && std::ranges::all_of(bytes, [expected](auto value) { return value == expected; }),
+              "DX12 reused reader copies current M+D bytes");
+      }
+      producer->ExecuteCommandLists(1, batch);
+      Check(SUCCEEDED(producer->Signal(game.Get(), 4)) && SUCCEEDED(gpu.queue->Wait(game.Get(), 4)),
+            "DX12 replay producer without another private read");
+      submit();
+      Check(SUCCEEDED(producer_list->Reset(producer_allocator.Get(), nullptr)) && SUCCEEDED(producer_list->Close()),
+            "DX12 retire replayed producer");
+      prune();
+      Check(!native::TakeRetiredGuideRead(capture), "DX12 replayed generation cannot lend private storage");
+      ++capture.serial;
+      Check(!current() && !capture.HasOrderedScene(buffer, generation), "DX12 previous reader cannot qualify a later source");
+      // A direct renderer may never issue any application-buffer copy. Use a
+      // real, untagged render target and a fresh private reader on that queue.
+      ComPtr<ID3D12Resource> rendered;
+      Check(native::CreateScratchTexture(gpu.device.Get(), 8, 8, DXGI_FORMAT_R8G8B8A8_UNORM,
+                D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT,
+                &rendered, L"Single-view application render target"), "DX12 render-only application buffer");
+      const auto render_id = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(rendered.Get()));
+      rate::RegisterPresentOutput(key, reinterpret_cast<uintptr_t>(capture.device_identity), key, std::array{buffer, render_id});
+      stream.application_output = rate::MatchPresentOutput(key, render_id);
+      stream.temporal_source.pair.current.output = stream.application_output;
+      stream.temporal_source.pair.current.source.generation = stream.application_output.generation;
+      stream.standalone_source.application_color = render_id;
+      ComPtr<ID3D12GraphicsCommandList> prior_copy;
+      Check(SUCCEEDED(gpu.device->CreateCommandList(0, desc.Type, producer_allocator.Get(), nullptr,
+          IID_PPV_ARGS(&prior_copy))), "DX12 create replayable backbuffer writer");
+      prior_copy->CopyResource(destination.Get(), source.Get());
+      native::ObserveStandaloneSceneWrite(prior_copy.Get(), destination.Get(), nullptr, source.Get());
+      Check(SUCCEEDED(prior_copy->Close()), "DX12 close replayable backbuffer writer");
+      ID3D12CommandList* old_batch[]{prior_copy.Get()};
+      gpu.queue->ExecuteCommandLists(1, old_batch);
+      submit();
+      stream.standalone_source_begin_ns = stream.application_time_ns;
+      observe(sr_output.Get(), NVSDK_NGX_Result_Success);
+      capture.captured_ns = stream.application_time_ns;
+      capture.dx12_ordered_sr_output = stream.application_output;
+      capture.dx12_ordered_writes.clear();
+      capture.dx12_sr_read = {};
+      capture.ObservePendingBufferWrites(native::standalone_scene_writes);
+      Check(!capture.dx12_prior_buffer_writes.empty() && capture.dx12_ordered_writes.empty(),
+            "DX12 a prior backbuffer execution is not a current scene write");
+      Check(SUCCEEDED(producer_list->Reset(producer_allocator.Get(), nullptr)), "DX12 single-view producer reset");
+      capture.sr_recording = submission::ObserveRecording(producer_list.Get());
+      submission::SetRecordingOwner(producer_list.Get(), submission::RecordingOwner::kBorrowedGame);
+      submission::TrackUse(producer_list.Get(), capture.marker, submission::UseKind::kIndependentGuide);
+      native::RegisterPresentGuideRead(&capture, producer_list.Get(), stream, 0);
+      Check(reader && reader->capture_serial == capture.serial && SUCCEEDED(producer_list->Close()),
+            "DX12 render-only scene registers current native pair");
+      const auto rendered_current = [&] {
+        return native::MatchesStandaloneDx12GuideRead(capture, stream, gpu.queue.Get(), rendered.Get());
+      };
+      native::native_guide_single_view.store(true);
+      Check(!rendered_current(), "DX12 unsubmitted single-view scene cannot lend private guides");
+      gpu.queue->ExecuteCommandLists(1, batch);
+      submit();
+      native::native_guide_single_view.store(false);
+      Check(!rendered_current(), "DX12 untagged render target cannot qualify by default");
+      native::native_guide_single_view.store(true);
+      Check(rendered_current() && native::StandaloneDx12GuideSubmission(capture).second != 0,
+            "DX12 same-queue render-only scene has a current private ticket");
+      Check(!native::MatchesStandaloneDx12GuideRead(capture, stream, producer.Get(), rendered.Get())
+          && !native::MatchesStandaloneDx12GuideRead(capture, stream, gpu.queue.Get(), destination.Get()),
+          "DX12 render-only association requires the actual queue and application buffer");
+      capture.dx12_sr_read.recording = capture.sr_recording;
+      Check(rendered_current(), "DX12 SR transition alone is not a conflicting application write");
+      capture.dx12_sr_read.recording = writer;
+      Check(!rendered_current(), "DX12 reversed SR read cannot promote the render-only path");
+      capture.dx12_sr_read = {};
+      capture.dx12_ordered_writes.push_back(first_copy);
+      Check(!rendered_current(), "DX12 another submitted buffer write blocks the render-only path");
+      capture.dx12_ordered_writes.clear();
+      capture.dx12_sr_overwrites.push_back({capture.sr_recording, guide_queue::NextOperation()});
+      Check(!rendered_current(), "DX12 an explicit SR overwrite defeats single-view association");
+      capture.dx12_sr_overwrites.clear();
+      Check(rendered_current(), "DX12 single-view association resumes for an unambiguous scene");
+      observe(sr_output.Get(), NVSDK_NGX_Result_Success);
+      Check(!rendered_current(), "DX12 single-view mode rejects a second successful SR in the same window");
+      Check(capture.SingleViewSameQueueScene(buffer), "DX12 an idle replayable list does not poison a later render");
+      const auto direct_copy = submission::ObserveRecording(gpu.list.Get());
+      submission::TrackUse(gpu.list.Get(), direct_copy.get());
+      gpu.Transition(sr_output.Get(), read_state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+      gpu.list->CopyResource(destination.Get(), sr_output.Get());
+      gpu.Transition(sr_output.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, read_state);
+      capture.dx12_ordered_writes.push_back({.output = stream.application_output, .resource = buffer,
+          .resource_generation = generation, .recording = direct_copy, .full_copy = true,
+          .copy_source = capture.sr_source.resource, .copy_source_generation = capture.sr_source.resource_generation});
+      submit();
+      Check(capture.HasOrderedScene(buffer, generation), "DX12 prior execution leaves a new direct copy valid");
+      gpu.queue->ExecuteCommandLists(1, old_batch);
+      submit();
+      Check(SUCCEEDED(prior_copy->Reset(producer_allocator.Get(), nullptr)) && SUCCEEDED(prior_copy->Close()),
+            "DX12 discard replayed list before presentation");
+      prune();
+      Check(!capture.HasOrderedScene(buffer, generation), "DX12 a replay supersedes the new direct backbuffer copy");
+      capture.dx12_ordered_writes.clear();
+      Check(!capture.SingleViewSameQueueScene(buffer), "DX12 replay alone cannot promote a render-only scene");
+      native::native_guide_single_view.store(saved_single_view);
+      stream.standalone_dx12_guides = {.frame = {13, 3}, .read = reader};
+      stream.RetireDx12GuideFrontend();
+      Check(!reader->HasCurrentFrontend() && !stream.standalone_dx12_guides.read
+          && stream.standalone_sr_activity.empty(), "DX12 frontend retires the old delivery and source window");
+      stream.temporal_fg_owner = false;
+      observe(source.Get(), NVSDK_NGX_Result_Success);
+      Check(stream.standalone_sr_activity.empty(), "DX12 ordinary NR cannot inherit an independent FG observation");
+      rate::DestroyPresentOutput(key);
+      native::present_streams.erase(&capture);
+      Check(SUCCEEDED(postprocess->Reset(producer_allocator.Get(), nullptr)) && SUCCEEDED(postprocess->Close()),
+            "DX12 postprocess retirement");
+      Check(SUCCEEDED(producer_list->Reset(producer_allocator.Get(), nullptr)) && SUCCEEDED(producer_list->Close()),
+            "DX12 producer retirement");
+      guide_queue::intermediate.store({});
+      native::independent_fg_enabled.store(saved_fg);
+      native::temporal_guide_estimation_enabled.store(saved_estimation);
+      native::independent_dxgi_backend.store(saved_engine);
+      native::standalone_xefg_frontend.store(saved_xefg);
+      std::cout << "PASS DX12 private native M+D reader, ordered cross-queue whole-copy source and stale rejection\n";
+      std::cout << "PASS DX12 single-view native guides default off, same-queue render and cross-queue copy with overwrite rejection\n";
     }
     const UINT width = native_ngx ? 960u : 8u;
     const UINT height = native_ngx ? 540u : 8u;
@@ -5428,6 +5897,118 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
                   && inputs.guides_fence == gpu.fence.Get() && inputs.guides_value == 8
                   && inputs.depth.producer_fence == model_fence.Get() && inputs.depth.producer_value == 11,
               "native motion and shared depth keep the admitted view and their ordered GPU dependencies");
+      }
+      {
+        namespace xefg = backend::standalone_xefg;
+        namespace panel = renodx::addons::dlss5::ui::independent_fg_panel;
+        const bool previous_estimation = native::temporal_guide_estimation_enabled.exchange(false);
+        const auto previous_request = native::independent_fg_enabled.exchange(1);
+        Check(!native::EffectiveIndependentFgEnabled() && native::IndependentFgEnabledForEngine(native::kNvidiaVfgEngine),
+              "upgrading leaves a dormant request dormant and preserves the color-only backend");
+        native::independent_fg_enabled.store(panel::kNativeFgRequest);
+        Check(native::EffectiveIndependentFgEnabled() && !native::EstimatedIndependentFgEnabled()
+                  && !native::ExternalIndependentFgGuideFeedEnabled() && !native::EffectiveNativeDlaaEnabled(),
+              "native-only DXGI does not enable estimation, external provisioning or standalone DLAA");
+        {
+          backend::client::GuideSubmission submitter;
+          backend::client::Delivery adapted;
+          auto companion = std::make_shared<backend::client::Module>();
+          const auto previous_module = std::exchange(backend::client::modules.current, companion);
+          companion->create_native_guides = +[](const backend::CreateDx12* info, void** output) noexcept {
+            if (!info->normalize_native_depth || info->estimate_depth) return backend::Result::INVALID_INPUT;
+            *output = info->device;
+            return backend::Result::READY;
+          };
+          companion->record_native_guides = +[](void*, const backend::FrameDx12* source, backend::OutputDx12* output,
+              backend::MotionSourceDx12* origin) noexcept {
+            if (source->want_estimated_depth) return backend::Result::INVALID_INPUT;
+            *output = {.result = backend::Result::READY, .motion = source->native_motion, .depth = source->native_depth,
+                       .source_generation = source->source_generation, .source_sequence = source->source_sequence,
+                       .motion_ready = true, .depth_ready = true};
+            *origin = backend::MotionSourceDx12::NATIVE;
+            return output->result;
+          };
+          companion->commit = +[](void*, const backend::SubmittedDx12*) noexcept {};
+          companion->destroy = +[](void*) noexcept {};
+          backend::FrameDx12 source{.color = application_color.Get(), .source_generation = 7, .source_sequence = 4,
+                                    .native_motion = motion.Get(), .motion_includes_jitter = true};
+          const auto adapt = [&] {
+            return submitter.Submit(gpu.queue.Get(), source, {}, &adapted, nullptr, 0, nullptr, {}, nullptr,
+                nullptr, {}, nullptr, nullptr, true, true, backend::DepthPolicy::EVERY_FRAME, false, false, true);
+          };
+          Check(!adapt(), "native-only FG leaves missing depth on the base frame");
+          source.native_depth = depth.Get();
+          Check(!adapt() && submitter.submitted == 0, "native-only FG cannot estimate missing jitter");
+          source.native_jitter_known = true;
+          Check(adapt() && adapted.context->native_only && !adapted.context->estimates_depth
+                    && !adapted.standalone_estimate_requested && adapted.motion_source == backend::MotionSourceDx12::NATIVE
+                    && adapted.depth_binding == backend::client::DepthBindingDx12::NATIVE && adapted.HasGuides(7, 4),
+                "the native-only companion records and submits without any estimation entry");
+          wait_present_fence(adapted.fence.Get(), adapted.value);
+          backend::client::modules.current = previous_module;
+        }
+        native::independent_fg_enabled.store(previous_request);
+        native::temporal_guide_estimation_enabled.store(previous_estimation);
+        const auto previous = delivery;
+        const auto previous_camera = window.standalone_explicit_camera;
+        window.standalone_explicit_camera = {};
+        delivery.standalone_depth_fence.Reset();
+        delivery.standalone_depth_value = 0;
+        delivery.native_depth = true;
+        delivery.native_depth_inverted = false;
+        delivery.native_depth_convention_known = true;
+        capture.native_depth_source = reinterpret_cast<uintptr_t>(depth.Get());
+        delivery.native_depth_source = capture.native_depth_source;
+        context->module->read_camera_with_device_depth = +[](void*, uint64_t, uint64_t, backend::CameraEstimateDx12*,
+            backend::CameraReadStatusDx12* status, backend::CameraDepthMapDx12*) noexcept {
+          status->stage = backend::CameraReadStageDx12::PENDING;
+          return false;
+        };
+        const auto stamp = [&](uint64_t sequence, std::array<float, 2> jitter) {
+          return delivery.StampNativePair(capture.serial, capture.native_motion_source,
+              capture.native_depth_source, 7, sequence, jitter);
+        };
+        Check(!stamp(3, {.25f, -.125f}) && !stamp(4, {.625f, 0.f}) && !resolve().camera.available,
+              "late fits cannot promote a different SR capture or an invalid raster phase");
+        const bool stamped = stamp(4, {.25f, -.125f});
+        const auto pending = resolve();
+        const bool approximate = pending.camera.available && pending.camera.domain == xefg::CameraDomain::SR_APPROXIMATION
+            && pending.camera_read.stage == backend::CameraReadStageDx12::DISABLED
+            && std::ranges::equal(pending.camera.view, backend::standalone_xefg_camera::VirtualCamera::VIEW)
+            && std::ranges::equal(pending.camera.projection, backend::standalone_xefg_camera::VirtualCamera::Projection(width, height));
+        const bool phase = pending.camera.jitter_pixels == std::array{.25f, -.125f};
+        const bool sr_pair = stamped && pending.motion.texture == motion.Get() && pending.depth.texture == depth.Get()
+            && pending.motion_scale_x == width && pending.motion_scale_y == height
+            && pending.guides_fence == gpu.fence.Get() && pending.guides_value == 8
+            && !pending.shared_depth_policy && !pending.relative_depth_device_scale;
+        Check(sr_pair && approximate && phase, "native pair keeps phase, scale and fence without waiting for the camera fit");
+        delivery.native_depth_convention_known = false;
+        Check(!resolve().camera.available, "unknown device depth cannot use the SR approximation");
+        delivery.native_depth_convention_known = true;
+        delivery.guides.source_sequence = 3;
+        const bool stale_rejected = !resolve().camera.available;
+        delivery.guides.source_sequence = 4;
+        delivery.native_depth_inverted = true;
+        delivery.reset = true;
+        const auto reset = resolve();
+        const xefg::FrameHistory prior{.epoch = 7, .sequence = 3, .camera_domain = pending.camera.domain};
+        const xefg::FrameHistory current{.epoch = 7, .sequence = 4, .camera_domain = reset.camera.domain};
+        const bool resets = reset.camera.available && reset.camera.reset_history && current.Follows(prior)
+            && !current.Follows({.epoch = 7, .sequence = 3, .camera_domain = xefg::CameraDomain::SCENE});
+        Check(stale_rejected && resets, "native SR rejects stale guides and restarts on reset or camera domain change");
+        delivery.native_depth_inverted = false;
+        native::PublishStandaloneStreamlineCamera(window, camera, delivery, &capture, 7, 4);
+        const auto authored = resolve();
+        const bool explicit_priority = authored.camera.available && authored.camera.domain == xefg::CameraDomain::SCENE
+            && authored.camera.view[12] == .2f && authored.camera_read.stage == backend::CameraReadStageDx12::READY;
+        Check(explicit_priority, "proven game camera takes precedence over the SR approximation");
+        std::cout << "NR_XEFG_NATIVE sr_pair=" << sr_pair << " camera_approximate=" << approximate
+                  << " explicit_priority=" << explicit_priority << " phase=" << phase
+                  << " stale_rejected=" << stale_rejected << " reset=" << resets << '\n';
+        context->module->read_camera_with_device_depth = nullptr;
+        capture.native_depth_source = 0;
+        delivery = previous;
+        window.standalone_explicit_camera = previous_camera;
       }
       delivery.native_motion_source = 0;
       Check(!resolve().camera.available, "unproven native motion cannot reuse a camera receipt");

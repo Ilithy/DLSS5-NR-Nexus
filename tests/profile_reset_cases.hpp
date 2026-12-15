@@ -149,9 +149,10 @@
       Check(full_defaults.settings.contains(key) && full_defaults.settings[key] == value,
             "Page defaults are a subset of registered full defaults.");
       const auto* rule = presets::FindRule(key);
-      Check(rule != nullptr && (target == 0 ? (rule->category == presets::FieldRule::QUALITY || key == "NeuralUplift")
+      const bool sr = key == "NRUnifiedDLSSSR" || key == "NRDLSSSRPreset" || key == "NRDLSSSRQuality";
+      Check(rule != nullptr && (target == 0 ? (rule->category == presets::FieldRule::QUALITY || key == "NeuralUplift" || sr)
                                   : target == 1 ? rule->category == presets::FieldRule::MULTIPASS
-                                                : rule->category != presets::FieldRule::QUALITY
+                                                : !sr && rule->category != presets::FieldRule::QUALITY
                                                       && rule->category != presets::FieldRule::MULTIPASS && key != "NeuralUplift"),
             "Page ownership follows the registry category contract.");
     }

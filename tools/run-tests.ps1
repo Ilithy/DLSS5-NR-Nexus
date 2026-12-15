@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('all','update','update-lifecycle','report','branding','ui','dev-control','presets','unicode-input','native','lastgasp','sdr-policy','hdr-policy','scope','config','constants','control-mask','control-mask-execution','vulkan-control-mask','vulkan-look-accumulation','foveated-nr','fg-xefg','fg-native','look-motion-ring','lifecycle','bridge-motion','dx11-present-native','stage-plan','edit-reuse-policy','present-frame-policy','capability-policy','adaptive-resolution','copy-slots','temporal-guides','standalone-camera','standalone-xefg','standalone-vfg','standalone-depth-dx11','host-gui-dx12','temporal-submission','temporal-media','temporal-opti-ffx','temporal-ffx-vulkan')]
+    [ValidateSet('all','update','update-lifecycle','report','branding','ui','dev-control','presets','unicode-input','native','lastgasp','sdr-policy','hdr-policy','scope','config','constants','control-mask','control-mask-execution','vulkan-control-mask','vulkan-look-accumulation','foveated-nr','fg-xefg','fg-native','look-motion-ring','lifecycle','bridge-motion','dx11-present-native','stage-plan','edit-reuse-policy','present-frame-policy','capability-policy','adaptive-resolution','copy-slots','temporal-guides','standalone-camera','standalone-xefg','standalone-vfg','standalone-depth-dx11','host-gui-dx12','temporal-submission','temporal-media','temporal-opti-ffx','temporal-ffx-vulkan','sr-policy','sr-driver','sr-ffx-dx12','sr-xess-dx12')]
     [string[]]$Suite = @('all'),
     [string]$SourceRoot = (Split-Path $PSScriptRoot -Parent),
     [string]$HostRoot = (Join-Path (Split-Path $PSScriptRoot -Parent) '.local/renodx'),
@@ -13,7 +13,7 @@ param(
     [string]$PythonExecutable,
     [ValidateSet('Auto','Quick','Full','None')][string]$UiPreview = 'Auto',
     [ValidateSet('Auto','Off','On')][string]$DevControlMode = 'Auto',
-    [ValidateSet('inline-restore-roi','control-mask','control-mask-safety','control-mask-safety-hardware','control-mask-capture','control-mask-native-ngx','control-mask-native-ngx-toggle','control-mask-native-ngx-toggle-rgb','control-mask-native-ngx-cost','control-mask-native-ngx-motion','control-mask-native-ngx-resize','nr-edit-reuse-history','nr-edit-reuse-cache','nr-edit-reuse-cost','nr-edit-reuse-jitter','control-mask-native-ngx-fg','temporal-guides-native','bridge-xefg-private-provider','bridge-xefg-original-warm','original-proxy-warm','present-original-handoff','gpu-pass-diagnostics','native-required-menu','native-owner-idle','native-options-resume','native-options-delayed','native-guide-contract','present-guide-models','late-bridge-ownership','core-parameter-family','xefg-present-handoff','xefg-ordinary-receipt-first-signal','adaptive-fg-service','adaptive-inline','adaptive-resource-strategy','adaptive-resource-strategy-native','adaptive-status','output-framerate-registration','output-framerate-sdk','vulkan-recorded-use-contract','native-present-decision','native-renderer-source','native-mfg-ordering','trace-metadata','stage-chain','stage-resolution','foveated-stage-resolution','foveated-stage-hdr-relative','foveated-stage-hdr-scrgb','foveated-stage-hdr10','stage-resolution-hardware','same-stage-resolution','same-stage-resolution-hardware','render-stage-resolution','render-stage-resolution-hardware','present-stage-resolution','present-stage-resolution-hardware','native-prefg-resolution','native-prefg-resolution-hardware','native-frame-identity','same-stage-model-pair','same-stage-mixed-pair','source-lifecycle','feature-switch','feature-switch-hardware','f5-mixed','present-chain','present-chain-hardware','present-chain-scrgb','present-chain-hdr10','native-full','native-full-hardware','nr-edit-reuse-contracts','nr-edit-reuse-contracts-public','nr-edit-reuse-render-contracts','look-chain-exit','look-chain-exit-replay','look-chain-replay-capture','nr-edit-reuse-present-contracts','nr-edit-reuse-present-diagnostic','nr-edit-reuse-present-native','nr-edit-reuse-xefg-contracts','nr-edit-reuse-native-contracts','foveated-native-prefg','foveated-xefg-prefg','foveated-xefg-prefg-hdr10','native-frame-source','nr-fg-output-marker','fg-consumer-capture','xefg-present-probe','foveated-nr-native','foveated-nr-roi-native','foveated-nr-budget-native','foveated-nr-budget-paired-native','foveated-nr-global-coexist-native','foveated-nr-host-cost-native','foveated-nr-host-cost-v6-relative-native')]
+    [ValidateSet('inline-restore-roi','control-mask','control-mask-safety','control-mask-safety-hardware','control-mask-capture','control-mask-native-ngx','control-mask-native-ngx-toggle','control-mask-native-ngx-toggle-rgb','control-mask-native-ngx-cost','control-mask-native-ngx-motion','control-mask-native-ngx-resize','nr-edit-reuse-history','nr-edit-reuse-cache','nr-edit-reuse-cost','nr-edit-reuse-jitter','control-mask-native-ngx-fg','temporal-guides-native','sr-runtime-dx12','bridge-xefg-private-provider','bridge-xefg-original-warm','original-proxy-warm','present-original-handoff','gpu-pass-diagnostics','native-required-menu','native-owner-idle','native-options-resume','native-options-delayed','native-guide-contract','present-guide-models','late-bridge-ownership','core-parameter-family','xefg-present-handoff','xefg-ordinary-receipt-first-signal','adaptive-fg-service','adaptive-inline','adaptive-resource-strategy','adaptive-resource-strategy-native','adaptive-status','output-framerate-registration','output-framerate-sdk','vulkan-recorded-use-contract','native-present-decision','native-renderer-source','native-mfg-ordering','trace-metadata','stage-chain','stage-resolution','foveated-stage-resolution','foveated-stage-hdr-relative','foveated-stage-hdr-scrgb','foveated-stage-hdr10','stage-resolution-hardware','same-stage-resolution','same-stage-resolution-hardware','render-stage-resolution','render-stage-resolution-hardware','present-stage-resolution','present-stage-resolution-hardware','native-prefg-resolution','native-prefg-resolution-hardware','native-frame-identity','same-stage-model-pair','same-stage-mixed-pair','source-lifecycle','feature-switch','feature-switch-hardware','f5-mixed','present-chain','present-chain-hardware','present-chain-scrgb','present-chain-hdr10','native-full','native-full-hardware','nr-edit-reuse-contracts','nr-edit-reuse-contracts-public','nr-edit-reuse-render-contracts','look-chain-exit','look-chain-exit-replay','look-chain-replay-capture','nr-edit-reuse-present-contracts','nr-edit-reuse-present-diagnostic','nr-edit-reuse-present-native','nr-edit-reuse-xefg-contracts','nr-edit-reuse-native-contracts','foveated-native-prefg','foveated-xefg-prefg','foveated-xefg-prefg-hdr10','native-frame-source','nr-fg-output-marker','fg-consumer-capture','xefg-present-probe','foveated-nr-native','foveated-nr-roi-native','foveated-nr-budget-native','foveated-nr-budget-paired-native','foveated-nr-global-coexist-native','foveated-nr-host-cost-native','foveated-nr-host-cost-v6-relative-native')]
     [string[]]$NativeCase = @(),
     [string]$LookChainReplayInput,
     [string]$LookChainReplayRois,
@@ -28,6 +28,8 @@ param(
     [string]$FidelityFxIncludeDirectory = (Join-Path (Split-Path $PSScriptRoot -Parent) '.local/temporal/fidelityfx-v1.1.4/ffx-api/include'),
     [string]$NativeNgxRuntimePath = $(if ($env:NR_NEXUS_NGX_RUNTIME_DIR) { Join-Path $env:NR_NEXUS_NGX_RUNTIME_DIR 'nvngx_dlssnr.dll' }),
     [string]$NativeNgxSrRuntimePath,
+    [ValidateNotNullOrEmpty()][string]$NativeFfxSrRuntimePath,
+    [ValidateNotNullOrEmpty()][string]$NativeXessSrRuntimePath,
     [ValidateSet('dlaa','sr','stage-resolution','same-stage-resolution','render-stage-resolution','present-stage-resolution','ordinary-watchdog','ordinary-present-watchdog','ordinary-present-prequeue','edit-reuse-production','foveated-upscaled','foveated-upscaled-sdr-dual','adaptive','adaptive-hardware','adaptive-native-ngx','adaptive-native-snippet')][string[]]$BridgeCase = @(),
     [switch]$BuildOnly,
     [ValidateSet('Standard','Full','Acceptance')][string]$RetentionMode = $(if ($env:NR_NEXUS_TEST_RETENTION) { $env:NR_NEXUS_TEST_RETENTION } else { 'Standard' }),
@@ -85,10 +87,14 @@ $sources = [ordered]@{
     'temporal-media'='temporal_media_tests'
     'temporal-opti-ffx'='temporal_opti_ffx_contract_tests'
     'temporal-ffx-vulkan'='temporal_ffx_vulkan_limit_tests'
+    'sr-policy'='sr_policy_tests'
+    'sr-driver'='sr_driver_tests'
+    'sr-ffx-dx12'='sr_ffx_dx12_tests'
+    'sr-xess-dx12'='sr_xess_dx12_tests'
 }
 $executionPolicySuites = @('edit-reuse-policy','present-frame-policy','capability-policy')
 $dependencyCheckedSuites = $executionPolicySuites + @('adaptive-resolution')
-$macroSuites = @('fg-native','look-motion-ring','bridge-motion','dx11-present-native','adaptive-resolution','vulkan-control-mask','update','update-lifecycle','lastgasp','temporal-guides','temporal-submission','standalone-camera','standalone-xefg','standalone-vfg','temporal-media','temporal-opti-ffx','temporal-ffx-vulkan')
+$macroSuites = @('fg-native','look-motion-ring','bridge-motion','dx11-present-native','adaptive-resolution','vulkan-control-mask','update','update-lifecycle','lastgasp','temporal-guides','temporal-submission','standalone-camera','standalone-xefg','standalone-vfg','temporal-media','temporal-opti-ffx','temporal-ffx-vulkan','sr-policy','sr-driver','sr-ffx-dx12','sr-xess-dx12')
 if ($Suite -contains 'all') {
     $Suite = @($sources.Keys | Where-Object { $_ -notin @('vulkan-look-accumulation','dx11-present-native') -or $Suite -contains $_ })
 }
@@ -109,6 +115,39 @@ if ($NativeCase.Count -and $Suite -notcontains 'fg-native') { throw '-NativeCase
 $renderEditCache = $env:NR_NEXUS_TEST_NR_CACHE_ROUTE -ceq 'render' -and $NativeCase -contains 'nr-edit-reuse-cache'
 $presentEditNative = $NativeCase -contains 'nr-edit-reuse-present-native'
 if ($presentEditNative -and $SoftwareOnly) { throw 'Native NGX Present x2 requires a hardware D3D12 device.' }
+$srRuntimeDx12 = $NativeCase -contains 'sr-runtime-dx12'
+if ($srRuntimeDx12 -and $SoftwareOnly) { throw 'Native DLSS SR requires a hardware D3D12 device.' }
+if (($NativeFfxSrRuntimePath -or $NativeXessSrRuntimePath) -and -not $srRuntimeDx12) {
+    throw 'FFX and XeSS runtime inputs require -NativeCase sr-runtime-dx12.'
+}
+if ($srRuntimeDx12) {
+    . (Join-Path $PSScriptRoot 'project-paths.ps1')
+    function Resolve-SrProviderRuntime([string]$Path, [string]$FileName, [string]$Publisher) {
+        $resolved = Resolve-NexusProjectPath -Root $repositoryRoot -Path $Path
+        if ([IO.Path]::GetRelativePath($repositoryRoot, $resolved) -notmatch '^(\.local|build|tmp|artifacts)[\\/]' -or
+            [IO.Path]::GetFileName($resolved) -ine $FileName -or -not (Test-Path -LiteralPath $resolved -PathType Leaf)) {
+            throw "Provide a project-owned $FileName fixture."
+        }
+        $signature = Get-AuthenticodeSignature -LiteralPath $resolved
+        if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch $Publisher) {
+            throw "Invalid provider signature for $FileName."
+        }
+        return $resolved
+    }
+    if ($NativeFfxSrRuntimePath) {
+        $NativeFfxSrRuntimePath = Resolve-SrProviderRuntime $NativeFfxSrRuntimePath 'amd_fidelityfx_dx12.dll' '^CN="?Advanced Micro Devices[ ,"]'
+    }
+    if ($NativeXessSrRuntimePath) {
+        $NativeXessSrRuntimePath = Resolve-SrProviderRuntime $NativeXessSrRuntimePath 'libxess.dll' '^CN="?Intel Corporation[ ,"]'
+    }
+    if ($NativeReShadeHostPath) {
+        $NativeReShadeHostPath = Resolve-NexusProjectPath -Root $repositoryRoot -Path $NativeReShadeHostPath
+        if ([IO.Path]::GetExtension($NativeReShadeHostPath) -ine '.dll' -or
+            -not (Test-Path -LiteralPath $NativeReShadeHostPath -PathType Leaf)) {
+            throw 'SR proxy validation requires a project-owned full ReShade Add-on DLL.'
+        }
+    }
+}
 $replayLookChain = $NativeCase -contains 'look-chain-exit-replay'
 if ($replayLookChain -and $SoftwareOnly) { throw 'Look chain replay requires real native NR on a hardware D3D12 device.' }
 if ($replayLookChain -and -not $BuildOnly) {
@@ -143,7 +182,7 @@ if ($SoftwareOnly -and @($BridgeCase | Where-Object { $_ -in @('adaptive-hardwar
     throw 'Explicit Bridge hardware cases conflict with -SoftwareOnly; no hardware or WARP fallback is permitted.'
 }
 $nativeNgxCases = @('control-mask-native-ngx','control-mask-native-ngx-toggle','control-mask-native-ngx-toggle-rgb',
-    'control-mask-native-ngx-cost','control-mask-native-ngx-motion','control-mask-native-ngx-resize','control-mask-native-ngx-fg','temporal-guides-native','bridge-xefg-private-provider','bridge-xefg-original-warm','original-proxy-warm','present-original-handoff',
+    'control-mask-native-ngx-cost','control-mask-native-ngx-motion','control-mask-native-ngx-resize','control-mask-native-ngx-fg','temporal-guides-native','sr-runtime-dx12','bridge-xefg-private-provider','bridge-xefg-original-warm','original-proxy-warm','present-original-handoff',
     'look-chain-exit-replay','nr-edit-reuse-history','nr-edit-reuse-cache','nr-edit-reuse-cost','nr-edit-reuse-jitter','nr-edit-reuse-present-native',
     'adaptive-resource-strategy-native','foveated-nr-native','foveated-nr-roi-native','foveated-nr-budget-native','foveated-nr-budget-paired-native','foveated-nr-global-coexist-native','foveated-nr-host-cost-native','foveated-nr-host-cost-v6-relative-native')
 $dx11PresentNative = $Suite -contains 'dx11-present-native'
@@ -183,8 +222,8 @@ if ($usesNativeNgx) {
     if ($presentEditNative -and (-not $NativeNgxSrRuntimePath -or -not (Test-Path -LiteralPath $NativeNgxSrRuntimePath -PathType Leaf))) {
         throw 'Native NGX Present x2 requires the existing SR Runtime via -NativeNgxSrRuntimePath.'
     }
-    if (($resourceStrategyNative -or $foveatedNrNative) -and (-not $NativeNgxSrRuntimePath -or -not (Test-Path -LiteralPath $NativeNgxSrRuntimePath -PathType Leaf))) {
-        throw 'The selected native borrow-Core fixture requires the existing SR Runtime via -NativeNgxSrRuntimePath.'
+    if (($resourceStrategyNative -or $foveatedNrNative -or $srRuntimeDx12) -and (-not $NativeNgxSrRuntimePath -or -not (Test-Path -LiteralPath $NativeNgxSrRuntimePath -PathType Leaf))) {
+        throw 'The selected native NGX fixture requires the existing SR Runtime via -NativeNgxSrRuntimePath.'
     }
 }
 if ($BridgeCase -and $Suite -notcontains 'bridge-motion') { throw '-BridgeCase requires -Suite bridge-motion (or all).' }
@@ -283,7 +322,21 @@ foreach ($item in $Suite) {
         $arguments += "/I$HostRoot/external/reshade/include"
     }
     $link = $libraries
-    if ($item -eq 'temporal-ffx-vulkan') { $link = @() }
+    if ($item -in @('temporal-ffx-vulkan','sr-policy','sr-driver')) { $link = @() }
+    if ($item -eq 'sr-policy') { $arguments += "/I$HostRoot/external/DLSS/include" }
+    if ($item -in @('sr-ffx-dx12','sr-xess-dx12')) {
+        $arguments += @('/DWIN32=1', "/I$HostRoot/external/gtl/include")
+        $link += 'user32.lib'
+    }
+    if ($item -eq 'sr-ffx-dx12' -or ($item -eq 'fg-native' -and $srRuntimeDx12)) {
+        if ((Test-Path -LiteralPath (Join-Path $FidelityFxIncludeDirectory 'ffx_api/ffx_upscale.h') -PathType Leaf) -and
+            (Test-Path -LiteralPath (Join-Path $FidelityFxIncludeDirectory 'ffx_api/dx12/ffx_api_dx12.h') -PathType Leaf)) {
+            $arguments += "/I$([IO.Path]::GetFullPath($FidelityFxIncludeDirectory))"
+            if ($item -eq 'fg-native') { $arguments += '/DNR_NEXUS_TEST_FFX_SR' }
+        } elseif ($item -eq 'sr-ffx-dx12' -or $NativeFfxSrRuntimePath) {
+            throw 'FFX SR tests require the pinned FidelityFX 1.1.4 public headers; prepare temporal dependencies first.'
+        }
+    }
     if ($item -eq 'foveated-nr') { $link = @('d3d12.lib','dxgi.lib','d3dcompiler.lib') }
     if ($item -eq 'vulkan-look-accumulation') {
         $arguments += "/I$ShaderIncludeDirectory"
@@ -324,7 +377,7 @@ foreach ($item in $Suite) {
     }
     if ($item -in $dependencyCheckedSuites -or $item -in @('branding','sdr-policy','hdr-policy','scope','stage-plan','control-mask','temporal-guides')) { $link = @() }
     if ($item -in $productionHeaderSuites) {
-        $arguments += @('/bigobj','/Gy','/Gw','/DNDEBUG','/DRESHADE_ADDON=1')
+        $arguments += @('/bigobj','/Gy','/Gw','/DNDEBUG','/DWIN32=1','/DRESHADE_ADDON=1')
         $arguments += @($productionInputs.Includes | ForEach-Object { "/I$_" } | Where-Object { $_ -notin $arguments })
         $automaticNativeDev = $item -eq 'fg-native' -and @($NativeCase | Where-Object {
             $_ -in @('inline-restore-roi','nr-edit-reuse-contracts','nr-edit-reuse-native-contracts','native-frame-source',
@@ -430,7 +483,7 @@ foreach ($item in $Suite) {
     if ($explicitMode) {
         $inputPaths += @((Join-Path $repositoryRoot 'host/lock.json'), (Join-Path $repositoryRoot 'host/tools.lock.json'),
             (Join-Path $PSScriptRoot 'check-release-experiment-parity.ps1'), (Join-Path $testRoot 'test-support.ps1'))
-        if ($item -notin @('adaptive-resolution','temporal-guides','temporal-ffx-vulkan')) { $inputPaths += $DetoursLibrary }
+        if ($item -notin @('adaptive-resolution','temporal-guides','temporal-ffx-vulkan','sr-policy','sr-driver')) { $inputPaths += $DetoursLibrary }
     }
     if ($item -in $dependencyCheckedSuites) {
         $policyChecker = Join-Path $PSScriptRoot 'check-execution-policy-dependencies.ps1'
@@ -689,6 +742,46 @@ foreach ($item in $Suite) {
                                 }
                             } finally {
                                 [Environment]::SetEnvironmentVariable($conditionVariable, $previousCondition)
+                            }
+                        } elseif ($case -eq 'sr-runtime-dx12') {
+                            $providers = @{ FFX=$NativeFfxSrRuntimePath; XeSS=$NativeXessSrRuntimePath }
+                            $providerInputs = @(foreach ($name in $providers.Keys) {
+                                if ($providers[$name]) {
+                                    @{ provider=$name; path=$providers[$name]; sha256=(Get-FileHash -LiteralPath $providers[$name]).Hash }
+                                }
+                            })
+                            ConvertTo-Json -InputObject $providerInputs | Set-Content -LiteralPath (Join-Path $directory 'sr-provider-inputs.json') -Encoding utf8
+                            $environment = @{
+                                NR_NEXUS_TEST_FFX_SR_PATH=$NativeFfxSrRuntimePath
+                                NR_NEXUS_TEST_XESS_SR_PATH=$NativeXessSrRuntimePath
+                                NR_NEXUS_TEST_RESHADES_DLL=''
+                            }
+                            if ($NativeReShadeHostPath) {
+                                # ReShade writes its configuration and log beside the DLL. Isolate both from the source depot.
+                                $hostLink = Join-Path $directory 'sr-proxy/ReShade64.dll'
+                                Add-TestReadOnlyInputLink -Directory $directory -Source $NativeReShadeHostPath -Destination $hostLink
+                                $temporalLinks += $hostLink
+                                Register-TestDisposable -Directory $directory -Path (Join-Path $directory 'sr-proxy/ReShade.ini') -Kind 'fixture-source'
+                                $hostHash = (Get-FileHash -LiteralPath $hostLink).Hash
+                                @{ path=$NativeReShadeHostPath; sha256=$hostHash } | ConvertTo-Json |
+                                    Set-Content -LiteralPath (Join-Path $directory 'sr-host-input.json') -Encoding utf8
+                                $environment.NR_NEXUS_TEST_RESHADES_DLL = $hostLink
+                            }
+                            Invoke-TestProcess $exe $directory $case @($nativeArgument, ('"' + $NativeNgxProjectIdPath + '"')) -Environment $environment -TimeoutMilliseconds 90000
+                            $lines = @(Get-Content -LiteralPath (Join-Path $directory "$case.stdout.log"))
+                            if (@($lines -ceq 'PASS case=sr-runtime-dx12 evidence=NATIVE_NGX+NATIVE_GPU').Count -ne 1) {
+                                throw 'Missing or ambiguous native DLSS SR runtime receipt.'
+                            }
+                            if ($NativeReShadeHostPath -and (
+                                @($lines -ceq 'SR proxy native_first=passed proxy_first=passed guides=MOCK').Count -ne 1 -or
+                                (Get-FileHash -LiteralPath $NativeReShadeHostPath).Hash -cne $hostHash)) {
+                                throw 'Missing or ambiguous bidirectional SR proxy receipt or changed ReShade host.'
+                            }
+                            foreach ($entry in $providerInputs) {
+                                if (@($lines -ceq "SR provider=$($entry.provider) OFF_ON_OFF=passed").Count -ne 1 -or
+                                    (Get-FileHash -LiteralPath $entry.path).Hash -cne $entry.sha256) {
+                                    throw "Missing or ambiguous SR receipt or changed provider input: $($entry.provider)"
+                                }
                             }
                         } else {
                             Invoke-TestProcess $exe $directory $case @($nativeArgument, ('"' + $NativeNgxProjectIdPath + '"')) -TimeoutMilliseconds 90000

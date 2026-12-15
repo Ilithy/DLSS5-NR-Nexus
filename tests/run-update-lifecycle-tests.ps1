@@ -60,7 +60,7 @@ try {
           compile=@("/I$HostRoot/external/reshade", "/I$HostRoot/external/reshade/include")
           link=@(); object="$OutputDirectory/update_addon_lifecycle_tests.obj"}
         @{name='fixture'; path=$fixture; source=$fixtureSource; inputs=$fixtureInputs; prefix=''
-          compile=@('/LD') + @($projectInputs.Includes | ForEach-Object { "/I$_" })
+          compile=@('/LD', '/DWIN32=1') + @($projectInputs.Includes | ForEach-Object { "/I$_" })
           link=@('/DELAYLOAD:winhttp.dll') + $projectInputs.Libraries; object="$OutputDirectory/update_addon_fixture.obj"}
     )
     if ($DevControlMode -eq 'On') { $targets[1].compile += '/DNR_NEXUS_DEV_CONTROL' }

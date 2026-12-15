@@ -133,8 +133,12 @@ inline const std::vector<FieldRule>& FieldRules() {
       RENODX_DLSS5_PRESET_PASS_RULES(4),
 
       {.key = "NRHookPoint", .label = "Hook point", .group = "Hook", .minimum = 0, .maximum = 2, .category = FieldRule::QUALITY},
-      {.key = "NRIndependentFG", .label = "Independent frame generation", .group = "Hook", .minimum = 0, .maximum = 1, .category = FieldRule::COMPATIBILITY},
+      {.key = "NRUnifiedDLSSSR", .label = "Unified DLSS SR", .group = "Quality", .minimum = 0, .maximum = 1, .category = FieldRule::COMPATIBILITY},
+      {.key = "NRDLSSSRPreset", .label = "DLSS SR preset", .group = "Quality", .minimum = 0, .maximum = 13, .category = FieldRule::COMPATIBILITY},
+      {.key = "NRDLSSSRQuality", .label = "DLSS SR mode", .group = "Quality", .minimum = 0, .maximum = 6, .category = FieldRule::COMPATIBILITY},
+      {.key = "NRIndependentFG", .label = "Independent frame generation", .group = "Hook", .minimum = 0, .maximum = ui::independent_fg_panel::kNativeFgRequest, .category = FieldRule::COMPATIBILITY},
       {.key = "NRIndependentFGBackend", .label = "Independent FG engine", .group = "Frame generation", .minimum = 0, .maximum = static_cast<uint32_t>(ui::independent_fg_panel::Engine::NVIDIA_VFG), .category = FieldRule::COMPATIBILITY},
+      {.key = ui::independent_fg_panel::kNativeGuideSingleViewKey, .label = "Match single-view guides", .group = "Frame generation", .minimum = 0, .maximum = 1, .category = FieldRule::COMPATIBILITY},
       {.key = "NRTemporalGuideEstimation", .label = "Optical flow estimation", .group = "Motion estimation", .minimum = 0, .maximum = 1, .category = FieldRule::EXCLUDED},
       {.key = "NRNativeDlaa", .label = "DLAA (Estimated Motion)", .group = "Quality", .minimum = 0, .maximum = 1, .category = FieldRule::QUALITY},
       {.key = "NRMotionEstimator", .label = "Motion estimator", .group = "Motion estimation", .minimum = 0, .maximum = 1, .category = FieldRule::QUALITY},

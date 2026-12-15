@@ -547,7 +547,7 @@ function Get-TestProjectInputs {
 function Invoke-TestProcess {
     param([string]$Executable, [string]$Directory, [string]$Name, [string[]]$Arguments = @(),
         [ValidateRange(1,180000)][int]$TimeoutMilliseconds = 45000,
-        [switch]$DeferFailureCleanup)
+        [switch]$DeferFailureCleanup, [hashtable]$Environment)
     $start = @{ FilePath=$Executable; WorkingDirectory=$Directory; WindowStyle='Hidden'; PassThru=$true
         RedirectStandardOutput=(Join-Path $Directory "$Name.stdout.log"); RedirectStandardError=(Join-Path $Directory "$Name.stderr.log") }
     $owner = $null
@@ -557,6 +557,10 @@ function Invoke-TestProcess {
             $Directory -eq $_ -or $Directory.StartsWith($_ + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)
         } | Sort-Object Length -Descending | Select-Object -First 1
         if ($owner) { $start.Environment = @{ NR_NEXUS_TEST_RETENTION=$global:NexusTestOutputs[$owner].mode } }
+    }
+    if ($Environment) {
+        if (-not $start.ContainsKey('Environment')) { $start.Environment = @{} }
+        $start.Environment += $Environment
     }
     if ($owner -and [IO.Path]::GetFullPath($Executable).StartsWith(
             $owner + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) {

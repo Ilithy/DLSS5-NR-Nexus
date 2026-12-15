@@ -10,8 +10,11 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <new>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "../brand.h"
@@ -69,7 +72,8 @@ enum class Result : uint8_t { READY,
                               BUSY,
                               UNSUPPORTED,
                               INVALID_INPUT,
-                              FAILED };
+                              FAILED,
+                              RELEASE_FAILED };
 enum class SessionOwnership : uint8_t { BORROW_INITIALIZED_DEVICE,
                                         INITIALIZE_OWNED_DEVICE };
 
@@ -78,6 +82,12 @@ struct Status {
   NVSDK_NGX_Result sdk = NVSDK_NGX_Result_Fail;
   HRESULT hresult = S_OK;
   const char* reason = nullptr;
+
+  // NGX consumes both handles and parameter maps even on a release
+  // error. Other failures (e.g. no submission proof) still retain work.
+  bool RetirementComplete() const noexcept {
+    return result == Result::READY || result == Result::RELEASE_FAILED;
+  }
 };
 
 using DeviceIdentityDx12 = const void* (*)(IUnknown*) noexcept;
@@ -91,6 +101,7 @@ struct InitializeDx12 {
   bool (*may_initialize)() = nullptr;
   std::atomic<const char*>* startup_progress = nullptr;
   bool keep_initialized_device = false;
+  const ApiDx12* initialize_if_missing = nullptr;
 };
 
 // This object's lifetime is owned by the NGX session coordinator, not an
@@ -119,6 +130,13 @@ struct RuntimeDx12 {
            && SUCCEEDED(child->GetDevice(IID_PPV_ARGS(&actual))) && Identity(actual.Get()) == device_identity;
   }
 
+  // Textures and queue points can cross the ReShade boundary. Descriptor
+  // heaps cannot: NGX must record through the device face that created them.
+  bool CanRecord(ID3D12GraphicsCommandList* commands) const {
+    Microsoft::WRL::ComPtr<ID3D12Device> actual;
+    return commands != nullptr && SUCCEEDED(commands->GetDevice(IID_PPV_ARGS(&actual))) && actual.Get() == device.Get();
+  }
+
   static Status Create(const ApiDx12& api, const InitializeDx12& input, RuntimeDx12** output) {
     if (output == nullptr || *output != nullptr || !api || input.device == nullptr
         || (input.ownership == SessionOwnership::INITIALIZE_OWNED_DEVICE
@@ -134,7 +152,10 @@ struct RuntimeDx12 {
     if (input.ownership == SessionOwnership::INITIALIZE_OWNED_DEVICE && input.may_initialize != nullptr) {
       progress("checking_existing_sr_session");
       if (!input.may_initialize()) {
-        return {.result = Result::UNSUPPORTED, .reason = "game_sr_session_unconfirmed"};
+        // A translated source can resolve the newly loaded Core again
+        // next frame. A DLAA-only borrower still needs a verified source.
+        return {.result = input.initialize_if_missing != nullptr ? Result::BUSY : Result::UNSUPPORTED,
+                .reason = "game_sr_session_unconfirmed"};
       }
     }
     auto* runtime = new (std::nothrow) RuntimeDx12{.api = api, .device = input.device, .identify_device = input.identify_device};
@@ -158,6 +179,18 @@ struct RuntimeDx12 {
     if (NVSDK_NGX_SUCCEED(result)) {
       progress("official_sr_querying_capabilities");
       result = api.capabilities(&capability);
+    }
+    // Shutdown1 can leave the Core image mapped. Only NotInitialized from
+    // the public capability query permits an owner to start a new session.
+    // Keep the serial NGX turn through the check and the public SDK Init.
+    if (input.ownership == SessionOwnership::BORROW_INITIALIZED_DEVICE && input.initialize_if_missing != nullptr
+        && result == NVSDK_NGX_Result_FAIL_NotInitialized && capability == nullptr) {
+      delete runtime;
+      auto request = input;
+      request.ownership = SessionOwnership::INITIALIZE_OWNED_DEVICE;
+      request.may_initialize = nullptr;
+      request.initialize_if_missing = nullptr;
+      return Create(*input.initialize_if_missing, request, output);
     }
     if (NVSDK_NGX_SUCCEED(result) && capability != nullptr) {
       result = capability->Get(NVSDK_NGX_Parameter_SuperSampling_Available, &available);
@@ -235,6 +268,7 @@ struct FrameDx12 {
   uint64_t generation = 0, sequence = 0, recording = 0;
   uint32_t color_x = 0, color_y = 0, motion_x = 0, motion_y = 0;
   uint32_t depth_x = 0, depth_y = 0, output_x = 0, output_y = 0;
+  uint32_t bias_x = 0, bias_y = 0;
   // Nexus normalized UV motion uses the original source texture dimensions,
   // not the analysis-grid or cropped-view dimensions, as these two scales.
   float motion_scale_x = 1.f, motion_scale_y = 1.f;
@@ -281,8 +315,9 @@ struct ContextDx12 {
 
   enum class ScratchAllocation { INLINE, DEFER_TO_OWNER };
 
+  template <typename Configure = std::nullptr_t>
   static Status Create(RuntimeDx12* runtime, const ConfigurationDx12& configuration, ContextDx12** output,
-                       ScratchAllocation allocation = ScratchAllocation::INLINE) {
+                       ScratchAllocation allocation = ScratchAllocation::INLINE, Configure configure = nullptr) {
     if (runtime == nullptr || output == nullptr || *output != nullptr
         || configuration.width == 0 || configuration.height == 0) {
       return {.result = Result::INVALID_INPUT, .reason = "invalid_output_request"};
@@ -326,6 +361,11 @@ struct ContextDx12 {
       flags |= NVSDK_NGX_DLSS_Feature_Flags_AutoExposure;
     }
     parameters->Set(NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags, flags);
+    // A replacement SR source supplies its target extent and quality before
+    // the SDK sizes scratch. Estimated-motion DLAA retains the 1:1 defaults.
+    if constexpr (!std::is_same_v<Configure, std::nullptr_t>) {
+      configure(parameters);
+    }
     result = runtime->api.scratch_size(NVSDK_NGX_Feature_SuperSampling, parameters, &context->scratch_bytes);
     if (NVSDK_NGX_FAILED(result)) {
       runtime->api.destroy_parameters(parameters);
@@ -370,7 +410,7 @@ struct ContextDx12 {
     if (pending != 0) {
       return {.status = {.result = Result::BUSY, .reason = "previous_recording_not_resolved"}};
     }
-    if (input.recording == 0 || !runtime->Owns(input.commands) || !runtime->Owns(input.queue)
+    if (input.recording == 0 || !runtime->CanRecord(input.commands) || !runtime->Owns(input.queue)
         || !runtime->Owns(input.allocator) || input.commands->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT
         || input.queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT
         || std::any_of(uses.begin(), uses.end(), [&](const Use& use) { return use.recording == input.recording; })) {
@@ -454,7 +494,7 @@ struct ContextDx12 {
         || (frame.output->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) == 0) {
       return {.result = Result::INVALID_INPUT, .reason = "resource_device_or_region_mismatch"};
     }
-    if (!runtime->Owns(frame.commands) || !runtime->Owns(frame.queue)) {
+    if (!runtime->CanRecord(frame.commands) || !runtime->Owns(frame.queue)) {
       return {.result = Result::INVALID_INPUT, .reason = "recording_device_mismatch"};
     }
     const ngx_serial::PresentTurn turn(true);
@@ -481,6 +521,18 @@ struct ContextDx12 {
         return created;
       }
     }
+    const auto result = EvaluateFeature(frame, configuration.width, configuration.height,
+        reset_pending || frame.reset || frame.generation != generation || frame.sequence != sequence + 1);
+    uses.back().evaluated = NVSDK_NGX_SUCCEED(result);
+    reset_pending = NVSDK_NGX_FAILED(result);
+    return {.result = (NVSDK_NGX_SUCCEED(result) ? Result::READY : Result::FAILED),
+            .sdk = result,
+            .reason = (NVSDK_NGX_SUCCEED(result) ? nullptr : "evaluate_feature_failed")};
+  }
+
+  // The caller owns synchronization and recording lifetime. Game-supplied
+  // SR lists use the submission tracker and go through the normal NGX hooks.
+  NVSDK_NGX_Result EvaluateFeature(const FrameDx12& frame, uint32_t width, uint32_t height, bool reset) {
     parameters->Set(NVSDK_NGX_Parameter_Color, frame.color);
     parameters->Set(NVSDK_NGX_Parameter_Output, frame.output);
     parameters->Set(NVSDK_NGX_Parameter_MotionVectors, frame.motion);
@@ -492,8 +544,7 @@ struct ContextDx12 {
     parameters->Set(NVSDK_NGX_Parameter_Jitter_Offset_X, frame.jitter_x);
     parameters->Set(NVSDK_NGX_Parameter_Jitter_Offset_Y, frame.jitter_y);
     parameters->Set(NVSDK_NGX_Parameter_Sharpness, 0.f);
-    parameters->Set(NVSDK_NGX_Parameter_Reset,
-                    int(reset_pending || frame.reset || frame.generation != generation || frame.sequence != sequence + 1));
+    parameters->Set(NVSDK_NGX_Parameter_Reset, int(reset));
     parameters->Set(NVSDK_NGX_Parameter_FrameTimeDeltaInMsec, frame.delta_ms);
     parameters->Set(NVSDK_NGX_Parameter_DLSS_Pre_Exposure, frame.pre_exposure);
     parameters->Set(NVSDK_NGX_Parameter_DLSS_Exposure_Scale, frame.exposure_scale);
@@ -503,16 +554,15 @@ struct ContextDx12 {
     parameters->Set(NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_Y, frame.motion_y);
     parameters->Set(NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_X, frame.depth_x);
     parameters->Set(NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_Y, frame.depth_y);
+    if (frame.bias_current_color != nullptr) {
+      parameters->Set(NVSDK_NGX_Parameter_DLSS_Input_Bias_Current_Color_SubrectBase_X, frame.bias_x);
+      parameters->Set(NVSDK_NGX_Parameter_DLSS_Input_Bias_Current_Color_SubrectBase_Y, frame.bias_y);
+    }
     parameters->Set(NVSDK_NGX_Parameter_DLSS_Output_Subrect_Base_X, frame.output_x);
     parameters->Set(NVSDK_NGX_Parameter_DLSS_Output_Subrect_Base_Y, frame.output_y);
-    parameters->Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, configuration.width);
-    parameters->Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, configuration.height);
-    const auto result = runtime->api.evaluate(frame.commands, feature, parameters, nullptr);
-    uses.back().evaluated = NVSDK_NGX_SUCCEED(result);
-    reset_pending = NVSDK_NGX_FAILED(result);
-    return {.result = (NVSDK_NGX_SUCCEED(result) ? Result::READY : Result::FAILED),
-            .sdk = result,
-            .reason = (NVSDK_NGX_SUCCEED(result) ? nullptr : "evaluate_feature_failed")};
+    parameters->Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, width);
+    parameters->Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, height);
+    return runtime->api.evaluate(frame.commands, feature, parameters, nullptr);
   }
 
   // Every real submission, including a replay, supplies its own completion.
@@ -551,11 +601,9 @@ struct ContextDx12 {
     const ngx_serial::PresentTurn turn(true);
     if (!turn.owns()) return {.result = Result::BUSY, .reason = "ngx_busy"};
     const DirectCallScope direct;
-    if (pending_created && feature != nullptr) {
-      const auto result = runtime->api.release(feature);
-      if (NVSDK_NGX_FAILED(result)) return {.sdk = result, .reason = "unsubmitted_feature_release_failed"};
-      feature = nullptr;
-    }
+    const auto released = (pending_created && feature != nullptr
+                               ? runtime->api.release(std::exchange(feature, nullptr))
+                               : NVSDK_NGX_Result_Success);
     if (preparation.commands != nullptr && preparation.completion.fence == nullptr) {
       preparation = {};
     } else {
@@ -564,6 +612,9 @@ struct ContextDx12 {
     }
     pending = 0;
     pending_created = false;
+    if (NVSDK_NGX_FAILED(released)) {
+      return {.result = Result::RELEASE_FAILED, .sdk = released, .reason = "unsubmitted_feature_release_failed"};
+    }
     return {.result = Result::READY, .sdk = NVSDK_NGX_Result_Success};
   }
 
@@ -600,20 +651,25 @@ struct ContextDx12 {
     const ngx_serial::PresentTurn turn(true);
     if (!turn.owns()) return {.result = Result::BUSY, .reason = "ngx_busy"};
     const DirectCallScope direct;
-    if (context->feature != nullptr) {
-      const auto result = context->runtime->api.release(context->feature);
-      if (NVSDK_NGX_FAILED(result)) return {.sdk = result, .reason = "feature_release_failed"};
-      context->feature = nullptr;
-    }
-    const auto result = context->runtime->api.destroy_parameters(context->parameters);
-    if (NVSDK_NGX_FAILED(result)) return {.sdk = result, .reason = "parameter_release_failed"};
+    // Handoff is final at the call, not at a successful return. Always
+    // hand back the parameter map even if releasing the feature failed.
+    *value = nullptr;
+    const auto released = (context->feature != nullptr
+                               ? context->runtime->api.release(std::exchange(context->feature, nullptr))
+                               : NVSDK_NGX_Result_Success);
+    const auto result = context->runtime->api.destroy_parameters(std::exchange(context->parameters, nullptr));
     --context->runtime->outputs;
     delete context;
-    *value = nullptr;
+    if (NVSDK_NGX_FAILED(released)) {
+      return {.result = Result::RELEASE_FAILED, .sdk = released,
+              .reason = NVSDK_NGX_FAILED(result) ? "feature_and_parameter_release_failed" : "feature_release_failed"};
+    }
+    if (NVSDK_NGX_FAILED(result)) {
+      return {.result = Result::RELEASE_FAILED, .sdk = result, .reason = "parameter_release_failed"};
+    }
     return {.result = Result::READY, .sdk = result};
   }
 
- private:
   Status RecordFeatureCreate(ID3D12GraphicsCommandList* commands) {
     if (!scratch_ready) return {.result = Result::INVALID_INPUT, .reason = "feature_scratch_not_ready"};
     parameters->Set(NVSDK_NGX_Parameter_Scratch, scratch.Get());

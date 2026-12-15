@@ -13,8 +13,12 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <thread>
 #include <utility>
+#include <vector>
+
+#include <nvsdk_ngx_defs.h>
 
 #include "native_dlaa_bridge_dx11.hpp"
 #include "native_dlaa_prepare_owner.hpp"
@@ -23,18 +27,23 @@ namespace renodx::addons::dlss5::native_dlaa {
 
 struct SessionStartupDx12 {
   ID3D12Device* device = nullptr;
-  // Non-null only for an observed, exact game device with a live public
-  // Core session. It is never inferred merely from an image being loaded.
+  // Candidate public Core. Borrowing does not initialize or shut down
+  // the game. The SDK must accept both the capability query and the
+  // feature creation on the actual device's command list.
   HMODULE game_core = nullptr;
   bool owns_device_startup = false;
   std::filesystem::path application_data;
   DeviceIdentityDx12 identify_device = nullptr;
   bool (*may_initialize)() = nullptr;
   bool keep_initialized_device = false;
+  bool initialize_if_missing = false;
+  NVSDK_NGX_AppLogCallback owned_log = nullptr;
 };
 
 class SessionDx12 final : public std::enable_shared_from_this<SessionDx12> {
+  struct DeviceLease {};
   std::mutex mutex_;
+  std::shared_ptr<DeviceLease> device_lease_;
   RuntimeDx12* runtime_ = nullptr;
   HMODULE retained_game_core_ = nullptr;
   Status status_{.result = Result::BUSY, .reason = "official_sr_preparing"};
@@ -60,6 +69,40 @@ class SessionDx12 final : public std::enable_shared_from_this<SessionDx12> {
  public:
   ~SessionDx12() { Retire(); }
 
+  // An estimated DLAA output and a translated SR context can coexist on
+  // one game device. Neither may shut down NGX while the other still owns
+  // a feature. Private bridge devices have their own explicit owner.
+  static std::shared_ptr<SessionDx12> ForDevice(const void* identity) {
+    struct Entry {
+      const void* identity;
+      std::weak_ptr<SessionDx12> session;
+      std::weak_ptr<DeviceLease> lease;
+    };
+    struct Registry {
+      std::shared_mutex mutex;
+      std::vector<Entry> entries;
+    };
+    static Registry registry;
+    std::unique_lock lock(registry.mutex);
+    for (auto it = registry.entries.begin(); it != registry.entries.end();) {
+      if (it->identity == identity) {
+        if (auto session = it->session.lock()) return session;
+        // A deferred Shutdown1 must finish before a later output on the
+        // same device can borrow its Core. The next frame tries again.
+        if (!it->lease.expired()) return nullptr;
+      }
+      if (it->lease.expired()) {
+        it = registry.entries.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    auto session = std::make_shared<SessionDx12>();
+    session->device_lease_ = std::make_shared<DeviceLease>();
+    registry.entries.push_back({identity, session, session->device_lease_});
+    return session;
+  }
+
   // May only be requested once by a current device owner. Filesystem work,
   // loader calls and SDK initialization execute on the worker.
   bool Start(const SessionStartupDx12& input) {
@@ -72,12 +115,14 @@ class SessionDx12 final : public std::enable_shared_from_this<SessionDx12> {
       std::thread worker([session = shared_from_this(),
                           device = Microsoft::WRL::ComPtr<ID3D12Device>(input.device),
                           core = input.game_core, data = input.application_data, identify = input.identify_device,
-                          may_initialize = input.may_initialize, keep_initialized_device = input.keep_initialized_device] {
+                          may_initialize = input.may_initialize, keep_initialized_device = input.keep_initialized_device,
+                          initialize_if_missing = input.initialize_if_missing, owned_log = input.owned_log] {
         RuntimeDx12* opened = nullptr;
         HMODULE retained_core = nullptr;
         Status status{.result = Result::FAILED, .reason = "official_sr_initialization_failed"};
         try {
-          auto api = ApiDx12::Sdk();
+          const auto sdk = ApiDx12::Sdk();
+          auto api = sdk;
           if (core != nullptr) {
             if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
                                    reinterpret_cast<LPCWSTR>(core), &retained_core) || retained_core != core) {
@@ -88,16 +133,23 @@ class SessionDx12 final : public std::enable_shared_from_this<SessionDx12> {
           }
           if (api) {
             const wchar_t* paths[]{data.c_str()};
-            const NVSDK_NGX_FeatureCommonInfo info{
+            NVSDK_NGX_FeatureCommonInfo info{
                 .PathListInfo = {paths, static_cast<unsigned>(std::size(paths))},
                 .LoggingInfo = {.LoggingCallback = +[](const char*, NVSDK_NGX_Logging_Level, NVSDK_NGX_Feature) {},
                                 .MinimumLoggingLevel = NVSDK_NGX_LOGGING_LEVEL_OFF, .DisableOtherLoggingSinks = true}};
+            // Only SDK Init consumes this record. A successful capability
+            // query on a borrowed Core leaves its own logging untouched.
+            if (owned_log != nullptr) {
+              info.LoggingInfo.LoggingCallback = owned_log;
+              info.LoggingInfo.MinimumLoggingLevel = NVSDK_NGX_LOGGING_LEVEL_ON;
+            }
             status = RuntimeDx12::Create(api,
                 {.device = device.Get(), .application_data = data.c_str(), .feature_info = &info,
                  .ownership = (core == nullptr ? SessionOwnership::INITIALIZE_OWNED_DEVICE
                                                : SessionOwnership::BORROW_INITIALIZED_DEVICE),
                  .identify_device = identify, .may_initialize = may_initialize,
-                 .startup_progress = &session->startup_progress_, .keep_initialized_device = keep_initialized_device},
+                 .startup_progress = &session->startup_progress_, .keep_initialized_device = keep_initialized_device,
+                 .initialize_if_missing = (initialize_if_missing ? &sdk : nullptr)},
                 &opened);
           } else if (core != nullptr) {
             status = {.result = Result::UNSUPPORTED, .reason = "game_sr_session_unavailable"};
@@ -109,7 +161,7 @@ class SessionDx12 final : public std::enable_shared_from_this<SessionDx12> {
           std::unique_lock ticket(session->mutex_);
           if (!session->retired_) {
             session->runtime_ = std::exchange(opened, nullptr);
-            session->retained_game_core_ = std::exchange(retained_core, nullptr);
+            if (session->runtime_ != nullptr) session->retained_game_core_ = std::exchange(retained_core, nullptr);
             session->status_ = status;
             if (status.result == Result::BUSY) session->started_ = false;
           }
@@ -150,7 +202,9 @@ class SessionDx12 final : public std::enable_shared_from_this<SessionDx12> {
     retired_ = true;
     if (runtime_ == nullptr && retained_game_core_ == nullptr) return;
     try {
-      std::thread worker([runtime = runtime_, image = retained_game_core_] { Close(runtime, image); });
+      std::thread worker([runtime = runtime_, image = retained_game_core_, lease = device_lease_] {
+        Close(runtime, image);
+      });
       runtime_ = nullptr;
       retained_game_core_ = nullptr;
       worker.detach();
@@ -166,7 +220,11 @@ struct StreamDx12 {
     PresentDx12 edit;
     PreparedFeatureOwnerDx12 preparation;
     BridgeDx11 bridge_dx11;
-    ID3D12Device* device = nullptr;  // Compared only; the session owns it.
+    ID3D12Device* device = nullptr;  // Compared only; the output owns its queue.
+    // Filled by a successful game SR call only while waiting to borrow a
+    // proxy Core. The session takes its own reference at startup.
+    Microsoft::WRL::ComPtr<ID3D12Device> recording_device;
+    void (*report_release_failure)(const Status&) noexcept = nullptr;
     bool prepare_needed = true;
     bool unproven_submission = false;
 
@@ -182,13 +240,19 @@ struct StreamDx12 {
               std::this_thread::sleep_for(std::chrono::milliseconds(4));
               continue;
             }
-            if (preparation.result != Result::READY) return;
+            if (!preparation.RetirementComplete()) return;
+            if (preparation.result == Result::RELEASE_FAILED && retired->report_release_failure != nullptr) {
+              retired->report_release_failure(preparation);
+            }
             const auto status = retired->edit.Destroy();
-            if (status.result == Result::READY && retired->bridge_dx11.Destroy()) {
+            if (status.result == Result::RELEASE_FAILED && retired->report_release_failure != nullptr) {
+              retired->report_release_failure(status);
+            }
+            if (status.RetirementComplete() && retired->bridge_dx11.Destroy()) {
               delete retired;
               return;
             }
-            if (status.result != Result::READY && status.result != Result::BUSY) return;
+            if (!status.RetirementComplete() && status.result != Result::BUSY) return;
             std::this_thread::sleep_for(std::chrono::milliseconds(4));
           }
         });

@@ -134,8 +134,13 @@ struct RecordingStatus {
   std::atomic_bool closed{false};
   std::atomic_bool commands_closed{false};
   std::atomic<CloseReason> close_reason{CloseReason::kOpen};
+  // Nonzero only for a single healthy execution after this private SR
+  // reader was ordered on the application's presentation queue.
+  std::atomic_uint64_t ordered_guide_capture{0};
   // Protected by tracker_mutex. Survives pruning as positive evidence for
   // objects whose last recording is no longer in live_uses.
+  native_guide_queue::SubmissionOrder guide_order;
+  uint64_t last_execute = 0;
   bool completed_healthy = false;
   size_t completed_submission_count = 0;
   bool completed_native_forward = false;
@@ -163,6 +168,13 @@ struct Generation {
   uint64_t unreserved_submissions = 0;
   std::shared_ptr<native_guide_queue::GuideReadPacket> guide_read;
   bool guide_read_conflict = false;
+  // Only explicit writes to potential SR outputs. The resource generation
+  // and first operation are enough to recognize a pre-recorded overwrite.
+  struct SceneWrite {
+    uint64_t resource_generation;
+    uint64_t operation;
+  };
+  std::vector<SceneWrite> scene_writes;
 };
 
 struct ListState {
@@ -464,14 +476,22 @@ inline std::vector<PendingSubmission> BeginSubmission(
     const auto list = tracked_lists.find(ListIdentity(lists[i], false));
     if (list == tracked_lists.end()) continue;
     const auto generation = list->second.generations.find(list->second.current);
-    if (generation == list->second.generations.end() || generation->second.uses.empty()) continue;
+    if (generation == list->second.generations.end()) continue;
     auto& recording = generation->second;
+    // A speculative scene write can disqualify an SR version. It owns no
+    // GPU resources and cannot justify a receipt on every replay.
+    if (recording.status && (!recording.uses.empty() || !recording.scene_writes.empty())) {
+      recording.status->last_execute = execute;
+      recording.status->submitted.store(true);
+    }
+    if (recording.uses.empty()) continue;
     ++recording.unreserved_submissions;
     if (recording.first_execute == 0) {
       recording.first_execute = execute;
     }
     if (recording.status != nullptr) {
-      recording.status->submitted.store(true);
+      recording.status->guide_order = {};
+      recording.status->ordered_guide_capture.store(0, std::memory_order_relaxed);
     }
   }
   for (UINT i = 0; i < count; ++i) {
@@ -484,8 +504,8 @@ inline std::vector<PendingSubmission> BeginSubmission(
     RememberAliasLocked(list, key, state);
     Generation& generation = state.generations[state.current];
     if (generation.uses.empty()) {
-      // Nothing tracked in this recording; drop the empty generation again.
-      if (generation.submissions.empty()) {
+      // A scene-only list remains replayable until Reset or destruction.
+      if (generation.submissions.empty() && generation.scene_writes.empty()) {
         state.generations.erase(state.current);
       }
       continue;
@@ -563,7 +583,8 @@ inline void CompleteSubmission(
     uint64_t value,
     QueueOrderProof queue_order = {},
     bool healthy_native_forward = false,
-    bool retirement_only = false) {
+    bool retirement_only = false,
+    uint64_t ordered_guide_capture = 0, native_guide_queue::SubmissionOrder guide_order = {}) {
   if (pending.empty()) return;
   std::lock_guard<std::mutex> lock(tracker_mutex);
   for (const PendingSubmission& reservation : pending) {
@@ -581,6 +602,12 @@ inline void CompleteSubmission(
     submission.fence = FenceRef(fence);
     submission.value = value;
     submission.queue_order = queue_order;
+    if (gen_it->second.status != nullptr && submissions.size() == 1
+        && gen_it->second.unreserved_submissions == 0 && healthy_native_forward && submission.CanSupplyContents()) {
+      guide_order.position = static_cast<size_t>(&reservation - pending.data());
+      gen_it->second.status->guide_order = guide_order;
+      gen_it->second.status->ordered_guide_capture.store(ordered_guide_capture, std::memory_order_release);
+    }
   }
 }
 
@@ -694,16 +721,8 @@ inline std::pair<uint64_t, uint64_t> RecordingIdentity(ID3D12CommandList* list) 
   return {identity, state.current};
 }
 
-inline std::shared_ptr<RecordingStatus> ObserveRecording(ID3D12CommandList* list, RecordingOwner* owner = nullptr) {
-  if (list == nullptr) return {};
-  std::lock_guard lock(tracker_mutex);
-  const auto identity = ListIdentity(list, true);
-  auto& state = tracked_lists[identity];
-  state.current_observed = true;
+inline std::shared_ptr<RecordingStatus> ObserveRecordingLocked(uint64_t identity, ListState& state) {
   auto& generation = state.generations[state.current];
-  if (owner != nullptr) {
-    *owner = generation.owner;
-  }
   if (generation.status == nullptr) {
     generation.status = std::make_shared<RecordingStatus>();
     generation.status->list = identity;
@@ -713,6 +732,62 @@ inline std::shared_ptr<RecordingStatus> ObserveRecording(ID3D12CommandList* list
     generation.status->closed.store(!generation.open);
   }
   return generation.status;
+}
+
+inline std::shared_ptr<RecordingStatus> ObserveRecording(ID3D12CommandList* list, RecordingOwner* owner = nullptr) {
+  if (list == nullptr) return {};
+  std::lock_guard lock(tracker_mutex);
+  const auto identity = ListIdentity(list, true);
+  auto& state = tracked_lists[identity];
+  state.current_observed = true;
+  if (owner != nullptr) *owner = state.generations[state.current].owner;
+  return ObserveRecordingLocked(identity, state);
+}
+
+inline std::shared_ptr<RecordingStatus> TrackSceneWrite(ID3D12CommandList* list, uint64_t resource_generation,
+                                                       uint64_t operation) {
+  if (!list || !resource_generation) return {};
+  auto* native = DestroyAlias(list);
+  const std::lock_guard lock(tracker_mutex);
+  const auto identity = ListIdentity(list, true);
+  auto& state = tracked_lists[identity];
+  state.current_observed = true;
+  RememberAliasLocked(list, identity, state);
+  if (native != list) RememberAliasLocked(native, identity, state);
+  const auto status = ObserveRecordingLocked(identity, state);
+  auto& writes = state.generations[state.current].scene_writes;
+  if (std::ranges::find(writes, resource_generation, &Generation::SceneWrite::resource_generation) == writes.end()) {
+    writes.push_back({resource_generation, operation});
+  }
+  return status;
+}
+
+struct SceneOverwrite {
+  std::shared_ptr<RecordingStatus> recording;
+  uint64_t operation;
+  uint64_t previous_execute = 0;
+
+  bool SubmittedSinceObservationLocked() const {
+    return recording->submitted.load() && (!previous_execute || previous_execute != recording->last_execute);
+  }
+};
+
+// A worker may have recorded a write before the producer chose this target.
+// An older Execute on a still-replayable list does not itself overwrite it.
+inline std::vector<SceneOverwrite> PendingSceneOverwrites(uint64_t resource_generation,
+                                                         const RecordingStatus* producer) {
+  std::vector<SceneOverwrite> result;
+  const std::lock_guard lock(tracker_mutex);
+  for (const auto& [_, list] : tracked_lists) {
+    const auto current = list.generations.find(list.current);
+    if (current == list.generations.end()) continue;
+    const auto& recording = current->second;
+    if (!recording.open || !recording.status || recording.status.get() == producer) continue;
+    const auto& writes = recording.scene_writes;
+    const auto it = std::ranges::find(writes, resource_generation, &Generation::SceneWrite::resource_generation);
+    if (it != writes.end()) result.push_back({recording.status, it->operation, recording.status->last_execute});
+  }
+  return result;
 }
 
 // D3D12 Close forbids appending to this recording while leaving it replayable.

@@ -7,7 +7,8 @@
 namespace renodx::addons::dlss5::temporal_backend::standalone_xefg_camera {
 
 struct VirtualCamera {
-  // No native camera transform is available on the pure-estimate path.
+  // Screen-space motion contains the camera motion. With no usable game
+  // matrices the view stays fixed, preserving the measured displacement.
   static constexpr std::array<float, 16> VIEW = {1.f, 0.f, 0.f, 0.f,
                                                  0.f, 1.f, 0.f, 0.f,
                                                  0.f, 0.f, 1.f, 0.f,

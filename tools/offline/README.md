@@ -32,6 +32,25 @@ HostRoot、ShaderIncludeDirectory、Fxc、EmbedFile 参数可显式指定已有�
 专项确需完整原始数据集时，在启动前显式设置 `$env:NR_NEXUS_TEST_KEEP_RAW='1'`。
 工具将选择写入本次生命周期标记，后续维护继续尊重该选择；Full／Acceptance 本身不会开启它。
 
+## 统一 DLSS SR
+
+用 `./tools/run-tests.ps1 -Suite sr-policy,sr-driver,sr-ffx-dx12,sr-xess-dx12,temporal-opti-ffx -SoftwareOnly -DevControlMode Off` 运行设置、驱动反馈与超分接管合同，再用 `On` 对照 DEV。该组用例采用 CPU、替身和 WARP 资源身份检查。
+
+真实 DX12 与 NGX 用例需要支持 DLSS 的 GPU、已有的 Release 构建输入和项目测试依赖。以下变量指向已有文件或 SDK 库目录。
+
+~~~powershell
+./tools/run-tests.ps1 -Suite fg-native -NativeCase sr-runtime-dx12 `
+    -NativeNgxProjectIdPath $projectId -NativeNgxSdkLibraryDirectory $ngxLib `
+    -NativeNgxRuntimePath $nrDll -NativeNgxSrRuntimePath $dlssDll `
+    -NativeFfxSrRuntimePath $ffxDll -NativeXessSrRuntimePath $xessDll
+~~~
+
+`-NativeFfxSrRuntimePath` 和 `-NativeXessSrRuntimePath` 可单独使用或省略。仅传入项目内已核准、带对应厂商有效签名的 `amd_fidelityfx_dx12.dll` 和 `libxess.dll`。测试按绝对路径直接读取，记录 `sr-provider-inputs.json` 中的路径与 SHA-256。FFX 还需要 `-FidelityFxIncludeDirectory` 指向 FidelityFX 1.1.4 的 `ffx-api/include`，默认使用项目已准备的依赖。
+
+在 `fg-native/sr-runtime-dx12.stdout.log` 核对 `PASS case=sr-runtime-dx12 evidence=NATIVE_NGX+NATIVE_GPU`。每个指定的库还须有一条 `SR provider=FFX OFF_ON_OFF=passed` 或 `SR provider=XeSS OFF_ON_OFF=passed`，覆盖原算法、DLSS 接管、切回、失败后恢复及下游读取。游戏后处理和最终送显另行验证。
+
+可追加 `-NativeReShadeHostPath $hostDll`，指定项目内的完整 ReShade Add-on 宿主。测试在隔离目录内用只读硬链接加载宿主，记录 `sr-host-input.json`，结束后移除链接。该模式检查同一设备上估算 DLAA 与译入的 DLSS SR 按两种先后次序运行，须有 `SR proxy native_first=passed proxy_first=passed guides=MOCK` 回执。引导输入使用替身。省略此参数时沿用原生设备测试。
+
 ## 本地发布预检
 
 ~~~powershell

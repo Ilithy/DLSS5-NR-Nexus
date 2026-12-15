@@ -51,6 +51,7 @@ inline constexpr char kXeFGDynamicKey[] = "NRIndependentXeFGDynamic";
 inline constexpr char kXeFGDynamicMaximumKey[] = "NRIndependentXeFGDynamicMaxMultiplier";
 inline constexpr char kXeFGTensorCoreKey[] = "NRIndependentXeFGTensorCore";
 inline constexpr char kXeFGStreamlineKey[] = "NRIndependentXeFGStreamline";
+inline constexpr char kNativeGuideSingleViewKey[] = "NRNativeGuideSingleView";
 inline constexpr char kDynamicTargetFpsKey[] = "NRIndependentFGDynamicTargetFps";
 inline constexpr char kVfgTargetLimitKey[] = "NRIndependentVFGDynamicTargetLimit";
 inline constexpr char kXeFGTargetLimitKey[] = "NRIndependentXeFGDynamicTargetLimit";
@@ -58,6 +59,9 @@ inline constexpr uint32_t kDefaultDynamicMaximum = 4;
 inline constexpr char kVfgModelKey[] = "NRIndependentVFGModel";
 inline constexpr char kVfgPreferDriverKey[] = "NRIndependentVFGPreferDriverPacing";
 inline constexpr char kOutputFpsKey[] = "NRIndependentFGOutputFps";
+// Saved 1 can predate support for native-only guides and stays dormant
+// without estimation. Only an explicit native-only request opts in.
+inline constexpr uint32_t kNativeFgRequest = 2;
 inline constexpr uint32_t kMaxOutputFps = 1'000'000;
 inline constexpr uint32_t kMinVfgMultiplier = temporal_backend::vfg::MIN_MULTIPLIER;
 inline constexpr uint32_t kMaxVfgMultiplier = temporal_backend::vfg::MAX_MULTIPLIER;
@@ -66,7 +70,7 @@ inline constexpr uint32_t kDefaultVfgModel = 1;
 inline constexpr std::array kVfgModelNames{"Low", "Medium", "High"};
 
 constexpr bool OwnsSetting(std::string_view key) {
-  return key == "NRIndependentFG" || key == "NRIndependentFGBackend" || key == "NRPresentFrames"
+  return key == "NRIndependentFG" || key == "NRIndependentFGBackend" || key == kNativeGuideSingleViewKey || key == "NRPresentFrames"
       || key == "NRPresentFgSource" || key == "NRPresentBlockHudless" || key == kVfgMultiplierKey || key == kVfgModelKey
       || key == kVfgPreferDriverKey || key == kVfgDynamicKey || key == kVfgDynamicMaximumKey || key == kDynamicTargetFpsKey
       || key == kVfgTargetLimitKey || key == kXeFGTargetLimitKey

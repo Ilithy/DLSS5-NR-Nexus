@@ -175,6 +175,9 @@ inline bool ValidateValue(const presets::FieldRule& rule, const Json& value) {
   if (!std::isfinite(number) || number < rule.minimum || number > rule.maximum) {
     return false;
   }
+  if (key == kSetDlssSrPreset.key) {
+    return std::floor(number) == number && sr::ValidPreset(static_cast<uint32_t>(number));
+  }
   if (key == "NRNvofOutputGrid" || key == "NRAmdAnalysisWidth" || key == "NRNvofAnalysisWidth") {
     if (std::floor(number) != number) return false;
     const auto value = static_cast<uint32_t>(number);
@@ -236,16 +239,19 @@ inline presets::Document DefaultsDocument(int target) {
     if (key == "EnableHooks" || key == "DX11Source" || key == "ForeignNr"
         || key == "NRSdrBlackRestore") continue;
     const auto* setting = FindSetting(key);
+    // SR routing belongs to the Quality page but remains game-specific
+    // across NR profile changes and imports without compatibility settings.
+    const bool sr_setting = setting == &kSetUnifiedDlssSr || setting == &kSetDlssSrPreset || setting == &kSetDlssSrQuality;
     bool owned = false;
     if (target == 0) {
-      owned = rule.category == presets::FieldRule::QUALITY || key == "NeuralUplift";
+      owned = rule.category == presets::FieldRule::QUALITY || key == "NeuralUplift" || sr_setting;
     } else if (target == 1) {
       owned = rule.category == presets::FieldRule::MULTIPASS;
     } else if (target == 2) {
       const bool runtime_policy = key == "NRMaxWorksets" || key == "NRWorksetFreePolicy"
           || key == "NRDisableRelease" || key == "NRShutdownQuiesce" || key == "NRVkStateRestore"
           || key == "DedupeMode" || key == "ListStateMode";
-      owned = !runtime_policy && !ui::independent_fg_panel::OwnsSetting(key) && key != "NeuralUplift"
+      owned = !runtime_policy && !sr_setting && !ui::independent_fg_panel::OwnsSetting(key) && key != "NeuralUplift"
           && (rule.category == presets::FieldRule::COMPATIBILITY
           || (rule.category == presets::FieldRule::GENERAL && std::string_view(rule.group) != "Diagnostics"));
     } else if (target == 4) {

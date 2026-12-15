@@ -9,6 +9,7 @@ namespace fixture_runtime = renodx::addons::dlss5::internal;
 struct OutputRuntimeFixture : reshade::api::effect_runtime {
   struct Device final : reshade::api::device, IUnknown {
     reshade::api::resource_desc description{};
+    reshade::api::device_api api = reshade::api::device_api::d3d12;
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** output) override {
       if (output == nullptr) return E_POINTER;
       *output = nullptr;
@@ -22,7 +23,7 @@ struct OutputRuntimeFixture : reshade::api::effect_runtime {
     uint64_t get_native() const override { return reinterpret_cast<uintptr_t>(static_cast<const IUnknown*>(this)); }
     void get_private_data(const uint8_t[16], uint64_t*) const override { throw std::logic_error("unsupported output fixture operation"); }
     void set_private_data(const uint8_t[16], uint64_t) override { throw std::logic_error("unsupported output fixture operation"); }
-    reshade::api::device_api get_api() const override { return reshade::api::device_api::d3d12; }
+    reshade::api::device_api get_api() const override { return api; }
     bool check_capability(reshade::api::device_caps capability) const override { throw std::logic_error("unsupported output fixture operation"); }
     bool check_format_support(reshade::api::format format, reshade::api::resource_usage usage) const override { throw std::logic_error("unsupported output fixture operation"); }
     bool create_sampler(const reshade::api::sampler_desc &desc, reshade::api::sampler *out_sampler) override { throw std::logic_error("unsupported output fixture operation"); }

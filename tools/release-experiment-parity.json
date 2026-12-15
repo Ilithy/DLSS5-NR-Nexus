@@ -1,6 +1,82 @@
 {
   "rows": [
     {
+      "id": "unified-dlss-sr",
+      "state": "ready",
+      "intent": ["NRUnifiedDLSSSR", "NRDLSSSRPreset", "NRDLSSSRQuality"],
+      "commands": [],
+      "producer": "The game supplies the native NGX creation parameters or a DX12 FFX or XeSS dispatch with its own output resource and dimensions.",
+      "consumer": "The original native call and translated DLSS SR share the same creation policy. A translated evaluation writes the caller's output on its command list.",
+      "success": "A supported dispatch selects a single writer. The active feature reports its creation request separately from verified driver override feedback.",
+      "refusal": "A failed evaluation cannot trigger a second writer. Missing, stale or ambiguous driver feedback cannot establish an effective preset.",
+      "fallback": "Disabled or unsupported translation retains the original upscaler. Returning from DLSS restarts the original history. OptiScaler keeps ownership of its public FFX entry.",
+      "sources": [
+        ["dlssnr.hpp", "sr::ffx::Install("],
+        ["dlssnr.hpp", "if (!temporal_backend::opti_ffx::OwnsPublicUpscaleEntry(module))"],
+        ["dlssnr.hpp", "sr::xess::Install("],
+        ["dlssnr.hpp", "sr::CallCreate(sr::Api::DX12,"],
+        ["d3d11_bridge.hpp", "sr::CallCreate(sr::Api::DX11,"],
+        ["vulkan_path.hpp", "sr::CallCreate(sr::Api::VULKAN,"],
+        ["sr/policy.hpp", "ApplySettings(parameters, overrides);"],
+        ["sr/policy.hpp", "inline void ObserveEvaluation("],
+        ["sr/driver.hpp", "inline DriverStatus ReadOverride("],
+        ["sr/ffx_dx12.hpp", "result = slot.dispatch("],
+        ["sr/xess_dx12.hpp", "result = slot.dispatch("],
+        ["sr/runtime_dx12.hpp", "const auto result = dlss->EvaluateFeature("],
+        ["sr/runtime_dx12.hpp", ".output = frame.output.resource"]
+      ],
+      "cases": [
+        {
+          "suite": "ui", "name": "monitor-session", "log": "monitor-session", "existingTrace": true,
+          "receipt": "^PASS unified DLSS SR settings and game-specific preset scope$",
+          "scenarios": ["sr-settings"],
+          "expect": {
+            "sr-settings": "^PASS unified DLSS SR settings and game-specific preset scope$"
+          }
+        },
+        {
+          "suite": "sr-policy", "name": "test", "log": "test", "existingTrace": true,
+          "receipt": "^SR policy PASS .+$",
+          "scenarios": ["shared-settings-and-lifetime"],
+          "expect": {
+            "shared-settings-and-lifetime": "^SR policy PASS preset=11 quality=2 native=1 ffx=1 xess=1 pending=1 released=1$"
+          }
+        },
+        {
+          "suite": "sr-driver", "name": "test", "log": "test", "existingTrace": true,
+          "receipt": "^sr-driver: override=verified .+$",
+          "scenarios": ["driver-feedback"],
+          "expect": {
+            "driver-feedback": "^sr-driver: override=verified rr=ambiguous failure=unknown abi=2,1 stale=rejected$"
+          }
+        },
+        {
+          "suite": "sr-ffx-dx12", "name": "test", "log": "test", "existingTrace": true,
+          "receipt": "^SR FFX PASS .+$",
+          "scenarios": ["ffx-dispatch"],
+          "expect": {
+            "ffx-dispatch": "^SR FFX PASS replaced=6 fallback=13 failed=2 retired=5$"
+          }
+        },
+        {
+          "suite": "temporal-opti-ffx", "name": "test", "log": "test", "existingTrace": true,
+          "receipt": "^PASS temporal opti ffx evidence=CPU\\+MOCK cases=[1-9][0-9]* dev={dev}$",
+          "scenarios": ["reject-unknown-ffx-owner"],
+          "expect": {
+            "reject-unknown-ffx-owner": "^(?<trace>PASS temporal opti ffx evidence=CPU\\+MOCK cases=[1-9][0-9]*) dev={dev}$"
+          }
+        },
+        {
+          "suite": "sr-xess-dx12", "name": "test", "log": "test", "existingTrace": true,
+          "receipt": "^SR XeSS PASS .+$",
+          "scenarios": ["xess-execute"],
+          "expect": {
+            "xess-execute": "^SR XeSS PASS replaced=8 fallback=7 failed=1 retired=4$"
+          }
+        }
+      ]
+    },
+    {
       "id": "native-present-renderer-color-reuse",
       "state": "ready",
       "intent": [],
@@ -348,6 +424,7 @@
       "state": "ready",
       "intent": [
         "NRTemporalGuideEstimation",
+        "NRNativeGuideSingleView",
         "NRNativeDlaa",
         "NRIndependentFfxFenceEvent",
         "NRIndependentFfxHybridSleep",
@@ -359,11 +436,14 @@
       "commands": [],
       "producer": "The main INI stores the estimation master independently of presets. The production settings preserve the estimated-motion DLAA and FSR pacing requests.",
       "consumer": "DXGI and Vulkan use effective estimation requests. The selected FSR frontend receives its requested pacing fields independently of the settings UI. A saved output FPS limit covers real and interpolated frames on the managed FSR output. DXGI budgets each source group; Vulkan charges each accepted physical presentation.",
-      "success": "The paired software tests observe the master switch, dormant and effective DLAA and independent FG requests, the five FSR pacing values, and the budget charged for accepted Vulkan output.",
+      "success": "The paired software tests observe the master switch, dormant and effective DLAA and independent FG requests, explicit native DXGI guide selection without estimation, the five FSR pacing values, and the budget charged for accepted Vulkan output.",
       "refusal": "Turning DLAA off removes its request. An unavailable setter or non-FSR owner is not proof of pacing acceptance.",
       "fallback": "With estimation Off, qualified native guides and the existing neutral fallbacks remain available to NR. Game-owned rendering and frame generation retain their input ownership.",
       "sources": [
         ["temporal_window.hpp", "StandaloneDxgiOutputFps(frontend, ui::independent_fg_panel::Owner::NEXUS_FSR)"],
+        ["temporal_window.hpp", "capture.SingleViewSameQueueScene(application_buffer)"],
+        ["present_path.hpp", "native_guide_single_view.load("],
+        ["dlssnr.hpp", "request == ui::independent_fg_panel::kNativeFgRequest"],
         ["temporal/fg_dx12.hpp", "output_limit_clock.Deadline("],
         ["temporal/vk_sdk_native.hpp", "owner->output_limit.BeforePresent()"],
         [
@@ -374,8 +454,8 @@
           "temporal_window.hpp",
           "const bool dlaa_requested = EffectiveNativeDlaaEnabled()"
         ],
-        ["present_path.hpp", "const bool use_estimator = estimation &&"],
-        ["d3d11_bridge.hpp", "if (estimation && early_guides == nullptr"],
+        ["present_path.hpp", "const bool produce_guides = native_only || (estimation &&"],
+        ["d3d11_bridge.hpp", "const bool native_only = !estimation && shared_policy_source && present->temporal_fg_consumer"],
         ["temporal/vk_estimator.hpp", "api.record_native_guides(context"],
         [
           "temporal_window.hpp",
@@ -391,11 +471,15 @@
           "receipt": "^PASS production DLAA and FSR pacing request mapping$",
           "scenarios": [
             "dlaa-and-pacing-requests",
-            "guide-estimation-master"
+            "guide-estimation-master",
+            "native-without-estimation",
+            "single-view-setting"
           ],
           "expect": {
             "dlaa-and-pacing-requests": "^(?<trace>PASS production DLAA and FSR pacing request mapping)$",
-            "guide-estimation-master": "^(?<trace>PASS production guide estimation master configuration and effective requests)$"
+            "guide-estimation-master": "^(?<trace>PASS production guide estimation master configuration and effective requests)$",
+            "native-without-estimation": "^PASS NRIndependentFG=2 enables native DXGI guides without turning on estimation$",
+            "single-view-setting": "^PASS DX12 single-view guide matching is explicit and game-specific$"
           }
         },
         {
@@ -404,9 +488,10 @@
           "log": "present-guide-models",
           "existingTrace": true,
           "receipt": "^PASS ordinary Present master Off retains native and neutral bindings and records NR; On admits estimation$",
-          "scenarios": ["guide-estimation-master-present"],
+          "scenarios": ["guide-estimation-master-present", "dx12-single-view-association"],
           "expect": {
-            "guide-estimation-master-present": "^(?<trace>PASS ordinary Present master Off retains native and neutral bindings and records NR; On admits estimation)$"
+            "guide-estimation-master-present": "^(?<trace>PASS ordinary Present master Off retains native and neutral bindings and records NR; On admits estimation)$",
+            "dx12-single-view-association": "^PASS DX12 single-view native guides default off, same-queue render and cross-queue copy with overwrite rejection$"
           }
         },
         {
@@ -526,7 +611,7 @@
       "fallback": "An unconfirmed, declined or expired NVIDIA pacing batch falls back to Nexus pacing. The original window continues with base frames when the SDK or a generated frame is unavailable.",
       "sources": [
         ["dlssnr.hpp", "inline bool RequestedIndependentFgEnabled()"],
-        ["dlssnr.hpp", "&& (engine == kNvidiaVfgEngine || TemporalGuideEstimationEnabled());"],
+        ["dlssnr.hpp", "return engine == kNvidiaVfgEngine ? independent_fg_enabled.load(std::memory_order_relaxed) != 0"],
         ["temporal_window.hpp", "inline constexpr temporal_backend::WindowFunctionsDx12 kStandaloneVfgWindowFunctions"],
         ["temporal_window.hpp", ": use_vfg ? kStandaloneVfgWindowFunctions : module->window);"],
         ["temporal_window.hpp", "library = module->assets / L\"nvidia-vfg\";"],
@@ -788,7 +873,7 @@
       "intent": ["NRIndependentFG"],
       "commands": [],
       "producer": "The ordinary presentation adapters identify an application frame or a displayed media sample before the shared estimator advances. A selected public media frame can corroborate a matching, earlier prepared depth input.",
-      "consumer": "Present NR retains native fields and can substitute only missing fields. The independent presenter binds the source pair to the exact application buffer generation and attempt. XeFG selects matching native camera and guides, or submits its own estimated motion and current model depth with a virtual projection in the ordinary application path.",
+      "consumer": "Present NR retains native fields and can substitute only missing fields. The independent presenter binds the source pair to the exact application buffer generation and attempt. XeFG prefers a matching scene camera. A complete native SR pair can use an approximate projection with the captured jitter. Estimated motion retains its own virtual projection.",
       "success": "A matching native field takes precedence. The standalone D3D12 SR source requires one healthy native execution and an unchanged scene. The private guide reader is appended to the actual ordinary SR submission, including a same-device producer queue distinct from the presentation queue. The same completion receipt covers both. The scene still needs its own proof before those guides can be used. A Streamline guide copy uses and restores the read state proven for that resource during the current evaluate. The estimation path orders the current GPU model and guide conversion before the Intel resource copies. Its motion reference must agree with the previously accepted base before interpolation.",
       "refusal": "Stale or cross-output fields, superseded D3D12 scenes, replayed SR captures, unproved predication or native guide copy completion, retirement-only receipts, duplicate sample identities, and invalid source pairs do not provide new guides. Successful native SR activity can rule out estimated guides for the current application frame independently of native guide capture.",
       "fallback": "The independent presenters retain the existing base-only behavior for incompatible motion, frame pairs or delivery. When only depth is missing, a whole-domain plane lets an otherwise valid frame pair continue.",
@@ -804,7 +889,8 @@
         ["dlssnr.hpp", "inline sl::Result HookedStreamlineSetConstants("],
         ["dlssnr.hpp", "struct StreamlineDx12GuideStates {"],
         ["dlssnr.hpp", "StreamlineFeatureLookupSeh(lookup, sl::kFeatureCommon, \"slEvaluateFeature\")"],
-        ["d3d11_bridge.hpp", "CapturePresentGuides11(context, handle, parameters, sr_attempt, true)"],
+        ["d3d11_bridge.hpp", "CapturePresentGuides11(context, handle, parameters, sr_attempt, true, independent_only)"],
+        ["d3d11_bridge.hpp", "CapturePresentGuides11(context, handle, parameters, sr_attempt, false, true)"],
         ["d3d11_bridge.hpp", "ObserveStandaloneSrActivity(sr_observation, device, owner, true)"],
         ["present_path.hpp", "inline void ObserveSuccessfulD3D12SrOutput("],
         ["present_source_hooks.hpp", "inline bool PresentSourceUnpredicated("],
@@ -815,6 +901,8 @@
         ["temporal_window.hpp", "inline std::pair<FenceRef, uint64_t> StandaloneDx12GuideSubmission("],
         ["present_path.hpp", "inline bool StandaloneSceneSuperseded("],
         ["temporal_window.hpp", "inline void ResolveStandaloneXeFGInputs("],
+        ["temporal_window.hpp", "inputs->camera.domain = standalone_xefg::CameraDomain::SR_APPROXIMATION;"],
+        ["temporal_window.hpp", "jitter = delivery.native_jitter_pixels;"],
         ["temporal_window.hpp", "inline bool CanEstimateStandaloneFrame("],
         ["temporal_window.hpp", "prepare_receipt->pre_effects_not_read = true;"],
         ["temporal/dx11_frontend.hpp", "&& (!prepared || !prepare_receipt.pre_effects_not_read);"],
@@ -846,6 +934,23 @@
         ["present_path.hpp", "target.temporal_source_generation = stream.temporal_epoch;"]
       ],
       "cases": [
+        {
+          "suite": "bridge-motion", "name": "ordinary-present-watchdog", "log": "warp-ordinary-present-watchdog", "existingTrace": true,
+          "receipt": "^PASS case=ordinary-present-watchdog evidence=WARP\\+MOCK dev={dev} contract=strict_pair async_pending_next_frame=NOT_APPLICABLE$",
+          "scenarios": ["native-dx11-inline"],
+          "expect": {
+            "native-dx11-inline": "^PASS standalone DX11 native pair Upscaled, Render, NR off, stale rejection and SR recreation$"
+          }
+        },
+        {
+          "suite": "fg-native", "name": "present-guide-models", "log": "present-guide-models", "existingTrace": true,
+          "receipt": "^NR_XEFG_NATIVE .+$",
+          "scenarios": ["native-sr-camera", "native-dx12-queue"],
+          "expect": {
+            "native-sr-camera": "^NR_XEFG_NATIVE sr_pair=1 camera_approximate=1 explicit_priority=1 phase=1 stale_rejected=1 reset=1$",
+            "native-dx12-queue": "^PASS DX12 private native M\\+D reader, ordered cross-queue whole-copy source and stale rejection$"
+          }
+        },
         {
           "suite": "temporal-guides", "name": "test", "log": "test", "existingTrace": true,
           "receipt": "^Temporal guides contracts: [1-9][0-9]* checks, 0 failures$",

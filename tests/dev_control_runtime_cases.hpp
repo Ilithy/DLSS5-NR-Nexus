@@ -590,7 +590,9 @@
             && toggle["state"]["settings"]["NRIndependentFG"] == next
             && runtime::independent_fg_enabled.load() == next,
         "the independent FG command commits the existing hook setting");
-    check(set("NRIndependentFG", 2)["reason"] == "invalid_value" && runtime::independent_fg_enabled.load() == next,
+    check(set("NRIndependentFG", 2)["ok"] && runtime::independent_fg_enabled.load() == 2,
+        "the independent FG command can request native guides without turning on estimation");
+    check(set("NRIndependentFG", 3)["reason"] == "invalid_value" && runtime::independent_fg_enabled.load() == 2,
         "the independent FG command rejects an unsupported selection");
     check(set("NRIndependentFG", previous)["ok"] && runtime::independent_fg_enabled.load() == previous
             && runtime::history_reset_epoch.load() == history,
@@ -1003,8 +1005,26 @@
 #else
         64;
 #endif
+    // Process and thread IDs alone can tip a full trace plus receipt over 64 KiB.
+    // Only accept a split reply when reconstructing that exact packet proves it cannot fit.
+    constexpr auto frame_limit = renodx::addons::dlss5::dev_control_pipe::internal::MAX_FRAME_BYTES;
+    const auto complete_trace = [&](const Json& combined) {
+      const auto plain = control::Execute({{"id", "fg-receipt-trace"}, {"op", "status"}});
+      const auto& events = plain["state"]["edit_reuse"]["fg_observation"]["events"];
+      const auto& trace = combined["state"]["edit_reuse"]["fg_observation"];
+      if (events.size() != serialized_events || plain.dump().size() >= frame_limit || trace["event_count"] != 64) {
+        return false;
+      }
+      if (!trace.value("events_in_status_without_receipt", false)) return trace["events"] == events;
+      if (!trace["events"].empty()) return false;
+      auto reconstructed = combined;
+      auto& full = reconstructed["state"]["edit_reuse"]["fg_observation"];
+      full.erase("events_in_status_without_receipt");
+      full["events"] = events;
+      return reconstructed.dump().size() > frame_limit;
+    };
     check(summary["event_count"] == 64 && summary["events"].empty() && summary["events_in_status_only"] == true
-            && reply["state"]["edit_reuse"]["fg_observation"]["events"].size() == serialized_events,
+            && complete_trace(reply),
         "mutation receipts keep the trace summary while status follows the build's documented event limit");
     check(reply["receipt"] == receipt && control::Execute(request) == receipt
             && reply.dump().size() < renodx::addons::dlss5::dev_control_pipe::internal::MAX_FRAME_BYTES,
@@ -1046,9 +1066,9 @@
         "gateway status reports fixed feature buckets and CPU call counters without truncating uint64 values");
     check(!max_receipt["state"]["edit_reuse"].contains("native_evaluate")
             && maximum["receipt"] == max_receipt && control::Execute(max_request) == max_receipt
-            && maximum["state"]["edit_reuse"]["fg_observation"]["events"].size() == serialized_events
+            && complete_trace(maximum)
             && maximum.dump().size() < renodx::addons::dlss5::dev_control_pipe::internal::MAX_FRAME_BYTES,
-        "maximum gateway counters, the complete existing trace and its original receipt fit the unchanged pipe limit");
+        "maximum gateway counters preserve the full trace and original receipt within the unchanged pipe limit");
     std::printf("Native gateway summary bytes=%zu; full status plus receipt bytes=%zu\n",
         native_evaluate.dump().size(), maximum.dump().size());
     for (const auto* setting : {&runtime::kSetXeFGInterpolations, &runtime::kSetXeFGHighMultiplierPacing,
@@ -1067,9 +1087,7 @@
                 && !settings.contains(runtime::kSetXeFGInterpolations.key)
                 && !settings.contains(runtime::kSetXeFGHighMultiplierPacing.key)
                 && !settings.contains(runtime::kSetFoveatedEnabled.key) && !settings.contains(runtime::kSetLookUpsample.key)
-                && observation["event_count"] == 64
-                && (event_size == serialized_events
-                    || (event_size == 0 && observation.value("events_in_status_without_receipt", false)))
+                && complete_trace(status)
                 && bytes < renodx::addons::dlss5::dev_control_pipe::internal::MAX_FRAME_BYTES,
             "a maximum status query fits with the requested receipt-only setting and identifies any separate trace");
     }
@@ -1085,7 +1103,7 @@
         .first_sequence = UINT64_MAX, .last_sequence = UINT64_MAX, .armed_ns = INT64_MAX};
     const auto marker_projection = control::Execute({{"id", "marker-budget"}, {"op", "fg_output_marker"}, {"action", "status"}});
     runtime::fg_output_marker_window = saved_marker;
-    auto marker_combined = maximum;
+    auto marker_combined = plain;
     marker_combined["receipt"] = marker_projection;
     check(marker_projection.dump().size() < 2048
             && marker_combined.dump().size() < renodx::addons::dlss5::dev_control_pipe::internal::MAX_FRAME_BYTES
@@ -1351,8 +1369,9 @@
   {
     namespace addon = renodx::addons::dlss5;
     namespace timers = addon::gpu_timers;
-    check(confirm("NRHookPoint", 0u)["ok"] && confirm("NRPasses", 1u)["ok"],
-        "spatial receipt fixture selects one Upscaled pass");
+    const bool nr_before_spatial = runtime::enabled.load();
+    check(confirm("NRHookPoint", 0u)["ok"] && confirm("NRPasses", 1u)["ok"] && set("NeuralUplift", true)["ok"],
+        "spatial receipt fixture enables NR on one Upscaled pass before reporting a current GPU sample");
     const auto saved_upsample = runtime::preset_ui::ReadSetting("NRLookUpsample");
     const auto saved_scale = runtime::nr_resolution_scale.load();
     const auto classic = set("NRLookUpsample", addon::look::kUpsampleClassic);
@@ -1466,6 +1485,7 @@
             && !read_spatial()["current"].get<bool>(),
         "turning spatial off invalidates the prior completed layout");
     check(set("NRLookUpsample", saved_upsample)["ok"], "restore original shared upsampling fixture setting");
+    check(set("NeuralUplift", nr_before_spatial)["ok"], "restore the NR switch after the spatial receipt fixture");
     timers::completed_stats[1] = saved_completed;
     timers::stage_stats[1] = saved_latest;
     runtime::stage_telemetry[1].last_evaluate = saved_evaluate;

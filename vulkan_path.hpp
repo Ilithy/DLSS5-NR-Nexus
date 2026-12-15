@@ -660,7 +660,7 @@ inline int32_t VKAPI_CALL HookedLayerCreateDevice(
   const auto instance_proc = (link != nullptr ? link->pfnNextGetInstanceProcAddr : nullptr);
   const auto device_proc = (link != nullptr ? link->pfnNextGetDeviceProcAddr : nullptr);
   const auto set_loader_data = temporal::vulkan::DeviceLoaderDataCallback(original);
-  const bool reserve = EffectiveIndependentFgEnabled();
+  const bool reserve = EstimatedIndependentFgEnabled();
   bool timeline_available = false;
   std::vector<std::string> required{"VK_KHR_external_memory_win32", "VK_KHR_external_semaphore_win32"};
   std::vector<VkExtensionProperties> available;
@@ -4509,6 +4509,7 @@ inline void OnDestroyGameDevice() {
       continue;
     }
     FreeFeatureNr(&it->second, false);
+    sr::Forget(it->second.ngx.sr_binding);
     it = features.erase(it);
   }
   for (auto it = released_features.begin(); it != released_features.end();) {
@@ -4678,6 +4679,15 @@ inline NVSDK_NGX_Result CallGameSrShutdown(VkDevice device, Invoke invoke) {
     GuardHook([&] { ShutdownNr(device); });
   }
   const auto result = invoke();
+  if (NVSDK_NGX_SUCCEED(result)) {
+    RuntimeLock lock(runtime_mutex);
+    for (auto& [handle, feature] : features) {
+      if (device != VK_NULL_HANDLE && (feature.device == nullptr
+          || reinterpret_cast<VkDevice>(feature.device->get_native()) != device)) continue;
+      sr::Forget(feature.ngx.sr_binding);
+      feature.ngx.sr_binding = {};
+    }
+  }
   if (device == VK_NULL_HANDLE) native_dlaa_global_shutdown.store(false, std::memory_order_release);
   return result;
 }
@@ -4729,6 +4739,7 @@ inline void OnDestroyDeviceContext(reshade::api::device* device) {
         ClearConfigurationFactsLocked();
       }
       FreeFeatureNr(&it->second, false);
+      sr::Forget(it->second.ngx.sr_binding);
       it = features.erase(it);
     } else {
       ++it;
@@ -4790,7 +4801,8 @@ inline NVSDK_NGX_Result CreateBody(Entry entry, VkDevice device,
   if (!callback_scope || !nesting.outermost || InsideDirectCall()) return real();
   const ngx_serial::Call ngx_turn;
   ++intercepted_creates;
-  const NVSDK_NGX_Result result = real();
+  sr::Binding sr_binding;
+  const auto result = sr::CallCreate(sr::Api::VULKAN, feature, parameters, output_handle, &sr_binding, real);
   {
     std::ostringstream text;
     text << "NGX feature create (Vulkan " << kEntryNames[entry]
@@ -4818,7 +4830,11 @@ inline NVSDK_NGX_Result CreateBody(Entry entry, VkDevice device,
 #endif
   }
   RuntimeLock lock(runtime_mutex);
+  if (const auto previous = features.find(*output_handle); previous != features.end()) {
+    sr::Forget(previous->second.ngx.sr_binding);
+  }
   features[*output_handle] = {feature, static_cast<uint32_t>(flags)};
+  features[*output_handle].ngx.sr_binding = sr_binding;
 #if defined(NR_NEXUS_DEV_CONTROL)
   features[*output_handle].sr_create_flags_known = flags_known;
 #endif
@@ -4898,12 +4914,18 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluate(
   // NGX turn before runtime_mutex just as Present and retirement acquire it.
   const ngx_serial::Call ngx_turn;
   const NVSDK_NGX_Result result = real(command_buffer, handle, parameters, callback);
+  {
+    RuntimeLock lock(runtime_mutex);
+    if (const auto feature = features.find(handle); feature != features.end()) {
+      sr::ObserveEvaluation(feature->second.ngx.sr_binding, parameters, result);
+    }
+  }
   if (NVSDK_NGX_FAILED(result)) {
     CountNrDecline(NrDeclineReason::kGameEvaluateFailed);
     return result;
   }
   const bool nr_requested = enabled.load(std::memory_order_relaxed);
-  if (!nr_requested && !EffectiveIndependentFgEnabled()) {
+  if (!nr_requested && !EstimatedIndependentFgEnabled()) {
     nr_off_seen_ns.store(SteadyNowNs(), std::memory_order_relaxed);
     CountNrDecline(NrDeclineReason::kNrDisabledEvaluation);
     return result;
@@ -5029,6 +5051,7 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedRelease(NVSDK_NGX_Handle* handle) {
     GuardHook([&] {
       if (const auto feature = features.find(handle);
           feature != features.end()) {
+        sr::Forget(feature->second.ngx.sr_binding);
         released_features.push_back(std::move(feature->second));
         released_features_pending.store(true, std::memory_order_release);
         features.erase(feature);

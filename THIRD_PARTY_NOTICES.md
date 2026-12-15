@@ -249,6 +249,12 @@ source tree and `licenses/temporal/` in the binary package. Legal text is not
 translated. PyTorch, torchvision, ONNX, OpenCV and their exporter environment
 are build tools only; their binaries are not included in the player package.
 
+The D3D12 adapters in `sr/ffx_dx12.hpp` and `sr/xess_dx12.hpp` implement the
+public FidelityFX Upscale and XeSS Super Resolution interfaces described by
+the AMD and Intel SDKs listed above. They use local ABI declarations to
+read calls to the game's existing runtimes. No game DLL, Intel XeSS-SR
+binary or third-party upscaler implementation is included with these adapters.
+
 ### NVIDIA Maxine Video Frame Generation
 
 The local Nexus candidate with NVIDIA VFG includes the unmodified Windows x64
@@ -265,7 +271,7 @@ The five original documents from the wheel are retained under
 Agreement, Product-Specific Terms for NVIDIA AI Products, NVIDIA Open Model
 License Agreements, `THIRD_PARTY.md`, and `ThirdPartyLicenses_VFX_SDK.txt`.
 
-### NVIDIA DLSS Super Resolution runtime for Nexus DLAA
+### NVIDIA DLSS Super Resolution runtime for DLSS SR and Nexus DLAA
 
 The release includes the unmodified Windows x64 `nvngx_dlss.dll` from the
 [NVIDIA DLSS SDK v310.9.16](https://github.com/NVIDIA/DLSS/tree/9981c6350dc58c0ce21f024fd65e31e851c31689).
@@ -288,7 +294,7 @@ Nexus loads the installed driver's nvofapi64.dll from Windows System32
 only when selected. No NVIDIA Optical Flow SDK binary, model, or driver
 is included in the source distribution or add-on package.
 
-### Optional NVIDIA NVAPI flip metering, display settings and compute
+### Optional NVIDIA NVAPI flip metering, display settings, NGX feedback and compute
 
 `temporal/driver_nvapi_input.hpp` adapts the flip metering V2 ABI, status
 values, and three interface IDs; `temporal/standalone_vfg_display_vrr.hpp` uses the display and read-only foreground frame-limit profile ABIs from NVIDIA's MIT-licensed public NVAPI
@@ -298,7 +304,9 @@ headers at commit `51e5aae4bc40c3ccd3fb7d4dfd94256e7bfc496e`:
 [`NvApiDriverSettings.h`](https://github.com/NVIDIA/nvapi/blob/51e5aae4bc40c3ccd3fb7d4dfd94256e7bfc496e/NvApiDriverSettings.h)
 and [`nvapi_interface.h`](https://github.com/NVIDIA/nvapi/blob/51e5aae4bc40c3ccd3fb7d4dfd94256e7bfc496e/nvapi_interface.h).
 `temporal/xefg_tensor_kernels.hpp` also uses the D3D12 texture and surface
-descriptor ABI from these headers. Nexus supplies the Windows loader and
+descriptor ABI from these headers. `sr/driver.hpp` adapts the read-only
+NGX override query and its per-process feedback structures to report DLSS
+Super Resolution overrides. Nexus supplies the Windows loader and
 the physical swap chain adapter.
 The loader uses `nvapi64.dll` from the installed NVIDIA driver in Windows
 System32. Neither the SDK static library nor the driver DLL is bundled.

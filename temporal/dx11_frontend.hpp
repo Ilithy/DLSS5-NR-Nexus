@@ -540,6 +540,7 @@ class Frontend final : public IDXGISwapChain4 {
   ComPtr<IDXGISwapChain2> application_latency_chain;
   XeFGHandoffDx12 xefg_handoff;
   XeFGSelectBaseWithFlagsDx12 select_base_with_flags = nullptr;
+  XeFGPrepareWithIdentityDx11 prepare_with_identity = nullptr;
   standalone_xefg_output::ResizeBuffersRouteDx12 resize_route;
   standalone_xefg_output::BeginWindowChangeDx11 begin_window_change_dx11 = nullptr;
   standalone_xefg_output::BeginWindowChangeDx11 begin_explicit_resize_dx11 = nullptr;
@@ -713,6 +714,7 @@ class Frontend final : public IDXGISwapChain4 {
       read_route(XEFG_SELECT_BASE_DXGI, &xefg_handoff);
       if (xefg_handoff.select_base != nullptr) {
         read_route(XEFG_SELECT_BASE_WITH_FLAGS_DXGI, &select_base_with_flags);
+        read_route(XEFG_PREPARE_WITH_IDENTITY_DX11, &prepare_with_identity);
         read_route(standalone_xefg_output::RESIZE_BUFFERS_ROUTE_DXGI, &resize_route);
         read_route(standalone_xefg_output::OUTPUT_CHANGE_ROUTE_DXGI, &output_change);
         read_route(standalone_xefg_output::BEGIN_WINDOW_CHANGE_DX11_DXGI, &begin_window_change_dx11);
@@ -1817,6 +1819,14 @@ class Frontend final : public IDXGISwapChain4 {
           prepared = callbacks_for_frame.prepare(&pending_source, &input, callbacks_for_frame.context);
         }
       }
+      const auto prepare_window = [&] {
+        if (prepare_with_identity != nullptr) {
+          prepare_with_identity(window_owner, &input, &pending_receipt,
+              {pending_source.buffer_generation, pending_source.application_attempt});
+        } else {
+          window_functions.prepare(window_owner, &input, &pending_receipt);
+        }
+      };
       if (nvidia_vfg_output) {
         input.complete_base = scene.image12.Get();
         input.enabled = prepared && input.enabled;
@@ -1850,10 +1860,10 @@ class Frontend final : public IDXGISwapChain4 {
             return result;
           }
         }
-        window_functions.prepare(window_owner, &input, &pending_receipt);
+        prepare_window();
       } else if (managed && (host_base || !prepared || !input.enabled || !full_source)) {
         input.enabled = false;
-        window_functions.prepare(window_owner, &input, &pending_receipt);
+        prepare_window();
       } else if (prepared) {
         if ((flags & DXGI_PRESENT_RESTART) != 0) {
           input.discontinuity = true;
@@ -1868,7 +1878,7 @@ class Frontend final : public IDXGISwapChain4 {
               input.color_state = D3D12_RESOURCE_STATE_COMMON;
             }
             input.ui = host_gui_layer.image12.Get();
-            window_functions.prepare(window_owner, &input, &pending_receipt);
+            prepare_window();
           }
           queued_gui_read = true;
         } else if (input.enabled && host_gui_draw_attempt == pending_source.application_attempt) {
@@ -1876,13 +1886,13 @@ class Frontend final : public IDXGISwapChain4 {
           // Its closed B is still valid; it must not become an FI color input.
           if (managed) {
             input.enabled = false;
-            window_functions.prepare(window_owner, &input, &pending_receipt);
+            prepare_window();
           } else {
             window_functions.disable(window_owner);
           }
           pending_receipt.result = WindowResult::HOST_GUI_FAILED;
         } else {
-          window_functions.prepare(window_owner, &input, &pending_receipt);
+          prepare_window();
         }
       } else {
         window_functions.disable(window_owner);

@@ -11,9 +11,10 @@
 ./tools/preview-ui.ps1 -Mode Full                           # 重要布局／主题重构
 ./tools/preview-ui.ps1 -Scenario quality                    # 单页的登记场景
 ./tools/preview-ui.ps1 -Scenario model-dropdown,preset-save # 精确场景
+./tools/preview-ui.ps1 -Scenario dlss-sr-en,dlss-sr-zh     # 统一 DLSS 超分控件与驱动反馈
 ./tools/preview-ui.ps1 -Documentation Check                 # 候选＋比较，不替换
 ./tools/preview-ui.ps1 -Documentation Update                # 校验后只替换有意义变化
-./tools/preview-ui.ps1 -Documentation Update -DocumentationImage quality,quality-zh # 仅替换选中的候选
+./tools/preview-ui.ps1 -Documentation Update -DocumentationImage quality,quality-zh,dlss-sr,dlss-sr-zh
 ./tools/preview-ui.ps1 -ArchiveName layout-milestone         # 显式保存重要快照
 ```
 
@@ -28,6 +29,8 @@
 登记入口是 `tests/ui_snapshot_cases.hpp` 的 `Scenario` 列表及同文件动作分支。新增交互时复用 frame／find／click、真实鼠标和键盘事件，补充动作断言及语义区域；不要复制玩家 UI。`captures.json` 的 expected 集合必须与实际结果一致。
 
 Quick 使用 Cyber Neon／简体中文，包含实际页面的“展开全部／折叠全部”、模型选择、方案库任务、确认窗、辅助输入入口及代表性 Pass／诊断状态。Full 另作已注册主题、中英与长文本、多宽度／字号的正交覆盖；文档模式覆盖现有七个主题，原有完整菜单回归矩阵仍独立运行。
+
+画质页的 Quick 场景 `dlss-sr-en` 和 `dlss-sr-zh` 分别模拟 XeSS 和 FSR 转入 DLSS SR。夹具操作实际开关、预设和档位，检查创建参数及驱动反馈。文档场景 `doc-dlss-sr` 和 `doc-dlss-sr-zh` 统一使用 XeSS 示例，按“处理与兼容性”标题至驱动覆盖行的实际边界裁出 `dlss-sr.webp` 和 `dlss-sr-zh.webp`。示例中请求预设 K 和“平衡”档，驱动报告覆盖为 M。回执为合成数据。
 
 补帧页的 Quick 场景为 `frame-generation-en` 和 `frame-generation-zh`；被动 F11 场景为 `frame-generation-f11-en` 和 `frame-generation-f11-zh`。夹具通过生产控件修改保存选择、往返页面及改回，并用独立 HUD 回调验证无实显回执时不估填输出。运行状态是隔离的合成输入，不是游戏实显。
 
@@ -46,6 +49,8 @@ Quick 使用 Cyber Neon／简体中文，包含实际页面的“展开全部／
 夹具使用本机系统字体，中文已覆盖；没有加载 ReShade 的 ForkAwesome 图标字体，状态卡的部分图标可能显示替代字形，覆盖报告保留此限制。控件布局与文字的离屏检查不认证该图标或宿主实际字体的保真。
 
 ## 文档同步与质量判断
+
+`-Documentation Check` 和 `-Documentation Update` 均生成完整的双语候选，不能与 `-Scenario` 组合。仅在 Update 时可用 `-DocumentationImage` 指定要写回的文件名（省略扩展名），例如上方命令只更新画质页和统一 DLSS 超分的中英配图。
 
 文档模式使用同一场景执行器，额外生成中英文文档场景。`regions.doc` 来自当前帧真实控件／子窗口几何，裁剪越界、空图、语言或元数据不匹配均失败；不再用历史固定像素坐标。旧 `NR_NEXUS_DOC_CAPTURES` 仍能生成 `doc-*.json`，并可用原 renderer 的 `--documentation --format webp` 导出。
 

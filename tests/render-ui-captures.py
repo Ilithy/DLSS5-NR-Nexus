@@ -126,6 +126,8 @@ if __name__ == '__main__':
         # Bounds come from the same frame's production control geometry.
         # Old captures without markers must be regenerated after a UI change.
         crops = ('quality', 'multipass', 'results', 'diagnostics', 'advanced')
+        if any(path.stem in ('doc-dlss-sr', 'doc-dlss-sr-zh') for path in captures):
+            crops += ('dlss-sr',)
         themes = (('cyber_neon', 'Cyber Neon'), ('nexus_dark', 'Nexus Dark'),
                   ('fluent_light', 'Fluent Light'), ('midnight_oled', 'Midnight OLED'))
         font = ImageFont.truetype('C:/Windows/Fonts/segoeui.ttf', 24)

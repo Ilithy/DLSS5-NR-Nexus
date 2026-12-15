@@ -67,6 +67,7 @@ struct Command {
         if constexpr (Slot == 26) {
           ObservePresentSourceBarriers(list, args...);
         } else {
+          if constexpr (Slot == 80) ObserveStandaloneSrEnhanced(list, args...);
           ObservePresentSourceWork(list, UnknownLayout);
         }
       });

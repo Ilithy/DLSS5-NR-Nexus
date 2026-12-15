@@ -1691,7 +1691,7 @@ struct BridgeSrAttempt {
 // The guide pool is defined after the bridge's NGX hooks.
 inline bool CapturePresentGuides11(ID3D11DeviceContext* context, const NVSDK_NGX_Handle* handle,
                                   const NVSDK_NGX_Parameter* parameters, const BridgeSrAttempt& sr_attempt,
-                                  bool require_camera = false);
+                                  bool require_camera = false, bool independent_only = false);
 
 inline bool RunBridge(ID3D11DeviceContext* context,
                       const NVSDK_NGX_Handle* handle,
@@ -2211,6 +2211,8 @@ inline bool RunBridge(ID3D11DeviceContext* context,
       const bool native_current = present != nullptr && (!shared_policy_source || present->temporal_native_current);
       const bool native_motion = native_current && present->temporal_native_motion;
       const bool native_depth = native_current && present->temporal_native_depth;
+      const bool native_only = !estimation && shared_policy_source && present->temporal_fg_consumer
+          && native_motion && native_depth && present->temporal_native_jitter_uv.has_value();
       const bool needs_motion = estimate_nr && !native_motion;
       const bool needs_depth = !native_depth && (estimate_nr
           || (estimation && present != nullptr && present->guide_mode == 1 && native_motion
@@ -2221,7 +2223,8 @@ inline bool RunBridge(ID3D11DeviceContext* context,
               ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
       bool guides_recorded = false;
       if (const auto* candidate = (present != nullptr ? present->early_dx11_guides : nullptr);
-          estimation && candidate != nullptr && (present->reusable_dx11_neutral_guides || candidate->depth_policy.has_value())
+          (estimation || native_only) && candidate != nullptr && (present->reusable_dx11_neutral_guides || candidate->depth_policy.has_value())
+          && (!native_only || (candidate->native_pair_capture != 0 && candidate->native_pair_capture == present->guide_serial))
           && present->early_dx11_guide_queue == bridge.queue && present->early_dx11_guide_color_space == color_space
           && candidate->context != nullptr
           && candidate->context->device == bridge.device12 && candidate->context->native != nullptr
@@ -2251,7 +2254,7 @@ inline bool RunBridge(ID3D11DeviceContext* context,
           recorded_depth_policy = candidate->depth_policy;
         }
       }
-      if (estimation && early_guides == nullptr && present != nullptr && present->temporal_source_generation != 0
+      if ((estimation || native_only) && early_guides == nullptr && present != nullptr && present->temporal_source_generation != 0
           && present->temporal_source_sequence != 0
           && (present->temporal_fg_consumer || needs_motion || needs_depth)) {
         const auto color = nr_twin->GetDesc();
@@ -2316,7 +2319,8 @@ inline bool RunBridge(ID3D11DeviceContext* context,
                   {.data = __temporal_guides.data(), .size = __temporal_guides.size()}, &set->temporal_nr_guides,
                   bridge.fence_in12, value, nullptr, nvof,
                   present->temporal_xefg_camera ? &kStandaloneCameraShader : nullptr,
-                  nullptr, amd_settings, &kStandaloneSdkDepthShader, &read_point, false, true, depth_policy)) {
+                  nullptr, amd_settings, &kStandaloneSdkDepthShader, &read_point, false, true, depth_policy,
+                  false, false, native_only)) {
             if (native_depth && source_frame.native_depth == set->depth12
                 && present->temporal_native_depth_source != 0
                 && set->temporal_nr_guides.native_depth && set->temporal_nr_guides.guides.depth_ready) {
@@ -2943,7 +2947,7 @@ inline NVSDK_NGX_Result Ngx11Evaluate(int slot, const char* entry,
     return real();
   }
   BridgeSrAttempt sr_attempt;
-  bool captured_camera_guides = false;
+  bool captured_guides = false;
   std::optional<BridgeDeviceLock> sr_section;
   // Preserve device section -> NGX turn. In the ready Upscaled route the
   // same section also prevents a later SR from overwriting our inputs.
@@ -2973,6 +2977,7 @@ inline NVSDK_NGX_Result Ngx11Evaluate(int slot, const char* entry,
     auto sr_observation = BeginStandaloneSrObservation(sr_attempt.sequence != 0);
     const NVSDK_NGX_Result result = real();
     sr_observation.Finish(result);
+    ObserveGameSrEvaluation(handle, parameters, result);
     if (sr_observation.returned_ns != 0) {
       RuntimeLock lock(runtime_mutex);
       const auto source = features.find(handle);
@@ -2981,9 +2986,10 @@ inline NVSDK_NGX_Result Ngx11Evaluate(int slot, const char* entry,
         const auto* device = source->second.source_device11_identity.Get();
         const auto* color = renodx::utils::directx::NativeIdentity(
             bridge::GetD3D11Resource(parameters, NVSDK_NGX_Parameter_Output));
+        bool ambiguous = false;
         const auto owner = output_framerate::FindPresentOwner(reinterpret_cast<uintptr_t>(device),
-                                                               reinterpret_cast<uintptr_t>(color));
-        if (owner) ObserveStandaloneSrActivity(sr_observation, device, owner, true);
+                                                             reinterpret_cast<uintptr_t>(color), &ambiguous);
+        if (!ambiguous) ObserveStandaloneSrActivity(sr_observation, device, owner, true);
       }
     }
     if (NVSDK_NGX_SUCCEED(result) && (ordered_sr || observe_camera)) {
@@ -2992,6 +2998,8 @@ inline NVSDK_NGX_Result Ngx11Evaluate(int slot, const char* entry,
       sr_attempt.depth = bridge::GetD3D11Resource(parameters, NVSDK_NGX_Parameter_Depth);
       sr_attempt.exposure = bridge::GetD3D11Resource(parameters, NVSDK_NGX_Parameter_ExposureTexture);
     }
+    const bool independent_only = NVSDK_NGX_SUCCEED(result) && sr_attempt.sequence != 0
+        && sr_section->OwnsSection() && EffectiveIndependentFgEnabled() && !PresentHookServes(false);
     if (NVSDK_NGX_SUCCEED(result) && observe_camera) {
       auto& source = streamline_output_context;
       if (std::exchange(source.camera_source_observed, true)) {
@@ -2999,9 +3007,15 @@ inline NVSDK_NGX_Result Ngx11Evaluate(int slot, const char* entry,
       } else if (sr_attempt.output != nullptr && sr_attempt.motion != nullptr) {
         sr_attempt.camera = source.camera;
         RuntimeLock lock(runtime_mutex);
-        GuardHook([&] { captured_camera_guides = CapturePresentGuides11(context, handle, parameters, sr_attempt, true); });
-        source.camera_source_dx11 = captured_camera_guides;
+        GuardHook([&] { captured_guides = CapturePresentGuides11(context, handle, parameters, sr_attempt, true, independent_only); });
+        source.camera_source_dx11 = captured_guides;
       }
+    }
+    if (independent_only && !captured_guides) {
+      // Render and Upscaled do not lend guides to Present NR. Freeze the
+      // successful SR inputs while this immediate-context turn still owns them.
+      RuntimeLock lock(runtime_mutex);
+      GuardHook([&] { captured_guides = CapturePresentGuides11(context, handle, parameters, sr_attempt, false, true); });
     }
     if (NVSDK_NGX_FAILED(result) && ordered_sr && sr_attempt.sequence != 0
         && edit_reuse_enabled.load() && monitor_requested.load()) {
@@ -3119,7 +3133,7 @@ inline NVSDK_NGX_Result Ngx11Evaluate(int slot, const char* entry,
     return result;
   }
   if (!enabled.load()) {
-    if (!captured_camera_guides && (EffectiveNativeDlaaEnabled()
+    if (!captured_guides && (EffectiveNativeDlaaEnabled()
         || EffectiveIndependentFgEnabled())
         && sr_attempt.sequence != 0) {
       const BridgeDeviceLock device_lock(context);
@@ -3154,7 +3168,7 @@ inline NVSDK_NGX_Result Ngx11Evaluate(int slot, const char* entry,
     }
     if (PresentTakesEvaluate()) {
       ngx11_dlss_evaluate_seen.store(true, std::memory_order_relaxed);
-      if (!captured_camera_guides) {
+      if (!captured_guides) {
         GuardHook([&] {
           if (device_lock.OwnsSection() && sr_attempt.sequence != 0) {
             CapturePresentGuides11(context, handle, parameters, sr_attempt);
@@ -3210,9 +3224,12 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedCreateFeature11Slot(
             + std::to_string(static_cast<int>(feature)) + " ("
             + SourceFeatureName(feature) + "), slot=" + std::to_string(Slot));
   }
+  sr::Binding sr_binding;
   const NVSDK_NGX_Result result = [&] {
     const BridgeDeviceLock device_lock(context);
-    return real(context, feature, parameters, output_handle);
+    const ngx_serial::Call ngx_turn;
+    return sr::CallCreate(sr::Api::DX11, feature, parameters, output_handle, &sr_binding,
+                          [&] { return real(context, feature, parameters, output_handle); });
   }();
   if (id_bit != 0
       && (logged_create11_result_ids.fetch_or(id_bit) & id_bit) == 0) {
@@ -3238,7 +3255,7 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedCreateFeature11Slot(
   context->GetDevice(&device11);
   Microsoft::WRL::ComPtr<IUnknown> device11_identity = renodx::utils::directx::NativeIdentity(device11.Get());
   RuntimeLock lock(runtime_mutex);
-  RegisterCreatedFeatureLocked(*output_handle, feature, &view, device11_identity.Get());
+  RegisterCreatedFeatureLocked(*output_handle, feature, &view, device11_identity.Get(), sr_binding);
   if (feature == kFeatureDlss || feature == kFeatureDlssd) {
     temporal_backend::standalone_camera_source::observer.BeginDx11MatrixObservation(
         reinterpret_cast<uintptr_t>(device11_identity.Get()));

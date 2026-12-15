@@ -17,6 +17,7 @@ inline constexpr GUID FIXED_BUFFER_COUNT_DXGI{0x2a5ab9a3, 0x74df, 0x4570, {0xaf,
 inline constexpr GUID XEFG_APPLICATION_LATENCY_CHAIN_DXGI{0x80c1e745, 0x94b7, 0x45d2, {0x9b, 0xb4, 0xea, 0xc3, 0x64, 0xb3, 0x63, 0x82}};
 inline constexpr GUID XEFG_SELECT_BASE_DXGI{0x35e45ce2, 0xac42, 0x48ce, {0x95, 0xac, 0xf6, 0x2d, 0x01, 0x4a, 0x00, 0xa9}};
 inline constexpr GUID XEFG_SELECT_BASE_WITH_FLAGS_DXGI{0x0d096171, 0xf35e, 0x4042, {0x80, 0x75, 0x03, 0xd2, 0x17, 0xe6, 0xa7, 0x7a}};
+inline constexpr GUID XEFG_PREPARE_WITH_IDENTITY_DX11{0xa221728d, 0x45b2, 0x48e7, {0x9f, 0xb7, 0x77, 0x5f, 0xca, 0x5c, 0x2d, 0x7b}};
 inline constexpr char SUPPORTS_XEFG_HANDOFF_DX11[] = "NexusTemporalSupportsXeFGHandoffDx11";
 using XeFGSelectBaseDx12 = bool (*)(void*) noexcept;
 using XeFGSelectBaseWithFlagsDx12 = bool (*)(void*, UINT) noexcept;
@@ -414,6 +415,10 @@ using ObserveHostGuiFrontendDx11Fn = bool (*)(IDXGISwapChain4*, DXGI_COLOR_SPACE
 
 using CreateWindowDx12Fn = WindowResult (*)(const CreateWindowDx12*, void**, IDXGISwapChain4**) noexcept;
 using PrepareWindowDx12Fn = WindowResult (*)(void*, const WindowFrameDx12*, WindowReceiptDx12*) noexcept;
+// Optional DX11 relay route. The application attempt orders closed buffers
+// even when the temporal source is absent or has restarted its own clock.
+using XeFGPrepareWithIdentityDx11 = WindowResult (*)(void*, const WindowFrameDx12*, WindowReceiptDx12*,
+                                                    ApplicationFrameIdentityDxgi) noexcept;
 // Accepts at most one application base. Synchronous owners return the actual
 // base Present result. An asynchronous VFG owner returns its bounded intake
 // result and records physical B and I independently on the same chain.

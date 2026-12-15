@@ -57,7 +57,7 @@ foreach ($taskDependency in $taskLock.dependencies) {
     if ($LASTEXITCODE -ne 0) { throw "Dependency inputs are modified: $($taskDependency.path)" }
 }
 $taskSourceFiles = @(Get-ChildItem -LiteralPath $taskRoot -File | Where-Object Extension -In @('.cpp','.hpp','.h') | ForEach-Object Name)
-$taskSourceFiles += @(Get-ChildItem -LiteralPath (Join-Path $taskRoot 'shaders'),(Join-Path $taskRoot 'ui') -File -Recurse | ForEach-Object { [IO.Path]::GetRelativePath($taskRoot, $_.FullName) })
+$taskSourceFiles += @(Get-ChildItem -LiteralPath (Join-Path $taskRoot 'shaders'),(Join-Path $taskRoot 'ui'),(Join-Path $taskRoot 'sr'),(Join-Path $taskRoot 'temporal') -File -Recurse | ForEach-Object { [IO.Path]::GetRelativePath($taskRoot, $_.FullName) })
 foreach ($taskFile in $taskSourceFiles + @('version.h', 'cmake/nexus-version.cmake')) {
     if ((Get-FileHash -LiteralPath (Join-Path $taskAddon $taskFile)).Hash -cne
         (Get-FileHash -LiteralPath (Join-Path $taskRoot $taskFile)).Hash) {

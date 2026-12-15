@@ -1867,8 +1867,189 @@ int main(int argc, char** argv) {
       Check(!history.pending && history.timeline.observation.source.sequence
                     < stream.temporal_source.pair.current.source.sequence && consume() == current,
           "missing jitter on the same source leaves the previous observation and preserves exact current RGBA");
-      Check(NVSDK_NGX_SUCCEED(native::HookedReleaseFeature11Slot<0>(sr_handle)), "release the game SR through its original wrapper");
       std::cout << "PASS FG-off D3D11 Present native SR jitter, actual history and current-only partial-jitter fallback\n";
+
+      // Luma can finish the scene after DLSS writes an intermediate color.
+      // A standalone consumer needs the SR pair even without a Streamline camera.
+      namespace fg_panel = renodx::addons::dlss5::ui::independent_fg_panel;
+      native::look_accumulation_mode.store(0);
+      native::independent_fg_enabled.store(fg_panel::kNativeFgRequest);
+      stream.temporal_fg_owner = true;
+      stream.temporal_fg_ui.installed_engine = fg_panel::Engine::INTEL_XEFG;
+      stream.standalone_source.complete_scene = true;
+      stream.temporal_game_reset = false;
+      {
+        namespace backend = renodx::addons::dlss5::temporal_backend;
+        ComPtr<IDXGISwapChain4> frontend;
+        Check(SUCCEEDED(application.native.As(&frontend)), "the DX11 fixture has an application frontend");
+        const auto address = reinterpret_cast<uintptr_t>(frontend.Get());
+        const auto previous_frontend = native::standalone_xefg_frontend.exchange(address);
+        const auto& twins = native::bridge_sets.at(stream.Handle())[0];
+        auto& trial = native::present_streams[frontend.Get()];
+        trial.temporal_frontend = address;
+        trial.temporal_epoch = 1;
+        trial.temporal_source.pair.current = stream.temporal_source.pair.current;
+        auto& sequence = trial.temporal_source.pair.current.source.sequence;
+        trial.standalone_source = {.frontend = address, .application_color = buffer, .buffer_generation = 2,
+            .application_attempt = 10, .source_epoch = 1, .source_sequence = sequence, .complete_scene = true};
+        backend::Dx11SourceFrame source{.application = frontend.Get(), .application_color = backbuffer,
+            .shared_color = twins.output12, .producer_fence = native::bridge.fence_done12,
+            .producer_value = twins.last_value, .buffer_generation = 2, .application_attempt = 10};
+        const auto close_base = [&] {
+          return backend::WindowFrameDx12{.final_color = source.shared_color, .producer_fence = source.producer_fence,
+              .producer_value = source.producer_value, .source_epoch = source.buffer_generation,
+              .source_sequence = source.application_attempt, .color_version = source.application_attempt,
+              .enabled = false, .complete_base = source.shared_color};
+        };
+        auto base = close_base();
+        Check(!native::PrepareIndependentWindow(frontend.Get(), &source, &base)
+                  && !base.enabled && base.source_epoch == 1 && base.source_sequence == sequence && base.color_version == 1,
+            "without M/D the managed B uses the application source clock, not the newer buffer generation");
+        ++source.application_attempt;
+        auto unmatched = close_base();
+        Check(!native::PrepareIndependentWindow(frontend.Get(), &source, &unmatched)
+                  && unmatched.source_epoch == 2 && trial.temporal_color_version == 1,
+            "an unmatched attempt cannot borrow the previous application's source or allocate a version");
+        trial.standalone_source.application_attempt = source.application_attempt;
+        trial.standalone_source.source_sequence = ++sequence;
+        auto& delivery = trial.temporal_delivery;
+        delivery.fence = source.producer_fence;
+        delivery.value = source.producer_value;
+        delivery.guides = {.motion = twins.motion12, .depth = twins.depth12, .source_generation = 1,
+            .source_sequence = sequence, .motion_ready = true, .depth_ready = true};
+        delivery.motion_source = backend::MotionSourceDx12::NATIVE;
+        delivery.native_depth = true;
+        delivery.native_depth_convention_known = true;
+        delivery.native_depth_source = reinterpret_cast<uintptr_t>(present_depth.Get());
+        Check(delivery.StampNativePair(1, reinterpret_cast<uintptr_t>(guide.Get()), delivery.native_depth_source,
+            1, sequence, {.25f, jitter_y}), "the next application carries a complete native pair");
+        auto guided = close_base();
+        Check(native::PrepareIndependentWindow(frontend.Get(), &source, &guided) && guided.enabled
+                  && guided.source_epoch == base.source_epoch && guided.source_sequence == base.source_sequence + 1
+                  && guided.color_version == base.color_version + 1 && trial.temporal_color_version == 2,
+            "the first guided frame follows the warming B on one clock with one color version per source");
+        native::present_streams.erase(frontend.Get());
+        native::standalone_xefg_frontend.store(previous_frontend);
+      }
+      const auto intermediate = make_texture(adaptive_output_width, adaptive_output_height, DXGI_FORMAT_R16G16B16A16_FLOAT,
+          D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET, output_pixels.data(), adaptive_output_width * 8);
+      sr.Set(NVSDK_NGX_Parameter_Output, static_cast<ID3D11Resource*>(intermediate.Get()));
+      sr.Set(NVSDK_NGX_Parameter_Jitter_Offset_X, .25f);
+      sr.Set(NVSDK_NGX_Parameter_Jitter_Offset_Y, jitter_y);
+      sr.Set(NVSDK_NGX_Parameter_Reset, 0);
+      const auto select = [&] {
+        stream.application_time_ns = native::SteadyNowNs();
+        return native::SelectStandaloneNativeGuides(stream, backbuffer, renodx::utils::directx::NativeIdentity(raw_context), true);
+      };
+      const auto inline_source = [&](uint32_t hook) {
+        native::hook_point.store(hook);
+        stream.standalone_source_begin_ns = native::SteadyNowNs();
+        const auto before = native::present_capture_serial;
+        int calls = 0;
+        Check(NVSDK_NGX_SUCCEED(native::Ngx11Evaluate(0, "inline native pair fixture", context.Get(), sr_handle, &sr, [&] {
+                  ++calls;
+                  raw_context->UpdateSubresource(intermediate.Get(), 0, nullptr, output_pixels.data(), adaptive_output_width * 8, 0);
+                  return NVSDK_NGX_Result_Success;
+                })) && calls == 1 && native::present_capture_serial == before + 1,
+            "one successful SR captures exactly once with no camera or estimator");
+        const auto* capture = select();
+        Check(capture && capture->standalone_only && !capture->streamline_camera && capture->dx11_ordered_sr_output == identity
+                  && capture->dx11_ordered_motion && capture->dx11_ordered_depth && capture->contract.has_jitter
+                  && capture->native_motion_source == reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(guide.Get()))
+                  && capture->native_depth_source == reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(present_depth.Get())),
+            "the same-window independent consumer gets both original SR inputs on the game context");
+        return capture;
+      };
+      stream.dx11_ordered_sr_primary = inline_source(native::kHookUpscaled)->sr_source;
+      Check(NVSDK_NGX_FAILED(native::Ngx11Evaluate(0, "later failed SR fixture", context.Get(), sr_handle, &sr,
+                [] { return NVSDK_NGX_Result_FAIL_UnableToInitializeFeature; })) && !select(),
+          "a later failed SR invalidates the older pair within the same Present interval");
+      inline_source(native::kHookRender);
+      native::enabled.store(false);
+      const auto previous_engine = native::independent_dxgi_backend.exchange(native::kNvidiaVfgEngine);
+      stream.temporal_fg_ui.installed_engine = fg_panel::Engine::AMD_FSR;
+      inline_source(native::kHookUpscaled);
+      const auto captures = [&](ID3D11Resource* resource) {
+        auto parameters = sr;
+        parameters.Set(NVSDK_NGX_Parameter_Output, resource);
+        const auto before = native::present_capture_serial;
+        Check(NVSDK_NGX_SUCCEED(native::Ngx11Evaluate(0, "DX11 guide demand fixture", context.Get(), sr_handle, &parameters,
+                  [] { return NVSDK_NGX_Result_Success; })), "the game SR call succeeds on the installed frontend");
+        return native::present_capture_serial - before;
+      };
+      Check(captures(intermediate.Get()) == 1 && !select(),
+          "two successes on one handle do not identify an intermediate scene");
+      const auto single = inline_source(native::kHookUpscaled)->serial;
+      source_create_result = reinterpret_cast<NVSDK_NGX_Handle*>(uintptr_t{0xD517});
+      NVSDK_NGX_Handle* second = nullptr;
+      Check(NVSDK_NGX_SUCCEED(native::HookedCreateFeature11Slot<0>(context.Get(), native::kFeatureDlss, &sr, &second))
+                && second == source_create_result, "create a second view on the same device");
+      auto unguided = sr;
+      unguided.Set(NVSDK_NGX_Parameter_MotionVectors, static_cast<ID3D11Resource*>(nullptr));
+      unguided.Set(NVSDK_NGX_Parameter_Depth, static_cast<ID3D11Resource*>(nullptr));
+      Check(NVSDK_NGX_SUCCEED(native::Ngx11Evaluate(0, "second view without guides", context.Get(), second, &unguided,
+                [] { return NVSDK_NGX_Result_Success; })) && native::present_capture_serial == single && !select(),
+          "a successful second view without guides rules out the earlier intermediate pair");
+      Check(captures(backbuffer) == 1, "record the directly delivered scene after two intermediate views");
+      const auto* direct_capture = select();
+      Check(direct_capture && direct_capture->sr_source.resource == buffer,
+          "an exact backbuffer match retains priority over ambiguous intermediate outputs");
+      Check(NVSDK_NGX_SUCCEED(native::HookedReleaseFeature11Slot<0>(second)), "release the second view");
+      source_create_result = sr_handle;
+      Check(NVSDK_NGX_SUCCEED(native::HookedReleaseFeature11Slot<0>(sr_handle)), "retire the first SR generation");
+      Check(NVSDK_NGX_SUCCEED(native::HookedCreateFeature11Slot<0>(context.Get(), native::kFeatureDlss, &sr, &sr_handle))
+                && sr_handle == source_create_result, "recreate the SR feature at the same address");
+      Check(native::ReplacesOrderedDx11Source(stream, *inline_source(native::kHookUpscaled)),
+          "a new generation replaces the retired source and requests a history reset");
+      stream.temporal_fg_ui.installed_engine = fg_panel::Engine::NVIDIA_VFG;
+      native::independent_dxgi_backend.store(static_cast<uint32_t>(fg_panel::Engine::INTEL_XEFG));
+      Check(captures(intermediate.Get()) == 0 && captures(backbuffer) == 0,
+          "VFG captures neither intermediate nor direct guides while an Intel switch is pending");
+      native::temporal_guide_estimation_enabled.store(true);
+      native::native_dlaa_enabled.store(1);
+      Check(captures(backbuffer) == 1 && captures(intermediate.Get()) == 0,
+          "DLAA retains its direct capture on VFG and cannot borrow an intermediate SR output");
+      native::native_dlaa_enabled.store(0);
+      native::temporal_guide_estimation_enabled.store(false);
+      native::enabled.store(true);
+      native::hook_point.store(native::kHookPresent);
+      Check(captures(intermediate.Get()) == 1, "Present NR still captures its own guides on VFG");
+
+      // A disabled frontend keeps its installed engine. The NR cleanup
+      // destroys the Present stream but the game does not recreate DLSS.
+      stream.temporal_fg_ui.installed_engine = fg_panel::Engine::INTEL_XEFG;
+      native::independent_fg_enabled.store(0);
+      stream.temporal_fg_owner = false;
+      const auto sr_generation = native::features.at(sr_handle).source_generation;
+      const auto sr_sequence = native::features.at(sr_handle).sr_sequence;
+      WaitForGpu(native::bridge.fence_done12, native::bridge_submitted_value.load());
+      native::enabled.store(false);
+      native::disable_release_mode.store(1);
+      native::workset_free_policy.store(0);
+      native::ServiceDisabledNr();
+      Check(native::disabled_resources_released.load() && native::present_streams.empty()
+                && native::active_features.load() == 0 && native::worksets.empty()
+                && native::features.contains(sr_handle) && native::features.at(sr_handle).sr_sequence == sr_sequence,
+          "an NR unload with FG off releases the models and keeps the live game source clock");
+      auto& resumed = native::present_streams[&application];
+      resumed.application_output = identity;
+      resumed.temporal_fg_owner = true;
+      resumed.temporal_fg_ui.installed_engine = fg_panel::Engine::INTEL_XEFG;
+      resumed.standalone_source.complete_scene = true;
+      resumed.standalone_source_begin_ns = native::SteadyNowNs();
+      native::independent_fg_enabled.store(fg_panel::kNativeFgRequest);
+      Check(captures(backbuffer) == 1, "the first SR after re-enabling only FG captures guides");
+      resumed.application_time_ns = native::SteadyNowNs();
+      const auto* restored = native::SelectStandaloneNativeGuides(resumed, backbuffer,
+          renodx::utils::directx::NativeIdentity(raw_context), true);
+      Check(restored && restored->sr_source.generation == sr_generation && restored->sr_sequence == sr_sequence + 1
+                && restored->native_motion_source && restored->native_depth_source && native::active_features.load() == 0,
+          "FG resumes on the same SR generation with current inputs while NR stays unloaded");
+      native::independent_dxgi_backend.store(previous_engine);
+      native::independent_fg_enabled.store(0);
+      native::enabled.store(true);
+      Check(NVSDK_NGX_SUCCEED(native::HookedReleaseFeature11Slot<0>(sr_handle)), "release the game SR through its original wrapper");
+      std::cout << "PASS standalone DX11 native pair Upscaled, Render, NR off, stale rejection and SR recreation\n";
       native::RetirePresentStream(&application);
       host::Dispatch<reshade::addon_event::destroy_swapchain>(&application, false);
       native::ReleaseBridge();

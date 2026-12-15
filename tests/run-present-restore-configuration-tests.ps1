@@ -118,7 +118,7 @@ try {
     Initialize-TestBuild $VcVars64
     Add-RunLine "compiler=$((Get-Command cl.exe).Source)"
     $compileArguments = @('/nologo', '/std:c++20', '/EHsc', '/W3', '/MT', '/O2', '/Gy', '/Gw',
-        '/bigobj', '/utf-8', '/DNOMINMAX', '/DNDEBUG', '/DRESHADE_ADDON=2',
+        '/bigobj', '/utf-8', '/DNOMINMAX', '/DNDEBUG', '/DWIN32=1', '/DRESHADE_ADDON=2',
         "/DCONFIG_TEST_SCOPE_SAVE=$ScopeSaveFunction") +
         @($includes | ForEach-Object { "/I$_" }) +
         @('/c', $testSource, "/Fo$objectPath", '/sourceDependencies', $dependencyLog)

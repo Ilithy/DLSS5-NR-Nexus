@@ -103,7 +103,7 @@ int wmain(int count, wchar_t** arguments) {
   xefg::internal::source_temporal_sdk_context = 0;
   if (invoke(forward, handle, 0) != 47 || observed != 4)
     return 10;
-  if (opti::internal::ReadPublicFfxTable(library, arguments[1])) return 14;
+  if (opti::OwnsPublicUpscaleEntry(library) || opti::internal::ReadPublicFfxTable(library, arguments[1])) return 14;
   const auto entry = reinterpret_cast<void*>(invoke);
   const opti::internal::PublicFfxTable loader{.opti = library,
       .opti_entries = {entry, entry, entry, entry, entry}};

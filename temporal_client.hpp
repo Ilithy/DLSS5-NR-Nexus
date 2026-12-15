@@ -319,12 +319,13 @@ struct Dx12Context {
   bool estimates_depth = true;
   bool normalizes_depth = false;
   bool splits_current_depth = false;
+  bool native_only = false;
   AnalysisExtent analysis, requested_analysis;
 
   Dx12Context(ID3D12Device* face, uint32_t source_width, uint32_t source_height, DXGI_FORMAT source_format, Shader shader, uint32_t guide_width = 0, uint32_t guide_height = 0,
               bool can_estimate_depth = true, bool exports_native_depth = false, bool body_only = false,
-              AmdAnalysisSettings settings = {}, AnalysisExtent active = {})
-      : device(face), width(source_width), height(source_height), depth_width(guide_width != 0 ? guide_width : source_width), depth_height(guide_height != 0 ? guide_height : source_height), format(source_format), estimates_depth(can_estimate_depth), normalizes_depth(exports_native_depth), analysis(AmdAnalysisExtent(width, height, settings, active)), requested_analysis(analysis) {
+              AmdAnalysisSettings settings = {}, AnalysisExtent active = {}, bool only_native = false)
+      : device(face), width(source_width), height(source_height), depth_width(guide_width != 0 ? guide_width : source_width), depth_height(guide_height != 0 ? guide_height : source_height), format(source_format), estimates_depth(can_estimate_depth && !only_native), normalizes_depth(exports_native_depth), native_only(only_native), analysis(AmdAnalysisExtent(width, height, settings, active)), requested_analysis(analysis) {
     {
       std::shared_lock lock(modules.mutex);
       module = modules.current;
@@ -334,7 +335,13 @@ struct Dx12Context {
     // independently for guides and for the player's untouched HDR color.
     CreateDx12 info{.device = face, .width = width, .height = height,
         .analysis_width = analysis.width, .analysis_height = analysis.height, .format = format, .depth_width = depth_width, .depth_height = depth_height, .guides_shader = shader, .asset_directory = module->assets.c_str(), .estimate_depth = estimates_depth, .normalize_native_depth = normalizes_depth, .body_only = body_only};
-    if (module->create(&info, &native) != Result::READY) {
+    if (native_only) {
+      // The older general entry can silently run optical flow on invalid
+      // motion. An older companion must leave this source on its base frame.
+      if (module->create_native_guides != nullptr && module->record_native_guides != nullptr) {
+        module->create_native_guides(&info, &native);
+      }
+    } else if (module->create(&info, &native) != Result::READY) {
       const auto standard = AmdAnalysisExtent(width, height);
       if (analysis != standard) {
         analysis = standard;
@@ -389,6 +396,11 @@ struct Dx12Context {
       *receipt = {};
     }
     if (native == nullptr) return Result::UNSUPPORTED;
+    if (native_only) {
+      MotionSourceDx12 local_source;
+      return module->record_native_guides(native, &frame, output,
+          motion_source != nullptr ? motion_source : &local_source);
+    }
     const bool body_only = frame.media_body.sample != 0;
     const auto* ticket = (media != nullptr && media->sample != 0 ? media : nullptr);
     if (depth_policy && *depth_policy != DepthPolicy::INTERMITTENT && module->record_shared_guides == nullptr) {
@@ -478,7 +490,8 @@ struct Delivery {
   bool native_depth = false;
   bool native_depth_inverted = true;
   bool native_depth_convention_known = false;
-  uint64_t dx11_native_pair_capture = 0;
+  uint64_t native_pair_capture = 0;
+  std::array<float, 2> native_jitter_pixels{};
   uintptr_t native_motion_source = 0;
   uintptr_t native_depth_source = 0;
   bool reset = false;
@@ -500,13 +513,23 @@ struct Delivery {
            && guides.source_sequence == sequence;
   }
 
-  bool StampDx11NativePair(uint64_t capture, uintptr_t motion, uintptr_t depth,
-                           uint64_t generation, uint64_t sequence) {
+  bool HasNativePair(uint64_t generation, uint64_t sequence) const {
+    return native_pair_capture != 0 && native_motion_source != 0 && native_depth_source != 0
+        && native_depth && native_depth_convention_known && motion_source == MotionSourceDx12::NATIVE
+        && guides.motion_ready && guides.depth_ready && guides.motion != nullptr && guides.depth != nullptr
+        && HasGuides(generation, sequence);
+  }
+
+  bool StampNativePair(uint64_t capture, uintptr_t motion, uintptr_t depth, uint64_t generation,
+                       uint64_t sequence, std::array<float, 2> jitter_pixels) {
     if (capture == 0 || motion == 0 || depth == 0 || !HasGuides(generation, sequence)
+        || (native_motion_source != 0 && native_motion_source != motion)
         || motion_source != MotionSourceDx12::NATIVE || !native_depth || !native_depth_convention_known
         || native_depth_source != depth || !guides.motion_ready || !guides.depth_ready
-        || guides.motion == nullptr || guides.depth == nullptr) return false;
-    dx11_native_pair_capture = capture;
+        || guides.motion == nullptr || guides.depth == nullptr
+        || std::ranges::any_of(jitter_pixels, [](float value) { return !std::isfinite(value) || std::abs(value) > .5f; })) return false;
+    native_pair_capture = capture;
+    native_jitter_pixels = jitter_pixels;
     native_motion_source = motion;
     return true;
   }
@@ -527,10 +550,22 @@ struct Delivery {
 // published only after the queue has signaled past the actual edit.
 struct SceneEditDx12 {
   void* context = nullptr;
+  // An SDK initialized through a proxy needs a matching private list for
+  // its own heaps. Guide production and actual submission stay native.
+  ID3D12Device* recording_device = nullptr;
   bool (*record)(void*, ID3D12CommandQueue*, const FrameDx12&,
                  const OutputDx12&, MotionSourceDx12, DepthBindingDx12) noexcept = nullptr;
   void (*settle)(void*, bool submitted, ID3D12Fence*, uint64_t) noexcept = nullptr;
 };
+
+// The same DIRECT queue orders setup, color editing and its fence. Only
+// unwrap after closing the list so a proxy SDK can bind its own heaps.
+inline void ExecuteSceneEditDx12(ID3D12CommandQueue* queue, ID3D12GraphicsCommandList* commands) {
+  renodx::utils::directx::NativeFromReShadeProxy(&commands);
+  renodx::utils::directx::NativeFromReShadeProxy(&queue);
+  ID3D12CommandList* lists[]{commands};
+  queue->ExecuteCommandLists(1, lists);
+}
 
 struct GuideSubmission {
   struct ReadPoint {
@@ -568,6 +603,7 @@ struct GuideSubmission {
     uint64_t fence_value = 0, guide_value = 0, edit_value = 0;
     Microsoft::WRL::ComPtr<ID3D12CommandAllocator> edit_allocator;
     Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> edit_commands;
+    ID3D12Device* edit_device = nullptr;  // Compared only, retained by edit_commands.
     Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> xefg_snapshot_commands;
     std::shared_ptr<standalone_xefg::EarlyGuides> xefg_snapshot;
     Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> scene_motion_commands;
@@ -586,6 +622,12 @@ struct GuideSubmission {
     Microsoft::WRL::ComPtr<ID3D12Fence> retirement_fence;
     bool retirement_needs_signal = false;
     std::unique_ptr<Slot> next_retired;
+
+    void ReleaseEdit() noexcept {
+      edit_commands.Reset();
+      edit_allocator.Reset();
+      edit_device = nullptr;
+    }
 
     bool SignalTail(ID3D12CommandQueue* queue, ID3D12Fence* fence) noexcept {
       if (FAILED(queue->Signal(fence, fence_value))) return false;
@@ -742,6 +784,7 @@ struct GuideSubmission {
         slot->input_fence.Reset();
         slot->pending_commit = {};
         slot->fence_value = slot->guide_value = slot->edit_value = 0;
+        slot->ReleaseEdit();
         slot->ClearDepth();
       }
     }
@@ -754,14 +797,24 @@ struct GuideSubmission {
 
   bool Submit(ID3D12CommandQueue* owner, FrameDx12 frame, Shader shader, Delivery* delivery,
               ID3D12Fence* input_fence = nullptr, uint64_t input_value = 0,
-              const MediaTicketDx12* media = nullptr, const NvofOptionDx12& nvof = {},
+              const MediaTicketDx12* media = nullptr, NvofOptionDx12 nvof = {},
               const Shader* camera = nullptr, const SceneEditDx12* edit = nullptr,
               AmdAnalysisSettings amd_settings = {}, const Shader* camera_depth_domain = nullptr,
               ReadPoint* read_point = nullptr, bool standalone_estimate = false, bool split_estimated_depth = false,
               std::optional<DepthPolicy> depth_policy = std::nullopt, bool snapshot_for_xefg = false,
-              bool early_camera_completion = false) {
+              bool early_camera_completion = false, bool native_only = false) {
     if (read_point != nullptr) *read_point = {};
     if (owner == nullptr || frame.color == nullptr || delivery == nullptr) return false;
+    if (native_only) {
+      if (frame.native_motion == nullptr || frame.native_depth == nullptr || edit != nullptr
+          || frame.media_body.sample != 0 || (media != nullptr && media->sample != 0)
+          || (frame.motion_includes_jitter && (!frame.native_jitter_known
+              || !std::isfinite(frame.native_jitter_u) || !std::isfinite(frame.native_jitter_v)))) return false;
+      frame.want_estimated_depth = false;
+      standalone_estimate = split_estimated_depth = false;
+      nvof = {};
+      camera = nullptr;
+    }
     CollectRetired();
     if (queue != nullptr && queue.Get() != owner) {
       RetireCompleted(delivery);
@@ -805,7 +858,8 @@ struct GuideSubmission {
           .writer = reinterpret_cast<uintptr_t>(input_fence), .write_value = input_value, .color_space = frame.color_space,
           .x = frame.visible_x, .y = frame.visible_y, .width = frame.visible_width, .height = frame.visible_height};
       if (source == claimed_source) {
-        if (!delivery->HasGuides(source.generation, source.sequence) || delivery->fence.Get() != fence.Get()) return false;
+        if (!delivery->HasGuides(source.generation, source.sequence) || delivery->fence.Get() != fence.Get()
+            || delivery->context == nullptr || delivery->context->native_only != native_only) return false;
         if (edit == nullptr || delivery->depth_binding == DepthBindingDx12::UNAVAILABLE) return true;
         for (uint32_t index = 0; index < slots.size(); ++index) {
           auto* slot = slots[index].get();
@@ -870,6 +924,7 @@ struct GuideSubmission {
     auto& slot = *ring_slot;
     slot.ClearDepth();
     slot.guide_value = slot.edit_value = 0;
+    if (edit == nullptr && slot.edit_device != nullptr) slot.ReleaseEdit();
     slot.scene_motion_source.reset();
     if (!snapshot_for_xefg) {
       slot.xefg_snapshot_commands.Reset();
@@ -894,9 +949,9 @@ struct GuideSubmission {
     const auto analysis = AmdAnalysisExtent(static_cast<uint32_t>(desc.Width), desc.Height, settings, active);
     if (current == nullptr || current->width != desc.Width || current->height != desc.Height
         || current->format != desc.Format || current->device != device.Get() || current->requested_analysis != analysis
-        || current->splits_current_depth != prefer_split) {
+        || current->splits_current_depth != prefer_split || current->native_only != native_only) {
       delivery->context = std::make_shared<Dx12Context>(device.Get(), static_cast<uint32_t>(desc.Width),
-                                                        desc.Height, desc.Format, shader, 0, 0, !body_only, !body_only, body_only, settings, active);
+                                                        desc.Height, desc.Format, shader, 0, 0, !body_only, !body_only, body_only, settings, active, native_only);
       delivery->context->splits_current_depth = prefer_split;
     }
     auto producer = delivery->context;
@@ -1179,6 +1234,10 @@ struct GuideSubmission {
     }
     if (claimed_edit) edit->settle(edit->context, true, fence.Get(), submitted);
     delivery->guides = output;
+    // The delivery (including its context) may be reused. Only the owner
+    // of this SR capture can associate native identity and phase with it.
+    delivery->native_pair_capture = 0;
+    delivery->native_motion_source = 0;
     delivery->native_depth = frame.native_depth != nullptr;
     delivery->native_depth_inverted = frame.native_depth_inverted;
     delivery->native_depth_convention_known = frame.native_depth != nullptr;
@@ -1223,15 +1282,18 @@ struct GuideSubmission {
                       DepthBindingDx12 depth_binding, const ReadPoint& depth_ready, const SceneEditDx12& edit,
                       uint64_t completed) {
     if (edit.record == nullptr || edit.settle == nullptr || completed == UINT64_MAX || completed < slot->edit_value) return false;
-    if (slot->edit_commands == nullptr) {
+    auto* recording_device = (edit.recording_device != nullptr ? edit.recording_device : device.Get());
+    if (slot->edit_commands == nullptr || slot->edit_device != recording_device) {
+      if (!renodx::utils::directx::SameNativeObject(device.Get(), recording_device)) return false;
       constexpr auto type = D3D12_COMMAND_LIST_TYPE_DIRECT;
       Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocator;
       Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> commands;
-      if (FAILED(device->CreateCommandAllocator(type, IID_PPV_ARGS(&allocator)))
-          || FAILED(device->CreateCommandList(0, type, allocator.Get(), nullptr, IID_PPV_ARGS(&commands)))
+      if (FAILED(recording_device->CreateCommandAllocator(type, IID_PPV_ARGS(&allocator)))
+          || FAILED(recording_device->CreateCommandList(0, type, allocator.Get(), nullptr, IID_PPV_ARGS(&commands)))
           || FAILED(commands->Close())) return false;
       slot->edit_allocator = std::move(allocator);
       slot->edit_commands = std::move(commands);
+      slot->edit_device = recording_device;
     }
     if (FAILED(slot->edit_allocator->Reset()) || FAILED(slot->edit_commands->Reset(slot->edit_allocator.Get(), nullptr))) return false;
     frame.commands = slot->edit_commands.Get();
@@ -1250,8 +1312,7 @@ struct GuideSubmission {
       edit.settle(edit.context, false, nullptr, 0);
       return false;
     }
-    ID3D12CommandList* lists[]{frame.commands};
-    queue->ExecuteCommandLists(1, lists);
+    ExecuteSceneEditDx12(queue.Get(), frame.commands);
     return true;
   }
 

@@ -46,6 +46,7 @@ struct FrameCamera {
   float view[16]{};
   float projection[16]{};
   std::optional<std::array<float, 2>> jitter_pixels;
+  sdk::CameraDomain domain = sdk::CameraDomain::SCENE;
   bool available = false;
   bool reset_history = false;
 };
@@ -180,6 +181,19 @@ struct Handoff {
   xefg_swapchain_result_t cold_refusal = XEFG_SWAPCHAIN_RESULT_SUCCESS;
 
   bool HasBaseRetry() const noexcept { return retry_base.image != nullptr || retry_base.PhysicallyAccepted(); }
+
+  bool RefreshOutput(const void* sdk_writer = nullptr) noexcept {
+    DXGI_SWAP_CHAIN_DESC1 actual{};
+    if (FAILED(setup.retained_output->RefreshDescription(&actual, sdk_writer))) return false;
+    if (sdk_writer != nullptr && FAILED(base->RefreshSdkStorage(sdk_writer, actual))) return false;
+    // Recreate the SDK from the game's buffer count. The SDK chooses its own
+    // physical count, which the retained factory still checks independently.
+    if (!setup.managed_dx11_bridge && setup.description.BufferCount != 0) {
+      actual.BufferCount = setup.description.BufferCount;
+    }
+    setup.description = actual;
+    return true;
+  }
 };
 
 enum class RetirementScope { NONE, SDK_ONLY, WINDOW };
@@ -1115,6 +1129,10 @@ inline bool SelectBase(void* context, const sdk::Settings& settings, UINT flags 
   // An ordinary host retry still lives in the host's current virtual slot.
   // Draining previously admitted work does not settle that request.
   if (handoff.HasBaseRetry() || (handoff.base_active && owner.retry_flags.has_value())) return true;
+  // XeSS-FG cannot be enabled on an exclusive swap chain. Keep the current
+  // host writer until a mode change or resize proves it is windowed again.
+  if (handoff.base_active && !handoff.setup.managed_dx11_bridge && handoff.base != nullptr
+      && !handoff.base->OutputMode().Windowed()) return true;
   auto requested = SelectSourceSettings(owner, settings);
   if (handoff.refused_cold_request.has_value()) {
     const auto& refused = *handoff.refused_cold_request;
@@ -1259,7 +1277,7 @@ inline bool SelectBase(void* context, const sdk::Settings& settings, UINT flags 
 }
 
 inline WindowResult Prepare(void* context, const WindowFrameDx12* frame, WindowReceiptDx12* receipt,
-                            bool* replaced_pending = nullptr) noexcept {
+                            bool* replaced_pending = nullptr, ApplicationFrameIdentityDxgi application = {}) noexcept {
   if (replaced_pending != nullptr) {
     *replaced_pending = false;
   }
@@ -1335,8 +1353,9 @@ inline WindowResult Prepare(void* context, const WindowFrameDx12* frame, WindowR
     sdk::Frame native{.base = inputs.complete_base, .motion = inputs.motion, .depth = inputs.depth,
         .hudless = inputs.hudless, .ui = inputs.ui, .producer_fence = frame->producer_fence,
         .producer_value = frame->producer_value, .source_epoch = frame->source_epoch, .source_sequence = frame->source_sequence,
-        .color_version = frame->color_version, .present_id = owner.next_present_id,
-        .camera_valid = inputs.camera.available, .enabled = frame->enabled && inputs.complete_base_known && configuration_matches,
+        .color_version = frame->color_version, .application = application, .present_id = owner.next_present_id,
+        .camera_valid = inputs.camera.available, .camera_domain = inputs.camera.domain,
+        .enabled = frame->enabled && inputs.complete_base_known && configuration_matches,
         .device_depth = {.scale = inputs.depth_map.scale, .bias = inputs.depth_map.bias},
         .nr_edited = frame->nr_edited, .do_not_wait = frame->do_not_wait,
         .guides_fence = inputs.guides_fence, .guides_value = inputs.guides_value,
@@ -1798,7 +1817,7 @@ inline WindowResult EndResize(void* context, DXGI_COLOR_SPACE_TYPE color_space) 
   if (owner.handoff != nullptr && owner.handoff->base_active) {
     owner.handoff->resize_preserves_retry = false;
     auto& setup = owner.handoff->setup;
-    if (FAILED(setup.retained_output->RefreshDescription(&setup.description))) return WindowResult::FAILED;
+    if (!owner.handoff->RefreshOutput()) return WindowResult::FAILED;
     if (FAILED(owner.handoff->base->SetColorSpace1(color_space))) return WindowResult::FAILED;
     owner.handoff->refused_cold_request.reset();
     setup.color_space = color_space;
@@ -1807,11 +1826,7 @@ inline WindowResult EndResize(void* context, DXGI_COLOR_SPACE_TYPE color_space) 
   const bool native_resize = owner.handoff != nullptr && owner.handoff->native_resize;
   if (native_resize) {
     auto& handoff = *owner.handoff;
-    auto& setup = handoff.setup;
-    if (FAILED(setup.retained_output->RefreshDescription(&setup.description, owner.window.get()))
-        || FAILED(handoff.base->RefreshSdkStorage(owner.window.get(), setup.description))) {
-      return WindowResult::FAILED;
-    }
+    if (!handoff.RefreshOutput(owner.window.get())) return WindowResult::FAILED;
   }
   bool base_ready = false;
   const auto result = owner.window->EndResize(color_space, base_ready);

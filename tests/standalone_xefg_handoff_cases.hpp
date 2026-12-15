@@ -13,6 +13,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -1921,6 +1922,11 @@ inline int RunNativeFactoryOwnershipCase() {
       .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT, .BufferCount = 3,
       .SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD, .Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT};
   if (!check(SUCCEEDED(fixture.InitializeFixture(description)), "initialize WARP and the mock physical receiver")) return 1;
+  fixture.proxy.Set(12, +[](cases::Mock::Com* object, DXGI_SWAP_CHAIN_DESC* result) -> HRESULT {
+    *result = {};
+    result->BufferCount = Fixture::Get(object).physical_desc.BufferCount;
+    return S_OK;
+  });
   fixture.proxy.Set(20, +[](cases::Mock::Com* object, HWND* result) -> HRESULT {
     *result = reinterpret_cast<HWND>(&Fixture::Get(object));
     return S_OK;
@@ -2025,6 +2031,7 @@ inline int RunNativeFactoryOwnershipCase() {
                 },
                 .resize = +[](void* context, UINT count, UINT width, UINT height, DXGI_FORMAT format, UINT flags) noexcept {
                   auto& sdk = *static_cast<BoundSdk*>(context);
+                  if (sdk.writer == sdk.host) return sdk.host->ResizeBuffers(count, width, height, format, flags);
                   return sdk.host->ResizeForSdk(sdk.fixture.sdk_proxy.As<IDXGISwapChain4>(), sdk.writer,
                                                 count, width, height, format, flags);
                 }};
@@ -2284,10 +2291,48 @@ inline int RunNativeFactoryOwnershipCase() {
   DXGI_SWAP_CHAIN_DESC1 resized{};
   if (!check(physical->RefreshDescription(&resized) == S_OK && resized.Width == 40 && resized.Height == 40,
               "refresh the original chain description after retirement and resize")) return 1;
+  if (!check(physical->ChangeWriter(nullptr, base_writer), "activate the host after SDK retirement")) return 1;
+  auto game = resized;
+  game.BufferCount = 6;
+  auto split = settings;
+  split.window.description = &game;
+  split.window.color_space = fixture.physical_color_space;
+  bound.writer = base_writer;
+  const auto has_game_buffers = [&](dxgi::FrontendDx12& frontend) {
+    DXGI_SWAP_CHAIN_DESC legacy{};
+    DXGI_SWAP_CHAIN_DESC1 current{};
+    if (frontend.GetDesc(&legacy) != S_OK || frontend.GetDesc1(&current) != S_OK
+        || legacy.BufferCount != game.BufferCount || current.BufferCount != game.BufferCount) return false;
+    std::array<ComPtr<ID3D12Resource>, 6> buffers{};
+    for (UINT index = 0; index < game.BufferCount; ++index) {
+      if (frontend.GetBuffer(index, IID_PPV_ARGS(&buffers[index])) != S_OK
+          || buffers[index]->GetDesc().Width != game.Width) return false;
+      for (UINT previous = 0; previous < index; ++previous) {
+        if (buffers[index] == buffers[previous]) return false;
+      }
+    }
+    ComPtr<ID3D12Resource> extra;
+    return frontend.GetBuffer(game.BufferCount, IID_PPV_ARGS(&extra)) == DXGI_ERROR_INVALID_CALL && extra == nullptr;
+  };
+  {
+    dxgi::FrontendDx12 frontend(split);
+    const auto begins = bound.begins;
+    if (!check(frontend.initialized && has_game_buffers(frontend)
+                   && frontend.ResizeBuffers(resized.BufferCount, 40, 40, game.Format, game.Flags) == DXGI_ERROR_INVALID_CALL
+                   && bound.begins == begins
+                   && frontend.ResizeBuffers(game.BufferCount, 40, 40, game.Format, game.Flags) == S_OK
+                   && fixture.physical_resize.count == 0 && fixture.physical_desc.BufferCount == resized.BufferCount
+                   && frontend.ResizeBuffers(0, 40, 40, game.Format, game.Flags) == S_OK && has_game_buffers(frontend),
+               "host resize preserves six application buffers and the three-buffer physical chain")) return 1;
+    adapter::Handoff handoff;
+    handoff.setup.retained_output = physical;
+    handoff.setup.description = game;
+    if (!check(handoff.RefreshOutput() && handoff.setup.description.BufferCount == game.BufferCount,
+               "reinitialization still supplies the application count to the SDK")) return 1;
+  }
   const int sdk_replacement_writer = 0;
   ComPtr<ID3D12Fence> hold_host_base;
-  if (!check(physical->ChangeWriter(nullptr, base_writer)
-                 && fixture.graphics_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&hold_host_base)) == S_OK
+  if (!check(fixture.graphics_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&hold_host_base)) == S_OK
                  && physical->DisplayQueue()->Wait(hold_host_base.Get(), 1) == S_OK,
              "hold the display queue for the next host transition B")) return 1;
   const bool host_queued = base->Present(1, 0) == S_OK;
@@ -2320,6 +2365,11 @@ inline int RunNativeFactoryOwnershipCase() {
                  && physical->CanPresent(base_writer) && fixture.creations == 1 && *wraps == 0,
              "a replacement cannot reuse the pre-resize description")) return 1;
   stale_description_factory.Reset();
+  auto wrong_count_factory = open_factory(true);
+  if (!check(open_chain(wrong_count_factory.Get(), physical->DisplayQueue(), game, &competing_chain)
+                     == DXGI_ERROR_INVALID_CALL && competing_chain == nullptr && physical->CanPresent(base_writer),
+             "a replacement cannot use the application count as a physical count")) return 1;
+  wrong_count_factory.Reset();
   auto replacement_factory = open_factory(true);
   if (!check(open_chain(replacement_factory.Get(), physical->DisplayQueue(), resized, &sdk_chain) == S_OK
                  && replacement_factory->Attached() && sdk_chain.Get() == static_cast<IDXGISwapChain1*>(original_chain)
@@ -2347,6 +2397,22 @@ inline int RunNativeFactoryOwnershipCase() {
              "the physical receiver sees each old, transition and new base once")) return 1;
 
   bound.writer = &sdk_replacement_writer;
+  {
+    dxgi::FrontendDx12 frontend(split);
+    fixture.next_sdk_resize = DXGI_ERROR_INVALID_CALL;
+    if (!check(frontend.initialized && has_game_buffers(frontend)
+                   && frontend.ResizeBuffers(game.BufferCount, 48, 48, game.Format, game.Flags) == DXGI_ERROR_INVALID_CALL
+                   && fixture.sdk_resize.count == 0 && fixture.next_sdk_resize == S_OK && has_game_buffers(frontend)
+                   && fixture.physical_desc.Width == game.Width && physical->CanPresent(bound.writer),
+               "failed SDK resize keeps all six game buffers on the previous physical layout")) return 1;
+    for (UINT index = 0; index < game.BufferCount; ++index) {
+      bound.seeded = false;
+      if (!check(frontend.GetCurrentBackBufferIndex() == index && frontend.Present(0, 0) == S_OK,
+                 "advance the game ring through every index after replacement")) return 1;
+    }
+    if (!check(frontend.GetCurrentBackBufferIndex() == 0 && fixture.physical_desc.BufferCount == resized.BufferCount,
+               "wrap the game index independently of the physical count")) return 1;
+  }
   bound.route_color_to_sdk = false;
   constexpr auto sdr = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
   constexpr auto pq = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
@@ -2356,12 +2422,66 @@ inline int RunNativeFactoryOwnershipCase() {
   const auto physical_color_calls = fixture.physical_color_space_calls;
   const auto legacy_begins = bound.legacy_begins;
   dxgi::FrontendDx12 legacy_frontend(settings);
-  return check(legacy_frontend.initialized && legacy_frontend.SetColorSpace1(pq) == S_OK
+  if (!check(legacy_frontend.initialized && legacy_frontend.SetColorSpace1(pq) == S_OK
                    && bound.legacy_begins == legacy_begins + 1 && fixture.sdk_color_space_calls == sdk_color_calls
                    && fixture.physical_color_space_calls == physical_color_calls + 1 && fixture.physical_color_space == pq
                    && physical->CanPresent(base_writer) && !physical->CanPresent(&sdk_replacement_writer)
                    && physical->Chain() == original_chain && fixture.creations == 1,
-               "without the native color route, SDR to PQ succeeds only after relinquishing the SDK writer") ? 0 : 1;
+               "without the native color route, SDR to PQ succeeds only after relinquishing the SDK writer")) return 1;
+
+  bound.writer = base_writer;
+  fixture.proxy.Set(10, +[](cases::Mock::Com*, BOOL, IDXGIOutput*) -> HRESULT { return S_OK; });
+  const auto check_replacement = [&](bool expected) {
+    adapter::Owner owner;
+    owner.handoff = std::make_unique<adapter::Handoff>();
+    auto& handoff = *owner.handoff;
+    handoff.base = base_writer;
+    handoff.base_active = true;
+    handoff.replacement = std::move(owner.window);
+    // A null test runtime stops the worker before SDK initialization.
+    const bool host = adapter::SelectBase(&owner, {});
+    const bool started = handoff.worker.joinable();
+    if (started) handoff.worker.join();
+    return host && started == expected;
+  };
+  const auto check_fullscreen = [&](bool prepared, const char* message) {
+    const auto source = bound.source;
+    bound.seeded = false;
+    if (!check(legacy_frontend.SetFullscreenState(TRUE, nullptr) == S_OK, "switch the managed receiver")) return false;
+    const auto mode = base_writer->OutputMode();
+    constexpr UINT chain_flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+    constexpr UINT present_flags = DXGI_PRESENT_ALLOW_TEARING;
+    return check(check_replacement(prepared) && mode.DisplayPaced(0, chain_flags, present_flags) == !prepared
+                     && mode.DisplayPaced(1, chain_flags, present_flags) && mode.DisplayPaced(0, chain_flags, 0)
+                     && mode.DisplayPaced(0, 0, present_flags) && legacy_frontend.Present(0, 0) == S_OK
+                     && bound.source == source + (prepared ? 1 : 0), message);
+  };
+  if (!check_fullscreen(true, "a windowed physical receiver keeps preparing after a fullscreen request")) return 1;
+  fixture.proxy.Set(11, +[](cases::Mock::Com*, BOOL* actual, IDXGIOutput**) -> HRESULT {
+    *actual = TRUE;
+    return S_OK;
+  });
+  if (!check_fullscreen(false, "a physical exclusive transition disables the prepare callback")) return 1;
+  fixture.proxy.Set(11, +[](cases::Mock::Com*, BOOL*, IDXGIOutput**) -> HRESULT { return E_FAIL; });
+  if (!check_fullscreen(false, "unreadable exclusive state keeps the host writer without starting replacement")) return 1;
+  if (!check(legacy_frontend.SetFullscreenState(FALSE, nullptr) == S_OK && check_replacement(false),
+             "an unconfirmed windowed request cannot start replacement")) return 1;
+  fixture.proxy.Set(11, +[](cases::Mock::Com*, BOOL* actual, IDXGIOutput**) -> HRESULT {
+    *actual = FALSE;
+    return S_OK;
+  });
+  const auto previous_source = bound.source;
+  if (!check(legacy_frontend.ResizeBuffers(0, 40, 40, game.Format, game.Flags) == S_OK
+                 && check_replacement(true) && legacy_frontend.Present(0, 0) == S_OK && bound.source == previous_source + 1,
+             "resize confirms the windowed receiver and restores both replacement and prepare")) return 1;
+  fixture.proxy.Set(11, +[](cases::Mock::Com* object, BOOL*, IDXGIOutput**) -> HRESULT {
+    object->Set(11, +[](cases::Mock::Com*, BOOL* actual, IDXGIOutput**) -> HRESULT {
+      *actual = FALSE;
+      return S_OK;
+    });
+    return E_FAIL;
+  });
+  return check_fullscreen(true, "recover a transient first fullscreen query at the same application transition") ? 0 : 1;
 }
 
 inline int RunPacedReceptionCase(UINT outputs, UINT physical_buffers, bool pace_output = true) {

@@ -1660,9 +1660,8 @@ inline void ApplyCapturedComputeState(
     // proxies are unwrapped for a native list: the Streamline fallback
     // injects on the native list of a session whose hooks were installed
     // from the game's proxy (dlss5_gpu S-world; until v7.0.0-alpha47 this
-    // replayed ReShade's proxy objects to D3D12 as heaps).  A proxy list is
-    // handed what the shadow holds; the native-to-proxy direction has no
-    // conversion and the envelope logs it.
+    // replayed ReShade's proxy objects to D3D12 as heaps). The envelope
+    // replays on a proxy list only when the shadow observed proxy heaps.
     // The array is never NULL: the D3D12 debug layer rejects one even with
     // count 0 ("pDescriptorHeaps cannot be NULL"), so the empty set restores
     // through entries the runtime does not read (v6.7.0, sentinel audit).

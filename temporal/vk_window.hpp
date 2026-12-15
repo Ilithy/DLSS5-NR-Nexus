@@ -664,7 +664,7 @@ inline bool CreateTemporalSwapchain(void*, const vulkan_backend::Device* device,
     if (independent_dxgi_backend.load(std::memory_order_relaxed) == kNvidiaVfgEngine
         && independent_fg_enabled.load(std::memory_order_relaxed) != 0) {
       window->fg_startup = Startup::UNSUPPORTED;
-    } else if (!EffectiveIndependentFgEnabled()) {
+    } else if (!EstimatedIndependentFgEnabled()) {
       window->fg_startup = Startup::NOT_REQUESTED;
     } else if (window->module == nullptr && companion == Companion::MISSING_OR_INCOMPATIBLE) {
       window->fg_startup = Startup::MISSING_COMPONENTS;
@@ -838,7 +838,7 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
   bool edited = false;
   const bool active = temporal_callbacks_active.load(std::memory_order_acquire);
   const bool allow_estimation = TemporalGuideEstimationEnabled();
-  const bool fg = active && allow_estimation && window->proxy != nullptr && EffectiveIndependentFgEnabled();
+  const bool fg = active && allow_estimation && window->proxy != nullptr && EstimatedIndependentFgEnabled();
   stage_plan::Plan plan;
   {
     std::shared_lock lock(present_restore_configuration.mutex);
@@ -1160,7 +1160,7 @@ inline VkResult AroundHostPresent(PFN_vkQueuePresentKHR real, VkQueue queue, con
     return real(queue, original);
   }
   const bool nr = enabled.load(std::memory_order_relaxed) && hook_point.load(std::memory_order_relaxed) == kHookPresent;
-  const bool fg = EffectiveIndependentFgEnabled();
+  const bool fg = EstimatedIndependentFgEnabled();
   const bool request_dlaa = EffectiveNativeDlaaEnabled() && !NrYieldsToForeign();
   if (!nr && !fg && !request_dlaa) return real(queue, original);
   HostPresentScope scoped{.queue = queue};
@@ -1320,7 +1320,7 @@ inline VkResult PresentTemporalFrame(PresentWindow* window, VkQueue native_queue
   auto request = original;
   auto& slot = window->images[request.pImageIndices[0]];
   const bool fg = temporal_callbacks_active.load(std::memory_order_acquire) && window->proxy != nullptr
-      && EffectiveIndependentFgEnabled();
+      && EstimatedIndependentFgEnabled();
   const auto submit = reinterpret_cast<PFN_vkQueueSubmit>(window->device.device_proc(window->device.device, "vkQueueSubmit"));
   const PreparedPresent* upstream = nullptr;
   if (const auto* scoped = host_present_scope; scoped != nullptr && scoped->queue == native_queue) {

@@ -610,7 +610,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
     if (device != nullptr && device->get_api() == reshade::api::device_api::vulkan && owner->get_back_buffer_count() != 0) {
       const auto observation = vk::ReadPresentOutputReceipt(reinterpret_cast<VkDevice>(device->get_native()),
           reinterpret_cast<VkImage>(owner->get_current_back_buffer().handle));
-      if (EffectiveIndependentFgEnabled() && observation.independent_attached) {
+      if (EstimatedIndependentFgEnabled() && observation.independent_attached) {
         output_rates = {.submitted = observation.submitted_fps, .accepted_multiplier = observation.accepted_multiplier,
                         .independent_attached = true};
       }

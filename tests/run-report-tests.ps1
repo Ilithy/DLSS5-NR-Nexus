@@ -36,6 +36,7 @@ foreach ($name in $sources) {
     $includes = @($SourceRoot, "$HostRoot/external/json/include")
     $libraries = @()
     if ($name -eq 'report_flow_tests') {
+        $arguments += '/DWIN32=1'
         $includes = $projectInputs.Includes
         $libraries = @($projectInputs.Libraries) + @('d3d11.lib','d3d12.lib','dxgi.lib','dxguid.lib','psapi.lib','d3dcompiler.lib')
     }

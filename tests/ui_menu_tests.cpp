@@ -349,108 +349,28 @@ extern "C" __declspec(dllexport) void ReShadeSetConfigValue(
   }
 }
 
-int main() {
-  std::setvbuf(stdout, nullptr, _IONBF, 0);
-  std::puts("production menu phase=initialize");
-  const auto profile_fixture_root = std::filesystem::current_path() / L"profile-fixture-local";
-  std::filesystem::create_directories(profile_fixture_root);
-  SetEnvironmentVariableW(L"LOCALAPPDATA", profile_fixture_root.c_str());
-  try {
-    IMGUI_CHECKVERSION();
-    ImGui::CreateContext();
-    reshade::internal::get_reshade_module_handle(GetModuleHandleW(nullptr));
-    ImGui::GetCurrentContext()->TestEngineHookItems = true;
-    ImGuiIO& io = ImGui::GetIO();
-    io.IniFilename = nullptr;
-    io.DisplaySize = ImVec2(1800.f, 1300.f);
-    io.DeltaTime = 1.f / 60.f;
-    ImFontGlyphRangesBuilder ranges_builder;
-    ranges_builder.AddRanges(io.Fonts->GetGlyphRangesDefault());
-    for (const auto& language : ui::kLanguages) {
-      for (const auto& entry : language.table) {
-        ranges_builder.AddText(entry.en);
-        ranges_builder.AddText(entry.text);
-      }
+void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
+  // Exercise the production loader before it has a chance to migrate or
+  // stamp defaults into a fresh section. All writes stay in the fixture's INI.
+  const auto load_theme_case = [&](const char* content, ui::ThemeId expected) {
+    WritePrivateProfileStringA(nullptr, nullptr, nullptr, ".\\ReShade.ini");
+    if (content != nullptr) {
+      std::ofstream("ReShade.ini", std::ios::trunc | std::ios::binary) << content;
+    } else {
+      std::filesystem::remove("ReShade.ini");
     }
-    ranges_builder.AddText("\xef\x80\x8c\xef\x81\xb1\xef\x80\x8d\xef\x84\x8c\xef\x83\xa2");
-    ranges_builder.AddText("中文电影画质_日本語_한국어_é_作者_Élodie_日本_巫师3_Witcher_中文描述，混合 café／한글／e\xcc\x81");
-    ranges_builder.AddText("我的夜景方案（自定义）");
-    ImVector<ImWchar> ranges;
-    ranges_builder.BuildRanges(&ranges);
-    const char* font_path = "C:/Windows/Fonts/msyh.ttc";
-    if (!std::filesystem::exists(font_path)) {
-      font_path = "C:/Windows/Fonts/segoeui.ttf";
+    WritePrivateProfileStringA(nullptr, nullptr, nullptr, ".\\ReShade.ini");
+    runtime::ui_theme_choice = ui::ThemeId::MIDNIGHT_OLED;
+    runtime::LoadConfiguration();
+    if (runtime::ui_theme_choice.load() != expected) {
+      std::printf("theme load case: expected=%s actual=%s ini=%s\n", ui::GetTheme(expected).slug,
+                  ui::GetTheme(runtime::ui_theme_choice.load()).slug, (content != nullptr ? content : "<missing file>"));
     }
-    io.Fonts->AddFontFromFileTTF(font_path, 18.f, nullptr, ranges.Data);
-    // Use real glyph widths for the supported scripts even on a Chinese
-    // Windows install. These are fixture-only fonts, never shipped assets.
-    ImFontConfig fallback;
-    fallback.MergeMode = true;
-    for (const char* path : {"C:/Windows/Fonts/segoeui.ttf", "C:/Windows/Fonts/malgun.ttf",
-                             "C:/Windows/Fonts/leelawui.ttf"}) {
-      if (std::filesystem::exists(path)) {
-        io.Fonts->AddFontFromFileTTF(path, 18.f, &fallback, ranges.Data);
-      }
-    }
-    ImFont* latin_only_font = io.Fonts->AddFontDefault();
-    unsigned char* atlas;
-    int atlas_width, atlas_height;
-    io.Fonts->GetTexDataAsRGBA32(&atlas, &atlas_width, &atlas_height);
-    io.Fonts->SetTexID(1);
-    runtime::ui_welcomed = true;
-    renodx::addons::dlss5::gpu_timers::comparison_settings = runtime::comparison_ui::CaptureSettings;
-    runtime::ui_language_choice = 1;
-    runtime::direct_runtime_requirements.file_version = "310.9.16.0";
-    runtime::direct_runtime_requirements.dual_models = true;
-    // Synthetic capability evidence for menu interaction, never a GPU claim.
-    runtime::d3d12_present_seen = true;
-    runtime::direct_load_state = runtime::DirectLoadState::Ready;
-    runtime::native_fg_declaration = runtime::NativeFgDeclaration::kOff;
-    runtime::native_fg_public_off = true;
-    const auto* menu_source = reinterpret_cast<const NVSDK_NGX_Handle*>(uintptr_t{0xCA9103});
-    runtime::created_feature_ids[menu_source] = runtime::kFeatureDlss;
-    runtime::EvaluationStagePlan(menu_source);
-    runtime::last_input_width = runtime::last_output_width = 3840;
-    runtime::last_input_height = runtime::last_output_height = 2160;
-    unsigned checks = 0;
-    std::function<void()> capture_failure;
-    const auto check = [&](bool condition, const char* message) {
-      ++checks;
-      if (!condition) {
-        std::fprintf(stderr, "Assertion failed: %s\n", message);
-        try {
-          if (capture_failure) capture_failure();
-        } catch (const std::exception& diagnostic_error) {
-          std::fprintf(stderr, "Capture unavailable: %s\n", diagnostic_error.what());
-        }
-        throw std::runtime_error(message);
-      }
-    };
-#if defined(NR_NEXUS_DEV_CONTROL)
-    if (std::getenv("NR_NEXUS_DEV_CONTROL_ONLY") != nullptr) {
-#include "dev_control_runtime_cases.hpp"
-      ImGui::DestroyContext();
-      return 0;
-    }
-#endif
-    // Exercise the production loader before it has a chance to migrate or
-    // stamp defaults into a fresh section. All writes stay in the fixture's INI.
-    const auto load_theme_case = [&](const char* content, ui::ThemeId expected) {
-      WritePrivateProfileStringA(nullptr, nullptr, nullptr, ".\\ReShade.ini");
-      if (content != nullptr) {
-        std::ofstream("ReShade.ini", std::ios::trunc | std::ios::binary) << content;
-      } else {
-        std::filesystem::remove("ReShade.ini");
-      }
-      WritePrivateProfileStringA(nullptr, nullptr, nullptr, ".\\ReShade.ini");
-      runtime::ui_theme_choice = ui::ThemeId::MIDNIGHT_OLED;
-      runtime::LoadConfiguration();
-      if (runtime::ui_theme_choice.load() != expected) {
-        std::printf("theme load case: expected=%s actual=%s ini=%s\n", ui::GetTheme(expected).slug,
-                    ui::GetTheme(runtime::ui_theme_choice.load()).slug, (content != nullptr ? content : "<missing file>"));
-      }
-      check(runtime::ui_theme_choice.load() == expected, "production loader selected the wrong theme for this INI");
-    };
+    check(runtime::ui_theme_choice.load() == expected, "production loader selected the wrong theme for this INI");
+  };
+  // The independent adaptive process needs the same clean INI, but the
+  // main menu process already exercises the migration and persistence cases.
+  if (!adaptive_only) {
     load_theme_case(nullptr, ui::ThemeId::CYBER_NEON);
     load_theme_case("", ui::ThemeId::CYBER_NEON);
     load_theme_case("[OTHER]\nValue=1\n", ui::ThemeId::CYBER_NEON);
@@ -462,6 +382,45 @@ int main() {
     runtime::edit_reuse_enabled = true;
     load_theme_case((section + "UiTheme=cyber_neon\n").c_str(), ui::ThemeId::CYBER_NEON);
     check(!runtime::edit_reuse_enabled.load(), "an older INI without x2 starts with reuse disabled");
+    {
+      namespace sr = renodx::addons::dlss5::sr;
+      namespace presets = renodx::addons::dlss5::presets;
+      namespace adapter = runtime::preset_ui;
+      check(sr::ReadSettings() == sr::Settings{}, "missing SR keys keep the game in control");
+      const auto& preset = runtime::kSetDlssSrPreset;
+      const auto& quality = runtime::kSetDlssSrQuality;
+      const auto& enabled = runtime::kSetUnifiedDlssSr;
+      const auto previous = runtime::profile_ui::Snapshot();
+      enabled.Commit(1.f);
+      preset.Commit(11.f);
+      quality.Commit(3.f);
+      runtime::LoadConfiguration();
+      const auto active = sr::ReadSettings();
+      check(active == sr::Settings{.enabled = true, .preset = 11, .quality = 2}
+                && previous == runtime::profile_ui::Snapshot(),
+            "SR settings survive configuration reload independently of the NR profile");
+      const auto backup = adapter::Capture(presets::Scope::FULL, adapter::Json::object());
+      const auto page = adapter::DefaultsDocument(0);
+      const auto advanced = adapter::DefaultsDocument(2);
+      for (const auto* field : {&enabled, &preset, &quality}) {
+        check(backup.settings.at(field->key) == adapter::ReadSetting(field->key)
+                  && page.settings.contains(field->key) && !advanced.settings.contains(field->key)
+                  && !runtime::profile_ui::Managed(field->key),
+              "game-specific SR fields are backed up and reset by the Quality page");
+      }
+      const auto* rule = presets::FindRule(preset.key);
+      check(rule != nullptr && adapter::ValidateValue(*rule, 0u) && adapter::ValidateValue(*rule, 13u)
+                && !adapter::ValidateValue(*rule, 9u) && !adapter::ValidateValue(*rule, 11.5),
+            "preset import skips unavailable DLSS model codes and fractional hints");
+      preset.Commit(7.f);
+      quality.Commit(7.f);
+      check(sr::ReadSettings() == active, "invalid choices cannot replace a valid DLSS selection");
+      load_theme_case((section + "UiTheme=cyber_neon\nNRUnifiedDLSSSR=1x\nNRDLSSSRPreset=6\n"
+                         "NRDLSSSRQuality=2.5\nNRIndependentFG=2.5\n").c_str(), ui::ThemeId::CYBER_NEON);
+      check(sr::ReadSettings() == sr::Settings{} && runtime::kSetIndependentFg.Get() == 0.f,
+            "malformed preferences cannot opt in to SR or native-only FG");
+      std::puts("PASS unified DLSS SR settings and game-specific preset scope");
+    }
     // Off and On build the same production loader and request mapping. These
     // assertions cover what is forwarded, not whether a vendor adopted it.
     {
@@ -740,6 +699,44 @@ int main() {
                 && runtime::kSetNativeDlaa.Get() == 1.f && runtime::kSetIndependentFg.Get() == 1.f,
             "explicit master Off persists without overwriting either request");
       std::puts("PASS production guide estimation master configuration and effective requests");
+      runtime::kSetIndependentFg.Commit(2.f);
+      runtime::LoadConfiguration();
+      check(!runtime::TemporalGuideEstimationEnabled() && runtime::RequestedIndependentFgEnabled()
+                && !runtime::EffectiveNativeDlaaEnabled() && !runtime::ExternalIndependentFgGuideFeedEnabled()
+                && runtime::ReadPresentRestoreRaw("NRIndependentFG") == "2",
+            "NRIndependentFG=2 enables native DXGI guides without turning on estimation");
+      runtime::kSetIndependentFg.Commit(1.f);
+      runtime::LoadConfiguration();
+      check(!runtime::RequestedIndependentFgEnabled() && !runtime::TemporalGuideEstimationEnabled(),
+            "the old request stays dormant without estimation");
+      std::puts("PASS NRIndependentFG=2 enables native DXGI guides without turning on estimation");
+      {
+        namespace presets = renodx::addons::dlss5::presets;
+        namespace panel = ui::independent_fg_panel;
+        namespace adapter = runtime::preset_ui;
+        const auto& match = runtime::kSetNativeGuideSingleView;
+        const auto index = runtime::IndependentTemporalParameterIndex(match.key);
+        const auto* rule = presets::FindRule(match.key);
+        check(match.Get() == 0.f && match.fallback == 0.f && index
+                  && !runtime::ParseIndependentTemporalParameterValue(*index, "1x")
+                  && !runtime::ParseIndependentTemporalParameterValue(*index, "2")
+                  && rule && rule->category == presets::FieldRule::COMPATIBILITY
+                  && adapter::ValidateValue(*rule, true) && !adapter::ValidateValue(*rule, 1)
+                  && !runtime::profile_ui::Managed(match.key),
+              "older settings keep strict matching and presets require an explicit compatibility boolean");
+        match.Commit(1.f);
+        match.Store(0.f);
+        runtime::LoadConfiguration();
+        const auto full = adapter::Capture(presets::Scope::FULL, adapter::Json::object());
+        const auto page = adapter::DefaultsDocument(static_cast<int>(panel::Page::FRAME_GENERATION));
+        check(runtime::native_guide_single_view.load() && full.settings.at(match.key) == true
+                  && page.settings.at(match.key) == false && !adapter::DefaultsDocument(2).settings.contains(match.key)
+                  && !runtime::RequestedIndependentFgEnabled() && !runtime::TemporalGuideEstimationEnabled(),
+              "single-view matching survives reload, resets with frame generation and cannot enable it");
+        match.Commit(0.f);
+        check(runtime::ReadPresentRestoreRaw(match.key) == "0", "strict matching can be restored independently");
+        std::puts("PASS DX12 single-view guide matching is explicit and game-specific");
+      }
       check(runtime::RequestedFfxPacing() == temporal::ffx_pacing::Settings{
           .safety_margin_ms = 0.25f, .variance_factor = 0.5f, .hybrid_sleep = true,
           .hybrid_spin_units = 7, .fence_event_wait = true},
@@ -1035,10 +1032,99 @@ int main() {
               && runtime::ui_runtime_monitor_state.offset.y == 0.f
               && runtime::ui_runtime_monitor_state.trend_mask == 0x7f,
           "malformed persisted monitor settings are sanitized without disabling the UI");
-    load_theme_case("", ui::ThemeId::CYBER_NEON);
-    check(runtime::ui_runtime_monitor_state.background_opacity == .8f
-              && !runtime::ui_runtime_monitor_state.trends && runtime::ui_runtime_monitor_state.anchor == -1,
-          "absent monitor settings retain safe defaults and the existing custom geometry model");
+  }
+  load_theme_case("", ui::ThemeId::CYBER_NEON);
+  check(runtime::ui_runtime_monitor_state.background_opacity == .8f
+            && !runtime::ui_runtime_monitor_state.trends && runtime::ui_runtime_monitor_state.anchor == -1,
+        "absent monitor settings retain safe defaults and the existing custom geometry model");
+}
+
+int main() {
+  std::setvbuf(stdout, nullptr, _IONBF, 0);
+  std::puts("production menu phase=initialize");
+  const auto profile_fixture_root = std::filesystem::current_path() / L"profile-fixture-local";
+  std::filesystem::create_directories(profile_fixture_root);
+  SetEnvironmentVariableW(L"LOCALAPPDATA", profile_fixture_root.c_str());
+  try {
+    IMGUI_CHECKVERSION();
+    ImGui::CreateContext();
+    reshade::internal::get_reshade_module_handle(GetModuleHandleW(nullptr));
+    ImGui::GetCurrentContext()->TestEngineHookItems = true;
+    ImGuiIO& io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    io.DisplaySize = ImVec2(1800.f, 1300.f);
+    io.DeltaTime = 1.f / 60.f;
+    ImFontGlyphRangesBuilder ranges_builder;
+    ranges_builder.AddRanges(io.Fonts->GetGlyphRangesDefault());
+    for (const auto& language : ui::kLanguages) {
+      for (const auto& entry : language.table) {
+        ranges_builder.AddText(entry.en);
+        ranges_builder.AddText(entry.text);
+      }
+    }
+    ranges_builder.AddText("\xef\x80\x8c\xef\x81\xb1\xef\x80\x8d\xef\x84\x8c\xef\x83\xa2");
+    ranges_builder.AddText("中文电影画质_日本語_한국어_é_作者_Élodie_日本_巫师3_Witcher_中文描述，混合 café／한글／e\xcc\x81");
+    ranges_builder.AddText("我的夜景方案（自定义）");
+    ImVector<ImWchar> ranges;
+    ranges_builder.BuildRanges(&ranges);
+    const char* font_path = "C:/Windows/Fonts/msyh.ttc";
+    if (!std::filesystem::exists(font_path)) {
+      font_path = "C:/Windows/Fonts/segoeui.ttf";
+    }
+    io.Fonts->AddFontFromFileTTF(font_path, 18.f, nullptr, ranges.Data);
+    // Use real glyph widths for the supported scripts even on a Chinese
+    // Windows install. These are fixture-only fonts, never shipped assets.
+    ImFontConfig fallback;
+    fallback.MergeMode = true;
+    for (const char* path : {"C:/Windows/Fonts/segoeui.ttf", "C:/Windows/Fonts/malgun.ttf",
+                             "C:/Windows/Fonts/leelawui.ttf"}) {
+      if (std::filesystem::exists(path)) {
+        io.Fonts->AddFontFromFileTTF(path, 18.f, &fallback, ranges.Data);
+      }
+    }
+    ImFont* latin_only_font = io.Fonts->AddFontDefault();
+    unsigned char* atlas;
+    int atlas_width, atlas_height;
+    io.Fonts->GetTexDataAsRGBA32(&atlas, &atlas_width, &atlas_height);
+    io.Fonts->SetTexID(1);
+    runtime::ui_welcomed = true;
+    renodx::addons::dlss5::gpu_timers::comparison_settings = runtime::comparison_ui::CaptureSettings;
+    runtime::ui_language_choice = 1;
+    runtime::direct_runtime_requirements.file_version = "310.9.16.0";
+    runtime::direct_runtime_requirements.dual_models = true;
+    // Synthetic capability evidence for menu interaction, never a GPU claim.
+    runtime::d3d12_present_seen = true;
+    runtime::direct_load_state = runtime::DirectLoadState::Ready;
+    runtime::native_fg_declaration = runtime::NativeFgDeclaration::kOff;
+    runtime::native_fg_public_off = true;
+    const auto* menu_source = reinterpret_cast<const NVSDK_NGX_Handle*>(uintptr_t{0xCA9103});
+    runtime::created_feature_ids[menu_source] = runtime::kFeatureDlss;
+    runtime::EvaluationStagePlan(menu_source);
+    runtime::last_input_width = runtime::last_output_width = 3840;
+    runtime::last_input_height = runtime::last_output_height = 2160;
+    unsigned checks = 0;
+    std::function<void()> capture_failure;
+    const auto check = [&](bool condition, const char* message) {
+      ++checks;
+      if (!condition) {
+        std::fprintf(stderr, "Assertion failed: %s\n", message);
+        try {
+          if (capture_failure) capture_failure();
+        } catch (const std::exception& diagnostic_error) {
+          std::fprintf(stderr, "Capture unavailable: %s\n", diagnostic_error.what());
+        }
+        throw std::runtime_error(message);
+      }
+    };
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (std::getenv("NR_NEXUS_DEV_CONTROL_ONLY") != nullptr) {
+#include "dev_control_runtime_cases.hpp"
+      ImGui::DestroyContext();
+      return 0;
+    }
+#endif
+    const bool adaptive_only = std::getenv("NR_NEXUS_ADAPTIVE_UI_ONLY") != nullptr;
+    InitializeMenuConfiguration(adaptive_only, check);
     runtime::ui_welcomed = true;
     runtime::ui_language_choice = 1;
     float panel_width = 1000.f;
@@ -1428,7 +1514,7 @@ int main() {
       ImGui::DestroyContext();
       return 0;
     }
-    if (std::getenv("NR_NEXUS_ADAPTIVE_UI_ONLY") != nullptr) {
+    if (adaptive_only) {
       {
         namespace adaptive = renodx::addons::dlss5::adaptive_resolution;
         const auto saved_api = runtime::stage_source_api.exchange(renodx::addons::dlss5::capability::Api::VULKAN);

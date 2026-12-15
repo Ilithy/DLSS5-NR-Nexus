@@ -338,6 +338,7 @@ class FrontendDx12 final : public IDXGISwapChain4 {
   backend::XeFGSelectBaseWithFlagsDx12 xefg_select_base_with_flags = nullptr;
   backend::standalone_xefg_output::ResizeBuffersRouteDx12 xefg_resize_buffers;
   backend::standalone_xefg_output::OutputChangeRouteDx12 xefg_output_change;
+  UINT xefg_application_buffers = 0;
   UINT application_waitable_flag = 0;
   backend::VisibleDisplayCadence display_cadence;
   void* window_owner = nullptr;
@@ -441,7 +442,8 @@ class FrontendDx12 final : public IDXGISwapChain4 {
         }
       }
       application_waitable_flag = info.window.description->Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
-      if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))) || !ResetStorage()) return;
+      if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))
+          || !ResetStorage(info.window.description->BufferCount)) return;
       initialized = true;
       counted = true;
       std::unique_lock lock(frontend_registry.mutex);
@@ -713,9 +715,16 @@ class FrontendDx12 final : public IDXGISwapChain4 {
     return S_OK;
   }
 
-  bool ResetStorage() try {
+  bool ResetStorage(UINT initial_count = 0) try {
     if (swapchain == nullptr || FAILED(swapchain->GetDesc1(&description))) return false;
     if (nvidia_vfg_output && application_format != description.Format) return false;
+    // A managed XeFG receiver can own fewer physical buffers than the game.
+    // Its host and SDK writers share that receiver but never index it with the game's index.
+    if (initial_count != 0 && xefg_resize_buffers.resize != nullptr && initial_count != description.BufferCount) {
+      if (initial_count < 2 || initial_count > DXGI_MAX_SWAP_CHAIN_BUFFERS) return false;
+      xefg_application_buffers = initial_count;
+    }
+    if (xefg_application_buffers != 0) description.BufferCount = xefg_application_buffers;
     accepted_color.Reset();
     slots.clear();
     fg_slot_count = std::max(3u, description.BufferCount + 1u);
@@ -1275,6 +1284,11 @@ class FrontendDx12 final : public IDXGISwapChain4 {
         && (flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) != application_waitable_flag) {
       return DXGI_ERROR_INVALID_CALL;
     }
+    if (xefg_application_buffers != 0) {
+      if (count != 0 && count != xefg_application_buffers) return DXGI_ERROR_INVALID_CALL;
+      // DXGI zero preserves each receiver's own count, including during a host handoff.
+      count = 0;
+    }
     if (!backend::SupportsResizeBufferCount(swapchain.Get(), count)) return DXGI_ERROR_INVALID_CALL;
     for (const auto& buffer : application_buffers) {
       if (buffer == nullptr) continue;
@@ -1299,6 +1313,7 @@ class FrontendDx12 final : public IDXGISwapChain4 {
         color_space = DefaultVfgColorSpace(requested_format);
       }
       application_format = requested_format;
+      if (exclusive && xefg_handoff.select_base != nullptr) exclusive = !XeFGOutputMode().Windowed();
       initialized = ResetStorage();
     }
     const auto recovery = RecoverWindow();
@@ -1380,18 +1395,30 @@ class FrontendDx12 final : public IDXGISwapChain4 {
     return S_OK;
   }
   HRESULT STDMETHODCALLTYPE GetParent(REFIID iid, void** value) override { return swapchain->GetParent(iid, value); }
-  void UpdateFullscreenMode(bool requested) noexcept {
-    BOOL actual = FALSE;
-    // Requests can be implemented as a windowed transition. Read the marked
-    // VFG physical chain before applying the existing exclusive-mode guard.
-    exclusive = (nvidia_vfg_output && swapchain->GetFullscreenState(&actual, nullptr) == S_OK) ? actual != FALSE : requested;
+  backend::standalone_xefg_output::FullscreenMode XeFGOutputMode() noexcept {
+    namespace staged = backend::standalone_xefg_output;
+    staged::FullscreenMode mode;
+    UINT size = sizeof(mode);
+    if (swapchain->GetPrivateData(staged::FULLSCREEN_MODE_DXGI, &size, &mode) == S_OK && size == sizeof(mode)) return mode;
+    // Older receivers expose only the DXGI query.
+    return staged::ReadFullscreenMode(swapchain.Get(), true);
+  }
+  void UpdateFullscreenMode(bool requested, HRESULT set_result = S_OK) noexcept {
+    namespace staged = backend::standalone_xefg_output;
+    const bool managed_xefg = xefg_handoff.select_base != nullptr;
+    staged::FullscreenMode mode{.exclusive = requested};
+    if (SUCCEEDED(set_result)) {
+      if (managed_xefg) mode = XeFGOutputMode();
+      else if (nvidia_vfg_output) mode = staged::ReadFullscreenMode(swapchain.Get(), requested);
+      exclusive = managed_xefg ? !mode.Windowed() : mode.exclusive;
+    }
   }
   HRESULT STDMETHODCALLTYPE SetFullscreenState(BOOL enabled, IDXGIOutput* output) override {
     std::unique_lock lock(present_mutex);
     if (const auto result = BeginWindowChange(); FAILED(result)) return result;
     const auto result = swapchain->SetFullscreenState(enabled, output);
+    UpdateFullscreenMode(enabled != FALSE, result);
     if (SUCCEEDED(result)) {
-      UpdateFullscreenMode(enabled != FALSE);
       if (nvidia_vfg_output) {
         accepted_color.Reset();
       }
@@ -1406,6 +1433,7 @@ class FrontendDx12 final : public IDXGISwapChain4 {
     const auto result = swapchain->GetDesc(value);
     if (SUCCEEDED(result)) {
       value->BufferDesc.Format = application_format;
+      if (xefg_application_buffers != 0) value->BufferCount = xefg_application_buffers;
       if (application_latency_chain != nullptr) {
         value->Flags = (value->Flags & ~DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) | application_waitable_flag;
       }
@@ -1428,6 +1456,7 @@ class FrontendDx12 final : public IDXGISwapChain4 {
     const auto result = swapchain->GetDesc1(value);
     if (SUCCEEDED(result)) {
       value->Format = application_format;
+      if (xefg_application_buffers != 0) value->BufferCount = xefg_application_buffers;
       if (application_latency_chain != nullptr) {
         value->Flags = (value->Flags & ~DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) | application_waitable_flag;
       }

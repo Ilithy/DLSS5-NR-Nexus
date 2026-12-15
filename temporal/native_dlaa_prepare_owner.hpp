@@ -9,6 +9,7 @@
 #include <memory>
 #include <thread>
 
+#include "../temporal_client.hpp"
 #include "native_dlaa_present_dx12.hpp"
 
 namespace renodx::addons::dlss5::native_dlaa {
@@ -44,9 +45,11 @@ class PreparedFeatureOwnerDx12 {
         hr = device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, work->allocator.Get(), nullptr,
                                        IID_PPV_ARGS(&work->commands));
       }
-      if (SUCCEEDED(hr)) {
-        hr = device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&work->fence));
-      }
+      // Prepare and bind through the SDK's recording device. Only the
+      // native list and a queue-side fence go to the actual DIRECT queue.
+      Microsoft::WRL::ComPtr<ID3D12Device> queue_device;
+      if (SUCCEEDED(hr)) hr = work->queue->GetDevice(IID_PPV_ARGS(&queue_device));
+      if (SUCCEEDED(hr)) hr = queue_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&work->fence));
       if (FAILED(hr)) {
         work->status = {.hresult = hr, .reason = "feature_preparation_recording_unavailable"};
         return;
@@ -64,7 +67,9 @@ class PreparedFeatureOwnerDx12 {
         // Nothing was recorded. Release the SDK parameters without waiting for
         // the output to close, but keep ownership if retirement takes over.
         while (!work->retiring.load(std::memory_order_acquire)) {
-          if (ContextDx12::Destroy(&work->context).result != Result::BUSY) break;
+          const auto retired = ContextDx12::Destroy(&work->context);
+          if (retired.result == Result::RELEASE_FAILED) work->status = retired;
+          if (retired.result != Result::BUSY) break;
           std::this_thread::sleep_for(std::chrono::milliseconds(4));
         }
         return;
@@ -132,8 +137,7 @@ class PreparedFeatureOwnerDx12 {
     }
     if (!work->recorded || work->submitted || work->unproven) return work->status;
 
-    ID3D12CommandList* list[]{work->commands.Get()};
-    queue->ExecuteCommandLists(1, list);
+    temporal_backend::client::ExecuteSceneEditDx12(queue, work->commands.Get());
     const auto hr = queue->Signal(work->fence.Get(), 1);
     // After Execute, a failed Signal is not an abandoned recording. Keep
     // the list, the actual session and any unresolved references together.
@@ -170,15 +174,18 @@ class PreparedFeatureOwnerDx12 {
         return {.result = Result::FAILED, .reason = "feature_preparation_retirement_unconfirmed"};
       }
       const auto discarded = work.context->Discard(PREPARATION_RECORDING);
-      if (discarded.result != Result::READY) return discarded;
+      if (!discarded.RetirementComplete()) return discarded;
+      if (discarded.result == Result::RELEASE_FAILED) work.status = discarded;
       work.unresolved = false;
     }
     if (work.context != nullptr) {
       const auto destroyed = ContextDx12::Destroy(&work.context);
-      if (destroyed.result != Result::READY) return destroyed;
+      if (!destroyed.RetirementComplete()) return destroyed;
+      if (destroyed.result == Result::RELEASE_FAILED) work.status = destroyed;
     }
+    const auto retired = (work.status.result == Result::RELEASE_FAILED ? work.status : ready);
     work_.reset();
-    return ready;
+    return retired;
   }
 };
 

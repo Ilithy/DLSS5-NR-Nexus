@@ -13,6 +13,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
+#include <cstring>
 #include <deque>
 #include <memory>
 #include <mutex>
@@ -706,8 +707,10 @@ class SwapChain final : public IDXGISwapChain4 {
   // The caller preserves the registered texture contents until the relay or
   // host has finished reading them. A physically accepted retry needs only
   // the application receipt, which S_FALSE reports without resubmitting.
-  HRESULT RegisterRelaySource(const standalone_xefg::sdk_direct::RelaySource& source, const BaseFrame& base) noexcept {
+  HRESULT RegisterRelaySource(const standalone_xefg::sdk_direct::RelaySource& source, const BaseFrame& base,
+                              ApplicationFrameIdentityDxgi application = {}) noexcept {
     if (!RequiresRelaySourceOwnership() || source.present_id == 0 || source.sequence == 0
+        || (application.buffer_generation == 0) != (application.application_attempt == 0)
         || base.image == nullptr || base.ready_fence == nullptr || base.source_sequence != source.sequence
         || (base.flags & DXGI_PRESENT_TEST) != 0) return E_INVALIDARG;
     auto& output = *timing_->physical_;
@@ -718,7 +721,8 @@ class SwapChain final : public IDXGISwapChain4 {
     if (!relay_sources_.empty()) {
       const auto& last = relay_sources_.back();
       if (last.source == source) {
-        if (last.base.delivery != BaseDelivery::PREPARING || last.base.image != base.image
+        if (!last_relay_admission_ || last_relay_admission_->application != application
+            || last.base.delivery != BaseDelivery::PREPARING || last.base.image != base.image
             || last.base.ready_fence != base.ready_fence || last.base.ready_value != base.ready_value
             || last.base.interval != base.interval || last.base.flags != base.flags
             || last.base.color_version != base.color_version) return DXGI_ERROR_INVALID_CALL;
@@ -727,8 +731,8 @@ class SwapChain final : public IDXGISwapChain4 {
       }
       if (last.base.delivery == BaseDelivery::PREPARING) return DXGI_ERROR_INVALID_CALL;
     }
-    if (last_relay_source_.has_value() && (source.epoch < last_relay_source_->epoch
-        || (source.epoch == last_relay_source_->epoch && source.sequence <= last_relay_source_->sequence))) {
+    const RelayAdmission admission{source, application};
+    if (last_relay_admission_ && !admission.Follows(*last_relay_admission_)) {
       return DXGI_ERROR_INVALID_CALL;
     }
     try {
@@ -743,7 +747,7 @@ class SwapChain final : public IDXGISwapChain4 {
     } catch (...) {
       return E_OUTOFMEMORY;
     }
-    last_relay_source_ = source;
+    last_relay_admission_ = admission;
     return S_OK;
   }
 
@@ -1166,6 +1170,19 @@ class SwapChain final : public IDXGISwapChain4 {
     return physical_->SetPrivateDataInterface(name, data);
   }
   HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID name, UINT* size, void* data) override {
+    if (name == FULLSCREEN_MODE_DXGI) {
+      if (size == nullptr) return E_INVALIDARG;
+      const auto capacity = *size;
+      *size = sizeof(FullscreenMode);
+      if (data == nullptr) return S_OK;
+      if (capacity < *size) return DXGI_ERROR_MORE_DATA;
+      // The managed DX12 frontend queries this after a mode change and
+      // after a resize while blocked. Publish one answer to both owners.
+      std::unique_lock lock(present_mutex_);
+      if (!fullscreen_.Windowed()) fullscreen_ = ReadFullscreenMode(physical_.Get(), true);
+      std::memcpy(data, &fullscreen_, sizeof(fullscreen_));
+      return S_OK;
+    }
     if (name == PROXY_LIFETIME_DATA) {
       if (size == nullptr) return E_INVALIDARG;
       std::lock_guard lock(work_mutex_);
@@ -1212,6 +1229,10 @@ class SwapChain final : public IDXGISwapChain4 {
     return result;
   }
   UINT STDMETHODCALLTYPE GetCurrentBackBufferIndex() override { return staged_.Current(); }
+  FullscreenMode OutputMode() noexcept {
+    std::shared_lock lock(present_mutex_);
+    return fullscreen_;
+  }
   HRESULT STDMETHODCALLTYPE SetFullscreenState(BOOL enabled, IDXGIOutput* target) override {
     if (!enabled && target == nullptr && timing_->physical_ != nullptr) {
       std::unique_lock present(present_mutex_);
@@ -1237,14 +1258,14 @@ class SwapChain final : public IDXGISwapChain4 {
           streamline_disabled_through_ = pending_through;
         }
         const auto result = physical_->SetFullscreenState(FALSE, nullptr);
-        if (result == S_OK) fullscreen_ = false;
+        if (result == S_OK) fullscreen_ = {.query = S_OK};
         return result;
       }
     }
     return ChangeOutput([&] {
       const auto result = physical_->SetFullscreenState(enabled, target);
       if (SUCCEEDED(result)) {
-        fullscreen_ = enabled != FALSE;
+        fullscreen_ = ReadFullscreenMode(physical_.Get(), enabled != FALSE);
       }
       return result;
     });
@@ -1556,6 +1577,26 @@ class SwapChain final : public IDXGISwapChain4 {
     bool known_range = false;
   };
 
+  struct RelayAdmission {
+    standalone_xefg::sdk_direct::RelaySource source;
+    ApplicationFrameIdentityDxgi application;
+
+    bool Follows(const RelayAdmission& previous) const noexcept {
+      // Guided frames and B-only frames can belong to different temporal
+      // histories. A given frontend always uses one physical ordering clock.
+      if (application.buffer_generation != 0) {
+        return previous.application.buffer_generation != 0
+            && (application.buffer_generation > previous.application.buffer_generation
+                || (application.buffer_generation == previous.application.buffer_generation
+                    && application.application_attempt > previous.application.application_attempt));
+      }
+      // ABI v5 frontends without the optional route only carry logical IDs.
+      return previous.application.buffer_generation == 0
+          && (source.epoch > previous.source.epoch
+              || (source.epoch == previous.source.epoch && source.sequence > previous.source.sequence));
+    }
+  };
+
   struct RelaySourceReceipt {
     standalone_xefg::sdk_direct::RelaySource source;
     BaseFrame base;
@@ -1804,8 +1845,7 @@ class SwapChain final : public IDXGISwapChain4 {
     }
     if (timing_->physical_ != nullptr && !timing_->physical_->CanPresent(this)) return DXGI_ERROR_INVALID_CALL;
     if (const auto error = timing_->Failure(); FAILED(error)) return error;
-    item.display_paced = (interval != 0 || fullscreen_ || (chain_flags_ & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) == 0
-                          || (flags & DXGI_PRESENT_ALLOW_TEARING) == 0);
+    item.display_paced = fullscreen_.DisplayPaced(interval, chain_flags_, flags);
     bool at_wrap = false;
     for (;;) {
       std::unique_lock work(work_mutex_, std::defer_lock);
@@ -2503,7 +2543,7 @@ class SwapChain final : public IDXGISwapChain4 {
   // lock inside submission, away from the physical Present call.
   std::mutex relay_images_mutex_;
   std::deque<RelaySourceReceipt> relay_sources_;
-  std::optional<standalone_xefg::sdk_direct::RelaySource> last_relay_source_;
+  std::optional<RelayAdmission> last_relay_admission_;
   std::thread worker_;
   size_t head_ = 0;
   size_t pending_ = 0;
@@ -2525,7 +2565,7 @@ class SwapChain final : public IDXGISwapChain4 {
   std::atomic<ULONG> references_{1};
   std::atomic_uint64_t epoch_{1};
   UINT chain_flags_ = 0;
-  bool fullscreen_ = false;
+  FullscreenMode fullscreen_{.query = S_OK};  // Wrap accepts only a windowed receiver.
   bool presenting_ = false;
   bool capacity_pressure_ = false;
   bool waiting_for_confirmation_ = false;

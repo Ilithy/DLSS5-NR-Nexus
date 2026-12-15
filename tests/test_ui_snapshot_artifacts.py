@@ -59,7 +59,7 @@ class SnapshotArtifacts(unittest.TestCase):
 
     def complete_doc_registry(self):
         entries = []
-        for role in sorted(snapshots.REQUIRED_DOC_ROLES):
+        for role in sorted(snapshots.REQUIRED_DOC_ROLES | {'dlss-sr'}):
             for language in (1, 14):
                 identifier = role + ('-zh' if language == 14 else '-en')
                 if role == 'quality' and language == 14:
@@ -168,6 +168,8 @@ class SnapshotArtifacts(unittest.TestCase):
                             previous=self.root / 'candidate')
         self.assertEqual(result['status'], 'complete', result['failures'])
         report = snapshots.read_json(self.root / 'next-docs/docs-report.json')
+        self.assertEqual({(item['language'], item['file']) for item in report['images'] if item['role'] == 'dlss-sr'},
+                         {(1, 'dlss-sr.webp'), (14, 'dlss-sr-zh.webp')})
         item = next(item for item in report['images'] if item['file'] == 'quality-zh.webp')
         self.assertEqual(item['file'], 'quality-zh.webp')
         self.assertFalse(item['changed'])

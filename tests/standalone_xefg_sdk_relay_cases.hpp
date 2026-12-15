@@ -65,7 +65,8 @@ struct Fixture : handoff::Fixture {
 };
 
 template <typename Check>
-void RunOwnedSources(const Check& check, bool fifth_is_base, std::optional<HRESULT> resize_result = {}) {
+void RunOwnedSources(const Check& check, bool fifth_is_base, std::optional<HRESULT> resize_result = {},
+                     bool with_identity = false) {
   const auto require = [&](bool passed, const char* message) {
     check(passed, message);
     return passed;
@@ -116,10 +117,18 @@ void RunOwnedSources(const Check& check, bool fifth_is_base, std::optional<HRESU
                                         physical->DisplayQueue(), host_timing.get(), &host) == S_OK,
              "host B uses separate slots on the same physical chain")) return;
 
+  // Pause interpolation on the second B. Without a temporal ticket the
+  // frontend supplies buffer generation 2 instead of temporal epoch 1.
+  using handoff::backend::ApplicationFrameIdentityDxgi;
+  const auto application = [&](uint64_t attempt) {
+    return with_identity ? ApplicationFrameIdentityDxgi{2, attempt} : ApplicationFrameIdentityDxgi{};
+  };
+  const uint64_t paused_epoch = with_identity ? 2 : 1;
   const auto make_base = [&](uint64_t sequence) {
     staged::BaseFrame result{.ready_fence = fixture.application_progress, .ready_value = sequence,
         .source_sequence = sequence, .color_version = 1,
-        .physical = std::make_shared<sdk::PhysicalGroup>(1, sequence, 1, 16u + static_cast<uint32_t>(sequence), 4)};
+        .physical = std::make_shared<sdk::PhysicalGroup>(sequence == 2 ? paused_epoch : 1, sequence, 1,
+                                                       16u + static_cast<uint32_t>(sequence), 4)};
     const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
     const auto desc = fixture.backbuffers.front()->GetDesc();
     if (FAILED(fixture.graphics_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
@@ -138,7 +147,7 @@ void RunOwnedSources(const Check& check, bool fifth_is_base, std::optional<HRESU
   };
   const direct::RelaySource first{.epoch = 1, .sequence = 1, .present_id = 17};
   const auto first_base = make_base(1);
-  if (!require(receiver->RegisterRelaySource(first, first_base) == S_OK
+  if (!require(receiver->RegisterRelaySource(first, first_base, application(1)) == S_OK
                  && emit(first, Role::FIRST, 0, 4) == S_OK && emit(first, Role::EXTRA, 1, 4) == S_OK
                  && emit(first, Role::EXTRA, 2, 4) == S_OK && emit(first, Role::BASE, 3, 4) == S_OK,
              "the first source claims exactly three I and one B")) return;
@@ -167,9 +176,21 @@ void RunOwnedSources(const Check& check, bool fifth_is_base, std::optional<HRESU
                      && SUCCEEDED(fixture.display_queue->Wait(held_display_read.Get(), 1)),
                  "hold the next old relay read and exhaust its virtual capacity")) return;
   }
-  const direct::RelaySource second{.epoch = 1, .sequence = 2, .present_id = 18};
+  const direct::RelaySource second{.epoch = paused_epoch, .sequence = 2, .present_id = 18};
   const auto old_base = make_base(2);
-  if (!require(receiver->RegisterRelaySource(second, old_base) == S_OK
+  if (with_identity) {
+    check(receiver->RegisterRelaySource(second, old_base, {1, 9}) == DXGI_ERROR_INVALID_CALL
+              && receiver->RegisterRelaySource(second, old_base, application(1)) == DXGI_ERROR_INVALID_CALL
+              && receiver->RegisterRelaySource(second, old_base) == DXGI_ERROR_INVALID_CALL
+              && receiver->RegisterRelaySource(second, old_base, {2, 0}) == E_INVALIDARG,
+          "a new logical source cannot reuse an application attempt, rewind its generation or discard its identity");
+  } else {
+    check(receiver->RegisterRelaySource({.epoch = 0, .sequence = 2, .present_id = 18}, old_base) == DXGI_ERROR_INVALID_CALL
+              && receiver->RegisterRelaySource({.epoch = 1, .sequence = 1, .present_id = 18}, first_base) == DXGI_ERROR_INVALID_CALL
+              && receiver->RegisterRelaySource(second, old_base, {2, 2}) == DXGI_ERROR_INVALID_CALL,
+          "a legacy receiver rejects stale logical sources and cannot switch clocks midstream");
+  }
+  if (!require(receiver->RegisterRelaySource(second, old_base, application(2)) == S_OK
                  && emit(second, fifth_is_base ? Role::BASE : Role::FIRST, 0, fifth_is_base ? 1 : 4) == S_OK
                  && receiver->SubmittedSequence() == 5,
              "the same five physical acceptances can end at either B or I1")) return;
@@ -206,7 +227,8 @@ void RunOwnedSources(const Check& check, bool fifth_is_base, std::optional<HRESU
   }
   const direct::RelaySource third{.epoch = 1, .sequence = 3, .present_id = 19};
   const auto retry_base = make_base(3);
-  if (!require(receiver->RegisterRelaySource(third, retry_base) == S_OK, "register a separate application retry")) return;
+  if (!require(receiver->RegisterRelaySource(third, retry_base, application(3)) == S_OK,
+               "the resumed temporal source follows the paused B in application order")) return;
   const auto before_rejected = fixture.physical_lookups.load();
   check(relay->Present(0, 0) == DXGI_ERROR_WAS_STILL_DRAWING && fixture.physical_lookups == before_rejected,
         "a callback without a recognized source and role cannot acquire a physical buffer");
@@ -222,7 +244,11 @@ void RunOwnedSources(const Check& check, bool fifth_is_base, std::optional<HRESU
   }
   receiver->FinishRelaySource(third, DXGI_ERROR_WAS_STILL_DRAWING);
   if (fifth_is_base) {
-    check(receiver->RegisterRelaySource(third, retry_base) == S_FALSE,
+    if (with_identity) {
+      check(receiver->RegisterRelaySource(third, retry_base, application(4)) == DXGI_ERROR_INVALID_CALL,
+            "a different application cannot reclaim the physical B of a pending retry");
+    }
+    check(receiver->RegisterRelaySource(third, retry_base, application(3)) == S_FALSE,
           "the same retry may acknowledge its already accepted physical B without a second submit");
   }
 
@@ -264,6 +290,10 @@ void RunOwnedSources(const Check& check, bool fifth_is_base, std::optional<HRESU
   }
   if (!require(transferred && retry.PhysicallyAccepted() == fifth_is_base,
              "handoff transfers the exact physical receipt of the unretired application retry")) return;
+  if (with_identity) {
+    check(receiver->RegisterRelaySource(third, retry_base, application(3)) == DXGI_ERROR_INVALID_CALL,
+          "the retired receiver cannot reclaim the application acknowledgement transferred to its host");
+  }
   if (resize_result.has_value()) {
     if (!require(SUCCEEDED(hold->Signal(1))
                      && handoff::Await([&] { return fixture.old_progress->GetCompletedValue() == 1; }),
@@ -901,7 +931,7 @@ void RunRetainedQueueTopology(const Check& check) {
 template <typename Check>
 void Run(const Check& check) {
   RunRetainedQueueTopology(check);
-  RunOwnedSources(check, true);
+  RunOwnedSources(check, true, {}, true);
   RunOwnedSources(check, false);
   RunOwnedSources(check, true, DXGI_ERROR_INVALID_CALL);
   RunOwnedSources(check, true, S_OK);

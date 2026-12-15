@@ -40,6 +40,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     }
     for (int language : {1, 14}) {
       const std::string suffix = (language == 14 ? "-zh" : "-en");
+      scenarios.push_back({.id = "dlss-sr" + suffix, .action = "r7-dlss-sr", .language = language,
+                           .width = (language == 14 ? 620.f : 760.f), .font = 22.f, .passes = 1});
       scenarios.push_back({.id = "frame-generation" + suffix, .page = static_cast<int>(fg_panel::Page::FRAME_GENERATION),
                            .action = "frame-generation-restart", .language = language,
                            .width = (language == 14 ? 620.f : 760.f), .font = 24.f});
@@ -301,6 +303,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
   if (include_docs) {
     for (int language : {1, 14}) {
       const std::string suffix = (language == 14 ? "-zh" : "");
+      scenarios.push_back({.id = "doc-dlss-sr" + suffix, .action = "r7-dlss-sr",
+                           .language = language, .doc_role = "dlss-sr", .passes = 1});
       scenarios.push_back({.id = "doc-updates" + suffix, .page = 3, .action = "updates-complete",
                            .language = language, .doc_role = "updates"});
       for (const auto& [role, page] : {std::pair{"quality", 0}, {"multipass", 1}, {"results", 0},
@@ -386,6 +390,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     if (std::find(registry["expected"].begin(), registry["expected"].end(), scenario.id)
         == registry["expected"].end()) continue;
     const bool round_seven = scenario.action.starts_with("r7-");
+    const bool sr_snapshot = scenario.action == "r7-dlss-sr";
     const bool edit_reuse_snapshot = scenario.action == "edit-reuse-enabled";
     const bool updates_snapshot = scenario.action.starts_with("updates-");
     const bool fg_panel_snapshot = scenario.action == "frame-generation-restart";
@@ -511,7 +516,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                                      &runtime::kSetIndependentFgDynamicTarget,
                                      &runtime::kSetIndependentXeFGDynamic, &runtime::kSetIndependentXeFGDynamicMaximum,
                                      &runtime::kSetIndependentVfgTargetLimit, &runtime::kSetIndependentXeFGTargetLimit,
-                                     &runtime::kSetXeFGTensorCore, &runtime::kSetXeFGStreamline,
+                                     &runtime::kSetXeFGTensorCore, &runtime::kSetXeFGStreamline, &runtime::kSetNativeGuideSingleView,
                                      &runtime::kSetAmdFlowRefinement};
     const size_t fg_setting_count = fg_settings.size() - (amd_flow_snapshot ? 0 : 1);
     const bool nvof_requested = fg_panel_snapshot && scenario.language == 1;
@@ -522,7 +527,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                                           runtime::kSetIndependentVfgMultiplier.fallback, runtime::kSetIndependentVfgModel.fallback,
                                           0.f, runtime::kSetIndependentVfgDynamicMaximum.fallback, 0.f,
                                           0.f, runtime::kSetIndependentXeFGDynamicMaximum.fallback, 0.f, 0.f,
-                                          0.f, 0.f, 0.f};
+                                          0.f, 0.f, 0.f, 0.f};
     std::array<float, fg_settings.size()> saved_fg_settings{};
     std::array<std::array<char, 32>, fg_settings.size()> saved_fg_ini{};
     std::optional<std::string> saved_xefg_multiplier_ini;
@@ -1218,6 +1223,74 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       check(!choice.disabled, "the production option is enabled");
       click(choice);
     };
+    if (sr_snapshot) {
+      namespace sr = renodx::addons::dlss5::sr;
+      const auto& toggle = runtime::kSetUnifiedDlssSr;
+      const auto& preset = runtime::kSetDlssSrPreset;
+      const auto& quality = runtime::kSetDlssSrQuality;
+      const auto initial = profile::Snapshot();
+      const auto toggle_id = ImHashStr("##value", 0, ImHashStr(toggle.key, 0, settings->ID));
+      check(items.contains(toggle_id) && !items.at(toggle_id).disabled, "the SR switch is available on Quality");
+      click(items.at(toggle_id));
+      fit_settings_page();
+      check(sr::enabled.load() && shows_temporal_text(ui::Tr("Waiting for a successful DLSS SR call."))
+                && !shows_temporal_text(ui::Tr("NGX preset report")),
+            "an SR request alone does not claim a successful evaluation");
+      choose_setting(settings, preset, "K");
+      choose_setting(settings, quality, "Balanced");
+      check(sr::ReadSettings() == sr::Settings{.enabled = true, .preset = 11, .quality = 1}
+                && runtime::ReadPresentRestoreRaw(toggle.key) == "1" && runtime::ReadPresentRestoreRaw(preset.key) == "11"
+                && runtime::ReadPresentRestoreRaw(quality.key) == "2" && profile::Snapshot() == initial,
+            "production SR controls persist the preset and mode separately from NR");
+      const bool fsr = scenario.doc_role.empty() && scenario.language == 14;
+      sr::Binding binding{.token = 1, .source = (fsr ? sr::Source::FFX : sr::Source::XESS),
+                          .requested = sr::ReadSettings(), .create_preset = 11, .create_quality = 1,
+                          .render_width = 2227, .render_height = 1253, .output_width = 3840, .output_height = 2160};
+      const auto report_row = [&](const char* label, const std::string& value) {
+        const auto row = std::ranges::find_if(rendered_text, [&](const auto& text) {
+          return text.window == settings && text.text == ui::Tr(label);
+        });
+        return row != rendered_text.end() && std::next(row) != rendered_text.end()
+            && std::next(row)->window == settings && std::next(row)->text == value;
+      };
+      sr::ObserveEvaluation(binding, nullptr, NVSDK_NGX_Result_Success);
+      auto& cache = sr::internal::driver_cache;
+      check(cache.Begin(cache.next_query_ms), "synthetic SR evaluation requests driver feedback");
+      cache.Publish({.available = true, .evaluated = true, .preset = 11});
+      fit_settings_page();
+      check(report_row("NGX preset report", ui::Tr("Not reported"))
+                && report_row("Driver report", std::string(ui::Tr("DLSS SR preset")) + " K")
+                && !shows_temporal_text(ui::Tr("Driver override")),
+            "the driver cannot supply a missing per-feature NGX report");
+      ++binding.token;
+      binding.ngx_preset = 11;
+      sr::ObserveEvaluation(binding, nullptr, NVSDK_NGX_Result_Success);
+      check(cache.Begin(cache.next_query_ms), "the driver can report a mode-only override");
+      cache.Publish({.available = true, .evaluated = true, .quality_overridden = true, .preset = 13, .quality = 2});
+      fit_settings_page();
+      check(report_row("NGX preset report", "K")
+                && shows_temporal_text(ui::Tr("NGX and the driver reported different presets."))
+                && report_row("Driver report", std::string(ui::Tr("DLSS SR preset")) + " M")
+                && report_row("Driver override", std::string(ui::Tr("DLSS SR mode")) + " " + ui::Tr("Quality")),
+            "a quality override neither hides the reported preset nor marks it as overridden");
+      ++binding.token;
+      binding.ngx_preset = 13;
+      binding.ngx_preset_override = true;
+      sr::ObserveEvaluation(binding, nullptr, NVSDK_NGX_Result_Success);
+      check(cache.Begin(cache.next_query_ms), "the driver feedback can refresh");
+      cache.Publish({.available = true, .evaluated = scenario.language != 14, .preset_overridden = true, .preset = 13});
+      fit_settings_page();
+      check(shows_temporal_text(fsr
+                ? "DX12 · FSR -> DLSS SR · 2227x1253 -> 3840x2160"
+                : "DX12 · XeSS -> DLSS SR · 2227x1253 -> 3840x2160"),
+            "the SR source and dimensions use arrows supported by the default font");
+      check(report_row("NGX preset report", std::string("M · ") + ui::Tr("Override applied"))
+                && !shows_temporal_text(ui::Tr("NGX and the driver reported different presets."))
+                && report_row("Driver override", std::string(ui::Tr("DLSS SR preset")) + " M")
+                && shows_temporal_text(std::string("K · ") + ui::Tr("Balanced")),
+            "the requested K and replaced M are distinct in the live menu");
+      interaction = "real SR switch, preset and mode controls with a synthetic driver override";
+    }
     ImGuiID fg_switch_id = 0;
     ImRect motion_bounds;
     const auto multiplier_option_id = [](const ImGuiWindow* window, const runtime::Setting& setting, const char* label) {
@@ -1308,14 +1381,33 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       const auto toggle_id = [&](const runtime::Setting& setting) {
         return ImHashStr("##value", 0, ImHashStr(setting.key, 0, fg_window->ID));
       };
-      check(items.at(toggle_id(runtime::kSetIndependentFg)).disabled
+      check(!items.at(toggle_id(runtime::kSetIndependentFg)).disabled
                 && shows(ui::Tr("Optical flow estimation"))
                 && !shows(ui::Tr("Depth estimator"))
                 && !shows(cap_guidance) && !shows(vfg_guidance)
-                && shows(ui::Tr("Enable optical flow estimation to use independent frame generation.")),
-            "master Off shows the persistent dependency notice and disables the FG switch");
+                && shows(ui::Tr("With estimation off, only frames with game motion and depth can generate extra frames.")),
+            "without estimation the player can explicitly request native-only FG");
+      const auto& single_view = runtime::kSetNativeGuideSingleView;
+      const auto match_id = toggle_id(single_view);
+      const auto* match_warning = ui::Tr(
+          "Multiple views, off-screen rendering or menus can cause a wrong match. Turn this off to require a verified match.");
+      check(items.contains(match_id) && !items.at(match_id).disabled && shows(ui::Tr("Match single-view guides"))
+                && !shows(match_warning) && single_view.Get() == 0.f,
+            "standalone DX12 FSR starts with strict guide matching");
+      click(Item(items.at(match_id)));
+      check(shows(match_warning) && runtime::ReadPresentRestoreRaw(single_view.key) == "1"
+                && !runtime::RequestedIndependentFgEnabled() && !runtime::TemporalGuideEstimationEnabled(),
+            "opting into single-view matching shows the risk without changing the other switches");
+      fg_runtime->device.api = reshade::api::device_api::d3d11;
+      settle();
+      check(!items.contains(match_id) && !shows(match_warning) && single_view.Get() == 1.f,
+            "a DX11 display hides the option even when a DX12 device has been seen");
+      fg_runtime->device.api = reshade::api::device_api::d3d12;
+      settle();
       {
         choose_engine(fg_panel::Engine::NVIDIA_VFG, "AMD FSR");
+        check(!items.contains(match_id) && !shows(match_warning) && single_view.Get() == 1.f,
+              "VFG hides the guide option without overwriting its value");
         const auto& pacing = runtime::kSetVfgPreferDriver;
         const auto& multiplier = runtime::kSetIndependentVfgMultiplier;
         const auto driver_option = multiplier_option_id(fg_window, pacing, "Prefer NVIDIA driver");
@@ -1353,13 +1445,16 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         toggle_fg(false);
         toggle_fg(true);
         choose_engine(fg_panel::Engine::AMD_FSR);
-        check(items.at(toggle_id(runtime::kSetIndependentFg)).disabled,
-              "returning to the installed AMD engine restores its estimation requirement");
+        check(!runtime::RequestedIndependentFgEnabled(), "the VFG request does not opt into native-only AMD FG");
+        click(items.at(toggle_id(runtime::kSetIndependentFg)));
+        check(runtime::RequestedIndependentFgEnabled() && !runtime::TemporalGuideEstimationEnabled()
+                  && runtime::ReadPresentRestoreRaw("NRIndependentFG") == "2",
+              "the FG switch requests game motion and depth without enabling estimation");
       }
       click(items.at(toggle_id(runtime::kSetTemporalGuideEstimation)));
       settle();
       check(runtime::EffectiveIndependentFgEnabled() && !items.at(toggle_id(runtime::kSetIndependentFg)).disabled,
-            "enabling the master restores the dormant independent FG request");
+            "enabling estimation preserves the native-capable independent FG request");
       check(shows(engine_line("AMD FSR")) && !shows(restart_line) && shows(ui::Tr("FG output FPS limit")),
             "the installed AMD engine shows the shared output cap");
       toggle_fg(false);
@@ -1381,6 +1476,10 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       check(!shows("Depth estimator") && !shows("深度估算器") && !shows("DA2 input resolution") && !shows("DA2 推理分辨率"),
             "the generation page omits the retired depth estimator controls");
       choose_engine(fg_panel::Engine::INTEL_XEFG, "NVIDIA VFG");
+      check(items.contains(match_id) && shows(match_warning), "standalone DX12 XeFG shares the same guide option");
+      click(Item(items.at(match_id)));
+      check(!shows(match_warning) && runtime::ReadPresentRestoreRaw(single_view.key) == "0",
+            "the XeFG switch restores strict guide matching");
       check(shows(restart_line) && shows(cap_guidance) && !shows(vfg_guidance),
             "selecting XeSS-FG shows its driver cap tip and the visible restart warning");
       click(find("open_motion_settings"));
@@ -1482,6 +1581,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       const char* priority_combo = "##independent_xefg_display_queue_priority";
       const auto& copy_order = runtime::kSetXeFGDx11CopyOrder;
       const auto copy_order_id = ImHashStr("##value", 0, ImHashStr(copy_order.key, 0, find(priority_combo).window->ID));
+      check(shows(ui::Tr("DX11 copy ordering (experimental)")), "the DX11 copy ordering label retains the experimental notice");
       check(shows(ui::Tr("Requires XeSS-FG 2x with experimental pacing on DX11 Bridge. Frame pacing and camera response can vary by game. "
                          "Restart the game after changing this setting."))
                 && items.at(copy_order_id).disabled == (saved_pacing == 0.f) && copy_order.Get() == 0.f,
@@ -1532,6 +1632,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                 && runtime::kSetIndependentDxgiBackend.Get() == 1,
             "the actual external owner is rendered without changing the saved Intel engine");
       check(!items.contains(xefg_choice("2x")) && !shows(ui::Tr("FG multiplier")) && shows(ui::Tr("FG output FPS limit"))
+                && !items.contains(match_id)
                 && !items.contains(copy_order_id) && !shows(ui::Tr("XeSS-FG display queue priority"))
                 && !items.contains(toggle_id(runtime::kSetXeFGTensorCore)) && !items.contains(toggle_id(runtime::kSetXeFGStreamline))
                 && !shows(ui::Tr("FG engine")),
@@ -1765,6 +1866,13 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                 && shows(ui::Tr("XeSS-FG display queue priority")) && !shows(ui::Tr("NVIDIA VFG model"))
                 && !items.contains(fsr_pacing_id),
             "VFG to Intel switches the editor immediately and preserves the actual VFG owner");
+      check(!runtime::RequestedIndependentFgEnabled() && runtime::IndependentFgEnabledForEngine(runtime::kNvidiaVfgEngine)
+                && shows(ui::Tr(fg_panel::ProgressLabel(fg_panel::Progress::PREPARING))),
+            "a dormant Intel request cannot stop the installed color-only window");
+      click(items.at(ImHashStr("##value", 0, ImHashStr(runtime::kSetIndependentFg.key, 0, window->ID))));
+      check(wait_for_fg_disk(fg_panel::kNativeFgRequest, &fg_panel::Settings::enabled)
+                && !runtime::TemporalGuideEstimationEnabled() && runtime::RequestedIndependentFgEnabled(),
+            "opting into native motion and depth survives the pending engine switch");
       {
         renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
         auto& actual = runtime::present_streams.at(stream_key).temporal_fg_ui;
@@ -1787,6 +1895,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
             "AMD to Intel restores its controls and clears the restart warning on the Intel window");
       select_engine(fg_panel::Engine::NVIDIA_VFG);
       check(shows(restart_line) && shows(ui::Tr(fg_panel::OwnerLabel(fg_panel::Owner::NEXUS_XEFG)))
+                && shows(ui::Tr(fg_panel::ProgressLabel(fg_panel::Progress::PREPARING)))
                 && shows(ui::Tr("NVIDIA VFG model")) && !shows(ui::Tr("XeSS-FG display queue priority"))
                 && runtime::kSetIndependentVfgMultiplier.Get() == 4.f && runtime::kSetIndependentVfgModel.Get() == 2.f,
             "Intel to VFG restores its saved multiplier and model while Intel still owns the output");
@@ -2812,6 +2921,26 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     }
     capture(scenario.id.c_str(), diagnostic, false);
     Json regions = Json::object();
+    if (sr_snapshot) {
+      const auto heading = std::ranges::find_if(rendered_text, [&](const auto& text) {
+        return text.window == settings && text.text == ui::Tr("Processing & compatibility");
+      });
+      const auto first = std::ranges::find_if(rendered_text, [&](const auto& text) {
+        return text.window == settings && text.text == ui::Tr("Unified DLSS SR");
+      });
+      const auto last = std::ranges::find_if(rendered_text, [&](const auto& text) {
+        return text.window == settings && text.text == std::string(ui::Tr("DLSS SR preset")) + " M";
+      });
+      check(heading != rendered_text.end() && first != rendered_text.end() && last != rendered_text.end()
+                && heading->rect.Max.y < first->rect.Min.y && first->rect.Max.y < last->rect.Min.y
+                && settings->InnerClipRect.Contains(heading->rect) && settings->InnerClipRect.Contains(first->rect)
+                && settings->InnerClipRect.Contains(last->rect),
+            "the section heading, SR controls and driver override are visible");
+      // The prominent heading uses the same inset on all sides.
+      const float inset = heading->rect.Min.x - first->rect.Min.x;
+      regions["dlss_sr"] = {first->rect.Min.x, heading->rect.Min.y - inset,
+                             settings->InnerRect.Max.x, last->rect.Max.y + inset};
+    }
     if (spatial_slider_ids[0] != 0) {
       const std::array labels{"Center position X", "Center position Y", "Transition width",
                               "Center area size", "Peripheral sampling density"};
@@ -2917,6 +3046,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     }
     if (!scenario.doc_role.empty()) {
       const std::string region = (scenario.doc_role == "gpu-comparison" ? "gpu_comparison"
+                                  : scenario.doc_role == "dlss-sr" ? "dlss_sr"
                                   : scenario.doc_role == "results" ? "result_controls"
                                   : scenario.doc_role == "updates" ? "updates"
                                   : scenario.doc_role == "presets" ? "library" : "page_body");
@@ -3001,7 +3131,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     }
     if (round_seven) {
       entry["editor"] = {{"passes", scenario.passes}, {"selected_pass", scenario.selected_pass + 1},
-                           {"configuration_commit", false}, {"production_overlay", true}};
+                           {"configuration_commit", sr_snapshot}, {"production_overlay", true}};
     }
     if (cross_stage) {
       const auto plan = runtime::RequestedStagePlan();
@@ -3486,6 +3616,12 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     }
     if (!ImGui::GetCurrentContext()->OpenPopupStack.empty()) ImGui::ClosePopupToLevel(0, true);
     for (const auto& [setting, value] : round_seven_restore) setting->Store(value);
+    if (sr_snapshot) {
+      renodx::addons::dlss5::sr::Forget(renodx::addons::dlss5::sr::Snapshot());
+      runtime::kSetUnifiedDlssSr.Persist();
+      runtime::kSetDlssSrPreset.Persist();
+      runtime::kSetDlssSrQuality.Persist();
+    }
     runtime::nr_adaptive_enabled = saved_adaptive_enabled;
     runtime::nr_adaptive_target_fps = saved_adaptive_target;
     runtime::nr_adaptive_min_scale = saved_adaptive_minimum;

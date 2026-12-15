@@ -40,7 +40,7 @@ $menuExecutable = Join-Path $OutputDirectory 'ui-menu-tests.exe'
 $menuDirectory = Join-Path $OutputDirectory 'menu'
 New-Item -ItemType Directory -Path $menuDirectory | Out-Null
 $sources[0] = Join-Path $SourceRoot 'tests/ui_menu_tests.cpp'
-$arguments = @('/nologo','/std:c++20','/EHsc','/W3','/O2','/MT','/utf-8','/DNOMINMAX','/DRESHADE_ADDON=2',
+$arguments = @('/nologo','/std:c++20','/EHsc','/W3','/O2','/MT','/utf-8','/DNOMINMAX','/DWIN32=1','/DRESHADE_ADDON=2',
     '/DIMGUI_ENABLE_TEST_ENGINE','/bigobj','/Gy','/Gw')
 if ($DevControlOnly -or $MonitorSessionMode -eq 'On') { $arguments += '/DNR_NEXUS_DEV_CONTROL' }
 if ($MonitorSessionMode -eq 'Off') { $arguments += '/UNR_NEXUS_DEV_CONTROL' }

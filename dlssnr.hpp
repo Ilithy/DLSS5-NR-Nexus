@@ -91,6 +91,7 @@
 #include "../../utils/vtable.hpp"
 #include "arg_plausibility.hpp"
 #include "bridge_params.hpp"
+#include "sr/policy.hpp"
 #include "cmd_slots.hpp"
 #include "codec_gain.hpp"
 #include "foveated_nr_dx12.hpp"
@@ -107,6 +108,9 @@
 #include "root_arguments.hpp"
 #include "runtime_lock.hpp"
 #include "runtime_image.hpp"
+#include "sr/driver.hpp"
+#include "sr/ffx_dx12.hpp"
+#include "sr/xess_dx12.hpp"
 #include "nr_model.hpp"
 #include "stage_plan.hpp"
 #include "capability.hpp"
@@ -588,6 +592,11 @@ struct FeatureState {
   uint64_t source_generation = 0;
   Microsoft::WRL::ComPtr<IUnknown> source_device11_identity;
   Microsoft::WRL::ComPtr<IUnknown> source_device12_identity;
+  // Compared only. Do not keep a game proxy alive with an idle create
+  // contract. A waiting DLAA output borrows it at the next successful SR.
+  ID3D12Device* source_recording_device12 = nullptr;
+  std::weak_ptr<native_dlaa::StreamDx12::Output> waiting_dlaa_output;
+  sr::Binding sr_binding;
   uint64_t sr_sequence = 0;
   // A refresh may follow a delivered reuse, so keep one adjacent result.
   std::array<EditReuseMonitorFrame, 2> edit_reuse_monitor;
@@ -2592,6 +2601,7 @@ inline constexpr PreSrSelection nr_before_upscale{};
 // The Present hook point's settings (defaults:: explains each).
 inline std::atomic_uint32_t present_guides = defaults::kPresentGuides;
 inline std::atomic_uint32_t independent_fg_enabled{0};
+inline std::atomic_bool native_guide_single_view{false};
 inline std::atomic_uint32_t native_dlaa_enabled{0};
 inline std::atomic_bool temporal_guide_estimation_enabled{false};
 
@@ -2599,8 +2609,15 @@ inline bool TemporalGuideEstimationEnabled() {
   return temporal_guide_estimation_enabled.load(std::memory_order_relaxed);
 }
 
-inline bool EffectiveIndependentFgEnabled() {
+inline bool EstimatedIndependentFgEnabled() {
   return TemporalGuideEstimationEnabled() && independent_fg_enabled.load(std::memory_order_relaxed) != 0;
+}
+
+inline bool EffectiveIndependentFgEnabled() {
+  const auto request = independent_fg_enabled.load(std::memory_order_relaxed);
+  // Only a new, explicit DXGI request may use native guides with the
+  // estimator off. Preserve the old, dormant preference on upgrade.
+  return request == ui::independent_fg_panel::kNativeFgRequest || (request != 0 && TemporalGuideEstimationEnabled());
 }
 
 inline bool EffectiveNativeDlaaEnabled() {
@@ -2610,8 +2627,8 @@ inline std::atomic_uint32_t independent_dxgi_backend{defaults::kIndependentDxgiB
 inline constexpr uint32_t kNvidiaVfgEngine = static_cast<uint32_t>(ui::independent_fg_panel::Engine::NVIDIA_VFG);
 
 inline bool IndependentFgEnabledForEngine(uint32_t engine) {
-  return independent_fg_enabled.load(std::memory_order_relaxed) != 0
-      && (engine == kNvidiaVfgEngine || TemporalGuideEstimationEnabled());
+  return engine == kNvidiaVfgEngine ? independent_fg_enabled.load(std::memory_order_relaxed) != 0
+                                  : EffectiveIndependentFgEnabled();
 }
 
 inline bool RequestedIndependentFgEnabled() {
@@ -2620,7 +2637,7 @@ inline bool RequestedIndependentFgEnabled() {
 
 inline bool ExternalIndependentFgGuideFeedEnabled() {
   return independent_dxgi_backend.load(std::memory_order_relaxed) != kNvidiaVfgEngine
-      && EffectiveIndependentFgEnabled();
+      && EstimatedIndependentFgEnabled();
 }
 inline std::atomic_uint32_t independent_vfg_multiplier{ui::independent_fg_panel::kDefaultVfgMultiplier};
 inline std::atomic_uint32_t independent_vfg_model{ui::independent_fg_panel::kDefaultVfgModel};
@@ -2639,7 +2656,7 @@ inline std::atomic_bool standalone_xefg_present_pacing{defaults::kStandaloneXeFG
 inline std::atomic_bool standalone_xefg_dx11_copy_order{defaults::kStandaloneXeFGDx11CopyOrder};
 inline std::atomic_bool standalone_xefg_high_priority_display_queue{defaults::kStandaloneXeFGHighPriorityDisplayQueue};
 inline std::atomic_uint32_t standalone_xefg_high_multiplier_pacing{defaults::kStandaloneXeFGHighMultiplierPacing};
-inline constexpr std::array<std::string_view, 38> independent_temporal_parameters{
+inline constexpr std::array<std::string_view, 39> independent_temporal_parameters{
     "NRNativeDlaa", "NRMotionEstimator", "NRAmdAnalysisDetail", "NRAmdAnalysisSize",
     "NRAmdAnalysisWidth", "NRAmdAnalysisPercent", "NRAmdFlowRefinement", "NRNvofPreset", "NRNvofOutputGrid",
     "NRNvofAnalysisWidth", "NRNvofTemporalHints", "NRNvofAnalysisSize", "NRNvofSourcePercent",
@@ -2654,7 +2671,8 @@ inline constexpr std::array<std::string_view, 38> independent_temporal_parameter
     ui::independent_fg_panel::kVfgDynamicKey, ui::independent_fg_panel::kVfgDynamicMaximumKey,
     ui::independent_fg_panel::kDynamicTargetFpsKey,
     ui::independent_fg_panel::kXeFGDynamicKey, ui::independent_fg_panel::kXeFGDynamicMaximumKey,
-    ui::independent_fg_panel::kVfgTargetLimitKey, ui::independent_fg_panel::kXeFGTargetLimitKey};
+    ui::independent_fg_panel::kVfgTargetLimitKey, ui::independent_fg_panel::kXeFGTargetLimitKey,
+    ui::independent_fg_panel::kNativeGuideSingleViewKey};
 inline constexpr size_t kMotionPersistenceCount = 14;
 inline constexpr std::array independent_fg_config_keys{
     "NRIndependentFG", "NRIndependentFGBackend", "NRPresentBlockHudless", "EnableHooks",
@@ -3097,6 +3115,11 @@ struct SuccessfulSrCoreScope {
       Microsoft::WRL::ComPtr<IUnknown> identity;
       if (native_device != nullptr && SUCCEEDED(native_device->QueryInterface(IID_PPV_ARGS(&identity)))) {
         created->second.source_device12_identity = identity;
+        created->second.source_recording_device12 = device;
+        if (auto output = created->second.waiting_dlaa_output.lock()) {
+          if (output->device == native_device) output->recording_device = device;
+          created->second.waiting_dlaa_output.reset();
+        }
         if (const auto current = features.find(handle); current != features.end()) {
           current->second.source_device12_identity = identity;
         }
@@ -4674,11 +4697,15 @@ inline bool NrWaitsForTeardown(ID3D12GraphicsCommandList* command_list) {
   if (!teardown_pending.load(std::memory_order_acquire)) return false;
   bool same_device = false;
   ID3D12Device* device = nullptr;
-  if (direct_device != nullptr
-      && SUCCEEDED(command_list->GetDevice(IID_PPV_ARGS(&device)))
-      && device != nullptr) {
-    same_device =
-        renodx::utils::directx::SameNativeObject(direct_device, device);
+  if (SUCCEEDED(command_list->GetDevice(IID_PPV_ARGS(&device))) && device != nullptr) {
+    if (direct_device != nullptr) {
+      same_device = renodx::utils::directx::SameNativeObject(direct_device, device);
+    } else {
+      // An SR-only session can resume before NR ever owns this device.
+      auto* native = device;
+      renodx::utils::directx::NativeFromReShadeProxy(&native);
+      same_device = native != nullptr && reinterpret_cast<uint64_t>(native) == teardown_device_native.load(std::memory_order_acquire);
+    }
     device->Release();
   }
   if (!same_device) {
@@ -10759,6 +10786,7 @@ inline void CopyMip0(
   command_list->CopyTextureRegion(
       &locations[0], destination_x, destination_y, 0, &locations[1], source_box);
 }
+
 
 // Select the normalization contract for this frame.  Absolute sources use a
 // fixed divisor derived from their calibrated unit contract.  Relative HDR
@@ -23105,17 +23133,18 @@ struct StandaloneSrObservation {
   int64_t returned_ns = 0;
 
   void Finish(NVSDK_NGX_Result result) {
-    if (owner && NVSDK_NGX_SUCCEED(result)) returned_ns = SteadyNowNs();
+    if (configuration != 0 && NVSDK_NGX_SUCCEED(result)) returned_ns = SteadyNowNs();
   }
 };
 
 inline StandaloneSrObservation BeginStandaloneSrObservation(bool source_owner) {
   if (!source_owner || !EffectiveIndependentFgEnabled()) return {};
-  return {.owner = output_framerate::MatchNativeSwapchain(standalone_xefg_frontend.load(std::memory_order_acquire)),
-          .configuration = configuration_generation.load(std::memory_order_relaxed)};
+  // The successful recording's device identifies the physical owner for
+  // both Intel and AMD, including when SR writes an intermediate texture.
+  return {.configuration = configuration_generation.load(std::memory_order_relaxed)};
 }
 
-inline void ObserveStandaloneSrActivity(const StandaloneSrObservation& observation, const void* device,
+inline void ObserveStandaloneSrActivity(StandaloneSrObservation observation, const void* device,
                                          output_framerate::OutputIdentity source_owner, bool d3d11);
 inline void ObserveSuccessfulD3D12SrOutput(const NVSDK_NGX_Handle* handle, const NVSDK_NGX_Parameter* parameters,
                                            bool source_owner, const StandaloneSrObservation& observation);
@@ -23254,7 +23283,8 @@ inline bool ForgetSourceHandleLocked(const NVSDK_NGX_Handle* handle);
 inline void RegisterCreatedFeatureLocked(const NVSDK_NGX_Handle* handle,
                                          NVSDK_NGX_Feature feature,
                                          const NVSDK_NGX_Parameter* parameters,
-                                         IUnknown* device11_identity = nullptr) {
+                                         IUnknown* device11_identity = nullptr,
+                                         const sr::Binding& sr_binding = {}) {
   if (feature == kFeatureDlssNr) {
     NoteForeignNr(true, "a feature-18 (DLSSNR) create that is not this"
                         " addon's succeeded");
@@ -23311,6 +23341,7 @@ inline void RegisterCreatedFeatureLocked(const NVSDK_NGX_Handle* handle,
   static uint64_t source_generation = 0;
   state.source_generation = ++source_generation;
   state.source_device11_identity = device11_identity;
+  state.sr_binding = sr_binding;
   state.source_feature = feature;
   state.source_type_confirmed = true;
   if (const auto stale = features.find(handle); stale != features.end()) {
@@ -23319,6 +23350,14 @@ inline void RegisterCreatedFeatureLocked(const NVSDK_NGX_Handle* handle,
   LogCreateContract(handle, state, "create");
   create_contracts[handle] = state;
   features[handle] = state;
+}
+
+inline void ObserveGameSrEvaluation(const NVSDK_NGX_Handle* handle, const NVSDK_NGX_Parameter* parameters,
+                                    NVSDK_NGX_Result result) {
+  RuntimeLock lock(runtime_mutex);
+  if (const auto source = create_contracts.find(handle); source != create_contracts.end()) {
+    sr::ObserveEvaluation(source->second.sr_binding, parameters, result);
+  }
 }
 
 // A game feature release both API families record.  Retire, never free
@@ -23380,7 +23419,10 @@ inline bool ForgetSourceHandleLocked(const NVSDK_NGX_Handle* handle) {
   native_fg_ui_recomposition.erase(handle);
   uncreated_dlss_handles.erase(handle);
   block_classified_fg_handles.erase(handle);
-  create_contracts.erase(handle);
+  if (const auto created = create_contracts.find(handle); created != create_contracts.end()) {
+    sr::Forget(created->second.sr_binding);
+    create_contracts.erase(created);
+  }
   for (auto it = worksets.begin(); it != worksets.end();) {
     if (it->first.handle == handle) {
       RetireWorksetResources(std::move(it->second));
@@ -23484,8 +23526,9 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedCreateFeatureSlot(
   // wrapper's only dereference of command_list, so A-1 gates exactly it.
   // Not on the native D3D11 route: the tool's D3D12 work is not served
   // there, so there is nothing to prove completion for.
-  if (!InsideDirectCall() && !ForeignD3D12SourceIgnored()
-      && NgxFirstArgumentUsable(command_list, "create", Slot)) {
+  const bool source_call = !InsideDirectCall() && !ForeignD3D12SourceIgnored()
+                           && NgxFirstArgumentUsable(command_list, "create", Slot);
+  if (source_call) {
     EnsureForeignEntryInstalls(command_list);
   }
   const uint32_t id_bit = static_cast<uint32_t>(feature) < 32
@@ -23498,7 +23541,12 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedCreateFeatureSlot(
             + std::to_string(static_cast<int>(feature)) + " ("
             + SourceFeatureName(feature) + "), slot=" + std::to_string(Slot));
   }
-  const NVSDK_NGX_Result result = real(command_list, feature, parameters, output_handle);
+  sr::Binding sr_binding;
+  const NVSDK_NGX_Result result = [&] {
+    const ngx_serial::Call ngx_turn;
+    return sr::CallCreate(sr::Api::DX12, feature, (source_call ? parameters : nullptr), output_handle,
+                          &sr_binding, [&] { return real(command_list, feature, parameters, output_handle); });
+  }();
   // One-shot result line per feature ID (see logged_create_result_ids).  Our
   // own direct creates skip this wrapper's bookkeeping via
   // InsideDirectCall() and log their own success/failure lines; the game's
@@ -23532,7 +23580,7 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedCreateFeatureSlot(
     return result;
   }
   RuntimeLock lock(runtime_mutex);
-  RegisterCreatedFeatureLocked(*output_handle, feature, parameters);
+  RegisterCreatedFeatureLocked(*output_handle, feature, parameters, nullptr, sr_binding);
   return result;
 }
 
@@ -23635,10 +23683,7 @@ inline std::atomic_bool cmd_hooks_ever_installed = false;
 inline bool cmd_hooks_attempted = false;
 // Which implementation the list detours sit on, set with cmd_hooks_installed:
 // ReShade's proxy command list or d3d12's own (see
-// InstallCommandListStateHooks).  The shadow holds what THAT implementation
-// is handed, so an evaluate on a list of the other world restores state
-// recorded in a different currency - noted once per direction by the
-// envelope, observe-only.
+// InstallCommandListStateHooks). The captured heaps belong to that layer.
 inline std::atomic_bool cmd_hooks_on_reshade_proxy = false;
 inline std::atomic_bool logged_world_native_list = false;
 inline std::atomic_bool logged_world_proxy_list = false;
@@ -24432,9 +24477,8 @@ inline void LogShadowStripeParked(const char* site, unsigned cooldown_ms) {
 // list is native, the detours land on d3d12's own methods, which the proxies
 // forward into with native arguments.  (Until v7.0.0-alpha47 this comment
 // said the body detour intercepts proxy calls in every case; that holds only
-// for the second shape.)  cmd_hooks_on_reshade_proxy records which, the
-// envelope logs an evaluate from the other world, and the restore unwraps
-// shadowed heaps for a native list (ApplyCapturedComputeState).
+// for the second shape.) ComputeStateEnvelope chooses a compatible replay
+// list and ApplyCapturedComputeState unwraps proxy heaps for native replay.
 inline bool InstallCommandListStateHooks(ID3D12GraphicsCommandList* command_list) {
   // The nullptr sentinel (re-entrant wrapper entries pass no list) must be
   // checked before BOTH fast paths: returning true for nullptr would arm a
@@ -25112,6 +25156,58 @@ static_assert(std::is_same_v<decltype(&ID3D12CommandQueue::ExecuteCommandLists),
               "(count, command_lists)");
 
 inline void* real_queue_execute_command_lists = nullptr;
+inline void* real_guide_queue_signal = nullptr;
+inline void* real_guide_queue_wait = nullptr;
+inline bool guide_fence_unavailable = false;
+inline detour_guard::Record guide_queue_signal_record;
+inline detour_guard::Record guide_queue_wait_record;
+
+// Observe an existing game dependency without changing the app's queue
+// operations. A consumer must still order the private reader's own receipt.
+template <bool Signal>
+inline HRESULT STDMETHODCALLTYPE HookedGuideQueueFence(ID3D12CommandQueue* queue, ID3D12Fence* fence, UINT64 value) {
+  using QueueOperation = HRESULT(STDMETHODCALLTYPE*)(ID3D12CommandQueue*, ID3D12Fence*, UINT64);
+  const auto forward = reinterpret_cast<QueueOperation>(Signal ? real_guide_queue_signal : real_guide_queue_wait);
+  const CallbackScope callback;
+  if (!callback || !EffectiveIndependentFgEnabled() || !queue_tracking_active.load(std::memory_order_relaxed)
+      || fence == nullptr || value == 0 || value == UINT64_MAX) return forward(queue, fence, value);
+  const auto packet = native_guide_queue::intermediate.load(std::memory_order_acquire).lock();
+  if (!packet || packet->game_waited.load(std::memory_order_acquire)
+      || packet->producer_queue == packet->present_queue
+      || (Signal ? packet->producer_queue.Get() : packet->present_queue.Get()) != queue
+      || !packet->HasCurrentFrontend()) return forward(queue, fence, value);
+
+  uint64_t signal_begin = 0;
+  if constexpr (Signal) {
+    if (fence->GetCompletedValue() < value) signal_begin = native_guide_queue::NextOperation();
+  } else {
+    const std::shared_lock lock(packet->handoff_mutex);
+    for (const auto& point : packet->signals) {
+      if (point.fence.Get() == fence && point.value == value
+          && (signal_begin == 0 || point.begin < signal_begin)) signal_begin = point.begin;
+    }
+  }
+  const HRESULT result = forward(queue, fence, value);
+  if (signal_begin != 0 && SUCCEEDED(result)) {
+    if constexpr (Signal) {
+      native_guide_queue::GuideReadPacket::SignalPoint point{.fence = fence, .value = value, .begin = signal_begin};
+      const std::unique_lock lock(packet->handoff_mutex);
+      std::swap(point, packet->signals[packet->next_signal++ % packet->signals.size()]);
+    } else {
+      uint64_t pending = 0;
+      if (packet->matched_signal_begin.compare_exchange_strong(pending, signal_begin, std::memory_order_acq_rel)) {
+        packet->game_waited.store(true, std::memory_order_release);
+      }
+    }
+  }
+  return result;
+}
+
+inline const detour_guard::Hook guide_fence_hooks[] = {
+    {"D3D12 SR producer Signal", &real_guide_queue_signal, reinterpret_cast<void*>(&HookedGuideQueueFence<true>),
+     &guide_queue_signal_record},
+    {"D3D12 SR presentation Wait", &real_guide_queue_wait, reinterpret_cast<void*>(&HookedGuideQueueFence<false>),
+     &guide_queue_wait_record}};
 // The target is inspected only while queue_hook_mutex is held.
 inline void* native_queue_execute_target = nullptr;
 
@@ -25277,12 +25373,22 @@ inline void STDMETHODCALLTYPE HookedQueueExecuteCommandLists(
   // must not happen either way is the game's submit not being made.
   bool tracking = false;
   std::vector<submission::PendingSubmission> pending_submissions;
+  uint64_t ordered_guide_capture = 0;
+  native_guide_queue::SubmissionOrder guide_order;
   std::shared_ptr<native_renderer::Snapshot> renderer_pair;
   GuardHook([&] {
     tracking = queue_tracking_active.load(std::memory_order_relaxed)
         && submission::HasEverTrackedUses();
     if (tracking) {
       pending_submissions = submission::BeginSubmission(count, command_lists);
+      if (!pending_submissions.empty() && EffectiveIndependentFgEnabled()) {
+        guide_order = {.queue = queue, .begin = native_guide_queue::NextOperation()};
+        const auto packet = native_guide_queue::intermediate.load(std::memory_order_acquire).lock();
+        if (packet && packet->present_queue.Get() == queue && packet->HasCurrentFrontend()
+            && (packet->producer_queue.Get() == queue || packet->game_waited.load(std::memory_order_acquire))) {
+          ordered_guide_capture = packet->capture_serial;
+        }
+      }
       renderer_pair = native_renderer::SubmittedPair(count, command_lists, pending_submissions);
     }
   });
@@ -25405,6 +25511,11 @@ inline void STDMETHODCALLTYPE HookedQueueExecuteCommandLists(
   }
   const bool healthy_native_forward = ordered.forward_calls != 0 && ordered.forwarded_lists == count
       && ordered.unsafe_lists == 0;
+  if (guide_order.begin && ordered.forward_calls == 1 && ordered.recording_order_deviations == 0) {
+    guide_order.end = native_guide_queue::NextOperation();
+  } else {
+    guide_order = {};
+  }
   if (healthy_native_forward) {
     if (renderer_pair && ordered.forward_calls == 1 && ordered.recording_order_deviations == 0) {
       GuardHook([&] { native_renderer::Publish(renderer_pair); });
@@ -25519,10 +25630,21 @@ inline void STDMETHODCALLTYPE HookedQueueExecuteCommandLists(
     submission::CompleteSubmission(
         pending_submissions, completion_fence.fence, completion_value,
         (retirement_only ? submission::QueueOrderProof{} : queue_order), healthy_native_forward && !retirement_only,
-        retirement_only);
+        retirement_only, ordered_guide_capture, guide_order);
     if (guide_receipt && healthy_native_forward && !completion_fence.empty()) {
       appended_guide->producer_queue = queue;
       appended_guide->forwarded_with_receipt.store(true, std::memory_order_release);
+      if (appended_guide->application_buffer == 0 && appended_guide->HasCurrentFrontend()) {
+        // Completion callbacks on separate queues may return in reverse
+        // order. Never displace a newer source with an older callback.
+        auto observed = native_guide_queue::intermediate.load(std::memory_order_acquire);
+        for (;;) {
+          const auto previous = observed.lock();
+          if (previous && previous->capture_serial >= appended_guide->capture_serial) break;
+          if (native_guide_queue::intermediate.compare_exchange_weak(observed, appended_guide,
+                  std::memory_order_acq_rel, std::memory_order_acquire)) break;
+        }
+      }
     }
     if (present_submit.isolated && healthy_native_forward && !retirement_only && count == 1 && !completion_fence.empty()
         && present_order->entered.load() == present_submit.entry) {
@@ -25689,18 +25811,40 @@ inline bool InstallQueueCompletionHooks(ID3D12CommandQueue* queue) {
   return true;
 }
 
+inline void NoteDetourRemoval(detour_guard::Removal removal);
 
 inline bool TracksNativeGuideQueue(ID3D12CommandQueue* queue) {
   if (queue == nullptr || queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT) return false;
   const std::lock_guard lock(queue_hook_mutex);
   auto* const* table = *reinterpret_cast<void***>(queue);
-  return queue_hook_installed && table[kQueueSlotExecuteCommandLists] == native_queue_execute_target;
+  if (!queue_hook_installed || table[kQueueSlotExecuteCommandLists] != native_queue_execute_target) return false;
+  if (!guide_fence_unavailable && real_guide_queue_signal == nullptr && real_guide_queue_wait == nullptr) {
+    real_guide_queue_signal = table[kQueueSlotSignal];
+    real_guide_queue_wait = table[kQueueSlotWait];
+    size_t failed = 0;
+    if (detour_guard::AttachAll(guide_fence_hooks, &failed) != std::size(guide_fence_hooks)) {
+      guide_fence_unavailable = failed != 0;
+      for (const auto& hook : guide_fence_hooks) {
+        if (*hook.real != nullptr) {
+          NoteDetourRemoval(detour_guard::Detach(hook));
+        }
+      }
+    }
+  }
+  return true;
 }
 
 inline void UnhookQueueCompletionHooks() {
   std::lock_guard<std::mutex> lock(queue_hook_mutex);
   if (!queue_hook_installed) return;
   queue_tracking_active.store(false, std::memory_order_release);
+  guide_fence_unavailable = false;
+  native_guide_queue::intermediate.store({}, std::memory_order_release);
+  for (const auto& hook : guide_fence_hooks) {
+    if (*hook.real != nullptr) {
+      NoteDetourRemoval(detour_guard::Detach(hook));
+    }
+  }
   std::lock_guard<std::mutex> transaction(
       renodx::utils::vtable::TransactionMutex());
   bool detours_detached = renodx::utils::vtable::BeginTransaction();
@@ -25897,28 +26041,24 @@ struct ComputeStateEnvelope {
     capture_valid = captured != nullptr && InstallCommandListStateHooks(list);
     capturing = capture_valid;
     if (!capturing) return;
-    BeginComputeStateCapture(captured, list);
-    // The list and the hooked implementation in different worlds (observe
-    // only; see InstallCommandListStateHooks).  A native list restores
-    // correctly - ApplyCapturedComputeState unwraps shadowed heap proxies for
-    // it.  A proxy list over a native-world shadow has no conversion: ReShade
-    // keeps no native-to-proxy map for heaps, and its full add-on build casts
-    // whatever heap it is handed to its own proxy class.
+    // Keep the original SDK list. Native heaps cannot be mapped back to
+    // ReShade proxies, so use the underlying list for capture and replay
+    // when the shadow observes native calls through a proxy.
     ID3D12GraphicsCommandList* native_list = list;
     const bool proxy_list =
         renodx::utils::directx::NativeFromReShadeProxy(&native_list);
-    if (proxy_list == cmd_hooks_on_reshade_proxy.load(std::memory_order_relaxed)
+    const bool proxy_shadow = cmd_hooks_on_reshade_proxy.load(std::memory_order_relaxed);
+    if (!proxy_shadow) command_list = native_list;
+    BeginComputeStateCapture(captured, command_list);
+    if (proxy_list == proxy_shadow
         || (proxy_list ? logged_world_proxy_list : logged_world_native_list)
                .exchange(true)) {
       return;
     }
-    Log(reshade::log::level::warning,
+    Log(reshade::log::level::info,
         proxy_list
-            ? "NR evaluate on a ReShade proxy command list while the"
-              " compute-state shadow observes the native implementation: the"
-              " restore hands ReShade native descriptor heaps, which its full"
-              " add-on build cannot take - if the game stops after this line,"
-              " this is the shape"
+            ? "NR evaluate on a ReShade proxy command list with a native"
+              " compute-state shadow: restoring on the underlying D3D12 list"
             : "NR evaluate on a native D3D12 command list while the"
               " compute-state shadow observes ReShade's proxy (the Streamline"
               " layer unwraps lists and can be enabled mid-session): the"
@@ -26493,6 +26633,9 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureSlot(
   if (InsideDirectCall() || nested_in_c_wrapper) {
     return result;
   }
+  if (source_scope.owner && !frame_generation) {
+    ObserveGameSrEvaluation(handle, parameters, result);
+  }
 #if defined(NR_NEXUS_DEV_CONTROL)
   if (sr_benchmark_return_ns != 0) {
     GuardHook([&] { ObserveSrBenchmarkResult(control_mask_capture::benchmark::current_scope,
@@ -26569,7 +26712,7 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureSlot(
   }
   if (!StagePlanAdmitted(EvaluationStagePlan(handle))) return result;
   if (PreSrTakes(handle) && !EvaluationStagePlan(handle).mixed) {
-    if (source_scope.owner && streamline_output_context.camera) {
+    if (source_scope.owner && (streamline_output_context.camera || EffectiveIndependentFgEnabled())) {
       CapturePresentGuides(command_list, handle, parameters, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, false, true, true);
     }
@@ -26592,7 +26735,7 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureSlot(
         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, false, source_scope.owner);
     return result;
   }
-  if (source_scope.owner && streamline_output_context.camera) {
+  if (source_scope.owner && (streamline_output_context.camera || EffectiveIndependentFgEnabled())) {
     CapturePresentGuides(command_list, handle, parameters, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                          D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, false, true, true);
   }
@@ -26862,6 +27005,9 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureCSlot(
   if (InsideDirectCall()) {
     return result;
   }
+  if (source_scope.owner && !frame_generation) {
+    ObserveGameSrEvaluation(handle, parameters, result);
+  }
 #if defined(NR_NEXUS_DEV_CONTROL)
   if (sr_benchmark_return_ns != 0) {
     GuardHook([&] { ObserveSrBenchmarkResult(control_mask_capture::benchmark::current_scope,
@@ -26925,7 +27071,7 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureCSlot(
   }
   if (!StagePlanAdmitted(EvaluationStagePlan(handle))) return result;
   if (PreSrTakes(handle) && !EvaluationStagePlan(handle).mixed) {
-    if (source_scope.owner && streamline_output_context.camera) {
+    if (source_scope.owner && (streamline_output_context.camera || EffectiveIndependentFgEnabled())) {
       CapturePresentGuides(command_list, handle, parameters, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, false, true, true);
     }
@@ -26948,7 +27094,7 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureCSlot(
         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, false, source_scope.owner);
     return result;
   }
-  if (source_scope.owner && streamline_output_context.camera) {
+  if (source_scope.owner && (streamline_output_context.camera || EffectiveIndependentFgEnabled())) {
     CapturePresentGuides(command_list, handle, parameters, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                          D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, false, true, true);
   }
@@ -27603,7 +27749,17 @@ inline std::optional<std::string> ReadPresentRestoreRaw(const char* key);
 // The NGX Vulkan detours (second inclusion: the body, v8.1).
 #include "vulkan_path.hpp"
 
-inline void InstallHooks() {
+}  // namespace internal
+}  // namespace renodx::addons::dlss5
+
+// The translated SR entry reuses the same NGX call observers, command state
+// and submission tracking as the game's own SuperSampling features.
+#include "sr/runtime_dx12.hpp"
+
+namespace renodx::addons::dlss5 {
+namespace internal {
+
+inline void InstallHooks(bool initializing_dx12 = false) {
   ArmForeignDetourTransaction();
   if (!hooks_enabled.load(std::memory_order_acquire)) return;
   // A-6: DX11Source=off detours nothing until the process shows a D3D12
@@ -27784,11 +27940,13 @@ inline void InstallHooks() {
   //    legal there (runtime_lock.hpp says why, from the Detours source).
   const bool do_full_scan =
       !InsideDllMain()
-      && ((count <= 5) || (count % 90 == 0) || ProcessModuleSetChanged());
+      && (initializing_dx12 || (count <= 5) || (count % 90 == 0) || ProcessModuleSetChanged());
   module_scan_presents.fetch_add(1, std::memory_order_relaxed);
   if (do_full_scan) module_scans.fetch_add(1, std::memory_order_relaxed);
   bool opti_ffx_seen = false;
   if (do_full_scan) {
+    sr::ffx::Sweep();
+    sr::xess::Sweep();
     // NRCrashDump's dbghelp, loaded here: outside DllMain (the full scan's
     // own condition) and before any crash needs it.
     if (lastgasp::dumps_on.load(std::memory_order_relaxed) && lastgasp::PrepareDumps()) {
@@ -27800,6 +27958,7 @@ inline void InstallHooks() {
                    LoaderCallSafety::kUnsafeUnderLoaderLock);
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, GetCurrentProcessId());
     if (snap != INVALID_HANDLE_VALUE) {
+      const auto executable = GetModuleHandleW(nullptr);
       MODULEENTRY32W me; me.dwSize = sizeof(me);
       for (BOOL ok = Module32FirstW(snap, &me); ok; ok = Module32NextW(snap, &me)) {
         std::wstring w(me.szModule);
@@ -27820,6 +27979,34 @@ inline void InstallHooks() {
         opti_ffx_seen |= (w == L"amd_fidelityfx_loader_dx12.dll"
                           || w == L"amd_fidelityfx_framegeneration_dx12.dll"
                           || w == L"amd_fidelityfx_dx12.dll");
+        // Track creation even before the player enables replacement. FFX
+        // dispatch does not repeat the context's motion or depth convention.
+        // Some engines statically link and export the public FFX API in
+        // the executable. Install still requires the full context lifecycle
+        // and the adapter accepts only a declared DX12 backend.
+        const bool ffx_sr = w == L"amd_fidelityfx_loader_dx12.dll" || w == L"amd_fidelityfx_upscaler_dx12.dll"
+            || w == L"amd_fidelityfx_dx12.dll"
+            || (me.hModule == executable && GetProcAddress(executable, "ffxDispatch") != nullptr);
+        if ((ffx_sr || w == L"libxess.dll") && (initializing_dx12 || d3d12_device_seen.load(std::memory_order_acquire))) {
+          // The snapshot itself holds no module references. Keep this exact
+          // image loaded while resolving and installing its export table.
+          HMODULE module = nullptr;
+          if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(me.hModule), &module)) continue;
+          const std::unique_ptr<std::remove_pointer_t<HMODULE>, decltype(&FreeLibrary)> reference(module, FreeLibrary);
+          if (module != me.hModule) continue;
+          constexpr auto requested = []() noexcept {
+            return sr::enabled.load(std::memory_order_relaxed)
+                && hooks_enabled.load(std::memory_order_acquire)
+                && !shutting_down.load(std::memory_order_acquire) && !InsideDirectCall();
+          };
+          if (ffx_sr) {
+            if (!temporal_backend::opti_ffx::OwnsPublicUpscaleEntry(module)) {
+              sr::ffx::Install(module, sr::DispatchDx12, sr::RetireDx12, requested);
+            }
+          } else {
+            sr::xess::Install(module, sr::DispatchDx12, sr::RetireDx12, requested);
+          }
+        }
         if (w.find(L"nvngx") == std::wstring::npos) continue;   // only NGX copies
         if (w.find(L"dlssnr") != std::wstring::npos) continue;   // never hook our NR runtime
         if (w.find(L"dlssg") != std::wstring::npos) continue;    // never detour the frame-generation plugin
@@ -29007,7 +29194,9 @@ inline void OnInitDevice(reshade::api::device* device) {
           /*reconcile_now=*/!d3d12_device)) {
     fg::xefg::Poll(/*force_discovery=*/true, /*reap_retired=*/!d3d12_device);
   }
-  InstallHooks();
+  // The game may create its FFX context before it makes a swapchain. The
+  // device is not published until ServeD3D12Device finishes below.
+  InstallHooks(d3d12_device);
   // A-6: under DX11Source=off a D3D12 device is not yet a D3D12 game - a
   // third-party tool in a D3D11 game creates one too - so its half waits
   // for a D3D12 swapchain.
@@ -29089,7 +29278,7 @@ inline void OnInitSwapchain(reshade::api::swapchain* swapchain, bool /*resize*/)
   fg::xefg::RegisterD3D12SourceSwapchain(
       reinterpret_cast<uintptr_t>(swapchain), reinterpret_cast<IDXGISwapChain*>(swapchain->get_native()));
   // A game can create its SR feature between swapchain creation and its first Present.
-  InstallHooks();
+  InstallHooks(/*initializing_dx12=*/true);
   if (dx11_source.load(std::memory_order_relaxed) != kDx11SourceOff) return;
   if (dx11_source_off_device_deferred.exchange(false, std::memory_order_acq_rel)) {
     Log(reshade::log::level::info,
@@ -32310,17 +32499,14 @@ inline void ServiceDisabledNr() {
   // proof. No age, CPU present count or abandoned-device rule can free it.
   if (!ReleasePresentPath()) return;
   if (fg_service::HasResources()) return;
+  // FG can resume while NR stays off. Its source clock belongs to the
+  // game's live SR handle, not to an enabled consumer or a Present stream.
+  // Rebuild from Create only so no NR session, slot or recording survives.
   decltype(features) standalone_sources;
-  if (EffectiveNativeDlaaEnabled()
-      || (standalone_xefg_frontend.load(std::memory_order_acquire) != 0
-          && EffectiveIndependentFgEnabled())) {
-    // The game still owns these SR handles. Keep their clock and Create
-    // contract so an independent reader can capture the next successful source.
-    for (const auto& [handle, feature] : features) {
-      if (!CreatedSrHandle(handle) || !EditReuseSourceConfirmed(handle, feature)) continue;
-      auto& source = standalone_sources.emplace(handle, create_contracts.at(handle)).first->second;
-      source.sr_sequence = feature.sr_sequence;
-    }
+  for (const auto& [handle, feature] : features) {
+    if (!CreatedSrHandle(handle) || !EditReuseSourceConfirmed(handle, feature)) continue;
+    auto& source = standalone_sources.emplace(handle, create_contracts.at(handle)).first->second;
+    source.sr_sequence = feature.sr_sequence;
   }
   ReleaseFeatureStates();
   features.swap(standalone_sources);
@@ -32696,6 +32882,8 @@ inline void OnPresent(
   overlay_lock.unlock();
   InstallHooks();
   InstallStreamlineHooks(true);
+  sr::CollectDx12();
+  sr::PumpDriverRefresh();
   // The present path is already the addon's designated place for loader work
   // (see the Streamline escalation poll below), so the symbol prime belongs
   // here too: a game that loads its NGX core long after the addon - DLSS
@@ -33164,6 +33352,7 @@ inline std::optional<double> ParseIndependentTemporalParameterValue(size_t index
       && (number == 0 || number > ui::independent_fg_panel::kMaxSavedXeFGInterpolations)) return {};
   if ((key == presets::XEFG_PRESENT_PACING_KEY || key == presets::XEFG_DX11_COPY_ORDER_KEY
        || key == ui::independent_fg_panel::kXeFGTensorCoreKey || key == ui::independent_fg_panel::kXeFGStreamlineKey
+       || key == ui::independent_fg_panel::kNativeGuideSingleViewKey
        || key == presets::XEFG_DISPLAY_QUEUE_PRIORITY_KEY || key == ui::independent_fg_panel::kVfgPreferDriverKey) && number > 1) return {};
   if (key == presets::XEFG_HIGH_MULTIPLIER_PACING_KEY
       && number > static_cast<uint32_t>(temporal_backend::standalone_xefg::PacingMode::NEXUS_SOFTWARE)) return {};
@@ -33533,11 +33722,13 @@ struct Setting {
       return value >= 0.f && value <= static_cast<float>(temporal_backend::standalone_xefg::PacingMode::NEXUS_SOFTWARE)
              && std::floor(value) == value;
     }
-    if (u == &independent_dxgi_backend || u == &independent_vfg_multiplier || u == &independent_vfg_model
+    if (u == &sr::preset || u == &sr::quality_mode || b == &sr::enabled || b == &native_guide_single_view
+        || u == &independent_fg_enabled || u == &independent_dxgi_backend || u == &independent_vfg_multiplier || u == &independent_vfg_model
         || u == &independent_fg_output_fps || u == &independent_xefg_dynamic || u == &independent_xefg_dynamic_maximum
         || u == &independent_vfg_dynamic_target_limit || u == &independent_xefg_dynamic_target_limit) {
       const auto* rule = presets::FindRule(key);
-      return rule != nullptr && value >= rule->minimum && value <= rule->maximum && std::floor(value) == value;
+      return rule != nullptr && value >= rule->minimum && value <= rule->maximum && std::floor(value) == value
+          && (u != &sr::preset || sr::ValidPreset(static_cast<uint32_t>(value)));
     }
     return u != &xefg_interpolations || ui::independent_fg_panel::IsSelectableXeFGInterpolationCount(value);
   }
@@ -33602,6 +33793,8 @@ inline constexpr Setting kSetPresentGuides{
     SettingEffect::kHistory};
 inline constexpr Setting kSetIndependentFg{
     "NRIndependentFG", &independent_fg_enabled, 0u, SettingEffect::kNone};
+inline constexpr Setting kSetNativeGuideSingleView{
+    ui::independent_fg_panel::kNativeGuideSingleViewKey, &native_guide_single_view, false, SettingEffect::kNone};
 inline constexpr Setting kSetIndependentDxgiBackend{
     "NRIndependentFGBackend", &independent_dxgi_backend, defaults::kIndependentDxgiBackend, SettingEffect::kNone};
 inline constexpr Setting kSetIndependentVfgMultiplier{
@@ -33625,6 +33818,9 @@ inline constexpr Setting kSetVfgPreferDriver{
     ui::independent_fg_panel::kVfgPreferDriverKey, &independent_vfg_prefer_driver, false, SettingEffect::kNone};
 inline constexpr Setting kSetTemporalGuideEstimation{
     "NRTemporalGuideEstimation", &temporal_guide_estimation_enabled, false, SettingEffect::kNone};
+inline constexpr Setting kSetUnifiedDlssSr{"NRUnifiedDLSSSR", &sr::enabled, false, SettingEffect::kNone};
+inline constexpr Setting kSetDlssSrPreset{"NRDLSSSRPreset", &sr::preset, 0u, SettingEffect::kNone};
+inline constexpr Setting kSetDlssSrQuality{"NRDLSSSRQuality", &sr::quality_mode, 0u, SettingEffect::kNone};
 inline constexpr Setting kSetNativeDlaa{"NRNativeDlaa", &native_dlaa_enabled, 0u, SettingEffect::kNone};
 inline constexpr Setting kSetMotionEstimator{
     "NRMotionEstimator", &motion_estimator, defaults::kMotionEstimator, SettingEffect::kNone};
@@ -34271,13 +34467,14 @@ inline constexpr const Setting* kLookResultSettings[] = {
 // the link reset a control drawn outside it.
 inline constexpr const Setting* kHookPointSettings[] = {
     &kSetHookPoint, &kSetPresentGuides, &kSetPresentEncoding,
+    &kSetUnifiedDlssSr, &kSetDlssSrPreset, &kSetDlssSrQuality,
     &kSetTemporalGuideEstimation, &kSetNativeDlaa, &kSetMotionEstimator,
     &kSetAmdAnalysisDetail, &kSetAmdAnalysisSize,
     &kSetAmdAnalysisWidth, &kSetAmdAnalysisPercent, &kSetAmdFlowRefinement, &kSetNvofPreset,
     &kSetNvofOutputGrid, &kSetNvofInputWidth, &kSetNvofTemporalHints, &kSetNvofAnalysisSize, &kSetNvofSourcePercent,
     &kSetPresentWhite, &kSetPresentUiCorrection, &kSetPresentSdrRestorePolicy};
 inline constexpr const Setting* kFrameGenerationSettings[] = {
-    &kSetIndependentFg, &kSetIndependentDxgiBackend, &kSetPresentFrames,
+    &kSetIndependentFg, &kSetIndependentDxgiBackend, &kSetNativeGuideSingleView, &kSetPresentFrames,
     &kSetPresentFgSource, &kSetPresentBlockHudless,
     &kSetIndependentVfgMultiplier, &kSetIndependentVfgModel, &kSetVfgPreferDriver,
     &kSetIndependentVfgDynamic, &kSetIndependentVfgDynamicMaximum, &kSetIndependentFgDynamicTarget,
@@ -34952,9 +35149,10 @@ inline void ChoiceSetting(const ui::PanelText& text, const Setting& setting,
 // An on/off setting: a checkbox in the classic layout, a switch in the
 // modern one.
 inline void ToggleSetting(const ui::PanelText& text, const Setting& setting,
-                          const char* label, const char* tooltip, bool wrap_label = false) {
+                          const char* label, const char* tooltip, bool wrap_label = false,
+                          uint32_t enabled_value = 1) {
   ImGui::PushID(setting.key);
-  bool value = setting.Get() != 0.f;
+  bool value = enabled_value == 1 ? setting.Get() != 0.f : setting.Get() == static_cast<float>(enabled_value);
   bool changed = false;
   if (text.modern) {
     ui::RowLabel(label, tooltip, wrap_label);
@@ -34963,7 +35161,9 @@ inline void ToggleSetting(const ui::PanelText& text, const Setting& setting,
     changed = ui::Checkbox(label, &value);
   }
   if (tooltip != nullptr) ui::ItemTooltip("%s", text.Tr(tooltip));
-  if (changed) setting.Commit(value ? 1.f : 0.f);
+  if (changed) {
+    setting.Commit(value ? static_cast<float>(enabled_value) : 0.f);
+  }
   if (text.modern && setting.Modified()
       && ui::ResetButton("reset", setting.fallback != 0.f ? "on" : "off")) {
     setting.Commit(setting.fallback);
@@ -35937,6 +36137,125 @@ inline void DrawAmdMotionAnalysis(const temporal_backend::AmdAnalysisUse& amd, b
   ImGui::EndGroup();
 }
 
+inline void DrawUnifiedDlssSr(const ui::PanelText& text) {
+  ToggleSetting(text, kSetUnifiedDlssSr, "Unified DLSS SR",
+      "Use DLSS SR for supported FSR and XeSS games on DX12. Native DLSS SR uses the same settings.",
+      /*wrap_label=*/true);
+  const auto status = sr::Snapshot();
+  const bool requested = sr::enabled.load();
+  if (!requested && !status.pending) return;
+
+  constexpr const char* modes[] = {"Auto", "Performance", "Balanced", "Quality", "Ultra Performance", "Ultra Quality", "DLAA"};
+  if (requested) {
+    constexpr const char* presets[] = {"Auto", "J", "K", "L", "M"};
+    constexpr uint32_t hints[] = {0, 10, 11, 12, 13};
+    ChoiceSetting(text, kSetDlssSrPreset, "DLSS SR preset", presets,
+        "Request a DLSS model preset. Auto keeps the original choice.", {}, hints, true);
+    ChoiceSetting(text, kSetDlssSrQuality, "DLSS SR mode", modes,
+        "Set the quality mode sent to DLSS. The game still controls render resolution.", {}, {}, true);
+  }
+  if (status.pending) {
+    ImGui::TextWrapped("%s", text.Tr("Changes apply when DLSS restarts. Toggle upscaling in the game or restart the game."));
+  }
+  if (!status.active) {
+    ImGui::TextWrapped("%s", text.Tr("Waiting for a successful DLSS SR call."));
+    return;
+  }
+
+  const auto preset_name = [&](int hint) -> std::string {
+    if (hint == 0) return text.Tr("Auto");
+    if (hint < 1 || hint > 26) return text.Tr("Unconfirmed");
+    return std::string(1, static_cast<char>('A' + hint - 1));
+  };
+  const auto mode_name = [&](int mode) {
+    return text.Tr(mode >= 0 && mode < static_cast<int>(std::size(modes)) - 1 ? modes[mode + 1] : "Unconfirmed");
+  };
+  const auto* source = (status.source == sr::Source::FFX ? "FSR -> DLSS SR"
+      : status.source == sr::Source::XESS ? "XeSS -> DLSS SR" : "DLSS SR");
+  const auto* api = (status.api == sr::Api::DX12 ? "DX12" : status.api == sr::Api::DX11 ? "DX11" : "Vulkan");
+  ui::RowLabel("Last DLSS SR call", nullptr, true);
+  if (status.render_width != 0 && status.render_height != 0 && status.output_width != 0 && status.output_height != 0) {
+    ImGui::TextWrapped("%s · %s · %ux%u -> %ux%u", api, source, status.render_width, status.render_height,
+                       status.output_width, status.output_height);
+  } else {
+    ImGui::TextWrapped("%s · %s", api, source);
+  }
+  ui::RowLabel("At creation", nullptr, true);
+  ImGui::TextWrapped("%s · %s", preset_name(status.create_preset).c_str(), mode_name(status.create_quality));
+  ui::RowLabel("NGX preset report", nullptr, true);
+  if (status.ngx_preset <= 0) {
+    ImGui::TextWrapped("%s", text.Tr("Not reported"));
+  } else if (status.ngx_preset_override) {
+    ui::StyleScope notice;
+    notice.Color(ImGuiCol_Text, ui::CurrentTheme().warn);
+    ImGui::TextWrapped("%s · %s", preset_name(status.ngx_preset).c_str(), text.Tr("Override applied"));
+  } else {
+    ImGui::TextWrapped("%s", preset_name(status.ngx_preset).c_str());
+  }
+
+  const auto driver = sr::DriverSnapshot();
+  const bool overridden = driver.preset_overridden || driver.quality_overridden
+      || driver.ratio_overridden || driver.dlaa_overridden;
+  const bool confirmed = driver.available && !driver.failed && !driver.ambiguous;
+  // The process may have more than one SR feature. Keep its NVAPI report
+  // separate from the NGX callback associated with this specific creation.
+  if (confirmed && status.ngx_preset > 0 && driver.preset > 0 && driver.preset != status.ngx_preset) {
+    ui::StyleScope notice;
+    notice.Color(ImGuiCol_Text, ui::CurrentTheme().warn);
+    ImGui::TextWrapped("%s", text.Tr("NGX and the driver reported different presets."));
+  }
+  // An override of the mode or ratio does not make the reported preset an override.
+  if (confirmed && driver.evaluated && !driver.preset_overridden && driver.preset > 0) {
+    ui::RowLabel("Driver report", nullptr, true);
+    ImGui::TextWrapped("%s %s", text.Tr("DLSS SR preset"), preset_name(driver.preset).c_str());
+    if (!overridden) return;
+  }
+  // NVAPI can retain the process override after its evaluation bit clears.
+  // The active SR call above establishes execution independently.
+  const bool confirmed_override = overridden && confirmed;
+  ui::RowLabel(confirmed_override ? "Driver override" : "Driver report", nullptr, true);
+  ui::StyleScope note;
+  if (confirmed_override || driver.failed) {
+    note.Color(ImGuiCol_Text, ui::CurrentTheme().warn);
+  }
+  if (driver.failed) {
+    ImGui::TextWrapped("%s", text.Tr("The driver reported an override error."));
+  } else if (!driver.available || driver.ambiguous || (!driver.evaluated && !overridden)) {
+    ImGui::TextWrapped("%s", text.Tr("Unconfirmed"));
+  } else if (!overridden) {
+    ImGui::TextWrapped("%s", text.Tr("No driver override reported."));
+  } else {
+    // NVAPI reports process-wide overrides. Only the first three mode
+    // numbers have the same meaning as the NGX creation setting.
+    std::string details;
+    const auto append = [&](const char* label, std::string_view value) {
+      if (!details.empty()) {
+        details += " · ";
+      }
+      details += text.Tr(label);
+      if (!value.empty()) {
+        details += ' ';
+        details += value;
+      }
+    };
+    if (driver.preset_overridden) {
+      append("DLSS SR preset", preset_name(driver.preset));
+    }
+    if (driver.quality_overridden) {
+      append("DLSS SR mode", driver.quality > 2 ? std::to_string(driver.quality) : mode_name(driver.quality));
+    }
+    if (driver.ratio_overridden) {
+      char ratio[32];
+      std::snprintf(ratio, sizeof(ratio), "%.3g", driver.ratio);
+      append("Scaling ratio", driver.ratio > 0.f ? ratio : text.Tr("Unconfirmed"));
+    }
+    if (driver.dlaa_overridden) {
+      append("DLAA", {});
+    }
+    ImGui::TextWrapped("%s", details.c_str());
+  }
+}
+
 inline void DrawTemporalGuideEstimationToggle(const ui::PanelText& text) {
   ToggleSetting(text, kSetTemporalGuideEstimation, "Optical flow estimation",
       "Estimate motion with Nexus optical flow when game motion vectors are unavailable.",
@@ -36104,7 +36423,8 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   std::optional<temporal_backend::OutputLimitStatus> output_limit;
   temporal_backend::VfgPacingDxgi vfg_pacing;
   const auto output = MatchRuntimeOutput(runtime);
-  const bool vulkan_output = runtime != nullptr && runtime->get_device()->get_api() == reshade::api::device_api::vulkan;
+  const auto* display_device = runtime != nullptr ? runtime->get_device() : nullptr;
+  const bool vulkan_output = display_device != nullptr && display_device->get_api() == reshade::api::device_api::vulkan;
   if (vulkan_output && runtime->get_back_buffer_count() != 0) {
     const auto observation = vk::ReadPresentOutputReceipt(
         reinterpret_cast<VkDevice>(runtime->get_device()->get_native()),
@@ -36194,20 +36514,47 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   const auto window_engine = actual.installed_engine.value_or(
       actual.vfg_failure ? panel::Engine::NVIDIA_VFG : requested_engine);
   const bool vfg_for_window = !external && !vulkan_output && window_engine == panel::Engine::NVIDIA_VFG;
-  const bool fg_toggle_available = estimation || vfg_controls || vfg_for_window;
+  const bool native_only = !estimation && (xefg_controls || (fsr_controls && !vulkan_output));
+  const bool fg_toggle_available = estimation || vfg_controls || vfg_for_window || native_only;
   ImGui::BeginDisabled(!fg_toggle_available);
   ToggleSetting(text, kSetIndependentFg, external
       ? "Provide inputs to external FG" : "Independent frame generation",
       vfg_controls ? "NVIDIA VFG uses consecutive color frames. Restart the game after enabling it for the first time."
-                   : "Generate an intermediate frame between application frames using estimated motion and depth. "
-                     "Works independently of Neural Rendering. Restart the game after enabling it for the first time.");
+                   : "Use game motion and depth when available. Restart the game after enabling frame generation for the first time.",
+      false, native_only ? panel::kNativeFgRequest : 1u);
   ImGui::EndDisabled();
   if (!fg_toggle_available) {
     ImGui::TextWrapped("%s", text.Tr("Enable optical flow estimation to use independent frame generation."));
+  } else if (native_only) {
+    ImGui::TextWrapped("%s", text.Tr("With estimation off, only frames with game motion and depth can generate extra frames."));
+  }
+  // The DX11 bridge's private DX12 device is not the presenting device.
+  if ((xefg_controls || fsr_controls) && display_device != nullptr
+      && display_device->get_api() == reshade::api::device_api::d3d12) {
+    ToggleSetting(text, kSetNativeGuideSingleView, "Match single-view guides",
+        "Try this in DX12 games with one full-screen view if post-processing prevents matching "
+        "the game's motion vectors and depth to the displayed frame.", /*wrap_label=*/true);
+    if (native_guide_single_view.load(std::memory_order_relaxed)) {
+      ui::StyleScope notice;
+      notice.Color(ImGuiCol_Text, ui::CurrentTheme().warn);
+      ImGui::TextWrapped("%s", text.Tr(
+          "Multiple views, off-screen rendering or menus can cause a wrong match. Turn this off to require a verified match."));
+    }
   }
   settings.enabled.requested = independent_fg_enabled.load(std::memory_order_relaxed);
   settings.xefg_single_color.requested = present_block_hudless.load() ? 1u : 0u;
-  const auto status = panel::Project(settings, actual, estimation || vfg_for_window);
+  // Engine changes wait for a new window. Report the installed engine
+  // before translating a dormant saved request for the selected switch.
+  const bool native_for_window = !external && !vulkan_output && settings.enabled.requested == panel::kNativeFgRequest;
+  const auto status = panel::Project(settings, actual, estimation || vfg_for_window || native_for_window);
+  if (native_only) {
+    if (settings.enabled.requested == 1) {
+      settings.enabled.requested = 0;
+    }
+    if (settings.enabled.confirmed == 1) {
+      settings.enabled.confirmed = 0;
+    }
+  }
   const auto draw_setting_status = [](const char* requested, const char* saved, const char* current) {
     ImGui::TextWrapped("%s: %s | %s: %s | %s: %s",
         ui::Tr("Requested"), requested, ui::Tr("Saved"), saved, ui::Tr("This window"), current);
@@ -36583,7 +36930,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     }
     const bool pacing_enabled = standalone_xefg_present_pacing.load(std::memory_order_relaxed);
     ImGui::BeginDisabled(!pacing_enabled || (!wants_dynamic && chosen != 1));
-    ToggleSetting(text, kSetXeFGDx11CopyOrder, "DX11 copy ordering (experimental)", nullptr);
+    ToggleSetting(text, kSetXeFGDx11CopyOrder, "DX11 copy ordering (experimental)", nullptr, /*wrap_label=*/true);
     ImGui::EndDisabled();
     ImGui::TextWrapped("%s", ui::Tr(
         "Requires XeSS-FG 2x with experimental pacing on DX11 Bridge. Frame pacing and camera response can vary by game. "
@@ -39161,12 +39508,12 @@ inline void DrawDiagnostics(const NrVerdict& verdict, reshade::api::effect_runti
   if (TemporalGuideEstimationEnabled()) {
     DrawAmdMotionAnalysis(ObserveMotionEstimator(runtime).amd, /*show_status=*/true, /*diagnostics=*/true);
   }
-  if (EffectiveIndependentFgEnabled()) {
+  const auto* fg_device = (runtime != nullptr ? runtime->get_device() : nullptr);
+  const bool vulkan_fg = fg_device != nullptr && fg_device->get_api() == reshade::api::device_api::vulkan;
+  if (vulkan_fg ? EstimatedIndependentFgEnabled() : EffectiveIndependentFgEnabled()) {
     std::optional<temporal_backend::WindowResult> status;
-    const auto* device = (runtime != nullptr ? runtime->get_device() : nullptr);
-    if (device != nullptr && device->get_api() == reshade::api::device_api::vulkan
-        && runtime->get_back_buffer_count() != 0) {
-      const auto receipt = vk::ReadPresentOutputReceipt(reinterpret_cast<VkDevice>(device->get_native()),
+    if (vulkan_fg && runtime->get_back_buffer_count() != 0) {
+      const auto receipt = vk::ReadPresentOutputReceipt(reinterpret_cast<VkDevice>(fg_device->get_native()),
           reinterpret_cast<VkImage>(runtime->get_current_back_buffer().handle));
       if (receipt.driver) {
         const auto result = receipt.driver->native_result;
@@ -39587,6 +39934,7 @@ inline void DrawClassicLayout(reshade::api::effect_runtime* runtime, const ui::S
   // The hook point above every section: which insertion point the sections
   // steer is the first thing this view answers.
   DrawSectionHookPoint(text, runtime);
+  DrawUnifiedDlssSr(text);
   // Sections default to open.
   static constexpr ImGuiTreeNodeFlags kSectionFlags = ImGuiTreeNodeFlags_CollapsingHeader | ImGuiTreeNodeFlags_DefaultOpen;
   if (ui::TreeNode("Neural Rendering", "Neural Rendering", kSectionFlags)) {
@@ -39721,6 +40069,7 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime,
         ImGui::EndTable();
       }
       ui::SectionCaption("Processing & compatibility", nullptr, false, true);
+      DrawUnifiedDlssSr(text);
       DrawSectionHookPoint(text, runtime);
       if (ui::SectionCaption("Appearance & result", ui::text::kResetLook,
                              AnyModified({kLookSettings, kLookResultSettings}), true)) {
@@ -40523,8 +40872,8 @@ inline void LoadConfiguration() {
   bool saved_enabled = defaults::kEnabled;
   bool saved_pre_upscale = defaults::kPreSr;
   uint32_t saved_present_guides = defaults::kPresentGuides;
-  uint32_t saved_independent_fg = 0;
   uint32_t saved_native_dlaa = 0;
+  bool saved_native_guide_single_view = false;
   uint32_t saved_motion_estimator = defaults::kMotionEstimator;
   uint32_t saved_amd_analysis_detail = defaults::kAmdAnalysisDetail;
   uint32_t saved_amd_analysis_size = defaults::kAmdAnalysisSize;
@@ -40669,7 +41018,6 @@ inline void LoadConfiguration() {
       nullptr, kConfigSection, "NRPresentGuides", saved_present_guides);
   bool saved_guide_estimation = false;
   configuration::Get(nullptr, kConfigSection, kSetTemporalGuideEstimation.key, saved_guide_estimation);
-  configuration::Get(nullptr, kConfigSection, "NRIndependentFG", saved_independent_fg);
   // The host's typed getter accepts a numeric prefix, such as "2" in
   // "2.5". The startup request must accept the same complete scalar as
   // preset import and independent persistence confirmation.
@@ -40686,6 +41034,7 @@ inline void LoadConfiguration() {
     return true;
   };
   read_temporal_setting(kSetNativeDlaa, &saved_native_dlaa);
+  read_temporal_setting(kSetNativeGuideSingleView, &saved_native_guide_single_view);
   read_temporal_setting(kSetMotionEstimator, &saved_motion_estimator);
   read_temporal_setting(kSetAmdAnalysisDetail, &saved_amd_analysis_detail);
   read_temporal_setting(kSetAmdAnalysisSize, &saved_amd_analysis_size);
@@ -41609,7 +41958,24 @@ inline void LoadConfiguration() {
   present_guides = SanitizeEnumKey(
       saved_present_guides, defaults::kPresentGuides, 0u, 2u, "NRPresentGuides");
   temporal_guide_estimation_enabled.store(saved_guide_estimation);
-  independent_fg_enabled = SanitizeEnumKey(saved_independent_fg, 0u, 0u, 1u, "NRIndependentFG");
+  // Both the new SR switch and the native-only FG request must be explicit.
+  // A partial numeric parse could otherwise turn a malformed INI into an opt-in.
+  for (const auto* setting : {&kSetDlssSrPreset, &kSetDlssSrQuality, &kSetUnifiedDlssSr, &kSetIndependentFg}) {
+    auto value = static_cast<uint32_t>(setting->fallback);
+    if (const auto raw = ReadPresentRestoreRaw(setting->key)) {
+      const auto* end = raw->data() + raw->size();
+      const auto parsed = std::from_chars(raw->data(), end, value);
+      if (parsed.ec != std::errc{} || parsed.ptr != end || !setting->AcceptsValue(static_cast<float>(value))) {
+        NoteIniIssue(setting->key, *raw);
+        value = static_cast<uint32_t>(setting->fallback);
+      }
+    }
+    if (setting->b != nullptr) {
+      setting->b->store(value != 0);
+    } else {
+      setting->u->store(value);
+    }
+  }
   for (const auto* setting : {&kSetIndependentDxgiBackend, &kSetIndependentVfgMultiplier, &kSetIndependentVfgModel}) {
     auto value = static_cast<uint32_t>(setting->fallback);
     if (const auto raw = ReadPresentRestoreRaw(setting->key)) {
@@ -41637,6 +42003,7 @@ inline void LoadConfiguration() {
     setting->u->store(value, std::memory_order_relaxed);
   }
   native_dlaa_enabled = SanitizeEnumKey(saved_native_dlaa, 0u, 0u, 1u, kSetNativeDlaa.key);
+  native_guide_single_view.store(saved_native_guide_single_view, std::memory_order_relaxed);
   motion_estimator = SanitizeEnumKey(saved_motion_estimator, defaults::kMotionEstimator, 0u, 1u, kSetMotionEstimator.key);
   amd_analysis_detail = SanitizeEnumKey(saved_amd_analysis_detail, defaults::kAmdAnalysisDetail, 0u, 1u, kSetAmdAnalysisDetail.key);
   amd_analysis_size = SanitizeEnumKey(saved_amd_analysis_size, defaults::kAmdAnalysisSize, 0u, 4u, kSetAmdAnalysisSize.key);
@@ -41975,6 +42342,9 @@ inline void OnDestroyDevice(reshade::api::device* device) {
       native_fg_ui_recomposition.clear();
       uncreated_dlss_handles.clear();
       block_classified_fg_handles.clear();
+      for (const auto& [handle, contract] : create_contracts) {
+        sr::Forget(contract.sr_binding);
+      }
       create_contracts.clear();
     }
     return;
@@ -42047,6 +42417,9 @@ inline void OnDestroyDevice(reshade::api::device* device) {
     native_fg_ui_recomposition.clear();
     uncreated_dlss_handles.clear();
     block_classified_fg_handles.clear();
+    for (const auto& [handle, contract] : create_contracts) {
+      sr::Forget(contract.sr_binding);
+    }
     create_contracts.clear();
   }
   if (direct_device == nullptr) {
@@ -42173,7 +42546,12 @@ inline void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize) 
   // The bridge can hold its private device before NR itself ever
   // initialized on it (no evaluate reached the runtime yet).
   const bool bridge_live = bridge_device_live.load(std::memory_order_acquire);
-  if (direct_device == nullptr && !bridge_live) return;
+  // Translated SR can own a live NGX session even when NR has never run.
+  // Its own device references can prevent a destroy_device callback.
+  const bool sr_only = direct_device == nullptr && device != nullptr
+      && device->get_api() == reshade::api::device_api::d3d12
+      && sr::HasDeviceDx12(renodx::utils::directx::NativeIdentity(reinterpret_cast<IUnknown*>(device->get_native())));
+  if (direct_device == nullptr && !bridge_live && !sr_only) return;
   // P4 A2 (row 25 gap 2, plan 4.3): the D3D11 branch, AHEAD of the d3d12
   // gate below (which early-returns on a D3D11 device).  In a foreign
   // session the swapchain that dies is the game's D3D11 one; NR state was
@@ -42223,13 +42601,13 @@ inline void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize) 
     }
     return;
   }
-  if (direct_device == nullptr) return;
+  if (direct_device == nullptr && !sr_only) return;
   if (device == nullptr
       || device->get_api() != reshade::api::device_api::d3d12) {
     return;
   }
-  const auto tracked = reinterpret_cast<uint64_t>(
-      direct_device_native != nullptr ? direct_device_native : direct_device);
+  const auto tracked = sr_only ? static_cast<uint64_t>(device->get_native())
+      : reinterpret_cast<uint64_t>(direct_device_native != nullptr ? direct_device_native : direct_device);
   if (static_cast<uint64_t>(device->get_native()) != tracked) return;
   const auto device_identity = renodx::utils::directx::NativeIdentity(reinterpret_cast<IUnknown*>(tracked));
   {
@@ -42238,7 +42616,7 @@ inline void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize) 
         [&](const auto& entry) {
           const auto& [owner, stream] = entry;
           return owner != swapchain && !stream.d3d11 && stream.device_identity == device_identity
-              && stream.nr_presents != 0 && stream.prefg_target_valid
+              && (sr_only || stream.nr_presents != 0) && stream.prefg_target_valid
               && stream.prefg_target.swapchain_identity == reinterpret_cast<uintptr_t>(owner)
               && output_framerate::IsCurrentOutput(stream.prefg_target.adaptive_output);
         });
@@ -42298,9 +42676,15 @@ inline void UnhookInstalledDetours(bool keep_d3d12_source_hooks = false) {
 // reference, and NR feature on its own.  A mid-session ReShade addon reload
 // (the boot probe cycles FreeLibrary the addon too) gets the same treatment:
 // detours must die with the DLL that owns them.
-inline void DetachLite() {
+inline void DetachLite(bool terminating) {
   shutting_down.store(true, std::memory_order_release);
   CancelAsyncAutoscalePreparation();
+  // Process termination may have killed a thread holding the provider's
+  // table lock. Only a live add-on unload needs to unhook those exports.
+  if (!terminating) {
+    sr::ffx::Uninstall();
+    sr::xess::Uninstall();
+  }
   UnhookMixedPresentCopyHooks();
   UnhookCommandListStateHooks();
   UnhookNativeCmdReset();
@@ -42605,6 +42989,8 @@ inline bool Shutdown(bool proof_gated) {
   // Outside runtime_mutex, still refusing new work: drop the resolved symbols
   // and unmap the runtime if this session owns the reference.
   lastgasp::Phase("shutdown:unmap-runtime", true);
+  sr::ShutdownDx12();
+  sr::InvalidateDriverStatus();
   ReleaseNgxLoaderSymbols(unload);
   // The bridge's private device goes after the NR runtime that was
   // initialized on it.
@@ -42795,7 +43181,7 @@ inline void Use(DWORD reason, HMODULE module, LPVOID reserved) {
       // under the loader lock; see DetachLite for why the full teardown must
       // never run here.  Device rebuilds go through OnDestroyDevice, which
       // has live threads and no loader lock and uses the full Shutdown.
-      internal::DetachLite();
+      internal::DetachLite(reserved != nullptr);
       lastgasp::Phase("detach:end", true);
       // FreeLibrary unload only (process termination frees nothing): D3D12
       // must not keep pointers into this module's vtable, and the shadow's

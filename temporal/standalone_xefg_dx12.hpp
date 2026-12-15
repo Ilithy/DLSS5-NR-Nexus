@@ -408,6 +408,8 @@ inline xefg_swapchain_2d_t Extent(const Resource& resource) {
   return resource.extent;
 }
 
+enum class CameraDomain : uint8_t { SCENE, SR_APPROXIMATION, ESTIMATED_GUIDES };
+
 struct Frame {
   Resource base;
   Resource motion;
@@ -417,11 +419,13 @@ struct Frame {
   ID3D12Fence* producer_fence = nullptr;
   uint64_t producer_value = 0;
   uint64_t source_epoch = 0, source_sequence = 0, color_version = 0;
+  ApplicationFrameIdentityDxgi application;
   uint32_t present_id = 0;
   xefg_swapchain_frame_constant_data_t constants{};
   // The source owner supplies matrices for this frame's device depth domain,
   // including the virtual camera paired with standalone estimated depth.
   bool camera_valid = false;
+  CameraDomain camera_domain = CameraDomain::SCENE;
   bool enabled = true;
   camera::DeviceDepthMap device_depth;
   bool nr_edited = false;
@@ -439,6 +443,7 @@ struct Frame {
 struct Receipt {
   uint32_t present_id = 0;
   uint64_t source_epoch = 0, source_sequence = 0, color_version = 0;
+  ApplicationFrameIdentityDxgi application;
   ID3D12Fence* first_read_fence = nullptr;  // Borrowed from this live Window.
   uint64_t first_read_value = 0;
   bool color_read_submitted = false;
@@ -690,6 +695,7 @@ struct FrameHistory {
   uint64_t epoch = 0;
   uint64_t sequence = 0;
   bool nr_edited = false;
+  CameraDomain camera_domain = CameraDomain::SCENE;
   std::optional<DepthPolicy> shared_depth_policy;
   std::array<std::array<uint32_t, 4>, 5> regions{};
 
@@ -699,7 +705,7 @@ struct FrameHistory {
 
   bool Follows(const FrameHistory& previous) const {
     return epoch == previous.epoch && nr_edited == previous.nr_edited && regions == previous.regions
-        && shared_depth_policy == previous.shared_depth_policy
+        && camera_domain == previous.camera_domain && shared_depth_policy == previous.shared_depth_policy
         && (sequence == 0 || previous.sequence == 0 || sequence - 1 == previous.sequence);
   }
 };
@@ -1344,7 +1350,7 @@ class Window {
       settings_.status.pacing_attempt = PacingAttempt::NOT_ATTEMPTED;
     }
     Receipt prepared{.present_id = frame.present_id, .source_epoch = frame.source_epoch,
-        .source_sequence = frame.source_sequence, .color_version = frame.color_version,
+        .source_sequence = frame.source_sequence, .color_version = frame.color_version, .application = frame.application,
         .planned_outputs = selection.applied_interpolations + 1};
     const auto finish = [&](HRESULT hr, xefg_swapchain_result_t result) {
       prepared.prepare_result = hr;
@@ -1591,7 +1597,7 @@ class Window {
           && resource.texture->GetDesc().Format == source_desc.Format;
     };
     FrameHistory history{.epoch = frame.source_epoch, .sequence = frame.source_sequence, .nr_edited = frame.nr_edited,
-                         .shared_depth_policy = frame.shared_depth_policy};
+                         .camera_domain = frame.camera_domain, .shared_depth_policy = frame.shared_depth_policy};
     size_t region_index = 0;
     for (const auto& [resource, extent] : std::array{
              std::pair{&frame.base, base_extent}, std::pair{&frame.motion, motion_extent},
@@ -2030,7 +2036,7 @@ class Window {
       const auto admitted = relay->RegisterRelaySource(relay_source, {
           .image = slot.ingress_images.front(), .ready_fence = ingress_fence_, .ready_value = slot.ingress_value,
           .source_sequence = current_.source_sequence, .interval = interval, .flags = flags,
-          .color_version = current_.color_version, .physical = current_.physical});
+          .color_version = current_.color_version, .physical = current_.physical}, current_.application);
       if (admitted != S_OK) {
         // S_FALSE means that the original B already reached DXGI even
         // though its application Present has not yet been acknowledged.

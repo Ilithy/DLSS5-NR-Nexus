@@ -174,7 +174,7 @@ class PresentDx12 {
     };
     if (!is_texture(desc) || !is_texture(motion_desc) || !is_texture(depth_desc)
         || !runtime->Owns(source->color) || !runtime->Owns(guides->motion) || !runtime->Owns(guides->depth)
-        || !runtime->Owns(input.commands) || !runtime->Owns(input.queue)
+        || !runtime->CanRecord(input.commands) || !runtime->Owns(input.queue)
         || input.commands->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT
         || input.queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT
         || (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) == 0
@@ -388,13 +388,12 @@ class PresentDx12 {
     }
     const auto slot = std::find_if(slots_.begin(), slots_.end(), [&](const Slot& item) { return item.recording == recording; });
     if (slot == slots_.end()) return {.result = Result::INVALID_INPUT, .reason = "no_color_recording_to_discard"};
-    if (slot->sdk_recorded) {
-      const auto discarded = context_->Discard(recording);
-      if (discarded.result != Result::READY) return discarded;
-    }
+    const auto discarded = (slot->sdk_recorded ? context_->Discard(recording)
+                                               : Status{.result = Result::READY, .sdk = NVSDK_NGX_Result_Success});
+    if (!discarded.RetirementComplete()) return discarded;
     *slot = {};
     pending_recording_ = 0;
-    return {.result = Result::READY, .sdk = NVSDK_NGX_Result_Success};
+    return discarded;
   }
 
   void Collect() {
@@ -418,7 +417,7 @@ class PresentDx12 {
       return {.result = Result::BUSY, .reason = "color_gpu_work_not_retired"};
     }
     const auto retired = ContextDx12::Destroy(&context_);
-    if (retired.result != Result::READY) return retired;
+    if (!retired.RetirementComplete()) return retired;
     runtime_ = nullptr;
     queue_.Reset();
     color_.Reset();

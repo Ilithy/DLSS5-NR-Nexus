@@ -660,6 +660,13 @@ inline std::optional<PublicFfxTable> FindLoadedPublicFfx() {
 }
 }  // namespace internal
 
+// Keep the existing public input visible to Configure even if the player
+// enables guide delivery only after the game has created its upscaler.
+inline bool OwnsPublicUpscaleEntry(HMODULE library) noexcept {
+  return library != nullptr
+      && internal::OptiTarget(reinterpret_cast<void*>(GetProcAddress(library, "ffxDispatch"))) != nullptr;
+}
+
 // Device-time setup, outside the rendering path. A changed player INI is never
 // used to manufacture readiness: the loaded public FFX input must answer it.
 inline bool Configure(HMODULE backend) noexcept {

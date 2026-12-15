@@ -77,6 +77,19 @@ inline void SetObserver(Observer callback) noexcept {
   internal::observer.store(callback, std::memory_order_release);
 }
 
+#if defined(NR_NEXUS_DEV_CONTROL)
+struct Diagnostics {
+  std::atomic_uint64_t& dx12_interfaces = dx12::backends.counters.created;
+  std::atomic_uint64_t compact_contexts{0}, named_contexts{0};
+  std::atomic_uint64_t unmatched_backends{0}, unknown_layouts{0};
+  std::atomic_bool callbacks_in_module{false};
+  std::atomic_uint32_t render_width{0}, render_height{0};
+  std::atomic<float> jitter_x{0}, jitter_y{0};
+  std::atomic<float> raw_delta{0}, frame_ms{0};
+  std::atomic_uint64_t graph_resets{0};
+};
+inline Diagnostics diagnostics;
+#endif
 
 namespace internal {
 
@@ -109,8 +122,10 @@ int32_t Create(void* context, const void* description) {
   const auto original = reinterpret_cast<abi::CreateFn>(slot.real[0]);
   if (original == nullptr) return abi::BACKEND_ERROR;
   const ProviderCallScope scope;
+  if (call.ready && !scope.nested) hooks.Count(&ProviderCounters::seen_create);
   const auto result = original(context, description);
   if (!call.ready || scope.nested || result != 0 || context == nullptr || description == nullptr) return result;
+  hooks.Count(&ProviderCounters::created);
   abi::Creation request;
   std::memcpy(&request, description, sizeof(request));
   Context entry{.flags = request.flags, .maximum = request.maximum, .display = request.display};
@@ -123,6 +138,14 @@ int32_t Create(void* context, const void* description) {
     entry.device = 0;
   }
   entry.lifetime = next_ffx_lifetime.fetch_add(1, std::memory_order_relaxed);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  hooks.counters.last_create_type.store(request.flags, std::memory_order_relaxed);
+  const auto size = static_cast<uint32_t>(detour_guard::ImageIdentity(slot.module));
+  diagnostics.callbacks_in_module.store(std::ranges::all_of(request.backend.callbacks, [&](uintptr_t callback) {
+    return callback - reinterpret_cast<uintptr_t>(slot.module) < size;
+  }), std::memory_order_relaxed);
+  if (entry.device == 0) diagnostics.unmatched_backends.fetch_add(1, std::memory_order_relaxed);
+#endif
   Context retired;
   try {
     if (!entry.device) entry.history = std::make_shared<GraphHistory>();
@@ -182,19 +205,28 @@ int32_t Dispatch(void* context, const void* description) {
   if (!call.ready || scope.nested || context == nullptr || description == nullptr) {
     return original(context, description);
   }
+  hooks.Count(&ProviderCounters::seen_dispatch);
+  hooks.Count(&ProviderCounters::calls);
   const auto forward = [&](const void* input) {
+    hooks.Count(&ProviderCounters::forwarded);
     return original(context, input);
   };
   const Key key{slot.generation, context};
   Context entry;
   if (!contexts.if_contains(key, [&](const auto& pair) { entry = pair.second; })) {
+    hooks.Count(&ProviderCounters::unknown_context);
     return forward(description);
   }
   const bool requested = slot.enabled();
   const auto observe = entry.device == 0 ? observer.load(std::memory_order_acquire) : nullptr;
   if (!requested && observe == nullptr && entry.previous == DispatchResult::BYPASS) return forward(description);
   const size_t stride = entry.device == 0 || entry.stride == 0 ? abi::Request::Identify(description) : entry.stride;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  hooks.counters.last_dispatch_type.store(stride, std::memory_order_relaxed);
+  if (stride == 0) diagnostics.unknown_layouts.fetch_add(1, std::memory_order_relaxed);
+#endif
   if (stride == 0) {
+    hooks.Count(&ProviderCounters::invalid_input);
     if (entry.history) entry.history->Invalidate();
     return forward(description);
   }
@@ -202,12 +234,28 @@ int32_t Dispatch(void* context, const void* description) {
   auto values = request.Values();
   const auto raw_delta = values.milliseconds;
   values.milliseconds = entry.clock.Observe(raw_delta);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  diagnostics.raw_delta.store(raw_delta, std::memory_order_relaxed);
+  diagnostics.frame_ms.store(values.milliseconds, std::memory_order_relaxed);
+  if (entry.stride == 0) {
+    (stride == abi::COMPACT ? diagnostics.compact_contexts : diagnostics.named_contexts)
+        .fetch_add(1, std::memory_order_relaxed);
+  }
+  if (abi::Valid(values, entry.maximum, entry.display)) {
+    diagnostics.render_width.store(values.render.width, std::memory_order_relaxed);
+    diagnostics.render_height.store(values.render.height, std::memory_order_relaxed);
+    diagnostics.jitter_x.store(values.jitter_x, std::memory_order_relaxed);
+    diagnostics.jitter_y.store(values.jitter_y, std::memory_order_relaxed);
+  }
+#endif
   DispatchResult result = DispatchResult::BYPASS;
   if (requested && entry.device != 0) {
     const auto submit = [&](auto frame, auto map, auto evaluate) {
       if (!abi::Valid(values, entry.maximum, entry.display) || !map(request, values, entry.device, &frame)) {
+        hooks.Count(&ProviderCounters::invalid_input);
         return DispatchResult::BYPASS;
       }
+      hooks.Count(&ProviderCounters::attempted);
       return evaluate(frame);
     };
     result = entry.dispatch11 == nullptr
@@ -223,6 +271,9 @@ int32_t Dispatch(void* context, const void* description) {
     // the original reset bit above for DLSS and cold-start the fallback.
     const bool displaced = entry.history && entry.history->BeginRecording();
     const bool restart = entry.previous != DispatchResult::BYPASS || displaced;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (displaced) ++diagnostics.graph_resets;
+#endif
     status = restart ? request.WithReset(forward) : forward(description);
     if (status != 0) {
       if (displaced) entry.history->RetryReset();
@@ -234,6 +285,8 @@ int32_t Dispatch(void* context, const void* description) {
       observe(snapshot);
     }
     if (entry.previous == DispatchResult::SUCCESS) entry.Retire();
+  } else {
+    hooks.Count(result == DispatchResult::SUCCESS ? &ProviderCounters::replaced : &ProviderCounters::failed);
   }
   contexts.modify_if(key, [&](auto& pair) {
     if (pair.second.lifetime != entry.lifetime) return;

@@ -1700,6 +1700,8 @@
     }
   },
   "macroSites": {
+    "d3d11_bridge.hpp Observe11": "diagnostic",
+    "dlssnr.hpp reshade::register_event<reshade::addon_event::set_fullscreen_state>(internal::dx11_lifetime::OnFullscreen)": "diagnostic",
     "dlssnr.hpp edit_fg_observation::ObserveRecording": "diagnostic",
     "dlssnr.hpp edit_fg_observation::ObserveResource": "diagnostic",
     "dlssnr.hpp edit_fg_observation::ObserveSourceFrame": "diagnostic",

@@ -8658,6 +8658,19 @@ inline void RunPresentPath(
   }
   target.diagnostic_source_generation = (guides != nullptr ? guides->contract.source_generation : 0);
   target.diagnostic_source_feature = (guides != nullptr ? guides->contract.source_feature : NVSDK_NGX_Feature_Reserved_Unknown);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (sr_output_marker.window.enabled && sr_output_marker.at_present && target.temporal_native_current
+      && target.temporal_fg_consumer && guides != nullptr && guides->serial != 0 && guides->sr_sequence != 0
+      && guides->sr_source.generation == target.diagnostic_source_generation) {
+    target.marker_source = guides->source_handle;
+    target.marker_sequence = guides->sr_sequence;
+    target.marker_output = guides->sr_source.resource;
+    target.marker_motion = guides->native_motion_source;
+    target.marker_depth = guides->native_depth_source;
+    target.marker_application_color = reinterpret_cast<uintptr_t>(d3d11
+        ? renodx::utils::directx::NativeIdentity(back11) : renodx::utils::directx::NativeIdentity(back));
+  }
+#endif
 
   // The serial turn was acquired before runtime_mutex, and is held through
   // recording and submission. A GPU slot wait releases both locks so the

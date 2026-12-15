@@ -41,7 +41,50 @@ class BridgeCurseSceneTests(unittest.TestCase):
         }
         self.assertEqual(scene.classify(ambiguous, mixed)[0], "unknown")
 
-    def run_route(self, captures, *, seconds=10, expect_timeout=False, continued=True):
+    def test_present_api_uses_only_current_owner_present_verdicts(self):
+        binary = self.root / "bin"
+        binary.mkdir()
+        owner = dict(path=str(binary / "game.exe"), created=1)
+        log = self.root / "ReShade.log"
+        (binary / "ReShade.ini").write_text(f"[INSTALL]\nBasePath={self.root}\n", encoding="utf-8")
+        init = f"Initializing ReShade into '{owner['path']}' ...\n"
+        verdict = "NR-VERDICT v3 state=ENGAGED presents=12 trigger=change api=d3d11 path=present\n"
+        log.write_text(init + "Redirecting D3D12CreateDevice(...)\n" +
+                       verdict.replace("=12 ", "=0 ").replace("d3d11", "d3d12") + verdict, encoding="utf-8")
+        self.assertEqual(scene.present_api(owner), "d3d11")
+        self.assertIsNone(scene.present_api(owner | {"created": 10**18}))
+        self.assertIsNone(scene.present_api(owner | {"path": str(binary / "other.exe")}))
+        log.write_text(init + verdict + verdict.replace("d3d11", "d3d12"), encoding="utf-8")
+        self.assertIsNone(scene.present_api(owner))
+
+    @staticmethod
+    def menu_frame(*, on, focused=False):
+        frame = Image.new("RGB", scene.CLIENT_SIZE)
+        frame.paste("red", (1150, 220, 1250, 305))
+        frame.paste("white", (1080, 610, 1600, 690))
+        frame.paste("white", (510, 1400, 870, 1425))
+        top = 1364 if focused else 404
+        frame.paste("white", (325, top, 330, top + 110))
+        if on is not None:
+            frame.paste("red", (2500, 1390, 2640, 1410) if on else (1510, 1390, 1640, 1410))
+        return frame
+
+    def test_fsr_toggle_needs_a_recognized_page_and_the_correct_row(self):
+        references = {}
+        for name, focused in (("graphics-menu", False), ("fsr-on", True)):
+            frame = self.menu_frame(on=True, focused=focused)
+            references[name] = scene._features(scene._thumbnail(frame), scene.FSR_REFERENCES[name][0])
+        for on, focused, step, expected in (
+            (None, False, "graphics-menu", "unknown"), (True, False, "graphics-menu", "fsr-on"),
+            (False, False, "graphics-menu", "fsr-off"), (False, False, "focus", "unknown"),
+            (False, True, "focus", "fsr-off"), (False, True, "enable", "unknown"),
+            (True, True, "enable", "fsr-on"),
+        ):
+            with self.subTest(on=on, focused=focused, step=step):
+                frame = self.menu_frame(on=on, focused=focused)
+                self.assertEqual(scene._menu_stage(frame, references, step)[0], expected)
+
+    def run_route(self, captures, *, seconds=10, expect_timeout=False, continued=True, fsr2=False):
         out = self.root / self._testMethodName
         out.mkdir()
         frames = iter(captures)
@@ -63,7 +106,8 @@ class BridgeCurseSceneTests(unittest.TestCase):
             elapsed += seconds
 
         def run():
-            return scene.navigate(owner, out, self.references, seconds, event, tick=lambda: elapsed, sleep=sleep)
+            return scene.navigate(owner, out, self.references, seconds, event, fsr2=fsr2,
+                                  tick=lambda: elapsed, sleep=sleep)
 
         desktop.capture.side_effect = capture
         with patch.dict(sys.modules, desktop=desktop):
@@ -74,6 +118,8 @@ class BridgeCurseSceneTests(unittest.TestCase):
                 result = None
             else:
                 result = run()
+            if fsr2:
+                return out, result, event, desktop, owner
             desktop.park_cursor.assert_called_once_with(
                 owner, client_point=scene.CONTINUE_POINT, activate=False)
             if continued:
@@ -81,6 +127,31 @@ class BridgeCurseSceneTests(unittest.TestCase):
             else:
                 desktop.click.assert_not_called()
         return out, result, event, desktop, owner
+
+    def run_menu(self, initially_on):
+        observed = ["settings-menu"]
+        if not initially_on:
+            observed += ["fsr-off", "fsr-off"]
+        observed += ["fsr-on", "resume-menu"]
+        menu = [(stage, {}) for stage in observed for _ in range(2)]
+        captures = ([("main-menu", True)] * 12 + [("unknown", True)] * len(menu)
+                    + [("main-menu", True)] * 14 + [("checkpoint", True)] * 2)
+        with patch.object(scene, "_menu_stage", side_effect=menu):
+            _, result, _, desktop, owner = self.run_route(captures, fsr2=True, seconds=22)
+        self.assertEqual(result["fsr2"]["initial"], "on" if initially_on else "off")
+        self.assertEqual(result["fsr2"]["final"], "on")
+        self.assertEqual(result["fsr2"]["changed_by_key"], not initially_on)
+        self.assertEqual(result["evidence"], "known_checkpoint")
+        self.assertEqual(desktop.click.call_args_list, [
+            call(owner, 270, 1506, activate=False), call(owner, 1470, 279, activate=False),
+            call(owner, *scene.CONTINUE_POINT, activate=False)])
+        return [entry.args[1] for entry in desktop.key.call_args_list]
+
+    def test_already_enabled_skips_adjustment(self):
+        self.assertEqual(self.run_menu(True), ["ESC"])
+
+    def test_explicit_off_selects_fsr_exactly_once(self):
+        self.assertEqual(self.run_menu(False), ["S"] * 6 + ["D", "ESC"])
 
     def test_content_continue_and_confirmed_gameplay(self):
         captures = [

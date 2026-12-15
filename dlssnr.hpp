@@ -113,6 +113,9 @@
 #include "sr/fsr2.hpp"
 #include "sr/rhi_dx11.hpp"
 #include "sr/xess_dx12.hpp"
+#if defined(NR_NEXUS_DEV_CONTROL)
+#include "sr/dev_compute_dx11.hpp"
+#endif
 #include "nr_model.hpp"
 #include "stage_plan.hpp"
 #include "capability.hpp"
@@ -1264,6 +1267,9 @@ struct BridgeAdaptiveSource {
   uintptr_t game_output = 0;
   uint64_t game_output_generation = 0;
   const ID3D12Resource* look_bridge_expanded_motion = nullptr;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  bool sr_marker_current = false;
+#endif
 };
 static std::atomic_bool bridge_adaptive_experiment{false};
 static std::atomic_uint64_t bridge_adaptive_device_generation{0};
@@ -1434,6 +1440,9 @@ struct PresentTarget {
   bool late_composed_bridge = false;
 #if defined(NR_NEXUS_DEV_CONTROL)
   gpu_timers::BridgeSource bridge_timing_source;
+  const NVSDK_NGX_Handle* marker_source = nullptr;
+  uint64_t marker_sequence = 0;
+  uintptr_t marker_output = 0, marker_motion = 0, marker_depth = 0, marker_application_color = 0;
 #endif
   // Granted only by the ordinary Present caller, never by pre-FG/B1.
   bool independent_resolution_pair = false;
@@ -16196,6 +16205,7 @@ struct NrRecording {
   std::shared_ptr<look::ColorDelivery> look_delivery;
 #if defined(NR_NEXUS_DEV_CONTROL)
   uint64_t inline_restore_serial = 0;
+  uint64_t sr_marker_request = 0;
 #endif
 };
 
@@ -18356,26 +18366,32 @@ inline bool RecordInline(
                                 output_rect.x + width, output_rect.y + height, 1};
 #if defined(NR_NEXUS_DEV_CONTROL)
   bool witness_sr = false;
-  if (sr_output_marker.window.enabled && present == nullptr && bridge_source == nullptr
-      && successful_sr_device == device && !prepare_models_only && !adaptive.preparing && !plan.mixed
-      && requested_stack == 1 && feature.sr_sequence != 0 && feature.sr_binding.token != 0) {
+  if (sr_output_marker.window.enabled && !prepare_models_only && !adaptive.preparing && !plan.mixed
+      && requested_stack == 1) {
     auto& marker = sr_output_marker;
-    if (feature.sr_binding.token != marker.token || marker.configuration != configuration_generation.load()) {
-      marker.window.Stop("source_or_configuration_changed");
-    } else if (output_partial || output_rect.x != 0 || output_rect.y != 0 || output_rect.clamped) {
-      marker.window.Stop("unsupported_output_rect");
-    } else if (marker.window.Admit({.source = reinterpret_cast<uintptr_t>(handle),
-                   .source_generation = feature.source_generation}, true, SteadyNowNs())) {
-      marker.sequence = feature.sr_sequence;
-      marker.output = reinterpret_cast<uintptr_t>(output);
+    if (present != nullptr) {
+      witness_sr = marker.AdmitPresent(*present);
+    } else if (!marker.at_present && bridge_source != nullptr) {
+      witness_sr = bridge_source->sr_marker_current && marker.window.bound && marker.sequence == feature.sr_sequence
+          && marker.token == feature.sr_binding.token && marker.configuration == configuration_generation.load()
+          && marker.window.binding.source_generation == feature.source_generation;
+    } else if (!marker.at_present && successful_sr_device == device
+               && marker.api == sr::Api::DX12 && marker.Admit(handle, feature.source_generation,
+                   feature.sr_binding.token, feature.sr_sequence)) {
+      marker.output = marker.application_color = reinterpret_cast<uintptr_t>(output);
       marker.sr_motion = reinterpret_cast<uintptr_t>(motion);
       marker.sr_depth = reinterpret_cast<uintptr_t>(depth);
-      marker.nr_motion = marker.nr_depth = 0;
+      witness_sr = true;
+    }
+    if (witness_sr && (output_partial || output_rect.x != 0 || output_rect.y != 0 || output_rect.clamped)) {
+      marker.window.Stop("unsupported_output_rect");
+      witness_sr = false;
+    }
+    if (witness_sr) {
       marker.width = width;
       marker.height = height;
-      witness_sr = true;
-      if (!marker.after_nr) {
-        marker.Record(device, command_list, &res, res.original, output);
+      if (!marker.after_nr && marker.api == sr::Api::DX12) {
+        marker.Record(device, command_list, &res, res.original, output, current.pre_exposure);
       }
     }
   }
@@ -19295,7 +19311,14 @@ inline bool RecordInline(
         ++marker.evaluations;
         if (nr_returned && NVSDK_NGX_SUCCEED(nr_result)) {
           ++marker.accepted;
-          marker.native_pairs += marker.nr_motion == marker.sr_motion && marker.nr_depth == marker.sr_depth;
+          // Bridge twins and Present clones have different resource identities
+          // from their producer. Compare the actual typed reader with its input.
+          const bool native = present == nullptr || (present->temporal_native_current
+              && present->temporal_native_motion && present->temporal_native_depth
+              && !present->temporal_motion_bound && !present->temporal_depth_bound);
+          marker.native_pairs += native && marker.sr_motion != 0 && marker.sr_depth != 0
+              && marker.nr_motion == reinterpret_cast<uintptr_t>(motion)
+              && marker.nr_depth == reinterpret_cast<uintptr_t>(depth);
         }
       }
       if (benchmark_frame != nullptr) {
@@ -19676,7 +19699,11 @@ inline bool RecordInline(
 #if defined(NR_NEXUS_DEV_CONTROL)
       if (witness_sr && model_evaluated) {
         if (sr_output_marker.after_nr) {
-          sr_output_marker.Record(device, command_list, &res, source, output);
+          sr_output_marker.Record(device, command_list, &res, source, output, current.pre_exposure);
+        }
+        if (recording != nullptr && sr_output_marker.api == sr::Api::DX11
+            && sr_output_marker.window.last_sequence == sr_output_marker.sequence) {
+          recording->sr_marker_request = sr_output_marker.window.request_generation;
         }
         ++sr_output_marker.copies;
       }
@@ -29378,6 +29405,9 @@ inline void OnInitSwapchain(reshade::api::swapchain* swapchain, bool /*resize*/)
   if (device == nullptr) return;
   if (device->get_api() == reshade::api::device_api::d3d11) {
     d3d11_swapchain_seen.store(true, std::memory_order_relaxed);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    dx11_lifetime::Swapchain("chain-init", swapchain);
+#endif
     // The earliest moment the D3D11 route can be decided, and the D3D11
     // detours installed: before the game's first frame and, in most games,
     // before its DLSS create.
@@ -42360,6 +42390,9 @@ inline void OnDestroyDevice(reshade::api::device* device) {
   // The bridge releasing its private device's ReShade proxy.
   if (bridge_releasing_device) return;
   if (device == nullptr) return;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  dx11_lifetime::DestroyDevice(device);
+#endif
   if (device->get_api() == reshade::api::device_api::d3d12) {
     ForgetMediaColorDevice(device);
     std::unique_lock lock(native_renderer::device_mutex);
@@ -42583,6 +42616,11 @@ inline void OnDestroyDevice(reshade::api::device* device) {
 // state. The destroyed swapchain's own recordings still retire locally.
 inline void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize) {
   auto* const device = (swapchain != nullptr ? swapchain->get_device() : nullptr);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (device != nullptr && device->get_api() == reshade::api::device_api::d3d11) {
+    dx11_lifetime::Swapchain(resize ? "chain-resize" : "chain-destroy", swapchain);
+  }
+#endif
   std::optional<temporal_backend::standalone_xefg_output::BridgeCopyOrder::Drain> copy_order_drain;
   std::optional<BridgeDeviceLock> depth_section;
   if (device != nullptr && device->get_api() == reshade::api::device_api::d3d11) {
@@ -42798,6 +42836,9 @@ inline void DetachLite(bool terminating) {
     sr::xess::Uninstall();
   } else {
     sr::rhi11::AbandonAtProcessExit();
+#if defined(NR_NEXUS_DEV_CONTROL)
+    sr::dev_compute_dx11::AbandonAtProcessExit();
+#endif
   }
   UnhookMixedPresentCopyHooks();
   UnhookCommandListStateHooks();
@@ -43167,6 +43208,9 @@ inline void RegisterReShadeCallbacks() {
         && !internal::shutting_down.load(std::memory_order_acquire) && internal::Dx11NativeRoute()
         && !InsideDirectCall();
   });
+#if defined(NR_NEXUS_DEV_CONTROL)
+  sr::dev_compute_dx11::Install();
+#endif
   reshade::register_event<reshade::addon_event::init_resource_view>(internal::RememberMediaColorView);
   reshade::register_event<reshade::addon_event::destroy_resource>(
       +[](reshade::api::device* device, reshade::api::resource resource) {
@@ -43186,6 +43230,7 @@ inline void RegisterReShadeCallbacks() {
   reshade::register_event<reshade::addon_event::destroy_command_list>(internal::OnDestroyCommandListEvent);
 #if defined(NR_NEXUS_DEV_CONTROL)
   reshade::register_event<reshade::addon_event::destroy_resource>(internal::OnPremiseResourceDestroyed);
+  reshade::register_event<reshade::addon_event::set_fullscreen_state>(internal::dx11_lifetime::OnFullscreen);
 #endif
   reshade::register_event<reshade::addon_event::destroy_command_queue>(internal::OnDestroyCommandQueueEvent);
   reshade::register_overlay(internal::kOverlayTitle, internal::OnOverlay);
@@ -43288,6 +43333,9 @@ inline void Use(DWORD reason, HMODULE module, LPVOID reserved) {
       fg::native_options::Stop();
       debug::Mark("detach:begin");
       lastgasp::Phase("detach:begin", true);
+#if defined(NR_NEXUS_DEV_CONTROL)
+      internal::dx11_lifetime::Detach(reserved != nullptr);
+#endif
       internal::PublishAddonCopy(false);
       debug::Shutdown();
       internal::vk::UnregisterDeviceEvents();

@@ -12,14 +12,19 @@
   Steam 直发启动参数和死城视觉导航迁入同一套保护／采集流程。`window` 验证本次实际启动、
   前台窗口和模块绑定，不操作菜单。`dead-city` 进入死城一档，`inside-wall-slot-2` 进入墙内二档。
   两个场景都确认主界面、存档卡、继续和实际游戏画面后放行采集。任何一次只操作确认属于本轮的游戏。
-- **女鬼桥 Steam／DX12**：`./tools/game-test/run-steam-game.ps1 -Game bridge-curse-dx12 -Scene window`。
-  要求 Steam 已运行。runner 从已核对的 Steam 安装直接创建游戏进程，传入 `-dx12`，按子进程身份保护启动、窗口和退出。
+- **女鬼桥 Steam／DX11、DX12** 可用 `./tools/game-test/run-steam-game.ps1 -Game bridge-curse-dx12 -Scene window`，DX11 选 `-Game bridge-curse-dx11`。
+  要求 Steam 已运行。runner 从同一已核对的 Steam 安装直接创建游戏进程，固定传入 `-dx11` 或 `-dx12`，按子进程身份保护启动、窗口和退出。
   `-Preflight` 可先检查安装和候选；`-Scene continue -ReferenceDirectory <本地 D 盘参考图目录>`
   用同一 3840×2160 场景的 `content-screen.png`、`main-menu.png`、`checkpoint.png` 确认警告页、继续和进档。
   光标移到“继续”后，须在原启动时限内持续两秒确认主菜单才能点击，画面变化会重新确认。
   参考图与当前游戏语言和 HDR／SDR 模式对应。runner 仅在核对本次进程、可见对话框与已知存档保护警告的完整匹配条件后确认，
   跨进程子控件文字读取有超时上限。无法识别时保留现场并停止输入，配置和存档保护持续至退出恢复。
-  `python -B tools/game-test/test_bridge_curse_scene.py` 离线检查匹配和拒绝分支。实机已验证普通进档和未知弹窗停止，已知警告的自动确认待实机复核。
+  可在 `-Scene continue` 追加 `-BridgeCurseFsr2`，同目录另需 `settings-menu.png`、`graphics-menu.png`、`fsr-on.png` 和 `resume-menu.png`。
+  四张图分别对应游戏设定页、画面设定页、选中且开启 AMD FSR 2.0 的行、退出后高亮设定的主菜单。
+  脚本只在识别到关闭且焦点在首行时下移六行，复核焦点与开关后才按一次 D。已开启时跳过调整，保留当前质量档，不改写 Engine.ini。
+  进档后 `scene.json` 的 `fsr2` 记录菜单初态、终态和是否按键调整。`api` 取自本局 ReShade.log 已呈现帧的 NR-VERDICT，缺失或与请求不符时停止采集。
+  超分实际调用、替换与交付需另查采集回执。进档和菜单截图仅作对应场景与选项的证据。
+  `python -B tools/game-test/test_bridge_curse_scene.py` 离线检查匹配和拒绝分支。DX12 实机已验证普通进档和未知弹窗停止，新增 DX11 入口、可选菜单流程及已知警告的自动确认待实机复核。
   进档后可传 `-CaptureScript` 和 `-CaptureSeconds` 启动采集。
 - **最终幻想 XV Steam**：`./tools/game-test/run-steam-game.ps1 -Game ffxv -Scene hammerhead-05 -Preflight`。
   复用已实机用过的游戏直启和手柄进 05 存档流程。需要通过本地存档、配置、参考图和手柄工具预检。`window` 仅检查窗口入口；迁入版尚待正式实机验证。
@@ -311,24 +316,54 @@ SDK成功和标记录制不等于屏幕像素确认，XeFG生成失败还可能�
 驱动值 −1 表示未确认，`ambiguous` 表示与 RR 共用的字段不能单独归属 SR。`reported_preset`、
 `reported_mode` 和 `reported_ratio` 保留驱动原始字段。用 `sr.successes` 的增量核对执行，
 再核对驱动是否有效、无歧义及相应覆盖标志。重建后 `driver.evaluated` 可能清零，不能单凭该位排除覆盖。
-对照 `ffx` 或 `xess` 的相邻快照，`installed` 为本进程装钩成功次数，`created` 为超分创建或初始化成功次数。
+对照 `ffx`、`fsr2` 或 `xess` 的相邻快照，`installed` 为本进程装钩成功次数，`created` 为超分创建或初始化成功次数。
 `calls` 为外层超分调用，`forwarded` 为原实现，`attempted` 为尝试交给 DLSS，
 `replaced` 为接管成功，`failed` 为接管失败。`ffx.seen_create`、`ffx.seen_dispatch` 覆盖所有描述符类型的
 外层调用，`last_create_type` 和 `last_dispatch_type` 记录最近类型。计数可在一次调用执行中采到，须留意采样边界。
 
-要核对游戏是否使用超分及 NR 写回，在 DX12、单 Pass、Upscaled、有效整幅 RGBA16F 或 HDR10 输出下，
-先采无图案的画面。调用 `client.sr_output_marker("arm", stage="sr")`，在实际 DLSS 成功后把图案写到游戏超分输出，
-再由正常 NR 复制读入。另一次使用 `stage="nr"`，只在模型执行成功且即将写回游戏输出的末级 NR 颜色上标记。
+旧 FSR 2 的 `fsr2.dx11_interfaces`／`dx12_interfaces` 表示已确认的 SDK 后端。
+`raw_delta` 为游戏传入值，`frame_ms` 为提交给 DLSS 的毫秒值。对照同一上下文的连续帧间隔识别秒制。
+部分 DX11 游戏调用 FSR 2 只为构建渲染图，这时 `fsr2.forwarded` 仍会上升。
+核对同一窗口 `rhi_dx11.replaced` 和 `sr.successes` 的增量，检查 `queued`、`replays`、`failed` 和 `last_refusal`。
+每次完整接管暂存前六个计算 Pass，取最后锐化 Pass 的输出，执行前放弃则按原顺序回放。
+用 `client.set("NRUnifiedDLSSSR", False, confirm=True)` 关闭后，原图继续运行，`fsr2.graph_resets` 应停止增长。
+`client.sr_output_marker("compute_dx11")` 启用最多三帧的 DX11 计算观察，窗口限时两秒。
+在 ReShade 日志按 `SR_CS11` 的代次、帧和调度序号关联 CRC、资源槽及 FSR 常量样本。
+DEV 的 LastGasp 日志用 `[dx11]` 记录 NGX 创建、释放、换链和桥设备事件。按 PID 与退出标记分段，
+即使进程返回 0 也须检查其后的异常记录。切换窗口模式不能充当设备销毁凭据。
+
+DX12 独立 XeFG 可以从 `StandaloneXeFGDx12GuideDecision` 核对自动视图匹配。
+有明确输出资源关联时优先用直接证据。仅有顺序证据时，核对 `ViewStatus`、`ViewMatched`、
+`ViewPrior`、`ViewLatest` 和两个采样相似度 `ViewGlobal`／`ViewLocal`。
+另查同源的 NR 完成、Intel 标记及显示事件。3× 需为同一源的两次插值及一次基础帧找到独立显示凭据。
+对照 OptiScaler 时，`[XeFG] InterpolationCount` 和 `NRIndependentXeFGFrames` 都填插帧数，3× 均填 2。
+还要核对 SDK 实际接受的数量和每组呈现顺序，记录降档。XeLL 标记成功与显示成功分开判断。
+
+要核对游戏是否使用超分及 NR 写回，先采无图案的画面，再分别开启两个短窗口。
+`client.sr_output_marker("arm", stage="sr")` 在 DLSS 成功后标记原游戏输出。DX11 在立即上下文
+将 RGB 局部写回，允许关闭 NR。DX12 在单 Pass Upscaled 的 NR 读入前写回。
+`stage="nr"` 标记模型执行成功、即将写回的末级 NR 颜色，适用于 DX11／DX12 单 Pass Upscaled，
+以及独立 FG 的单 Pass Present。后者要求已选中当前原生输入，只标记应用底帧。
+使用整幅有效输出，线性支持 RGBA16F 和 R11G11B10F，SDR 支持 RGBA8 和 RGB10A2，PQ 支持 RGB10A2。
+线性 SR／NR 标记用黑色 0 和按本次 NGX 预曝光缩放的白色 1，预曝光缺失或无效时按 1 处理。
+独立的 FG 标记及 PQ、SDR 亮度不变。
+DX11 直接标记要求 D3D11.1 立即上下文及 ClearView，DX12 标记要求工作纹理支持对应类型的 UAV 读写。
 两窗均最多 128 个标记或 3 秒，调用 `client.sr_output_marker("stop")` 后保留最后状态，再采干净画面。
 图案起点默认为有效宽度的 1/4、高度的 1/3。高光裁剪时可在两窗使用同一组非负整数像素原点，
 例如 `client.sr_output_marker("arm", stage="sr", x=600, y=900)`。命令行沿用进程身份参数，
 在 `tools/dev_control.py` 后传 `--pid <PID> --process-created <FILETIME> sr-output-marker arm --stage sr --x 600 --y 900`，
 用 `sr-output-marker status` 或 `sr-output-marker stop` 查询或停止。坐标必须成对，越界时返回
-`marker_out_of_bounds`，有效输出变小导致越界会停止写入。采样以 `marker.recorded > 0` 后
+`marker_out_of_bounds`，Present 按实际应用底帧尺寸在录制时检查。有效输出变小导致越界会停止写入。采样以 `marker.recorded > 0` 后
 `marker.roi` 的 `x,y,width,height` 为准。图案为 8×4 格，每格 16×16 像素。每行低位在左，
 SR 四行是 `B3 4E D6 99`，NR 为反码。`marker` 中 `recorded`、`nr_accepted`、`native_pairs`、`nr_copies`
-分别记录标记、NR 接纳、接纳时实绑本次 SR 运动及深度、NR 写回录制。用相同的 `token` 核对来源；
-屏幕前后对照、GPU 完成及生成帧显示另取证。上方 WARP 用例同时核对这两个时点的像素。
+分别统计标记录制、NR 接纳、接纳时实绑本次原生运动及深度、NR 写回录制。DX11 的 `bridge_copies`
+单独统计桥回写应用纹理，原始资源与桥内的 DX12 副本地址可不同。
+按 `token`、`api` 和 `source_generation` 核对 SR 来源。`output` 是 SR 输出，`application_color` 是实际回写对象。
+DX12 Upscaled 记录直接使用的资源接口地址，DX11 和 Present 的原始资源使用 IUnknown 身份，
+跨窗口不要只按地址配对。`format` 和 `hdr_mode` 是标记纹理格式与编码。
+若 `present_nr` 为真，用 `sr_capture`、`epoch`、`temporal_sequence`
+对齐 Present 选源及 NR 事件。屏幕前后对照和 GPU 完成另取证。判断底帧与生成帧上屏还需要结合
+XeFG 的 PresentId、输出事件及 DXGI／DxgKrnl 显示记录。上方 WARP 用例覆盖标记像素和模拟调用。
 
 普通DEV另有一次性`fg_consumer_capture`：`action=arm`要求当前NR开启、native FG环境和Upscaled入口，
 提供绝对`output_directory`、1–80位ASCII字母数字／下划线／连字符的`capture_id`及`roi={x,y,width,height}`（最多256×192）；`action=status`读取终态。

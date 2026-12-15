@@ -42,6 +42,7 @@ int32_t GetInterface(abi::Interface* output, ID3D11Device* device, void* scratch
   if (original == nullptr) return abi::BACKEND_ERROR;
   const auto result = original(output, device, scratch, bytes);
   if (!call.ready || result != 0 || output == nullptr || device == nullptr) return result;
+  backends.Count(&ProviderCounters::created);
   Backend backend{.identity = reinterpret_cast<uintptr_t>(utils::directx::NativeIdentity(device)),
                   .dispatch = call.slot.dispatch, .retire = call.slot.retire};
   std::memcpy(backend.callbacks.data(), output, sizeof(backend.callbacks));

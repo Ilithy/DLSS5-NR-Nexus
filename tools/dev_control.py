@@ -399,8 +399,8 @@ class Client:
                 raise ValueError('arm requires stage sr or nr')
             if (x is not None or y is not None) and not all(type(v) is int and 0 <= v <= 0xffffffff for v in (x, y)):
                 raise ValueError('marker x and y must be supplied together as nonnegative 32-bit integers')
-        elif action not in ('status', 'stop') or stage is not None or x is not None or y is not None:
-            raise ValueError('sr_output_marker requires status, stop, or arm with stage')
+        elif action not in ('status', 'stop', 'compute_dx11') or stage is not None or x is not None or y is not None:
+            raise ValueError('sr_output_marker requires status, stop, compute_dx11, or arm with stage')
         request = dict(id=str(uuid.uuid4()), op='sr_output_marker', action=action)
         if action == 'arm':
             request['stage'] = stage

@@ -10,6 +10,7 @@ cbuffer MarkerConstants : register(b0) {
   uint Reused;
   uint PatternBits;
   uint HdrMode;
+  float SrLinearWhite;
 };
 
 [numthreads(8, 8, 1)]
@@ -26,6 +27,9 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
   const float gray = (bit != 0u ? 4.0 : 0.125);
   // ST 2084 values for the same 320-nit / 10-nit diagnostic levels.
   const float pq_gray = (bit != 0u ? 0.6287278400 : 0.2996990924);
-  value.rgb = (HdrMode == 2u ? pq_gray : gray);
+  // Downstream exposure can clip both of the regular diagnostic levels.
+  // Only linear SR/NR probes request a black and pre-exposed white code.
+  value.rgb = SrLinearWhite > 0.0 ? (bit != 0u ? SrLinearWhite : 0.0)
+                                  : (HdrMode == 2u ? pq_gray : gray);
   Target[pixel] = value;
 }

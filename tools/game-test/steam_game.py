@@ -33,12 +33,14 @@ PROFILES = {
         "direct_steam_environment": True, "direct_window_prefix": "FINAL FANTASY XV",
         "scenes": ("window", "hammerhead-05"),
     },
-    "bridge-curse-dx12": {
-        "app_id": "1611430", "install_dir": "TheBridgeCurse",
-        "exe": "TBC/Binaries/Win64/TBC-Win64-Shipping.exe",
-        "save_dir": "TBC/Saved/SaveGames", "save_glob": "*.sav",
-        "direct_steam_environment": True, "steam_arguments": ("-dx12",),
-        "scenes": ("window", "continue"),
+    **{
+        "bridge-curse-" + api: {
+            "app_id": "1611430", "install_dir": "TheBridgeCurse",
+            "exe": "TBC/Binaries/Win64/TBC-Win64-Shipping.exe",
+            "save_dir": "TBC/Saved/SaveGames", "save_glob": "*.sav",
+            "direct_steam_environment": True, "steam_arguments": ("-" + api,),
+            "scenes": ("window", "continue"),
+        } for api in ("dx11", "dx12")
     },
     "bg3-vulkan": {
         "app_id": "1086940", "install_dir": "Baldurs Gate 3", "exe": "bin/bg3.exe",
@@ -671,11 +673,22 @@ class SteamSession(runner.Session):
             self.status["functionality"] = "luto_title_confirmed_at_both_boundaries"
             return
         if self.cfg["steam_scene"] == "continue":
+            fsr2 = self.cfg.get("bridge_curse_fsr2", False)
+            directory = Path(self.cfg["reference_dir"])
+            if fsr2:
+                for name, digest in self.cfg["reference_sha256"].items():
+                    if runner.sha(directory / name) != digest:
+                        raise RuntimeError("Bridge Curse reference changed after preflight: " + name)
             scene = bridge_curse_scene.navigate(
-                self.window, self.out, bridge_curse_scene.load_references(self.cfg["reference_dir"]),
-                time.monotonic() + self.cfg["load_timeout"], self.event)
+                self.window, self.out, bridge_curse_scene.load_references(directory, fsr2=fsr2),
+                time.monotonic() + self.cfg["load_timeout"], self.event, fsr2=fsr2)
             self.status["save_load"] = "bridge_curse_checkpoint_confirmed"
+            if fsr2:
+                scene["api"] = bridge_curse_scene.present_api(self.window)
+                scene["expected_api"] = "d3d" + self.cfg["steam_args"][0][-2:]
             runner.dump(self.out / "scene.json", dict(time=runner.stamp(), identity=self.window, **scene))
+            if fsr2 and scene["api"] != scene["expected_api"]:
+                raise RuntimeError("Bridge Curse Present API missing or unexpected: " + str(scene["api"]))
         if self.cfg["steam_scene"] == "continue-save":
             self.bg3_continue()
         if self.cfg["steam_scene"] == "day-00":
@@ -827,6 +840,9 @@ def resolve_target(args):
     profile = PROFILES[args.game]
     if args.scene not in profile["scenes"]:
         raise ValueError("Unsupported scene for " + args.game)
+    fsr2 = getattr(args, "bridge_curse_fsr2", False)
+    if fsr2 and (args.scene != "continue" or not args.game.startswith("bridge-curse-")):
+        raise ValueError("--bridge-curse-fsr2 requires the Bridge Curse continue scene")
     with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam") as key:
         steam = Path(winreg.QueryValueEx(key, "SteamPath")[0]).resolve(strict=True)
     if not (steam / "steam.exe").is_file():
@@ -872,7 +888,7 @@ def resolve_target(args):
         cfg["steam_tracking_log"] = steam_tracking.log_start(cfg["steam"])["path"]
     if profile.get("steam_arguments"):
         if args.launch_arg:
-            raise ValueError("The Bridge Curse profile supplies the fixed DX12 argument")
+            raise ValueError("The Bridge Curse profile supplies its fixed renderer argument")
         cfg["steam_args"] = list(profile["steam_arguments"])
         settings = Path(os.environ["LOCALAPPDATA"]) / "TBC/Saved/Config/WindowsNoEditor"
         cfg["lock_files"].extend(str(path) for path in sorted(settings.glob("*.ini")))
@@ -882,7 +898,12 @@ def resolve_target(args):
                 cfg["lock_files"].append(str(cloud_index))
     if args.scene == "continue":
         references = args.reference_dir or runner.ROOT / ".local/game-test/bridge-curse-reference"
-        bridge_curse_scene.load_references(references)
+        templates = bridge_curse_scene.load_references(references, fsr2=fsr2)
+        if fsr2:
+            if not saves:
+                raise ValueError("Bridge Curse FSR 2.0 requires an existing protected checkpoint")
+            cfg.update(bridge_curse_fsr2=True, reference_sha256={
+                name + ".png": runner.sha(references / (name + ".png")) for name in templates})
         cfg["reference_dir"] = str(references.resolve())
     if args.scene in ("dead-city", stray_scene.SLOT2_SCENE):
         slot2 = args.scene == stray_scene.SLOT2_SCENE
@@ -1050,6 +1071,7 @@ def main():
     parser.add_argument("--scene", default="window")
     parser.add_argument("--save-name", help="Exact existing BG3 Continue save directory name (otherwise local profile)")
     parser.add_argument("--reference-dir", type=Path)
+    parser.add_argument("--bridge-curse-fsr2", action="store_true")
     parser.add_argument("--input-mode", choices=("auto", "controller", "keyboard"), default="auto")
     parser.add_argument("--controller-path", type=Path)
     parser.add_argument("--launch-arg", action="append", default=[])

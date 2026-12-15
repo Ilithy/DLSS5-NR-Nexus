@@ -1020,6 +1020,14 @@ inline Json Execute(const Json& request) {
     const bool observing = action == "status";
     response["state"] = ProcessIdentityState();
     response["reason"] = "invalid_sr_marker_request";
+    if (action == "compute_dx11" && request.size() == 3 && !shutting_down.load()) {
+      const auto capture = sr::dev_compute_dx11::Arm();
+      response.update({{"ok", capture.enabled}, {"status", capture.enabled ? "accepted" : "rejected"},
+          {"reason", capture.enabled ? "sr_compute_dx11" : "capture_unavailable"},
+          {"generation", capture.generation}, {"frames", capture.frames}, {"dispatches", capture.dispatches},
+          {"unknown", capture.unknown}});
+      return finish();
+    }
     const auto coordinate = [&](const char* key) {
       const auto value = request.find(key);
       return value != request.end() && value->is_number_unsigned() && *value <= UINT32_MAX;
@@ -1047,6 +1055,8 @@ inline Json Execute(const Json& request) {
         }
         const auto status = sr::Snapshot();
         const auto driver = sr::DriverSnapshot();
+        const bool direct11 = status.api == sr::Api::DX11 && stage == "sr";
+        const bool present_nr = stage == "nr" && hook_point.load() == kHookPresent && EffectiveIndependentFgEnabled();
         if (observing) {
           response.update({{"ok", true}, {"status", "observed"}, {"reason", "sr_status"}});
         } else if (action == "stop") {
@@ -1057,11 +1067,12 @@ inline Json Execute(const Json& request) {
         } else if (configuration_busy || window.enabled || (fg_output_marker_window.enabled
             && now - fg_output_marker_window.armed_ns < fg_output_marker_window.MAX_DURATION_NS)) {
           response["reason"] = "configuration_or_marker_busy";
-        } else if (!status.active || status.api != sr::Api::DX12 || status.token == 0) {
-          response["reason"] = "no_active_dx12_sr";
-        } else if (!enabled.load() || hook_point.load() != kHookUpscaled || stack_passes.load() != 1) {
-          response["reason"] = "requires_single_upscaled_nr";
-        } else if (origin && !origin->Fits(status.output_width, status.output_height)) {
+        } else if (!status.active || status.token == 0 || (status.api != sr::Api::DX12 && status.api != sr::Api::DX11)) {
+          response["reason"] = "no_active_sr";
+        } else if (!direct11 && (!enabled.load() || stack_passes.load() != 1
+                   || (hook_point.load() != kHookUpscaled && !present_nr))) {
+          response["reason"] = "requires_single_upscaled_or_independent_present_nr";
+        } else if (!present_nr && origin && !origin->Fits(status.output_width, status.output_height)) {
           response["reason"] = "marker_out_of_bounds";
         } else {
           marker.Arm(status, stage == "nr", now, origin);
@@ -1085,7 +1096,26 @@ inline Json Execute(const Json& request) {
         response["ffx"] = provider_counts(ffx);
         response["ffx"].update({{"seen_create", ffx.seen_create.load()}, {"seen_dispatch", ffx.seen_dispatch.load()},
             {"last_create_type", ffx.last_create_type.load()}, {"last_dispatch_type", ffx.last_dispatch_type.load()}});
+        const auto& fsr2 = sr::fsr2::internal::hooks.counters;
+        const auto& diagnostics = sr::fsr2::diagnostics;
+        response["fsr2"] = provider_counts(fsr2);
+        response["fsr2"].update({{"seen_create", fsr2.seen_create.load()}, {"seen_dispatch", fsr2.seen_dispatch.load()},
+            {"last_flags", fsr2.last_create_type.load()}, {"resource_stride", fsr2.last_dispatch_type.load()},
+            {"dx12_interfaces", diagnostics.dx12_interfaces.load()}, {"compact_contexts", diagnostics.compact_contexts.load()},
+            {"dx11_interfaces", sr::fsr2::dx11::internal::backends.counters.created.load()},
+            {"graph_sequence", sr::rhi11::LatestSequence()},
+            {"raw_delta", diagnostics.raw_delta.load()}, {"frame_ms", diagnostics.frame_ms.load()},
+            {"graph_resets", diagnostics.graph_resets.load()},
+            {"named_contexts", diagnostics.named_contexts.load()}, {"unmatched_backends", diagnostics.unmatched_backends.load()},
+            {"unknown_layouts", diagnostics.unknown_layouts.load()}, {"callbacks_in_module", diagnostics.callbacks_in_module.load()},
+            {"render_width", diagnostics.render_width.load()}, {"render_height", diagnostics.render_height.load()},
+            {"jitter_x", diagnostics.jitter_x.load()}, {"jitter_y", diagnostics.jitter_y.load()}});
         response["xess"] = provider_counts(sr::xess::internal::hooks.counters);
+        const auto& graph = sr::rhi11::stats;
+        response["rhi_dx11"] = {{"starts", graph.starts.load()}, {"queued", graph.queued.load()},
+            {"replays", graph.replays.load()}, {"replaced", graph.replaced.load()}, {"failed", graph.failed.load()},
+            {"bypass", graph.bypass.load()}, {"rejected", graph.rejected.load()}, {"last_step", graph.last_step.load()},
+            {"last_refusal", graph.reason.load()}};
         for (const auto* setting : {&kSetUnifiedDlssSr, &kSetDlssSrPreset, &kSetDlssSrQuality}) {
           response["settings"][setting->key] = preset_ui::ReadSetting(setting->key);
         }
@@ -1119,6 +1149,10 @@ inline Json Execute(const Json& request) {
         response["marker"] = {
             {"request_generation", window.request_generation}, {"enabled", window.enabled}, {"bound", window.bound},
             {"stopped", window.stopped}, {"reason", window.reason}, {"stage", marker.after_nr ? "nr" : "sr"},
+            {"api", marker.token == 0 ? "unknown" : (marker.api == sr::Api::DX11 ? "DX11" : "DX12")},
+            {"present_nr", marker.at_present}, {"application_color", marker.application_color},
+            {"format", static_cast<uint32_t>(marker.format)}, {"hdr_mode", marker.encoding},
+            {"sr_capture", marker.capture}, {"epoch", marker.epoch}, {"temporal_sequence", marker.temporal_sequence},
             {"source", marker.token == 0 ? "unknown" : source_name(marker.source)}, {"token", marker.token},
             {"source_generation", window.binding.source_generation}, {"configuration", marker.configuration},
             {"recorded", window.recorded}, {"first_sequence", window.first_sequence}, {"last_sequence", window.last_sequence},
@@ -1127,7 +1161,7 @@ inline Json Execute(const Json& request) {
                 {"width", roi.width}, {"height", roi.height}} : Json(nullptr)},
             {"sr_motion", marker.sr_motion}, {"sr_depth", marker.sr_depth}, {"nr_motion", marker.nr_motion}, {"nr_depth", marker.nr_depth},
             {"nr_evaluations", marker.evaluations}, {"nr_accepted", marker.accepted}, {"native_pairs", marker.native_pairs},
-            {"nr_copies", marker.copies}, {"evidence", "calls_and_recording_only"}};
+            {"nr_copies", marker.copies}, {"bridge_copies", marker.bridge_copies}, {"evidence", "calls_and_recording_only"}};
       }
     }
     if (observing) return response;

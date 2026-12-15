@@ -5,6 +5,7 @@ param(
     [string]$SaveName,
     [string]$CandidateDirectory,
     [string]$ReferenceDirectory,
+    [switch]$BridgeCurseFsr2,
     [ValidateSet('auto','controller','keyboard')][string]$InputMode = 'auto',
     [string]$ControllerPath,
     [string[]]$LaunchArgument,
@@ -32,6 +33,7 @@ try {
     if ($OutputRoot) { $arguments += @('--output-root', $OutputRoot) }
     if ($CandidateDirectory) { $arguments += @('--candidate-dir', $CandidateDirectory) }
     if ($ReferenceDirectory) { $arguments += @('--reference-dir', $ReferenceDirectory) }
+    if ($BridgeCurseFsr2) { $arguments += '--bridge-curse-fsr2' }
     $arguments += @('--input-mode', $InputMode)
     if ($ControllerPath) { $arguments += @('--controller-path', $ControllerPath) }
     foreach ($argument in $LaunchArgument) { $arguments += "--launch-arg=$argument" }

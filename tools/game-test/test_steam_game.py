@@ -81,11 +81,17 @@ class SteamLaunchTests(unittest.TestCase):
         self.assertFalse(steam_game.direct_window_matches("2K Launcher", cfg))
         self.assertFalse(steam_game.direct_window_matches("Game Settings", cfg))
 
-    def test_bridge_curse_launch_option_is_explicit_dx12(self):
-        profile = steam_game.PROFILES["bridge-curse-dx12"]
-        self.assertEqual(profile["steam_arguments"], ("-dx12",))
-        self.assertTrue(profile["direct_steam_environment"])
-        self.assertNotIn("steam_uri", profile)
+    def test_bridge_curse_launch_options_bind_the_same_steam_installation(self):
+        for api in ("dx11", "dx12"):
+            profile = steam_game.PROFILES["bridge-curse-" + api]
+            self.assertEqual(profile["steam_arguments"], ("-" + api,))
+            self.assertTrue(profile["direct_steam_environment"])
+            self.assertEqual(profile["app_id"], "1611430")
+            self.assertEqual(profile["scenes"], ("window", "continue"))
+            self.assertNotIn("steam_uri", profile)
+        for game, scene in (("bridge-curse-dx12", "window"), ("stray", "dead-city")):
+            with self.assertRaisesRegex(ValueError, "requires the Bridge Curse continue"):
+                steam_game.resolve_target(SimpleNamespace(game=game, scene=scene, bridge_curse_fsr2=True))
 
     def test_expired_launch_still_checks_for_late_owned_child(self):
         with project_temporary_directory() as temporary:

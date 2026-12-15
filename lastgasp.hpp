@@ -265,9 +265,58 @@ inline void Phase(const char* stage, bool late) noexcept {
   }
 }
 
+#if defined(NR_NEXUS_DEV_CONTROL)
+// Keep the last DX11 lifetime events in memory until an existing terminal
+// write. A writer can be interrupted by a fault or killed at process exit.
+// Never wait for its slot or follow pointers back into driver objects.
+namespace dx11_history {
+struct Slot {
+  std::atomic_flag busy = ATOMIC_FLAG_INIT;
+  uint64_t ticket = 0;
+  char line[384]{};
+};
+inline constexpr size_t kCapacity = 32;
+inline Slot slots[kCapacity];
+inline std::atomic_uint64_t next{0};
+inline std::atomic_flag written = ATOMIC_FLAG_INIT;
+
+template <typename Format>
+inline void Record(Format&& format) noexcept {
+  const auto ticket = next.fetch_add(1, std::memory_order_relaxed);
+  auto& slot = slots[ticket % kCapacity];
+  if (slot.busy.test_and_set(std::memory_order_acquire)) return;
+  slot.ticket = ticket;
+  format(slot.line, ticket);
+  slot.busy.clear(std::memory_order_release);
+}
+
+inline void Write() noexcept {
+  const auto end = next.load(std::memory_order_relaxed);
+  if (end == 0 || written.test_and_set(std::memory_order_relaxed)) return;
+  static char batch[kCapacity * sizeof(Slot::line)];
+  size_t used = 0;
+  for (auto ticket = end > kCapacity ? end - kCapacity : 0; ticket < end; ++ticket) {
+    auto& slot = slots[ticket % kCapacity];
+    if (slot.busy.test_and_set(std::memory_order_acquire)) continue;
+    if (slot.ticket == ticket) {
+      const auto bytes = strlen(slot.line);
+      memcpy(batch + used, slot.line, bytes);
+      used += bytes;
+    }
+    slot.busy.clear(std::memory_order_release);
+  }
+  DWORD bytes = 0;
+  if (used != 0) WriteFile(crash_file, batch, static_cast<DWORD>(used), &bytes, nullptr);
+}
+}  // namespace dx11_history
+#endif
+
 // From DLL_PROCESS_DETACH, before Uninstall.
 inline void Exit(bool process_exit) noexcept {
   if (crash_file == nullptr) return;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  dx11_history::Write();
+#endif
   char line[256];
   const int length = snprintf(
       line, sizeof(line), "[exit] %s pid=%lu up_ms=%llu %s\n",
@@ -762,6 +811,9 @@ __declspec(noinline) inline void RecordCrash(EXCEPTION_POINTERS* info) noexcept 
         && info->ExceptionRecord->ExceptionCode != 0xC00000FD) {
       AppendLine(crash_file, stack, FormatStackLine(stack, *info->ContextRecord));
     }
+#if defined(NR_NEXUS_DEV_CONTROL)
+    dx11_history::Write();
+#endif
     // Best-effort mirror into the log the user already sends.  May fail or
     // deadlock during a crash; the file lines above are the guarantee.
     if (reshade_log_ready) {

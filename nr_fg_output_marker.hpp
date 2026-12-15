@@ -9,7 +9,10 @@
 #include <d3d12.h>
 #include <wrl/client.h>
 
+#include <algorithm>
 #include <array>
+#include <bit>
+#include <cmath>
 #include <cstdint>
 
 #include <embed/shaders.h>
@@ -20,6 +23,7 @@
 namespace renodx::addons::dlss5::fg_output_marker {
 
 enum class Result : uint8_t { RECORDED, NOT_SUPPORTED, FAILED };
+enum class Surface : uint8_t { FG, SR };
 
 inline constexpr uint32_t kMarkerWidth = 128;
 inline constexpr uint32_t kMarkerHeight = 64;
@@ -48,6 +52,21 @@ inline constexpr Region RegionFor(uint32_t width, uint32_t height) {
   return {.x = width / 4, .y = height / 3};
 }
 
+inline constexpr bool SupportedSurface(DXGI_FORMAT format, uint8_t hdr_mode, Surface surface) {
+  if (hdr_mode == 1) return format == DXGI_FORMAT_R16G16B16A16_FLOAT
+      || (surface == Surface::SR && format == DXGI_FORMAT_R11G11B10_FLOAT);
+  if (hdr_mode == 2) return format == DXGI_FORMAT_R10G10B10A2_UNORM;
+  return surface == Surface::SR && hdr_mode == 0
+      && (format == DXGI_FORMAT_R10G10B10A2_UNORM || format == DXGI_FORMAT_R8G8B8A8_UNORM);
+}
+
+inline float SrLinearWhite(float pre_exposure) {
+  // Use one scene unit in the game's pre-exposed color. Keep both ends
+  // representable by the narrowest supported channel (R11G11B10 blue).
+  return std::isfinite(pre_exposure) && pre_exposure > 0.f
+      ? std::clamp(pre_exposure, 1.f / 16384.f, 64512.f) : 1.f;
+}
+
 // Diagnostic only, after Resolve/SELECT_ORIGINAL and before copyback. One
 // workset owns this stable State and one immutable full-target UAV binding.
 // It never accesses or changes the x2 anchor. The owner retires the State and
@@ -68,19 +87,18 @@ struct State {
 };
 
 // Caller supplies the same workset/device and a complete target already in
-// UAV state; this function neither submits nor infers a resource state. Only
-// scRGB RGBA16F and final PQ RGB10A2 are supported. Alpha retains the original
-// UAV-loaded value; the caller has already established the output encoding.
+// UAV state; this function neither submits nor infers a resource state.
+// Alpha retains the original UAV-loaded value. The caller provides the
+// encoding; linear diagnostic white naturally clamps to 1 on SDR UNORM.
 inline Result Record(ID3D12Device* device, ID3D12GraphicsCommandList* list, State* state,
                      ID3D12Resource* target, uint32_t width, uint32_t height,
                      uint8_t hdr_mode, bool reused, uint32_t pattern_bits = kPatternBits,
-                     const Region* requested_region = nullptr) {
+                     const Region* requested_region = nullptr, Surface surface = Surface::FG,
+                     float pre_exposure = 1.f) {
   if (device == nullptr || list == nullptr || state == nullptr || target == nullptr) return Result::FAILED;
   const auto region = requested_region != nullptr ? *requested_region : RegionFor(width, height);
   const auto desc = target->GetDesc();
-  const bool supported_format = (hdr_mode == 1 && desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT)
-      || (hdr_mode == 2 && desc.Format == DXGI_FORMAT_R10G10B10A2_UNORM);
-  if (!supported_format || (list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT
+  if (!SupportedSurface(desc.Format, hdr_mode, surface) || (list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT
           && list->GetType() != D3D12_COMMAND_LIST_TYPE_COMPUTE)
       || desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
       || desc.DepthOrArraySize != 1 || desc.MipLevels != 1 || desc.SampleDesc.Count != 1
@@ -113,7 +131,7 @@ inline Result Record(ID3D12Device* device, ID3D12GraphicsCommandList* list, Stat
     parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
     parameters[0].DescriptorTable = {1, &range};
     parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-    parameters[1].Constants = {0, 0, 5};
+    parameters[1].Constants = {0, 0, 6};
     const D3D12_ROOT_SIGNATURE_DESC signature{.NumParameters = 2, .pParameters = parameters};
     Microsoft::WRL::ComPtr<ID3DBlob> serialized, errors;
     if (FAILED(renodx::utils::directx::pD3D12SerializeRootSignature(
@@ -148,7 +166,9 @@ inline Result Record(ID3D12Device* device, ID3D12GraphicsCommandList* list, Stat
   list->SetComputeRootSignature(state->root.Get());
   list->SetPipelineState(state->pipeline.Get());
   list->SetComputeRootDescriptorTable(0, state->heap->GetGPUDescriptorHandleForHeapStart());
-  const std::array<uint32_t, 5> constants{region.x, region.y, reused ? 1u : 0u, pattern_bits, hdr_mode};
+  const float white = surface == Surface::SR && hdr_mode == 1 ? SrLinearWhite(pre_exposure) : 0.f;
+  const std::array<uint32_t, 6> constants{region.x, region.y, reused ? 1u : 0u, pattern_bits, hdr_mode,
+                                        std::bit_cast<uint32_t>(white)};
   list->SetComputeRoot32BitConstants(1, static_cast<UINT>(constants.size()), constants.data(), 0);
   list->Dispatch(kMarkerWidth / 8, kMarkerHeight / 8, 1);
   list->ResourceBarrier(1, &barrier);

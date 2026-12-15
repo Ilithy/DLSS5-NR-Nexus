@@ -257,6 +257,10 @@ inline std::array<BridgeCpuTiming, 2> bridge_cpu_timing;
 // later input copy can overwrite its twins, even after a mode switch.
 inline uint64_t bridge_pending_delivery_value = 0;
 
+#if defined(NR_NEXUS_DEV_CONTROL)
+#include "dev_dx11_lifetime.hpp"
+#endif
+
 // Two independently resident sets per source DLSS feature (Upscaled, Render),
 // rebuilt only when that stage's surfaces change shape. runtime_mutex guards
 // the map, completion counters and retired list.
@@ -1059,6 +1063,9 @@ class BridgeDeviceLock {
 // ReShade proxy goes last, flagged, so its destroy_device is not taken for
 // a D3D12 game's.
 inline void ReleaseBridgeObjects() {
+#if defined(NR_NEXUS_DEV_CONTROL)
+  dx11_lifetime::Record("bridge-drop-begin", bridge.context11, bridge.device11_base);
+#endif
   if (bridge.completion_event != nullptr) {
     CloseHandle(bridge.completion_event);
     bridge.completion_event = nullptr;
@@ -1098,6 +1105,9 @@ inline void ReleaseBridgeObjects() {
   bridge_releasing_device = true;
   ReleaseCom(bridge.proxy12);
   bridge_releasing_device = false;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  dx11_lifetime::Record("bridge-drop-end", bridge.context11, bridge.device11_base);
+#endif
 }
 
 // Returned by EnsureBridgeUp when the bridge is ready.
@@ -1450,6 +1460,9 @@ inline NrDeclineReason EnsureBridgeUp(ID3D11DeviceContext* context, bool need_nr
   bridge_ever_live.store(true, std::memory_order_relaxed);
   bridge_adaptive_device_generation.fetch_add(1, std::memory_order_relaxed);
   bridge_state.store(BridgeState::kUp, std::memory_order_release);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  dx11_lifetime::Record("bridge-up", bridge.context11, bridge.device11_base);
+#endif
   Log(reshade::log::level::info,
       "D3D11 bridge up: a private Direct3D 12 device on "
           + NarrowPath(adapter_desc.Description)
@@ -1994,7 +2007,17 @@ inline bool RunBridge(ID3D11DeviceContext* context,
         .output_twin = (trusted_sr ? set->output12 : nullptr),
         .game_output = game_output,
         .game_output_generation = (set->present_source.resource == game_output ? set->present_source.resource_generation : 0),
-        .look_bridge_expanded_motion = (set->motion_convert ? set->motion12 : nullptr)};
+        .look_bridge_expanded_motion = (set->motion_convert ? set->motion12 : nullptr),
+#if defined(NR_NEXUS_DEV_CONTROL)
+        .sr_marker_current = sr_output_marker.window.enabled && !pre && present == nullptr
+            && sr_output_marker.api == sr::Api::DX11 && !sr_output_marker.at_present
+            && sr_output_marker.output == reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(output))
+            && sr_output_marker.sr_motion == reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(
+                resources[at(ResourceKey::kMotionVectors)]))
+            && sr_output_marker.sr_depth == reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(
+                resources[at(ResourceKey::kDepth)])),
+#endif
+    };
     output_framerate::OutputIdentity selected_output;
     fg::xefg::BridgeOffEvidence selected_off;
     adaptive_bridge = trusted_sr && nr_adaptive_enabled.load()
@@ -2674,6 +2697,13 @@ inline bool RunBridge(ID3D11DeviceContext* context,
       } else {
         ctx->CopySubresourceRegion(output, 0, 0, 0, 0, set->output11, 0, nullptr);
       }
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (bridge_recording.sr_marker_request != 0 && completed && bridge_recording.output_ready
+          && bridge_recording.sr_marker_request == sr_output_marker.window.request_generation
+          && sr_output_marker.application_color == reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(output))) {
+        ++sr_output_marker.bridge_copies;
+      }
+#endif
     };
     if (present != nullptr && ordinary_access != nullptr && !pre && !strict_delivery) {
       if (measure_cpu) {
@@ -2995,6 +3025,18 @@ inline NVSDK_NGX_Result Ngx11Evaluate(int slot, const char* entry,
     const NVSDK_NGX_Result result = real();
     sr_observation.Finish(result);
     ObserveGameSrEvaluation(handle, parameters, result);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (NVSDK_NGX_SUCCEED(result) && sr_attempt.sequence != 0 && sr_section->OwnsSection()) {
+      RuntimeLock lock(runtime_mutex);
+      if (sr_output_marker.window.enabled) {
+        const auto source = features.find(handle);
+        if (source != features.end() && source->second.source_generation == sr_attempt.generation
+            && source->second.sr_sequence == sr_attempt.sequence) {
+          GuardHook([&] { sr_output_marker.Observe11(context, handle, parameters, source->second); });
+        }
+      }
+    }
+#endif
     if (sr_observation.returned_ns != 0) {
       RuntimeLock lock(runtime_mutex);
       const auto source = features.find(handle);
@@ -3271,6 +3313,9 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedCreateFeature11Slot(
   Microsoft::WRL::ComPtr<ID3D11Device> device11;
   context->GetDevice(&device11);
   Microsoft::WRL::ComPtr<IUnknown> device11_identity = renodx::utils::directx::NativeIdentity(device11.Get());
+#if defined(NR_NEXUS_DEV_CONTROL)
+  dx11_lifetime::Record("create-ok", *output_handle, device11_identity.Get(), static_cast<uint64_t>(feature), _ReturnAddress());
+#endif
   RuntimeLock lock(runtime_mutex);
   RegisterCreatedFeatureLocked(*output_handle, feature, &view, device11_identity.Get(), sr_binding);
   if (feature == kFeatureDlss || feature == kFeatureDlssd) {
@@ -3310,6 +3355,9 @@ template <int Slot>
 inline NVSDK_NGX_Result NVSDK_CONV HookedReleaseFeature11Slot(
     NVSDK_NGX_Handle* handle) {
   ngx11_entry_release[Slot].fetch_add(1, std::memory_order_relaxed);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  dx11_lifetime::Record("release-enter", handle, nullptr, Slot, _ReturnAddress());
+#endif
   const auto real = ngx_serial::Serialized(
       reinterpret_cast<Ngx11ReleaseFn>(ngx11_slot_real[Slot].release));
   CallbackScope callback_scope;
@@ -3321,10 +3369,21 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedReleaseFeature11Slot(
     // released here, so the device section comes first (BridgeDeviceLock).
     device_lock.emplace();
     RuntimeLock lock(runtime_mutex);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (const auto found = create_contracts.find(handle); found != create_contracts.end()) {
+      dx11_lifetime::Record("forget-source", handle, found->second.source_device11_identity.Get(), found->second.source_generation);
+    }
+#endif
     ForgetSourceHandleLocked(handle);
     RetireBridgeSetLocked(handle);
   }
+#if defined(NR_NEXUS_DEV_CONTROL)
+  const auto result = real(handle);
+  dx11_lifetime::Record("release-return", handle, nullptr, static_cast<uint32_t>(result));
+  return result;
+#else
   return real(handle);
+#endif
 }
 
 inline Ngx11CreateFn const kNgx11CreateWrappers[kMaxNgxSlots] = {
@@ -3442,6 +3501,9 @@ inline bool TryHookNgx11Module(HMODULE module, const std::wstring& module_path) 
 
 // UnhookInstalledDetours' D3D11 half.  Fully re-armable.
 inline void UnhookNgx11Detours() {
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (ngx11_any_hooked.load(std::memory_order_relaxed)) dx11_lifetime::Record("unhook-ngx11");
+#endif
   for (int s = 0; s < kMaxNgxSlots; ++s) {
     if (ngx11_slot_used[s]) ReleaseNgxSlot(kNgx11Slots, s);
   }

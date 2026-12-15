@@ -35,6 +35,7 @@ int32_t GetInterfaceDx12(abi::Interface* output, ID3D12Device* device, void* scr
   if (original == nullptr) return abi::BACKEND_ERROR;
   const auto result = original(output, device, scratch, bytes);
   if (!call.ready || result != 0 || output == nullptr || device == nullptr) return result;
+  backends.Count(&ProviderCounters::created);
   Backend backend{.device = device};
   std::memcpy(backend.callbacks.data(), output, sizeof(backend.callbacks));
   if (std::ranges::find(backend.callbacks, 0u) != backend.callbacks.end()) return result;

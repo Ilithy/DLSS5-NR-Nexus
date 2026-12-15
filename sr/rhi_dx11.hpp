@@ -73,6 +73,14 @@ inline void Observe(const fsr2::Snapshot& frame) noexcept {
 
 namespace events = ordered_compute_events_dx11;
 
+#if defined(NR_NEXUS_DEV_CONTROL)
+struct Counters {
+  std::atomic_uint64_t starts{0}, queued{0}, replays{0}, replaced{0}, failed{0}, bypass{0}, rejected{0};
+  std::atomic_uint32_t last_step{0};
+  std::atomic<const char*> reason{"unused"};
+};
+inline Counters stats;
+#endif
 
 // Only the native immediate context can own a pending prefix. The original
 // graph construction and the corresponding GPU dispatches run on different
@@ -106,6 +114,12 @@ struct Execution {
   }
 
   bool Decline([[maybe_unused]] const char* reason) noexcept {
+#if defined(NR_NEXUS_DEV_CONTROL)
+    stats.reason.store(reason);
+    stats.last_step.store(static_cast<uint32_t>(batch.Size()));
+    if (batch.Size()) ++stats.replays;
+    else ++stats.rejected;
+#endif
     EndPrefix();
     batch.Replay();
     Retire();
@@ -132,6 +146,9 @@ struct Execution {
     ComPtr<ID3D11Device> device;
     context->GetDevice(&device);
     device_identity = utils::directx::NativeIdentity(device.Get());
+#if defined(NR_NEXUS_DEV_CONTROL)
+    ++stats.starts;
+#endif
     return true;
   }
 
@@ -159,6 +176,9 @@ struct Execution {
     const auto result = dispatch(frame);
     if (result == DispatchResult::BYPASS) {
       history->CancelReplacement();
+#if defined(NR_NEXUS_DEV_CONTROL)
+      ++stats.bypass;
+#endif
       return Decline("runtime-bypass");
     }
     batch.Discard();
@@ -166,11 +186,17 @@ struct Execution {
     active_history = history;
     if (result == DispatchResult::SUCCESS) {
       translated = graph.sequence;
+#if defined(NR_NEXUS_DEV_CONTROL)
+      ++stats.replaced;
+#endif
     } else {
       // An NGX call may have written to the output even on failure. Never
       // dispatch the competing writer. Cold-start FSR on the next graph.
       failed = graph.context;
       Retire();
+#if defined(NR_NEXUS_DEV_CONTROL)
+      ++stats.failed;
+#endif
     }
     return true;
   }
@@ -228,6 +254,9 @@ inline bool Process(ID3D11DeviceContext* context, uint32_t step, UINT x, UINT y,
     events::Disarm(context);
     return state.Decline("snapshot");
   }
+#if defined(NR_NEXUS_DEV_CONTROL)
+  ++stats.queued;
+#endif
   return true;
 }
 

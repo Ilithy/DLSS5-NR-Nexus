@@ -80,6 +80,7 @@
 `slot2-title.png`、`slot2-left-focus.png`、`slot2-middle-focus.png`、`slot2-continue.png`、`slot2-actual-unpaused.png`。
 预检核对唯一的 `Slot_2/Data.sav`、墙内 `ZoneName` 和原档 SHA-256。主菜单淡入时，需连续两帧匹配「开始游戏」，且该区域灰度均值、标准差的相对变化均不超过 5%，才按一次 A。虚拟手柄从左卡移到中卡，确认中卡的「继续」后加载。
 同一前台窗口连续两次匹配墙内世界地标且无菜单提示后才放行，手柄保持连接至采集结束。
+画面归一化至 1280×720 后，左侧地标识别区从 x=224 开始，与左上角 NR Nexus HUD 覆盖区（x=0–215）相隔 8 像素。
 `scene.json` 记录档位、存档散列和窗口身份，`capture-review/` 保留导航实拍，可沿用 `camera_sweep.py`。
 已在 Steam DX11 实机验证墙内二档自动进场、采集、退出和存档复核。
 

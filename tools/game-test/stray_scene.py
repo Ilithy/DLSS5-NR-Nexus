@@ -37,7 +37,7 @@ SLOT2_REGIONS = {
     "continue": (((596, 481, 687, 581), .78), _SAVE_HEADING),
     # Side landmarks avoid the moving cats. The common A/B menu prompts in the
     # Continue reference also identify the overlay on the real paused negative.
-    "gameplay": (((195, 144, 524, 337), .80), ((724, 160, 1043, 393), .80)),
+    "gameplay": (((224, 144, 524, 337), .80), ((724, 160, 1043, 393), .80)),
     "menu-prompts": (((1059, 665, 1148, 700), .80), ((1163, 665, 1257, 700), .80)),
 }
 _CARD_COLUMNS = ((110, 439), (475, 805), (841, 1169))

@@ -469,6 +469,25 @@ class StraySceneTests(unittest.TestCase):
                                                        regions=stray_scene.SLOT2_REGIONS)[0], threshold)
                 self.assertFalse(stray_scene.matches_slot2("continue", inactive, refs)[0])
 
+    def test_slot2_landmarks_ignore_corner_hud_but_reject_pause_and_wrong_scene(self):
+        regions = stray_scene.SLOT2_REGIONS
+        with Image.new("L", (1280, 720), 24) as world, Image.new("L", (1280, 720), 24) as menu:
+            world.paste(56, (292, 162, 415, 316))
+            world.paste(79, (809, 222, 945, 355))
+            menu.paste(224, (1080, 672, 1113, 693))
+            menu.paste(224, (1181, 672, 1227, 693))
+            refs = {stage: [stray_scene.vector(frame, roi) for roi, _ in regions[stage]]
+                    for stage, frame in (("gameplay", world), ("menu-prompts", menu))}
+            world.paste(245, (0, 0, 216, 338))
+            self.assertTrue(stray_scene.matches_slot2("gameplay", world, refs)[0])
+            with world.copy() as paused:
+                paused.paste(menu.crop((0, 660, 1280, 720)), (0, 660))
+                self.assertFalse(stray_scene.matches_slot2("gameplay", paused, refs)[0])
+            for roi, _ in regions["gameplay"]:
+                with world.copy() as wrong_scene:
+                    wrong_scene.paste(24, roi)
+                    self.assertFalse(stray_scene.matches_slot2("gameplay", wrong_scene, refs)[0])
+
     def test_slot2_keeps_the_controller_bound_through_capture_and_records_the_save_identity(self):
         with project_temporary_directory() as temporary:
             out = Path(temporary)

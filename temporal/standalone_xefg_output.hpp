@@ -1216,10 +1216,26 @@ class SwapChain final : public IDXGISwapChain4 {
     if (!enabled && target == nullptr && timing_->physical_ != nullptr) {
       std::unique_lock present(present_mutex_);
       auto& output = *timing_->physical_;
+      uint64_t pending_through = 0;
+      if (timing_->streamline != nullptr) {
+        std::unique_lock work(work_mutex_);
+        pending_through = (std::max)(sequence_, confirmed_sequence_.value_or(0));
+      }
       auto submission = (timing_->sdk_relay_writer_ == nullptr ? output.LockSubmission() : std::unique_lock<std::shared_mutex>{});
       BOOL current_fullscreen = TRUE;
       if (output.CanPresent(WriterIdentity()) && physical_->GetFullscreenState(&current_fullscreen, nullptr) == S_OK
           && !current_fullscreen) {
+        // This may be the last DXGI call before plugin unload. Release the viewport without
+        // changing the output epoch so a subsequent present can resume on the same buffers.
+        if (auto* proxy = output.Proxy(); proxy != nullptr) {
+          if (timing_->streamline != nullptr) {
+            // Bound the drain while the game and the physical writer are excluded.
+            if (const auto hr = staged_.WaitForPresentation(1000); FAILED(hr)) return hr;
+          }
+          const auto disabled = proxy->Disable();
+          if (FAILED(disabled)) return disabled;
+          streamline_disabled_through_ = pending_through;
+        }
         const auto result = physical_->SetFullscreenState(FALSE, nullptr);
         if (result == S_OK) fullscreen_ = false;
         return result;
@@ -2244,8 +2260,12 @@ class SwapChain final : public IDXGISwapChain4 {
                 std::array<ID3D12Resource*, generated.size()> images{};
                 for (UINT i = 0; i < generated_count; ++i) images[i] = staged_.PendingSnapshot(generated[i]);
                 if (ingress_base) images[0] = staged_.PendingSnapshot(*item.snapshot);
-                result = streamline->Present(physical_.Get(), item.interval, flags, confirmation.inputs.get(),
-                    std::span(images.data(), ingress_base ? 1u : generated_count), &delivered);
+                // A batch waiting for B when the viewport closed must still deliver B
+                // without reactivating the feature during shutdown.
+                const bool disabled = confirmed_batch.first <= streamline_disabled_through_;
+                const UINT count = disabled ? 0u : (ingress_base ? 1u : generated_count);
+                result = streamline->Present(physical_.Get(), item.interval, flags,
+                    disabled ? nullptr : confirmation.inputs.get(), std::span(images.data(), count), &delivered);
                 // A successful flip is irreversible even if the following
                 // retirement signal fails. Never replay B on that failure.
                 retirement = staged_.SealPresentation(&transfer, delivered.host.input_fence.Get(),
@@ -2490,6 +2510,7 @@ class SwapChain final : public IDXGISwapChain4 {
   size_t confirmation_head_ = 0;
   size_t confirmation_count_ = 0;
   uint64_t sequence_ = 0;
+  uint64_t streamline_disabled_through_ = 0;  // Physical submission lock.
   uint64_t scoped_copy_sequence_ = 0;
   uint32_t scoped_copy_source_ = 0;
   uint64_t processed_copy_sequence_ = 0;

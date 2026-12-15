@@ -18,7 +18,7 @@
 
 namespace xefg_staged_seal_cases {
 
-enum class PairCase { INLINE_COLLISION, CALLBACK_BASE, RETAINED_BASE };
+enum class PairCase { INLINE_COLLISION, CALLBACK_BASE, WINDOWED_CALLBACK, RETAINED_BASE };
 
 template <typename Check>
 bool RunStreamlinePairs(const Check& check, const DXGI_SWAP_CHAIN_DESC1& description, PairCase scenario) {
@@ -28,9 +28,12 @@ bool RunStreamlinePairs(const Check& check, const DXGI_SWAP_CHAIN_DESC1& descrip
   namespace staged = standalone_xefg_handoff_cases::backend::standalone_xefg_output;
   namespace sl_fg = sdk::streamline;
   const bool direct = scenario == PairCase::RETAINED_BASE;
+  const bool windowed = scenario == PairCase::WINDOWED_CALLBACK;
   struct PairSession final : sl_fg::Session {
     Fixture* state = nullptr;
     UINT held_source = 1;
+    UINT windowed_source = 0;
+    std::atomic_uint last_submission = 0;
     HRESULT Create(IDXGIFactory2*, IUnknown* queue, HWND window, const DXGI_SWAP_CHAIN_DESC1*,
                    const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*, IDXGIOutput*, IDXGISwapChain1** out) noexcept override {
       state = reinterpret_cast<Fixture*>(window);
@@ -41,7 +44,13 @@ bool RunStreamlinePairs(const Check& check, const DXGI_SWAP_CHAIN_DESC1& descrip
     HRESULT Present(IDXGISwapChain4* chain, UINT interval, UINT flags, const sl_fg::Inputs* inputs,
                     std::span<ID3D12Resource* const> images, sl_fg::Submission* submission) noexcept override {
       const UINT index = state->presented.load();
-      if (!inputs || inputs->frame.source_sequence != index + 1 || images.size() != (index == 0 ? 0u : 1u)) {
+      if (index + 1 == windowed_source) {
+        if (inputs || !images.empty()) return E_UNEXPECTED;
+        last_submission = index + 1;
+        return chain->Present(interval, flags);
+      }
+      if (!inputs || inputs->frame.source_sequence != index + 1 || images.size() != (index == 0 ? 0u : 1u)
+          || (windowed_source != 0 && index == windowed_source && !inputs->frame.enabled)) {
         return E_UNEXPECTED;
       }
       // The mock physical receiver reads B at index. Read the single I in a
@@ -62,6 +71,7 @@ bool RunStreamlinePairs(const Check& check, const DXGI_SWAP_CHAIN_DESC1& descrip
         submission->host.input_fence = state->block_old;
         submission->host.input_value = 1;
       }
+      last_submission = index + 1;
       return chain->Present(interval, flags);
     }
   };
@@ -74,6 +84,12 @@ bool RunStreamlinePairs(const Check& check, const DXGI_SWAP_CHAIN_DESC1& descrip
              "Streamline pairs use an independent WARP producer")) return false;
   const auto session = std::make_shared<PairSession>();
   if (direct) session->held_source = 2;
+  if (windowed) {
+    session->windowed_source = 3;
+    state.proxy.Set(10, +[](Fixture::Com*, BOOL enabled, IDXGIOutput* target) -> HRESULT {
+      return !enabled && target == nullptr ? S_OK : E_UNEXPECTED;
+    });
+  }
   const auto physical = std::make_shared<staged::PhysicalOutput>(true, session, description.Flags);
   const auto timing = std::make_shared<staged::Timing>(state.application_queue.Get(), physical, true, 1, nullptr,
       false, nullptr, false, false, nullptr, session);
@@ -151,12 +167,16 @@ bool RunStreamlinePairs(const Check& check, const DXGI_SWAP_CHAIN_DESC1& descrip
     return posted && receiver->ConfirmOutputs(first + 2 * source - 1, source == 1 ? 1 : 2, enabled ? source : 0, &receipt, inputs);
   };
   const auto readback = [&](UINT count, UINT last_pair) {
+    if (!check(SUCCEEDED(state.display_queue->Signal(state.display_progress.Get(), 1))
+                   && Await([&] { return state.display_progress->GetCompletedValue() == 1; }),
+               "wait for all physical B and provider I marker copies")) return false;
     void* mapped = nullptr;
     if (!check(SUCCEEDED(state.readback_markers->Map(0, nullptr, &mapped)), "read physical B and provider I markers")) return false;
     const auto* pixels = static_cast<const uint8_t*>(mapped);
     bool ordered = true;
     for (UINT i = 0; i < count; ++i) {
       ordered &= pixels[i * Fixture::MARKER_STRIDE] == 11 + i;
+      if (i + 1 == session->windowed_source) continue;
       if (i > 0 && i < last_pair) ordered &= pixels[(8 + i) * Fixture::MARKER_STRIDE] == 21 + i;
     }
     const D3D12_RANGE no_write{};
@@ -183,7 +203,7 @@ bool RunStreamlinePairs(const Check& check, const DXGI_SWAP_CHAIN_DESC1& descrip
                    && receiver->ReadyForNextStagedSource(2, blocking, separate),
                "a new matching ingress B can again be delivered before its callback")) return false;
   }
-  if (scenario != PairCase::CALLBACK_BASE) {
+  if (direct || scenario == PairCase::INLINE_COLLISION) {
     const auto before = receiver->AdmittedSequence();
     timing->BeginApplication(true, direct ? 5 : 3);
     const auto result = receiver->Present(0, 0);
@@ -198,26 +218,36 @@ bool RunStreamlinePairs(const Check& check, const DXGI_SWAP_CHAIN_DESC1& descrip
     if (!check(receiver->RetireTo(host, &accepted) && receiver->Present(0, 0) == DXGI_ERROR_INVALID_CALL
                    && paint(host, host->GetCurrentBackBufferIndex(), 15, state.application_queue.Get())
                    && host->Present(0, 0) == S_OK && Await([&] { return host->CanResizeHostBaseNow(); })
-                   && state.presented == 5 && state.creations == 1
-                   && SUCCEEDED(state.display_queue->Signal(state.display_progress.Get(), 1))
-                   && Await([&] { return state.display_progress->GetCompletedValue() == 1; }),
+                   && state.presented == 5 && state.creations == 1,
                "cancelling the late B4 callback cannot replay the accepted base before the next host B")) return false;
     return readback(5, 4);
   }
-  auto aliased = std::async(std::launch::async, [&] { return receiver->ReadyForNextStagedSource(2, blocking, alias); });
-  const bool wider = receiver->ReadyForNextStagedSource(3, blocking, separate);
-  if (!check(!aliased.get() && !wider && !bases[1].PhysicallyAccepted(),
-             "a buffer alias or a multiplier change cannot borrow the missing B slot")) return false;
-  if (!check(receive(3, true, 12) && Await([&] { return bases[1].PhysicallyAccepted(); })
-                 && receiver->HasWholeGroupCapacity(2) && !receiver->HasWholeGroupCapacity(3)
-                 && !receiver->ReadyForNextStagedSource(2, blocking, separate),
-             "the held seed and first pair leave two slots, insufficient for B plus a new pair")) return false;
+  if (!windowed) {
+    auto aliased = std::async(std::launch::async, [&] { return receiver->ReadyForNextStagedSource(2, blocking, alias); });
+    const bool wider = receiver->ReadyForNextStagedSource(3, blocking, separate);
+    if (!check(!aliased.get() && !wider && !bases[1].PhysicallyAccepted(),
+               "a buffer alias or a multiplier change cannot borrow the missing B slot")) return false;
+  }
+  if (!check(receive(3, true, 12) && Await([&] { return bases[1].PhysicallyAccepted(); }),
+             "late B2 arrives before I3 and its confirmed B3 is still missing")) return false;
+  if (!windowed && !check(receiver->HasWholeGroupCapacity(2) && !receiver->HasWholeGroupCapacity(3)
+                              && !receiver->ReadyForNextStagedSource(2, blocking, separate),
+                          "the held seed and first pair leave two slots, insufficient for B plus a new pair")) return false;
   if (!check(SUCCEEDED(state.block_old->Signal(1)) && Await([&] { return receiver->HasWholeGroupCapacity(3); })
-                 && receiver->ReadyForNextStagedSource(2, blocking, separate)
-                 && admit(13) && receive(4) && admit(14)
+                 && receiver->ReadyForNextStagedSource(2, blocking, separate),
+             "releasing the seed leaves room for late B3 and the following pair")) return false;
+  if (windowed && !check(receiver->SetFullscreenState(FALSE, nullptr) == S_OK && physical->CanPresent(receiver),
+                         "a windowed request disables Streamline without replacing the writer")) return false;
+  if (!check(admit(13), "the original receiver accepts late B3")) return false;
+  if (windowed && !check(Await([&] { return bases[2].PhysicallyAccepted(); })
+                             && session->last_submission == 3 && state.presented == 3,
+                         "the disabled session submits B3 without inputs or I3")) return false;
+  if (!check(receive(4) && admit(14)
                  && receiver->ReadyForNextStagedSource(2, blocking, separate) && bases[3].PhysicallyAccepted()
+                 && session->last_submission == 4 && physical->CanPresent(receiver)
                  && !receiver->ConfirmOutputs(first + 7, 2, 4, &bases[3]) && !receiver->HasRejectedOutput(),
-             "two consecutive B/I crossings drain through the original receiver in order")) return false;
+             "the original writer submits I4 and B4 in order after late B3")) return false;
+  if (windowed) return readback(4, 4);
   if (!check(receive(5, false) && !receiver->ReadyForNextStagedSource(2, blocking, separate)
                  && admit(15) && Await([&] { return bases[4].PhysicallyAccepted(); }),
              "an unpaced or disabled receipt cannot lend its missing B")) return false;
@@ -249,9 +279,7 @@ bool RunStreamlinePairs(const Check& check, const DXGI_SWAP_CHAIN_DESC1& descrip
   if (!check(SUCCEEDED(state.application_queue->Signal(state.application_progress.Get(), 1))
                  && receiver->RetireTo(host, &pending) && receiver->Present(0, 0) == DXGI_ERROR_INVALID_CALL
                  && Await([&] { return bases[5].PhysicallyAccepted() && bases[6].PhysicallyAccepted(); })
-                 && state.presented == 7 && state.creations == 1
-                 && SUCCEEDED(state.display_queue->Signal(state.display_progress.Get(), 1))
-                 && Await([&] { return state.display_progress->GetCompletedValue() == 1; }),
+                 && state.presented == 7 && state.creations == 1,
              "late callbacks lose ownership and the original host recovers both missing bases once")) return false;
   return readback(7, 5);
 }
@@ -272,7 +300,8 @@ void Run(const Check& check) {
       .SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD, .Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT};
   constexpr D3D12_COMMAND_QUEUE_DESC queue{.Type = D3D12_COMMAND_LIST_TYPE_DIRECT};
   constexpr UINT count = 4;
-  for (const auto scenario : {PairCase::INLINE_COLLISION, PairCase::CALLBACK_BASE, PairCase::RETAINED_BASE}) {
+  for (const auto scenario : {PairCase::INLINE_COLLISION, PairCase::CALLBACK_BASE, PairCase::WINDOWED_CALLBACK,
+                              PairCase::RETAINED_BASE}) {
     if (!RunStreamlinePairs(require, description, scenario)) return;
   }
   auto* chain = fixture.proxy.As<IDXGISwapChain4>();
@@ -324,9 +353,12 @@ void Run(const Check& check) {
                 && !output.DisplayIdle() && !output.SnapshotWritable() && !retained.expired()
                 && output.AdmitSnapshot(false, &slot, &ready, &next) == DXGI_ERROR_WAS_STILL_DRAWING,
             "finishing B's copy alone cannot release any phase or guide");
+      check(output.WaitForPresentation(0) == DXGI_ERROR_WAIT_TIMEOUT
+                && output.WaitForPresentation(1) == DXGI_ERROR_WAIT_TIMEOUT,
+            "a blocked presentation times out both polling and waiting for its final read");
       if (!require(SUCCEEDED(fixture.block_old->Signal(external ? 1 : 2))
-                       && Await([&] { return output.DisplayIdle(); }),
-                   "the final GPU read retires after the held fence")) return;
+                       && output.WaitForPresentation(4000) == S_OK && output.DisplayIdle(),
+                   "a timed-out presentation can still retire after the held fence is released")) return;
       if (external) {
         check(output.SnapshotWritable(count) && retained.expired(),
               "checking admission reclaims all four snapshots and guides before allocator reuse");
@@ -353,6 +385,36 @@ void Run(const Check& check) {
                  "retire the younger reader without another admission")) return;
   }
   check(retained.expired(), "closing the staged output releases its last guide lease");
+
+  {
+    Output output;
+    const auto release = [](Fixture* owner) { owner->block_old->Signal(6); };
+    std::unique_ptr<Fixture, decltype(release)> gate(&fixture, release);
+    UINT image = 0;
+    Output::Transfer transfer;
+    if (!require(output.Initialize(fixture.application_queue.Get(), fixture.display_queue.Get(), chain,
+                                   description.BufferCount, count) == S_OK
+                     && output.AdmitSnapshot(false, &slot, &ready, &image) == S_OK
+                     && output.BeginSnapshot(chain, image, &transfer, nullptr, nullptr) == S_OK
+                     && output.SealPresentation(&transfer, fixture.block_old.Get(), 6, {}) == S_OK,
+                 "hold an independent presentation across a terminal failure")) return;
+    output.ReleaseSnapshot(image, transfer.fence_value);
+    std::promise<HRESULT> poll;
+    auto started = poll.get_future();
+    auto waiter = std::async(std::launch::async, [&] {
+      poll.set_value(output.WaitForPresentation(0));
+      return output.WaitForPresentation(4000);
+    });
+    const bool blocked = started.wait_for(std::chrono::seconds(1)) == std::future_status::ready
+        && started.get() == DXGI_ERROR_WAIT_TIMEOUT
+        && waiter.wait_for(std::chrono::milliseconds(20)) == std::future_status::timeout;
+    if (!blocked) gate.reset();
+    output.Fail(E_FAIL);
+    const bool woke = waiter.wait_for(std::chrono::seconds(1)) == std::future_status::ready;
+    gate.reset();
+    check(blocked && woke && waiter.get() == E_FAIL && output.WaitForPresentation(0) == E_FAIL,
+          "terminal failure wakes the presentation waiter before the GPU gate opens and remains latched");
+  }
 
   // Forward real copies and signals to WARP, rejecting just the extra Wait
   // or Signal. The synthetic external fence can only finish via a CPU wait.
@@ -399,7 +461,7 @@ void Run(const Check& check) {
                                     reject_wait ? 7 : 0, std::move(inputs)) == E_ACCESSDENIED,
             "a failed presentation Wait or Signal is reported");
       output.ReleaseSnapshot(image, transfer.fence_value);
-      check(!output.SnapshotWritable() && !retained.expired()
+      check(!output.SnapshotWritable() && !retained.expired() && output.WaitForPresentation(0) == E_ACCESSDENIED
                 && output.AdmitSnapshot(false, &slot, &ready, &image) == E_ACCESSDENIED,
             "a terminal fence error stops admission and preserves the GPU lease");
     }
@@ -415,20 +477,35 @@ void Run(const Check& check) {
   struct Latency : Fixture {
     UINT physical_calls = 0;
     UINT latency = 0;
+    UINT disable_calls = 0;
+    UINT windowed_calls = 0;
+    HRESULT disable_result = S_OK;
+    bool disabled = false;
   };
   struct Proxy final : staged::PresentationProxy {
+    Latency* state = nullptr;
     HRESULT Create(IDXGIFactory2*, IUnknown*, HWND window, const DXGI_SWAP_CHAIN_DESC1* desc,
                    const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*, IDXGIOutput*, IDXGISwapChain1** out) noexcept override {
-      auto& state = *reinterpret_cast<Latency*>(window);
-      ++state.creations;
-      state.physical_desc = *desc;
-      return state.proxy.Give(reinterpret_cast<void**>(out));
+      state = reinterpret_cast<Latency*>(window);
+      ++state->creations;
+      state->physical_desc = *desc;
+      return state->proxy.Give(reinterpret_cast<void**>(out));
     }
-    HRESULT Disable() noexcept override { return S_OK; }
+    HRESULT Disable() noexcept override {
+      ++state->disable_calls;
+      state->disabled = SUCCEEDED(state->disable_result);
+      return state->disable_result;
+    }
   };
   for (const UINT flags : {0u, waitable}) {
     Latency state;
     if (!require(SUCCEEDED(state.InitializeFixture(description)), "initialize the latency receiver")) return;
+    state.proxy.Set(10, +[](Com* self, BOOL enabled, IDXGIOutput* target) -> HRESULT {
+      auto& window = *static_cast<Latency*>(self->mock);
+      ++window.windowed_calls;
+      if (enabled || target != nullptr || !std::exchange(window.disabled, false)) return E_UNEXPECTED;
+      return window.windowed_calls == 1 ? DXGI_STATUS_MODE_CHANGE_IN_PROGRESS : S_OK;
+    });
     state.proxy.Set(31, +[](Com* self, UINT value) -> HRESULT {
       auto& target = *static_cast<Latency*>(self->mock);
       ++target.physical_calls;
@@ -477,9 +554,34 @@ void Run(const Check& check) {
               && host->SetMaximumFrameLatency(2) == expected && host->GetMaximumFrameLatency(&limit) == expected
               && state.physical_calls == (flags ? 3u : 0u) && (!flags || limit == 2),
           "the host never touches an unrequested physical latency handle or limiter");
+    if (!require(host->SetFullscreenState(FALSE, nullptr) == DXGI_ERROR_INVALID_CALL
+                     && state.disable_calls == 0 && state.windowed_calls == 0 && physical->CanPresent(intel),
+                 "a non-writer cannot disable Streamline or forward windowed control")) return;
+    state.disable_result = E_ACCESSDENIED;
+    if (!require(intel->SetFullscreenState(FALSE, nullptr) == E_ACCESSDENIED
+                     && state.disable_calls == 1 && state.windowed_calls == 0 && physical->CanPresent(intel),
+                 "a failed Streamline disable prevents the native windowed call")) return;
+    state.disable_result = S_OK;
     receiver.Reset();
-    if (!require(physical->ChangeWriter(nullptr, host)
-                     && host->ResizeBuffers(description.BufferCount, 40, 40, description.Format, waitable) == S_OK
+    // A pending B reuses its physical copy only while the output epoch is unchanged.
+    state.old_callbacks = standalone_xefg_handoff_cases::OldCallbacks::STAGED_RETRY;
+    {
+      staged::BaseFrame seed, retry;
+      if (!require(physical->ChangeWriter(nullptr, host)
+                       && host->GetBuffer(0, IID_PPV_ARGS(&seed.image)) == S_OK
+                       && host->GetBuffer(1, IID_PPV_ARGS(&retry.image)) == S_OK
+                       && host->PresentRetainedBase(seed) == S_OK
+                       && host->PresentRetainedBase(retry) == DXGI_ERROR_WAS_STILL_DRAWING,
+                   "the host retains a copied B across native backpressure")) return;
+      if (!require(state.physical_buffer_lookups == 2
+                       && host->SetFullscreenState(FALSE, nullptr) == DXGI_STATUS_MODE_CHANGE_IN_PROGRESS
+                       && host->SetFullscreenState(FALSE, nullptr) == S_OK
+                       && state.disable_calls == 3 && state.windowed_calls == 2 && physical->CanPresent(host)
+                       && host->PresentRetainedBase(retry) == S_OK && state.presented == 2
+                       && state.physical_buffer_lookups == 2,
+                   "repeated windowed calls disable Streamline first and preserve native status, writer and B copy")) return;
+    }
+    if (!require(host->ResizeBuffers(description.BufferCount, 40, 40, description.Format, waitable) == S_OK
                      && physical->RefreshDescription(&visible) == S_OK && visible.Flags == flags,
                  "host resize preserves the original physical waitable contract")) return;
     visible.Flags |= waitable;

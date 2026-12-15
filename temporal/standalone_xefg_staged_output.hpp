@@ -532,7 +532,30 @@ class StagedOutput {
     }
     if (FAILED(wait)) return LatchFailure(wait);
     if (FAILED(signal)) return LatchFailure(signal);
+    last_presentation_ = copy->retire;
     return failure_;
+  }
+
+  // The physical submission lock excludes new seals. Only wait for the last
+  // submitted presentation, never for a copy whose B may still be pending.
+  HRESULT WaitForPresentation(DWORD timeout_ms) noexcept {
+    std::unique_lock lock(mutex_);
+    uint64_t completed = 0;
+    if (const auto hr = ReadCompleted(&completed); FAILED(hr)) return hr;
+    const auto value = last_presentation_;
+    if (completed >= value) return S_OK;
+    if (timeout_ms == 0) return DXGI_ERROR_WAIT_TIMEOUT;
+    lock.unlock();
+    // The worker can be using copy_ready_ to await the next snapshot.
+    std::unique_ptr<void, decltype(&CloseHandle)> ready{CreateEventW(nullptr, FALSE, FALSE, nullptr), &CloseHandle};
+    if (!ready) return HRESULT_FROM_WIN32(GetLastError());
+    if (const auto hr = fence_->SetEventOnCompletion(value, ready.get()); FAILED(hr)) return hr;
+    const HANDLE events[]{failed_, ready.get()};
+    const auto result = WaitForMultipleObjects(2, events, FALSE, timeout_ms);
+    if (result == WAIT_FAILED) return HRESULT_FROM_WIN32(GetLastError());
+    lock.lock();
+    if (const auto hr = ReadCompleted(&completed); FAILED(hr)) return hr;
+    return completed >= value ? S_OK : DXGI_ERROR_WAIT_TIMEOUT;
   }
 
   // A discarded item supplies zero. A submitted copy retains its recorded
@@ -1127,6 +1150,7 @@ class StagedOutput {
   UINT snapshot_count_ = 0;
   UINT maximum_latency_ = 0;
   uint64_t submitted_ = 0;
+  uint64_t last_presentation_ = 0;
   uint64_t next_input_retire_ = 0;
   uint64_t handoff_submitted_ = 0;
   std::atomic_uint64_t allocation_bytes_ = 0;

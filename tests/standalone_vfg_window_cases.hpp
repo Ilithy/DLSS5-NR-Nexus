@@ -1660,8 +1660,32 @@ inline void SubmitBase(Case* test, IDXGISwapChain4* frontend, const Pixel& color
   SubmitBase(test, frontend, Pixels(WIDTH, color), flags, expected);
 }
 
+struct MediaColorClock {
+  using GetStatistics = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain4*, DXGI_FRAME_STATISTICS*);
+  static inline GetStatistics native_statistics = nullptr;
+  static inline detours::Record record;
+
+  static HRESULT STDMETHODCALLTYPE Observe(IDXGISwapChain4* chain, DXGI_FRAME_STATISTICS* statistics) {
+    // A QPC-scripted color-flow case has no display scan feedback. Let the
+    // separate fixed-slot fixture provide controlled refresh observations.
+    if (active != nullptr && active->physical.Get() == chain) return DXGI_ERROR_UNSUPPORTED;
+    return native_statistics(chain, statistics);
+  }
+};
+
 inline void RunMediaPhases(Case* test, IDXGISwapChain4* frontend, FixtureCase scenario) {
   const bool full_color = scenario == FixtureCase::MEDIA_FULL_COLOR;
+  const detours::Hook clock{"test VFG media color clock", reinterpret_cast<void**>(&MediaColorClock::native_statistics),
+      reinterpret_cast<void*>(&MediaColorClock::Observe), &MediaColorClock::record};
+  auto stop_clock = [&](Case*) { detours::Detach(clock); };
+  std::unique_ptr<Case, decltype(stop_clock)> clock_scope(nullptr, stop_clock);
+  if (full_color) {
+    auto** vtable = *reinterpret_cast<void***>(test->physical.Get());
+    MediaColorClock::native_statistics = reinterpret_cast<MediaColorClock::GetStatistics>(vtable[16]);
+    size_t failed = 0;
+    Check(detours::AttachAll(std::array{clock}, &failed) == 1, "VFG media color uses the scripted source clock");
+    clock_scope.reset(test);
+  }
   constexpr std::array<Pixel, 3> SCENES{{{41, 75, 112, 255}, {92, 26, 37, 255}, {22, 106, 24, 255}}};
   constexpr Pixel CAPTION{211, 191, 168, 255};
   auto* gpu = test->gpu;

@@ -4,6 +4,8 @@ param(
     [string]$HostRoot = (Join-Path $PSScriptRoot '../.local/renodx'),
     [string]$ReShadePackageDirectory = (Join-Path $PSScriptRoot '../.local/reshade-package/stage'),
     [string]$OutputDirectory = (Join-Path $PSScriptRoot ('../tmp/package-tests-' + [guid]::NewGuid().ToString('N'))),
+    [string]$XeFgTensorDirectory = '.local/xefg-tensor',
+    [string]$XeFgStreamlineDirectory = '.local/xefg-streamline',
     [ValidateNotNullOrEmpty()][string]$NvidiaVfgWheelPath
 )
 
@@ -105,6 +107,15 @@ $taskArguments = @{
     ReShadePackageDirectory = $ReShadePackageDirectory
     OutputDirectory = (Join-Path $taskOutput 'valid')
     ExpectedTag = $taskVersion.Tag
+    XeFgTensorDirectory = $XeFgTensorDirectory
+    XeFgStreamlineDirectory = $XeFgStreamlineDirectory
+}
+$taskTensorLock = Get-Content -Raw -LiteralPath (Join-Path $taskRoot 'host/xefg-tensor-lock.json') | ConvertFrom-Json
+$taskStreamlineLock = Get-Content -Raw -LiteralPath (Join-Path $taskRoot 'host/xefg-streamline-lock.json') | ConvertFrom-Json
+$taskXeFgExpected = [ordered]@{}
+$taskXeFgExpected["nexus-temporal/$($taskTensorLock.fatbin.file)"] = $taskTensorLock.fatbin.sha256
+foreach ($taskEntry in $taskStreamlineLock.runtime + $taskStreamlineLock.licenses) {
+    $taskXeFgExpected["nexus-temporal/streamline/$([IO.Path]::GetFileName($taskEntry.path))"] = $taskEntry.sha256
 }
 $taskVfgExpected = [ordered]@{}
 $taskVfgLock = $null
@@ -133,6 +144,7 @@ try {
     $taskExpected += @($taskReShadeNotices.notices | ForEach-Object { "licenses/ReShade/Runtime/$($_.name)" })
     $taskExpected += @($taskTemporalLock.redistributables | ForEach-Object package)
     $taskExpected += @($taskTemporalLock.licenses | ForEach-Object package)
+    $taskExpected += @($taskXeFgExpected.Keys)
     $taskExpected += @($taskVfgExpected.Keys)
     $taskImageNames = @('quality', 'multipass', 'results', 'diagnostics', 'advanced', 'themes', 'presets',
         'quality-zh', 'multipass-zh', 'results-zh', 'diagnostics-zh', 'advanced-zh', 'themes-zh', 'presets-zh',
@@ -140,8 +152,9 @@ try {
     $taskExpected += @($taskImageNames | ForEach-Object { "images/ui/$_.webp" })
     Assert-Test ($taskNames.Count -eq $taskExpected.Count -and
         -not (Compare-Object $taskExpected $taskNames -CaseSensitive)) 'Complete ZIP whitelist mismatch.'
-    $taskBinaries = @($taskNames | Where-Object { $_ -match '(?i)\.(addon64|dll|exe|pdb|lib|exp|ini|bin|onnx|safetensors)$' })
+    $taskBinaries = @($taskNames | Where-Object { $_ -match '(?i)\.(addon64|dll|exe|pdb|lib|exp|ini|bin|fatbin|onnx|safetensors)$' })
     $taskExpectedBinaries = @('renodx-dlss5.addon64', 'dxgi.dll', $taskCompanionName) + @($taskTemporalLock.redistributables | ForEach-Object package)
+    $taskExpectedBinaries += @($taskXeFgExpected.Keys | Where-Object { $_ -cmatch '\.(dll|fatbin)$' })
     $taskExpectedBinaries += @($taskVfgExpected.Keys | Where-Object { $_ -clike '*.dll' })
     Assert-Test ($taskBinaries.Count -eq $taskExpectedBinaries.Count -and
         -not (Compare-Object $taskBinaries $taskExpectedBinaries -CaseSensitive)) 'Unexpected binary/config/model in ZIP.'
@@ -171,6 +184,19 @@ try {
         $taskTemporalSummary.Depth.Missing -ceq 'fixed-plane' -and
         $taskTemporalSummary.Depth.ModelBundled -eq $false -and
         $taskTemporalSummary.VisualCRuntime -ceq $taskTemporalLock.msvc.version) 'Temporal source metadata mismatch.'
+    $taskXeFgSummary = $taskTemporalSummary.XeFg
+    Assert-Test ($taskXeFgSummary.TensorNvccVersion -ceq $taskTensorLock.nvcc -and
+        $taskXeFgSummary.StreamlineSdkVersion -ceq $taskStreamlineLock.sdkVersion -and
+        $taskXeFgSummary.Inputs.Count -eq $taskXeFgExpected.Count -and
+        -not (Compare-Object @($taskXeFgExpected.Keys) @($taskXeFgSummary.Inputs.package) -CaseSensitive)) 'XeFG package receipt mismatch.'
+    foreach ($taskInput in $taskXeFgSummary.Inputs) {
+        $taskPackedInput = $taskZip.GetEntry($taskInput.package).Open()
+        try { $taskInputHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($taskPackedInput)) }
+        finally { $taskPackedInput.Dispose() }
+        Assert-Test ($taskInputHash -ieq $taskXeFgExpected[$taskInput.package] -and
+            $taskInputHash -ieq $taskInput.sha256) "XeFG bytes or receipt differ from the lock: $($taskInput.package)"
+    }
+    $taskPassed++
     $taskVfgSummary = $taskTemporalSummary.NvidiaVfg
     if ($taskVfgLock) {
         Assert-Test ($taskVfgSummary.SdkVersion -ceq $taskVfgLock.sdkVersion -and
@@ -333,6 +359,16 @@ $taskNegative.HostRoot = $taskHost
 $taskNegative.ReShadePackageDirectory = Join-Path $taskOutput 'missing-reshade'
 Assert-PackageRejected $taskNegative 'Missing the source-built ReShade package'
 $taskNegative.ReShadePackageDirectory = $ReShadePackageDirectory
+
+$taskNoTensor = $taskNegative.Clone()
+$taskNoTensor.XeFgTensorDirectory = Join-Path $taskOutput 'missing-xefg-tensor'
+Assert-PackageRejected $taskNoTensor 'Missing or mismatched XeFG tensor module'
+$taskWrongStreamlineDirectory = Join-Path $taskOutput 'wrong-xefg-streamline'
+[void][IO.Directory]::CreateDirectory($taskWrongStreamlineDirectory)
+[IO.File]::WriteAllText((Join-Path $taskWrongStreamlineDirectory 'sl.interposer.dll'), 'Not the pinned production DLL.')
+$taskWrongStreamline = $taskNegative.Clone()
+$taskWrongStreamline.XeFgStreamlineDirectory = $taskWrongStreamlineDirectory
+Assert-PackageRejected $taskWrongStreamline 'Streamline input differs from the lock'
 
 $taskFakePath = Join-Path $taskOutput 'fake.addon64'
 [IO.File]::WriteAllText($taskFakePath, 'This is not a plugin.')

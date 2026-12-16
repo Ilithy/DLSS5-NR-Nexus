@@ -6,6 +6,8 @@ Compares the production XeFG Tensor path with the locked Intel SDK on an NVIDIA 
 The default receiver keeps real SDK output textures offscreen. -RealPresent submits them
 to a hidden DXGI chain instead. No game is launched. Run setup-temporal.ps1 and
 setup-xefg-tensor.ps1 first. -BaselineOnly skips the latter dependency.
+-PackageTemporalDirectory uses the verified runtime files from an extracted
+package instead of the local SDK and option directories.
 
 -Streamline uses the production staged receiver and real NVIDIA Host. Run
 setup-xefg-streamline.ps1 first. A hidden run checks tagging, group submission
@@ -47,6 +49,7 @@ param(
     [switch]$Streamline,
     [switch]$Dx11Bridge,
     [switch]$Foreground,
+    [string]$PackageTemporalDirectory,
     [string]$OutputDirectory = "tmp/xefg-tensor-$([guid]::NewGuid().ToString('N'))",
     [switch]$DevControl
 )
@@ -124,6 +127,12 @@ $hostRoot = Join-Path $root '.local/renodx'
 $intel = (Get-Content -LiteralPath (Join-Path $root 'host/temporal-lock.json') -Raw | ConvertFrom-Json).intel_xess
 $sdk = Join-Path $root ".local/temporal/$($intel.directory)"
 $bin = Join-Path $sdk 'bin'
+$packageInputs = @{}
+if ($PackageTemporalDirectory) {
+    . (Join-Path $PSScriptRoot 'project-paths.ps1')
+    $bin = Resolve-NexusProjectPath -Root $root -Path $PackageTemporalDirectory
+    $packageInputs.OutputDirectory = $bin
+}
 $source = Join-Path $root 'tests/xefg_tensor_native.cpp'
 $hlsl = Join-Path $root 'shaders/standalone_xefg_sdk_depth.cs_6_2.hlsl'
 $bridgeDepth = Join-Path $root 'shaders/bridge_depth.cs_5_0.hlsl'
@@ -147,11 +156,13 @@ try {
     $modes = @('baseline')
     $tensorPath = $null
     if (-not $BaselineOnly) {
-        $tensorPath = & (Join-Path $PSScriptRoot 'setup-xefg-tensor.ps1') -VerifyOnly
+        $tensorPath = & (Join-Path $PSScriptRoot 'setup-xefg-tensor.ps1') -VerifyOnly @packageInputs
         $modes += 'tensor'
     }
     if ($Streamline) {
-        $streamlinePath = & (Join-Path $PSScriptRoot 'setup-xefg-streamline.ps1') -VerifyOnly
+        $streamlineInputs = @{}
+        if ($PackageTemporalDirectory) { $streamlineInputs.OutputDirectory = Join-Path $bin 'streamline' }
+        $streamlinePath = & (Join-Path $PSScriptRoot 'setup-xefg-streamline.ps1') -VerifyOnly @streamlineInputs
         $streamlineLock = Get-Content -LiteralPath (Join-Path $root 'host/xefg-streamline-lock.json') -Raw | ConvertFrom-Json
         $runtime += $streamlineLock.runtime
     }

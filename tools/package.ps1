@@ -5,6 +5,8 @@ param(
     [string]$ReShadePackageDirectory = (Join-Path $PSScriptRoot '../.local/reshade-package/stage'),
     [string]$OutputDirectory = (Join-Path $PSScriptRoot '../dist'),
     [string]$ExpectedTag,
+    [string]$XeFgTensorDirectory = '.local/xefg-tensor',
+    [string]$XeFgStreamlineDirectory = '.local/xefg-streamline',
     [ValidateNotNullOrEmpty()][string]$NvidiaVfgWheelPath
 )
 
@@ -161,7 +163,7 @@ if ($PSBoundParameters.ContainsKey('NvidiaVfgWheelPath')) {
         Inputs = @($taskVfgInputs)
     }
 }
-$taskFiles['nexus-temporal/DEPENDENCIES.json'] = [Text.Encoding]::UTF8.GetBytes(($taskTemporalSummary | ConvertTo-Json -Depth 8) + "`n")
+
 
 $taskDocuments = [ordered]@{ 'README.md' = 'README.md'; 'docs/USER_GUIDE.md' = 'USER_GUIDE.md' }
 $taskDocumentInputs = @{}
@@ -171,6 +173,36 @@ foreach ($taskDocument in $taskDocuments.Keys) {
     $taskDocumentInputs[$taskDocument] = [Text.UTF8Encoding]::new($false, $true).GetString([IO.File]::ReadAllBytes($taskDocumentPath))
     if ([string]::IsNullOrWhiteSpace($taskDocumentInputs[$taskDocument])) { throw "Empty package input: $taskDocument" }
 }
+
+# Read only the pinned production files, not the candidate or game directory.
+# Setup can compile/extract into an isolated job directory; packaging never downloads or
+# includes compiler/SDK/debug inputs or arbitrary files found alongside the runtime.
+$taskXeFgTensorLock = Get-Content -LiteralPath (Join-Path $taskRoot 'host/xefg-tensor-lock.json') -Raw | ConvertFrom-Json
+$taskXeFgStreamlineLock = Get-Content -LiteralPath (Join-Path $taskRoot 'host/xefg-streamline-lock.json') -Raw | ConvertFrom-Json
+$taskXeFgTensorPath = & (Join-Path $PSScriptRoot 'setup-xefg-tensor.ps1') -OutputDirectory $XeFgTensorDirectory -VerifyOnly
+$taskXeFgStreamlinePath = & (Join-Path $PSScriptRoot 'setup-xefg-streamline.ps1') -OutputDirectory $XeFgStreamlineDirectory -VerifyOnly
+$taskXeFgTensorEntry = 'nexus-temporal/' + $taskXeFgTensorLock.fatbin.file
+$taskXeFgInputs = @(
+    [pscustomobject]@{ path = $taskXeFgTensorPath; package = $taskXeFgTensorEntry; sha256 = $taskXeFgTensorLock.fatbin.sha256 }
+    foreach ($taskInput in $taskXeFgStreamlineLock.runtime + $taskXeFgStreamlineLock.licenses) {
+        $taskInputName = [IO.Path]::GetFileName($taskInput.path)
+        [pscustomobject]@{ path = (Join-Path $taskXeFgStreamlinePath $taskInputName);
+            package = "nexus-temporal/streamline/$taskInputName"; sha256 = $taskInput.sha256 }
+    }
+)
+foreach ($taskInput in $taskXeFgInputs) {
+    $taskInputBytes = [IO.File]::ReadAllBytes($taskInput.path)
+    if ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($taskInputBytes)) -ine $taskInput.sha256) {
+        throw "XeFG package input differs from its fixed source: $($taskInput.package)"
+    }
+    $taskFiles[$taskInput.package] = $taskInputBytes
+}
+$taskTemporalSummary['XeFg'] = [ordered]@{
+    TensorNvccVersion = $taskXeFgTensorLock.nvcc
+    StreamlineSdkVersion = $taskXeFgStreamlineLock.sdkVersion
+    Inputs = @($taskXeFgInputs | Select-Object package, sha256)
+}
+$taskFiles['nexus-temporal/DEPENDENCIES.json'] = [Text.Encoding]::UTF8.GetBytes(($taskTemporalSummary | ConvertTo-Json -Depth 8) + "`n")
 
 # The app-local DXGI proxy comes from a pinned source build with full add-on support.
 $taskReShadeSource = Join-Path $ReShadePackageDirectory 'SOURCE.json'

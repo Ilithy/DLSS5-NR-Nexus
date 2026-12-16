@@ -404,8 +404,18 @@ the [MFG Unlocker provider](https://github.com/dashdogy/MFG-Unlocker/blob/753953
 and the [DLSSG for SM86 architecture notes](https://github.com/sdli1995/dlssg_for_sm86/blob/cb1d61005d26d69d525da5f8d639ec9157a28d5c/docs/ARCHITECTURE.md).
 No binary from these projects is required.
 
-The optional [NVIDIA Streamline 2.14.16 runtime](https://github.com/NVIDIA-RTX/Streamline/releases/tag/v2.14.16)
-is obtained separately. `host/xefg-streamline-lock.json` identifies the
-NVIDIA archive, runtime files and license documents. The local setup
-and staging tools retain the original notices alongside the runtime.
-NVIDIA's license terms apply to those files, including DLSS-G.
+The Windows package includes the unmodified x64 production runtime from
+[NVIDIA Streamline SDK 2.14.16](https://github.com/NVIDIA-RTX/Streamline/releases/tag/v2.14.16)
+in `nexus-temporal/streamline/`: `sl.interposer.dll`, `sl.common.dll`,
+`sl.dlss_g.dll`, `sl.pcl.dll`, `sl.reflex.dll`, and `nvngx_dlssg.dll`.
+Streamline is covered by its MIT license; DLSS-G is provided only as part
+of NR Nexus for compatible NVIDIA GPU systems under the NVIDIA RTX SDK
+license, not under the project MIT license. The SDK's original license,
+third-party, DLSS and Reflex notices are included alongside the DLLs.
+`host/xefg-streamline-lock.json` pins the archive, DLLs and notices.
+The package does not contain developer tooling or debug libraries.
+
+The package also contains `nexus-temporal/xefg_cuda_layers.fatbin`,
+device code compiled from the MIT-licensed CUDA source credited above
+with the compiler identified in `host/xefg-tensor-lock.json`. The CUDA
+Toolkit, driver, compiler and CUDA runtime DLLs are not included.

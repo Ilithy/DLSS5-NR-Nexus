@@ -204,7 +204,7 @@ pwsh ./tools/stage-xefg-options.ps1 -Tensor -Streamline
 pwsh ./tools/stage-xefg-options.ps1 -Tensor -Streamline -VerifyOnly
 ```
 
-For just one component, run its setup and pass only its switch to both staging commands. Omitting a switch leaves any previously staged files in place. If setup or staging reports a conflicting file, back it up and move it out of the indicated directory before repeating the steps. Copy the prepared `nexus-temporal/xefg_cuda_layers.fatbin` or the entire `nexus-temporal/streamline/` folder (including notices) to the same relative location in your v1.4.0 installation. The staging commands use a local build as their output directory; you can keep the released v1.4.0 add-on.
+For just one component, run its setup and pass only its switch to both staging commands. Omitting a switch leaves any previously staged files in place. If setup or staging reports a conflicting file, back it up and move it out of the indicated directory before repeating the steps. Copy the prepared `nexus-temporal/xefg_cuda_layers.fatbin` or the entire `nexus-temporal/streamline/` folder (including notices) to the same relative location in your v1.4.0 installation. Those staging commands are for testing an existing installation, including the published v1.4.0 add-on. When building a Windows ZIP from this checkout, the packaging script reads both verified components directly from their setup directories; staging them into the candidate is unnecessary.
 
 For the first local Windows x64 package, install x64 CPython **3.12.14** and MSVC **14.44.35207** with the SDK above. With that Python on `PATH`, build and stage the pinned full Add-on ReShade, then create the ZIP.
 
@@ -477,7 +477,7 @@ pwsh ./tools/stage-xefg-options.ps1 -Tensor -Streamline
 pwsh ./tools/stage-xefg-options.ps1 -Tensor -Streamline -VerifyOnly
 ```
 
-只使用一个组件时，运行对应的准备脚本，并在后两条命令里只保留对应的功能开关。省略开关会保留上次已放入的文件。如准备或部署时提示文件冲突，请先备份并移走报错的旧文件，再重新执行。把准备好的 `nexus-temporal/xefg_cuda_layers.fatbin` 或整个 `nexus-temporal/streamline/` 目录（含许可文件）复制到 v1.4.0 安装目录的相同相对位置。上述暂存命令以本地构建目录为输出，你可以继续使用已发布的 v1.4.0 插件。
+只使用一个组件时，运行对应的准备脚本，并在后两条命令里只保留对应的功能开关。省略开关会保留上次已放入的文件。如准备或部署时提示文件冲突，请先备份并移走报错的旧文件，再重新执行。把准备好的 `nexus-temporal/xefg_cuda_layers.fatbin` 或整个 `nexus-temporal/streamline/` 目录（含许可文件）复制到 v1.4.0 安装目录的相同相对位置。上述暂存命令用于测试既有安装，也可搭配已发布的 v1.4.0 插件。从当前源码制作 Windows ZIP 时，打包脚本直接读取准备脚本核验过的两项组件，无需先手动放入构建目录。
 
 首次本地打包 Windows x64 安装 ZIP 时，除上述 SDK 外还需 x64 CPython **3.12.14** 和 MSVC **14.44.35207**。将该版本的 Python 加入 `PATH`，先从源码构建并暂存锁定的完整 Add-on ReShade，再打包。
 

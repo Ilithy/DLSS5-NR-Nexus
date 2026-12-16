@@ -98,7 +98,12 @@ jobs:
             Invoke-WebRequest -Uri $wheel.url -OutFile $wheelPath -ErrorAction Stop
             $packageInputs.NvidiaVfgWheelPath = $wheelPath
           }
-          $package = ./tools/check-publishing.ps1 -ExpectedTag $env:EXPECTED_TAG @packageInputs
+          $tensorDirectory = 'tmp/release-package/xefg-tensor'
+          $streamlineDirectory = 'tmp/release-package/xefg-streamline'
+          ./tools/setup-xefg-tensor.ps1 -OutputDirectory $tensorDirectory | Out-Null
+          ./tools/setup-xefg-streamline.ps1 -OutputDirectory $streamlineDirectory | Out-Null
+          $package = ./tools/check-publishing.ps1 -ExpectedTag $env:EXPECTED_TAG `
+            -XeFgTensorDirectory $tensorDirectory -XeFgStreamlineDirectory $streamlineDirectory @packageInputs
           "artifact_name=windows-x64-$env:GITHUB_RUN_ATTEMPT" >> $env:GITHUB_OUTPUT
           "archive_name=$([IO.Path]::GetFileName($package.ArchivePath))" >> $env:GITHUB_OUTPUT
       - name: Upload installable archive and checksum

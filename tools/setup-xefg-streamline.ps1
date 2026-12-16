@@ -1,9 +1,10 @@
 #Requires -Version 7.0
-# Prepare the optional NVIDIA production runtime and its original notices for local use.
+# Prepare the pinned NVIDIA production runtime and its original notices.
 # Supply -Archive to use a downloaded SDK ZIP. -VerifyOnly never downloads or writes.
 [CmdletBinding()]
 param(
     [string]$Archive,
+    [string]$OutputDirectory = '.local/xefg-streamline',
     [switch]$VerifyOnly
 )
 
@@ -12,7 +13,7 @@ Set-StrictMode -Version Latest
 $root = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot 'project-paths.ps1')
 $lock = Get-Content -LiteralPath (Join-Path $root 'host/xefg-streamline-lock.json') -Raw | ConvertFrom-Json
-$target = Resolve-NexusProjectPath -Root $root -Path '.local/xefg-streamline'
+$target = Resolve-NexusProjectPath -Root $root -Path $OutputDirectory
 $missing = foreach ($file in $lock.runtime + $lock.licenses) {
     $path = Resolve-NexusProjectPath -Root $root -Path (Join-Path $target ([IO.Path]::GetFileName($file.path)))
     if (Test-Path -LiteralPath $path -PathType Leaf) {

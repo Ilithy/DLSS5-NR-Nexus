@@ -2,6 +2,8 @@
 # Build only the GPU code. No CUDA installation or application-side CUDA runtime is needed.
 [CmdletBinding()]
 param(
+    [string]$OutputDirectory = '.local/xefg-tensor',
+    [string]$CacheDirectory = '.local/xefg-tensor/cache',
     [switch]$Offline,
     [switch]$VerifyOnly
 )
@@ -12,7 +14,7 @@ $root = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot 'project-paths.ps1')
 $lock = Get-Content -LiteralPath (Join-Path $root 'host/xefg-tensor-lock.json') -Raw | ConvertFrom-Json
 if ($lock.schema -ne 1) { throw 'Unsupported XeFG tensor tool lock.' }
-$directory = Resolve-NexusProjectPath -Root $root -Path '.local/xefg-tensor'
+$directory = Resolve-NexusProjectPath -Root $root -Path $OutputDirectory
 $target = Resolve-NexusProjectPath -Root $root -Path (Join-Path $directory $lock.fatbin.file)
 
 function Test-XeFgFatbin {
@@ -27,7 +29,7 @@ if ($VerifyOnly) {
     return $target
 }
 
-$cache = Resolve-NexusProjectPath -Root $root -Path (Join-Path $directory 'cache')
+$cache = Resolve-NexusProjectPath -Root $root -Path $CacheDirectory
 $cuda = Resolve-NexusProjectPath -Root $root -Path (Join-Path $directory '13.2')
 $temp = Resolve-NexusBuildTemp -Root $root -Preferred $env:TMPDIR
 foreach ($path in $cache, $cuda, $temp) {

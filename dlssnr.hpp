@@ -151,6 +151,7 @@
 #include "temporal/dynamic_fg_policy.hpp"
 #include "temporal/standalone_vfg_async_window.hpp"
 #include "temporal/standalone_xefg_present_adapter.hpp"
+#include "temporal/standalone_dlss_mfg.hpp"
 #include "temporal/xefg_streamline_provider.hpp"
 #include "temporal/standalone_xefg_virtual_camera.hpp"
 #include "temporal/standalone_source_frame.hpp"
@@ -2669,6 +2670,8 @@ inline bool RequestedIndependentFgEnabled() {
 inline bool ExternalIndependentFgGuideFeedEnabled() {
   return independent_dxgi_backend.load(std::memory_order_relaxed) != kNvidiaVfgEngine && EstimatedIndependentFgEnabled();
 }
+inline std::atomic_uint32_t dlss_mfg_model{0};
+inline std::atomic_uint32_t dlss_mfg_multiplier{3};
 inline std::atomic_uint32_t independent_vfg_multiplier{ui::independent_fg_panel::kDefaultVfgMultiplier};
 inline std::atomic_uint32_t independent_vfg_model{ui::independent_fg_panel::kDefaultVfgModel};
 inline std::atomic_uint32_t independent_vfg_dynamic{0};

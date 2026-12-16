@@ -3466,7 +3466,8 @@ enum class StandaloneXeFGHandoff { NONE, DX12, DX11, DX11_LEGACY };
 
 class NexusStreamlineSession final : public temporal_backend::standalone_xefg::streamline::Session {
  public:
-  explicit NexusStreamlineSession(std::filesystem::path directory) : directory_(std::move(directory)) {}
+  explicit NexusStreamlineSession(std::filesystem::path directory, bool native_inference = false)
+      : directory_(std::move(directory)), native_inference_(native_inference) {}
 
   HRESULT Create(IDXGIFactory2* factory, IUnknown* queue, HWND window, const DXGI_SWAP_CHAIN_DESC1* description,
                  const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fullscreen, IDXGIOutput* restrict_output,
@@ -3485,7 +3486,7 @@ class NexusStreamlineSession final : public temporal_backend::standalone_xefg::s
           || FAILED(display->GetDevice(IID_PPV_ARGS(&device)))
           || !provider.Initialize(device.Get(), +[](IUnknown* object) noexcept -> const void* {
                return renodx::utils::directx::NativeIdentity(object);
-             })) return DXGI_ERROR_UNSUPPORTED;
+             }, native_inference_)) return DXGI_ERROR_UNSUPPORTED;
       Microsoft::WRL::ComPtr<IDXGISwapChain1> proxy;
       {
         temporal_dxgi::InternalCreationScope creation(restrict_output);
@@ -3527,7 +3528,40 @@ class NexusStreamlineSession final : public temporal_backend::standalone_xefg::s
 
  private:
   const std::filesystem::path directory_;
+  const bool native_inference_;
 };
+
+inline temporal_backend::WindowResult CreateStandaloneDlssMfg(
+    const temporal_backend::CreateWindowDx12* info, void** owner, IDXGISwapChain4** output) noexcept {
+  using namespace temporal_backend;
+  if (info == nullptr || owner == nullptr || output == nullptr || !info->library_path || !info->queue) {
+    return WindowResult::INVALID_INPUT;
+  }
+  *owner = nullptr;
+  *output = nullptr;
+  try {
+    if (!fg::PinRuntimeCallback()) return WindowResult::FAILED;
+    auto session = std::make_shared<NexusStreamlineSession>(info->library_path, true);
+    auto window = std::make_unique<dlss_mfg::Window>(session, &ResolveStandaloneXeFGInputs,
+        dlss_mfg_multiplier.load(std::memory_order_relaxed) - 1);
+    auto native = *info;
+    renodx::utils::directx::NativeFromReShadeProxy(&native.queue);
+    const auto result = window->Initialize(native, {static_cast<const std::byte*>(kStandaloneSdkDepthShader.data),
+        kStandaloneSdkDepthShader.size}, temporal_dxgi::internal_restrict_output, output);
+    if (result == WindowResult::READY) {
+      *owner = window.release();
+    } else {
+      Log(reshade::log::level::warning, std::string("DLSS MFG startup: ") + session->host.LastStage()
+          + " result=" + std::to_string(static_cast<int>(session->host.LastResult()))
+          + " maximum=" + std::to_string(session->host.MaximumInterpolations()));
+    }
+    return result;
+  } catch (...) {
+    return WindowResult::FAILED;
+  }
+}
+
+inline constexpr auto kDlssMfgFunctions = temporal_backend::dlss_mfg::Functions(&CreateStandaloneDlssMfg);
 
 inline temporal_backend::WindowResult PrepareStandaloneXeFGWindow(
     void* context, const temporal_backend::WindowFrameDx12* frame, temporal_backend::WindowReceiptDx12* receipt,

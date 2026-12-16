@@ -1461,7 +1461,12 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         input::Expose(input::Source::DLSS_G);
         const bool hooks = runtime::hooks_enabled.exchange(true);
         const bool sl = runtime::streamline_hooks_enabled.exchange(false);
-        const bool automatic = runtime::streamline_escalation_allowed.exchange(false);
+        const bool automatic = runtime::streamline_escalation_allowed.exchange(true);
+        settle();
+        check(runtime::AllowsFgInput(input::Source::DLSS_G) && !shows(ui::Tr("DLSS-G")),
+              "the AMD FSR engine does not expose a detected native input");
+        choose_engine(fg_panel::Engine::INTEL_XEFG);
+        runtime::streamline_escalation_allowed = false;
         settle();
         check(!runtime::AllowsFgInput(input::Source::DLSS_G) && runtime::AllowsFgInput(input::Source::NEXUS)
                   && !shows(ui::Tr("DLSS-G")),
@@ -1470,7 +1475,10 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         settle();
         choose_setting(fg_window, runtime::kSetFgInput, "DLSS-G");
         settle();
-        check(runtime::kSetFgInput.Get() == 1.f && runtime::kSetIndependentDxgiBackend.Get() == fixture_engine
+        check(runtime::kSetFgInput.Get() == 1.f
+                  && runtime::kSetIndependentDxgiBackend.Get() == static_cast<float>(fg_panel::Engine::INTEL_XEFG)
+                  && !items.contains(multiplier_option_id(fg_window, runtime::kSetIndependentDxgiBackend, "AMD FSR"))
+                  && !items.contains(multiplier_option_id(fg_window, runtime::kSetIndependentDxgiBackend, "NVIDIA VFG"))
                   && shows(std::string(ui::Tr("Restart required")) + ": " + ui::Tr("FG input"))
                   && input::route.Selected() == input::Source::NEXUS,
               "a native request is separate from the engine and does not transfer the live swap chain");
@@ -1482,6 +1490,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         settle();
         check(runtime::kSetFgInput.Get() == 0.f && shows(ui::Tr("Optical flow estimation")),
               "switching back to Nexus FG restores the existing independent control");
+        choose_engine(fg_panel::Engine::AMD_FSR);
       }
       const auto match_id = ImHashStr("##value", 0, ImHashStr("NRNativeGuideSingleView", 0, fg_window->ID));
       check(!items.contains(match_id) && !shows(ui::Tr("Match single-view guides")),

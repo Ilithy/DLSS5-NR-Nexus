@@ -1443,6 +1443,8 @@ inline void SubmitGameFgGuides(PresentStream& stream, ID3D12CommandQueue* queue,
         + " token=" + std::to_string(out.token) + " native motion/depth delivered before Present");
   }
 #if defined(NR_NEXUS_DEV_CONTROL)
+  namespace trace = temporal_backend::xefg_stage_timing;
+  if (!trace::Enabled()) return;
   TraceLoggingWrite(trace::Provider(), "NativeFgGuideDelivery", TraceLoggingLevel(5),
       TraceLoggingUInt32(static_cast<uint32_t>(lease.source), "Source"), TraceLoggingUInt64(out.token, "FrameToken"),
       TraceLoggingUInt64(lease.context, "Context"), TraceLoggingUInt64(lease.frontend, "Frontend"),

@@ -26,6 +26,20 @@
 #undef FG_XEFG_TEST_CUSTOM_LOGGER
 #undef main
 
+// CIE 1931 P3/D65 with different mastering and content luminance.
+static constexpr auto kVulkanHdr10 = renodx::addons::dlss5::vk::VulkanMfg::EncodeHdr10({
+    .sType = VK_STRUCTURE_TYPE_HDR_METADATA_EXT,
+    .displayPrimaryRed = {0.680f, 0.320f}, .displayPrimaryGreen = {0.265f, 0.690f},
+    .displayPrimaryBlue = {0.150f, 0.060f}, .whitePoint = {0.3127f, 0.3290f},
+    .maxLuminance = 1000.f, .minLuminance = 0.001f,
+    .maxContentLightLevel = 2000.f, .maxFrameAverageLightLevel = 500.f});
+static_assert(kVulkanHdr10.MaxMasteringLuminance == 1000 && kVulkanHdr10.MinMasteringLuminance == 10);
+static_assert(kVulkanHdr10.MaxContentLightLevel == 2000 && kVulkanHdr10.MaxFrameAverageLightLevel == 500);
+static_assert(kVulkanHdr10.RedPrimary[0] == 34000 && kVulkanHdr10.RedPrimary[1] == 16000
+              && kVulkanHdr10.GreenPrimary[0] == 13250 && kVulkanHdr10.GreenPrimary[1] == 34500
+              && kVulkanHdr10.BluePrimary[0] == 7500 && kVulkanHdr10.BluePrimary[1] == 3000
+              && kVulkanHdr10.WhitePoint[0] == 15635 && kVulkanHdr10.WhitePoint[1] == 16450);
+
 static std::vector<std::pair<int, std::string>> captured_logs;
 static bool suppress_control_mask_cost_logs = false;
 static uint64_t suppressed_control_mask_cost_logs = 0;

@@ -325,18 +325,23 @@ class VulkanMfg {
     *counts = delivered_;
   }
 
-  void Hdr(const VkHdrMetadataEXT& metadata) noexcept {
-    if (!frontend_) return;
+  static constexpr DXGI_HDR_METADATA_HDR10 EncodeHdr10(const VkHdrMetadataEXT& metadata) noexcept {
     const auto unit = [](float v) { return static_cast<UINT16>(std::clamp(v, 0.f, 1.f) * 50000.f + 0.5f); };
-    DXGI_HDR_METADATA_HDR10 hdr{
+    return DXGI_HDR_METADATA_HDR10{
         .RedPrimary = {unit(metadata.displayPrimaryRed.x), unit(metadata.displayPrimaryRed.y)},
         .GreenPrimary = {unit(metadata.displayPrimaryGreen.x), unit(metadata.displayPrimaryGreen.y)},
         .BluePrimary = {unit(metadata.displayPrimaryBlue.x), unit(metadata.displayPrimaryBlue.y)},
         .WhitePoint = {unit(metadata.whitePoint.x), unit(metadata.whitePoint.y)},
-        .MaxMasteringLuminance = static_cast<UINT>(std::clamp(metadata.maxLuminance, 0.f, 10000.f) * 10000.f),
+        // DXGI stores the maximum in whole nits and the minimum in 0.0001 nit.
+        .MaxMasteringLuminance = static_cast<UINT>(std::clamp(metadata.maxLuminance, 0.f, 10000.f)),
         .MinMasteringLuminance = static_cast<UINT>(std::clamp(metadata.minLuminance, 0.f, 10000.f) * 10000.f),
         .MaxContentLightLevel = static_cast<UINT16>(std::clamp(metadata.maxContentLightLevel, 0.f, 65535.f)),
         .MaxFrameAverageLightLevel = static_cast<UINT16>(std::clamp(metadata.maxFrameAverageLightLevel, 0.f, 65535.f))};
+  }
+
+  void Hdr(const VkHdrMetadataEXT& metadata) noexcept {
+    if (!frontend_) return;
+    auto hdr = EncodeHdr10(metadata);
     frontend_->SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, sizeof(hdr), &hdr);
   }
 

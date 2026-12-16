@@ -49,7 +49,13 @@ int Run(const std::filesystem::path& directory, bool visible, bool debug_layer) 
   if (visible) {
     ShowWindow(window.get(), SW_SHOWNORMAL);
     ShowWindow(window.get(), SW_SHOW);
+    // Background test runners need to activate their own fixture before
+    // Streamline will enable interpolation. Always detach before sampling.
+    const auto foreground = GetWindowThreadProcessId(GetForegroundWindow(), nullptr);
+    const auto current = GetCurrentThreadId();
+    const bool attached = foreground && foreground != current && AttachThreadInput(current, foreground, TRUE);
     SetForegroundWindow(window.get());
+    if (attached) AttachThreadInput(current, foreground, FALSE);
     if (GetForegroundWindow() != window.get()) return 10;
   }
   if (debug_layer) {

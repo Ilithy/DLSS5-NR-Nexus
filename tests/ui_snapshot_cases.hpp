@@ -1924,11 +1924,12 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     } else if (fg_dlss_mfg_snapshot) {
       fit_settings_page();
       const auto* window = find("open_fg_diagnostics").window;
+      choose_setting(window, runtime::kSetDlssMfgMultiplier, "6x");
+      check(wait_for_fg_disk(6u, &fg_panel::Settings::dlss_multiplier), "DLSS-G can request 6x");
       choose_setting(window, runtime::kSetDlssMfgModel, "XeSS-FG");
-      choose_setting(window, runtime::kSetDlssMfgMultiplier, "4x");
       check(wait_for_fg_disk(1u, &fg_panel::Settings::dlss_model)
                 && wait_for_fg_disk(4u, &fg_panel::Settings::dlss_multiplier),
-            "the DLSS MFG model and multiplier save independently");
+            "selecting XeSS-FG limits the previous DLSS-G request to 4x");
       settle();
       interaction = "DLSS MFG: XeSS-FG 4x saved, synthetic DLSS-G 3x window";
     } else if (fg_vfg_snapshot) {

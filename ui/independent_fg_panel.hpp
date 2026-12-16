@@ -99,6 +99,10 @@ enum class Engine : uint8_t { AMD_FSR = 0, INTEL_XEFG = 1, NVIDIA_VFG = 2, NVIDI
 inline constexpr uint32_t kMaxSavedXeFGInterpolations = 5;
 inline constexpr uint32_t kMaxSelectableXeFGInterpolations = 3;
 
+constexpr uint32_t DlssMfgMaxInterpolations(uint32_t model) noexcept {
+  return model == 1 ? kMaxSelectableXeFGInterpolations : static_cast<uint32_t>(kDlssMfgMultipliers.size());
+}
+
 constexpr bool IsSelectableXeFGInterpolationCount(double count) noexcept {
   return count >= 1 && count <= kMaxSelectableXeFGInterpolations
       && static_cast<uint32_t>(count) == count;

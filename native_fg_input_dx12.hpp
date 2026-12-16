@@ -136,10 +136,11 @@ struct Frame {
 struct Receipt {
   Lease lease;
   uint64_t epoch = 0, sequence = 0, token = 0;
+  bool ready = false;
   Image hudless, ui;
 
   bool Matches(uintptr_t frontend, uint64_t generation, uint64_t frame) const {
-    return lease.frontend == frontend && epoch == generation && frame == sequence
+    return ready && lease.frontend == frontend && epoch == generation && frame == sequence
         && lease && lease == fg::input::route.Current();
   }
 };

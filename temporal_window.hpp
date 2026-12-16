@@ -1409,16 +1409,19 @@ inline void SubmitGameFgGuides(PresentStream& stream, ID3D12CommandQueue* queue,
     motion.MarkRead(read);
     depth.MarkRead(read);
   }
-  if (!submitted || !read) return;
-  delivery.native_depth_source = depth.identity;
-  static uint64_t capture_serial = 0;  // Serialized by the runtime lock; independent of SR capture IDs.
-  if (!delivery.StampNativePair(++capture_serial, motion.identity, depth.identity,
-          frame.source_generation, frame.source_sequence, {params.jitter_x, params.jitter_y})) return;
+  if (!submitted || !read || !delivery.HasGuides(frame.source_generation, frame.source_sequence)) return;
+  // A reset frame populates history but cannot supply a motion pair. Keep
+  // its sequence so the next frame can leave WARMING without exposing it.
   auto& out = stream.native_input;
   out.lease = lease;
   out.epoch = frame.source_generation;
   out.sequence = frame.source_sequence;
   out.token = *packet->token;
+  delivery.native_depth_source = depth.identity;
+  static uint64_t capture_serial = 0;  // Serialized by the runtime lock; independent of SR capture IDs.
+  out.ready = delivery.StampNativePair(++capture_serial, motion.identity, depth.identity,
+      frame.source_generation, frame.source_sequence, {params.jitter_x, params.jitter_y});
+  if (!out.ready) return;
   // Keep an exact game camera when supplied. Screen-space vectors and the
   // measured jitter also support the existing native-pair camera domain.
   stream.standalone_explicit_camera = {};

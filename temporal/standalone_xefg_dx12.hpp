@@ -99,6 +99,9 @@ struct Runtime {
   NR_XEFG_FUNCTION(xellSleep);
   NR_XEFG_FUNCTION(xellAddMarkerData);
   NR_XEFG_FUNCTION(xellDestroyContext);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  NR_XEFG_FUNCTION(xellSetLoggingCallback);
+#endif
 #undef NR_XEFG_FUNCTION
 
   Runtime() = default;
@@ -214,6 +217,10 @@ struct Runtime {
     NR_XEFG_BIND(xellAddMarkerData, low_latency);
     NR_XEFG_BIND(xellDestroyContext, low_latency);
 #undef NR_XEFG_BIND
+#if defined(NR_NEXUS_DEV_CONTROL)
+    runtime->xellSetLoggingCallback = reinterpret_cast<decltype(runtime->xellSetLoggingCallback)>(
+        resolve_export(runtime->low_latency, "xellSetLoggingCallback"));
+#endif
     if (reserved) {
       if (fg_preloaded || ll_preloaded) {
         if (paths.report_failure != nullptr) {
@@ -822,6 +829,9 @@ class Window {
       depth_rebase_available_ = depth_rebase_.Initialize(device_.Get(), info.device_depth_shader);
     }
     if (queue_->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT) return XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    latency_log_registered_ = false;
+#endif
     if (runtime_->xellD3D12CreateContext(device_.Get(), &latency_) != XELL_RESULT_SUCCESS) {
       return XEFG_SWAPCHAIN_RESULT_ERROR_LATENCY_REDUCTION_UNSUPPORTED;
     }
@@ -1279,6 +1289,15 @@ class Window {
     std::unique_lock lock(mutex_);
     if (latency_ == nullptr || retiring_) return XELL_RESULT_ERROR_UNINITIALIZED;
     if (UsesStreamlineOutput()) return XELL_RESULT_ERROR_UNSUPPORTED;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (!latency_log_registered_ && runtime_->xellSetLoggingCallback != nullptr && xefg_stage_timing::Enabled()) {
+      latency_log_registered_ = runtime_->xellSetLoggingCallback(latency_, XELL_LOGGING_LEVEL_DEBUG,
+          +[](const char* message, xell_logging_level_t level) {
+            TraceLoggingWrite(xefg_stage_timing::Provider(), "NativeFgReflexXeLLLog", TraceLoggingLevel(5),
+                TraceLoggingString(message, "Message"), TraceLoggingInt32(level, "LogLevel"));
+          }) == XELL_RESULT_SUCCESS;
+    }
+#endif
     const auto result = runtime_->xellSleep(latency_, present_id);
     settings_.RecordInputSleep(quiesce_xell_gpu_, result);
     return result;
@@ -2980,6 +2999,9 @@ class Window {
   HANDLE event_ = nullptr;
   xefg_swapchain_handle_t context_ = nullptr;
   xell_context_handle_t latency_ = nullptr;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  bool latency_log_registered_ = false;
+#endif
   xefg_swapchain_properties_t properties_{};
   xefg_swapchain_d3d12_init_params_t initialization_{};
   std::vector<Slot> slots_;

@@ -59,7 +59,12 @@ struct OutputRuntimeFixture : reshade::api::effect_runtime {
     uint64_t get_completed_fence_value(reshade::api::fence fence) const override { throw std::logic_error("unsupported output fixture operation"); }
     bool wait(reshade::api::fence fence, uint64_t value, uint64_t timeout = UINT64_MAX) override { throw std::logic_error("unsupported output fixture operation"); }
     bool signal(reshade::api::fence fence, uint64_t value) override { throw std::logic_error("unsupported output fixture operation"); }
-    bool get_property(reshade::api::device_properties property, void *data) const override { throw std::logic_error("unsupported output fixture operation"); }
+    bool get_property(reshade::api::device_properties property, void*) const override {
+      // No live adapter is attached to the offscreen menu.
+      if (property == reshade::api::device_properties::vendor_id
+          || property == reshade::api::device_properties::adapter_luid) return false;
+      throw std::logic_error("unsupported output fixture operation");
+    }
     uint64_t get_resource_view_gpu_address(reshade::api::resource_view view) const override { throw std::logic_error("unsupported output fixture operation"); }
     void get_acceleration_structure_size(reshade::api::acceleration_structure_type type, reshade::api::acceleration_structure_build_flags flags, uint32_t input_count, const reshade::api::acceleration_structure_build_input *inputs, uint64_t *out_size, uint64_t *out_build_scratch_size, uint64_t *out_update_scratch_size) const override { throw std::logic_error("unsupported output fixture operation"); }
     bool get_pipeline_shader_group_handles(reshade::api::pipeline pipeline, uint32_t first, uint32_t count, void *out_handles) override { throw std::logic_error("unsupported output fixture operation"); }

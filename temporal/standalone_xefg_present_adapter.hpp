@@ -880,8 +880,32 @@ inline WindowResult Create(const CreateWindowDx12* info, const Options& options,
         || ((options.pace_output || nvidia_hardware || software_pacing) && (requested == 1 || staged_multiframe)))) {
       ComPtr<ID3D12Device> device;
       if (SUCCEEDED(application_queue->GetDevice(IID_PPV_ARGS(&device)))) {
-        const D3D12_COMMAND_QUEUE_DESC description{.Type = D3D12_COMMAND_LIST_TYPE_DIRECT};
-        if (SUCCEEDED(device->CreateCommandQueue(&description, IID_PPV_ARGS(&fg_queue)))) {
+        D3D12_COMMAND_QUEUE_DESC description{.Type = D3D12_COMMAND_LIST_TYPE_DIRECT};
+        if (options.require_streamline && !options.managed_dx11_bridge) {
+          // Streamline cannot schedule this group until Intel's whole output
+          // batch is ready. Prefer finishing it over younger game-queue work.
+          D3D12_FEATURE_DATA_COMMAND_QUEUE_PRIORITY priority{.CommandListType = description.Type,
+                                                              .Priority = D3D12_COMMAND_QUEUE_PRIORITY_HIGH};
+          if (SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_COMMAND_QUEUE_PRIORITY, &priority, sizeof(priority)))
+              && priority.PriorityForTypeIsSupported) {
+            description.Priority = D3D12_COMMAND_QUEUE_PRIORITY_HIGH;
+            if (FAILED(device->CreateCommandQueue(&description, IID_PPV_ARGS(&fg_queue)))) {
+              fg_queue.Reset();
+            }
+          }
+        }
+        if (fg_queue == nullptr) {
+          description.Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
+          if (FAILED(device->CreateCommandQueue(&description, IID_PPV_ARGS(&fg_queue)))) fg_queue.Reset();
+        }
+        if (fg_queue != nullptr) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+          if (options.require_streamline) {
+            reshade::log::message(reshade::log::level::info, description.Priority == D3D12_COMMAND_QUEUE_PRIORITY_HIGH
+                ? "DLSS MFG: XeFG producer queue uses high priority"
+                : "DLSS MFG: XeFG producer queue uses normal priority");
+          }
+#endif
           owner->handoff = std::make_unique<Handoff>();
           owner->handoff->reload_compatibility = nvidia_hardware;
           if (!options.managed_dx11_bridge && (nvidia_hardware || software_pacing) && options.bridge_copy_order == nullptr

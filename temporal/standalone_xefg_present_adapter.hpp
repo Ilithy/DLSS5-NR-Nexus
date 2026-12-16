@@ -899,13 +899,6 @@ inline WindowResult Create(const CreateWindowDx12* info, const Options& options,
           if (FAILED(device->CreateCommandQueue(&description, IID_PPV_ARGS(&fg_queue)))) fg_queue.Reset();
         }
         if (fg_queue != nullptr) {
-#if defined(NR_NEXUS_DEV_CONTROL)
-          if (options.require_streamline) {
-            reshade::log::message(reshade::log::level::info, description.Priority == D3D12_COMMAND_QUEUE_PRIORITY_HIGH
-                ? "DLSS MFG: XeFG producer queue uses high priority"
-                : "DLSS MFG: XeFG producer queue uses normal priority");
-          }
-#endif
           owner->handoff = std::make_unique<Handoff>();
           owner->handoff->reload_compatibility = nvidia_hardware;
           if (!options.managed_dx11_bridge && (nvidia_hardware || software_pacing) && options.bridge_copy_order == nullptr

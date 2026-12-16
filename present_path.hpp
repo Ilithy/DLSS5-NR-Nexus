@@ -4504,12 +4504,26 @@ inline void ObservePresentFrameGeneration(const NVSDK_NGX_Parameter* parameters)
   }
 }
 
+// kPresentPreFg combines SDK-owned output, base already edited, and lost
+// ordinary-colour ownership. Preserve the actual branch in DEV captures.
+inline void TracePresentColourBypass(const char* reason) noexcept {
+#if defined(NR_NEXUS_DEV_CONTROL)
+  namespace trace = temporal_backend::xefg_stage_timing;
+  if (trace::Enabled()) {
+    TraceLoggingWrite(trace::Provider(), "PresentColourBypass", TraceLoggingLevel(5), TraceLoggingString(reason, "Reason"));
+  }
+#else
+  (void)reason;
+#endif
+}
+
 // The final-Present observation is not another NR opportunity when native
 // FG already owns the application image. It still needs a funnel terminal.
 inline bool YieldPresentToNativeFg(const PresentStream& stream, bool sdk_worker_owns_output = false) {
   if (hook_point.load(std::memory_order_relaxed) != kHookPresent) return false;
   if (!sdk_worker_owns_output && (!PresentRequestsNativePreFg()
           || !NativeOwnsPresentOutput(stream.output, stream.native_fg_handle))) return false;
+  TracePresentColourBypass(sdk_worker_owns_output ? "sdk_worker" : "native_owner");
   CountNrDecline(NrDeclineReason::kPresentPreFg);
   return true;
 }
@@ -5844,6 +5858,7 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
     fg::xefg::ObserveOrdinaryPresentSubmission(write_access,
         {.reason = (handoff_wait_failed ? "handoff_queue_wait_failed" : "write_permission_revoked"),
          .recording = submission::RecordingIdentity(slot->list)});
+    TracePresentColourBypass(handoff_wait_failed ? "handoff_wait" : "permission_revoked");
     CountNrDecline(NrDeclineReason::kPresentPreFg);
     return false;
   }
@@ -7416,6 +7431,7 @@ inline void RunPresentPath(
   }();
   if (d3d12_output && ordinary_access.allowed && !scoped_off && !stock_off && ordinary_access.requires_off_turn) {
     fg::xefg::ObserveOrdinaryPresentSubmission(ordinary_access, {.reason = "ordinary_sdk_consumer_parameters_unavailable"});
+    TracePresentColourBypass("missing_sdk_turn");
     CountNrDecline(NrDeclineReason::kPresentPreFg);
     return;
   }
@@ -7886,6 +7902,7 @@ inline void RunPresentPath(
       screenshot::internal::requires_passthrough_frame.store(true, std::memory_order_release);
       RejectNativeFgFinalComparison();
     }
+    TracePresentColourBypass("sdk_output");
     CountNrDecline(NrDeclineReason::kPresentPreFg);
     return;
   }
@@ -8050,6 +8067,7 @@ inline void RunPresentPath(
                  return completed != UINT64_MAX && (token.first.fence == own_fence || completed >= token.second);
                });
         if (ordered) {
+          TracePresentColourBypass("native_submitted");
           CountNrDecline(NrDeclineReason::kPresentPreFg);
           return;
         }
@@ -8058,6 +8076,7 @@ inline void RunPresentPath(
       }
       OnNativePresentPassthrough(&stream);
     } else if (input.decision_id != 0) {
+      TracePresentColourBypass("native_decision");
       CountNrDecline(input.phase == fg::native_options::PresentPhase::SDK_HANDLED
           ? NrDeclineReason::kPresentPreFg : NrDeclineReason::kGameEvaluateFailed);
       return;
@@ -8099,6 +8118,7 @@ inline void RunPresentPath(
         // original generation proves discard or completes the raw rollback.
         const auto [fence, value] = NativeColourSubmission(stream.native_color);
         const auto completed = (fence.empty() ? UINT64_MAX : fence->GetCompletedValue());
+        TracePresentColourBypass("native_outstanding");
         CountNrDecline(stream.native_color.accepted && written.domain != 0 && completed != UINT64_MAX && completed >= value
             ? NrDeclineReason::kPresentPreFg : NrDeclineReason::kPresentBusy);
         return;
@@ -8203,6 +8223,7 @@ inline void RunPresentPath(
     }
     InvalidatePresentBaseFrames(&stream);
     gap.ran = !ordinary_base_frames;
+    TracePresentColourBypass("native_hold");
     CountNrDecline(NrDeclineReason::kPresentPreFg);
     return;
   }
@@ -8985,6 +9006,7 @@ inline void OnNativePresentObserved(IDXGISwapChain* swapchain, UINT flags,
     }
     native_deferred_present = {};
     if (phase != fg::native_options::PresentPhase::SDK_FORWARD) {
+      TracePresentColourBypass("native_deferred");
       CountNrDecline(phase == fg::native_options::PresentPhase::SDK_HANDLED
           ? NrDeclineReason::kPresentPreFg : NrDeclineReason::kGameEvaluateFailed);
       return;

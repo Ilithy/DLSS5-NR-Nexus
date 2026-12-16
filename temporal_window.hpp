@@ -3572,6 +3572,22 @@ class NexusStreamlineSession final : public temporal_backend::standalone_xefg::s
     }
   }
 
+#if defined(NR_NEXUS_DEV_CONTROL)
+  HRESULT Close() noexcept override {
+    GuardHook([] {
+      std::vector<submission::RecordingBlocker> blockers;
+      const auto proof = TeardownProof(&blockers);
+      Log(reshade::log::level::info, std::string("Streamline output close: NR teardown pending=")
+          + (teardown_pending.load(std::memory_order_acquire) ? "1" : "0")
+          + " proof=" + std::to_string(static_cast<uint32_t>(proof)));
+      LogRecordedWorkBlockers("Streamline close", blockers);
+    });
+    const auto result = Session::Close();
+    Log(reshade::log::level::info, SUCCEEDED(result) ? "Streamline output closed" : "Streamline output close failed");
+    return result;
+  }
+#endif
+
   HRESULT Present(IDXGISwapChain4* chain, UINT interval, UINT flags,
                   const temporal_backend::standalone_xefg::streamline::Inputs* inputs,
                   std::span<ID3D12Resource* const> images,

@@ -362,6 +362,12 @@ class FrontendDx12 final : public IDXGISwapChain4 {
   bool counted = false, pending = false;
   bool nvidia_vfg_output = false;
   std::atomic_bool nvidia_vfg_retry{false};
+#if defined(NR_NEXUS_DEV_CONTROL)
+  // Resize can precede the trace window. Keep the last explicit DXGI request.
+  std::atomic_uint32_t explicit_count{0}, explicit_node{UINT_MAX};
+  std::atomic_uintptr_t explicit_queue{0}, explicit_base{0};
+  std::atomic_int32_t explicit_result{S_FALSE};
+#endif
   bool begin_resize_failed = false, end_resize_pending = false, exclusive = false;
   bool preserve_native_output_pending = false;
   Dx12SourceFrame pending_source;
@@ -1226,6 +1232,14 @@ class FrontendDx12 final : public IDXGISwapChain4 {
       nvidia_vfg_retry.store(true, std::memory_order_release);
     }
 #if defined(NR_NEXUS_DEV_CONTROL)
+    if (explicit_count.load() != 0 && trace::Enabled()) {
+      TraceLoggingWrite(trace::Provider(), "NativeFgExplicitQueues", TraceLoggingLevel(5),
+          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(this), "Frontend"),
+          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(queue.Get()), "Producer"),
+          TraceLoggingUInt32(explicit_count.load(), "Count"), TraceLoggingUInt32(explicit_node.load(), "Node"),
+          TraceLoggingUInt64(explicit_queue.load(), "Queue"), TraceLoggingUInt64(explicit_base.load(), "NativeQueue"),
+          TraceLoggingInt32(explicit_result.load(), "Result"));
+    }
     if (trace_entry != 0) {
       TraceLoggingWrite(
           trace::Provider(), "Dx12ApplicationPresent", TraceLoggingLevel(5),
@@ -1324,6 +1338,12 @@ class FrontendDx12 final : public IDXGISwapChain4 {
   HRESULT STDMETHODCALLTYPE ResizeBuffers1(UINT count, UINT width, UINT height, DXGI_FORMAT format, UINT flags,
                                            const UINT* nodes, IUnknown* const* queues) override {
     if (nodes == nullptr && queues == nullptr) return ResizeBuffers(count, width, height, format, flags);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    explicit_count = count;
+    explicit_queue = explicit_base = 0;
+    explicit_node = UINT_MAX;
+    explicit_result = DXGI_ERROR_UNSUPPORTED;
+#endif
     // The explicit arrays are sized by count, so zero supplies no entries to validate.
     if (nodes == nullptr || queues == nullptr || count == 0) return DXGI_ERROR_UNSUPPORTED;
     if (count < 2 || count > DXGI_MAX_SWAP_CHAIN_BUFFERS) return DXGI_ERROR_INVALID_CALL;
@@ -1341,6 +1361,15 @@ class FrontendDx12 final : public IDXGISwapChain4 {
     ComPtr<IUnknown> creation_queue;
     if (FAILED(queue.As(&creation_queue))) return DXGI_ERROR_UNSUPPORTED;
     for (UINT index = 0; index < count; ++index) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+      explicit_node = nodes[index];
+      explicit_queue = reinterpret_cast<uintptr_t>(queues[index]);
+      constexpr GUID native_id{0x7f2c9a11, 0x3b4e, 0x4d6a, {0x81, 0x2f, 0x5e, 0x9c, 0xd3, 0x7a, 0x1b, 0x42}};
+      ComPtr<IUnknown> base;
+      if (queues[index] && SUCCEEDED(queues[index]->QueryInterface(native_id, reinterpret_cast<void**>(&base)))) {
+        explicit_base = reinterpret_cast<uintptr_t>(base.Get());
+      }
+#endif
       if (nodes[index] != 1) return DXGI_ERROR_UNSUPPORTED;
       if (queues[index] == nullptr) return DXGI_ERROR_INVALID_CALL;
       ComPtr<IUnknown> present_queue;
@@ -1350,7 +1379,11 @@ class FrontendDx12 final : public IDXGISwapChain4 {
     }
     // The frontend copies on this same queue. XeFG chooses its own physical
     // present queue, and both FG backends support ordinary ResizeBuffers.
-    return ResizeBuffers(count, width, height, format, flags);
+    const auto result = ResizeBuffers(count, width, height, format, flags);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    explicit_result = result;
+#endif
+    return result;
   }
   HRESULT STDMETHODCALLTYPE SetColorSpace1(DXGI_COLOR_SPACE_TYPE space) override {
     std::unique_lock lock(present_mutex);

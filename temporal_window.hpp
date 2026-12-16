@@ -1519,6 +1519,18 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
       && stream.temporal_frontend == standalone_xefg_frontend.load(std::memory_order_acquire);
 #if defined(NR_NEXUS_DEV_CONTROL)
   if (game_input && early_guides) {
+    namespace trace = temporal_backend::xefg_stage_timing;
+    if (trace::Enabled()) {
+      const auto color = swapchain->get_current_back_buffer().handle;
+      const auto output = output_framerate::MatchPresentOutput(reinterpret_cast<uintptr_t>(swapchain), color);
+      TraceLoggingWrite(trace::Provider(), "NativeFgPresentOwner", TraceLoggingLevel(5),
+          TraceLoggingUInt64(stream.temporal_frontend, "Frontend"), TraceLoggingUInt64(color, "Buffer"),
+          TraceLoggingUInt64(output.generation, "Output"), TraceLoggingUInt64(stream.application_output.generation, "Observed"),
+          TraceLoggingUInt64(stream.application_sequence, "Sequence"), TraceLoggingUInt32(stream.temporal_fg_owner, "Own"),
+          TraceLoggingUInt64(application_attempt.serial, "Attempt"),
+          TraceLoggingUInt32(owner != ordinary_present_attempts.end() && owner->second.pre_effects_full_color, "Full"),
+          TraceLoggingUInt32(owner != ordinary_present_attempts.end() && owner->second.event_access.allowed, "Access"));
+    }
     native_fg_input::TracePending(stream.temporal_frontend, stream.temporal_epoch,
                                  stream.temporal_source.pair.current.source.sequence,
                                  stream.standalone_source.application_color);

@@ -3920,7 +3920,9 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
           },
           .streamline_presentation = dlss_mfg || (fg::input::route.Selected() != fg::input::Source::DLSS_G
               && standalone_xefg_streamline.load(std::memory_order_relaxed)),
-          .require_streamline = dlss_mfg};
+          .require_streamline = dlss_mfg,
+          .queue_after_game_render = dlss_mfg && handoff == StandaloneXeFGHandoff::DX12
+              && resolve == &ResolveStandaloneXeFGInputs};
     if (dlss_mfg) {
       if (!managed_handoff || !bind_application_latency) return WindowResult::INVALID_INPUT;
       options.read_output_fps = nullptr;

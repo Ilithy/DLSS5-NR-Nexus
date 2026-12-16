@@ -116,6 +116,7 @@ struct Options {
   sdk::tensor::NativeInterface native_interface = nullptr;
   bool streamline_presentation = false;
   bool require_streamline = false;
+  bool queue_after_game_render = false;
   std::shared_ptr<sdk::streamline::Session> streamline_session;
 };
 
@@ -880,16 +881,26 @@ inline WindowResult Create(const CreateWindowDx12* info, const Options& options,
         || ((options.pace_output || nvidia_hardware || software_pacing) && (requested == 1 || staged_multiframe)))) {
       ComPtr<ID3D12Device> device;
       if (SUCCEEDED(application_queue->GetDevice(IID_PPV_ARGS(&device)))) {
-        const D3D12_COMMAND_QUEUE_DESC description{.Type = D3D12_COMMAND_LIST_TYPE_DIRECT};
-        if (SUCCEEDED(device->CreateCommandQueue(&description, IID_PPV_ARGS(&fg_queue)))) {
+        auto* native_queue = (options.native_application_queue != nullptr
+            ? options.native_application_queue(info->queue) : nullptr);
+        if (native_queue != nullptr && native_queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT) {
+          native_queue = nullptr;
+        }
+        if (options.queue_after_game_render && native_queue != nullptr) {
+          // On a real D3D12 render queue, Intel's first phase must follow
+          // this source's edits before the next source's render work.
+          // The actual Streamline Present remains on its own queue.
+          fg_queue = native_queue;
+        } else {
+          const D3D12_COMMAND_QUEUE_DESC description{.Type = D3D12_COMMAND_LIST_TYPE_DIRECT};
+          if (FAILED(device->CreateCommandQueue(&description, IID_PPV_ARGS(&fg_queue)))) fg_queue.Reset();
+        }
+        if (fg_queue != nullptr) {
           owner->handoff = std::make_unique<Handoff>();
           owner->handoff->reload_compatibility = nvidia_hardware;
-          if (!options.managed_dx11_bridge && (nvidia_hardware || software_pacing) && options.bridge_copy_order == nullptr
-              && options.native_application_queue != nullptr) {
-            auto* native_queue = options.native_application_queue(info->queue);
-            if (native_queue != nullptr && native_queue->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT) {
-              owner->handoff->native_application_queue = native_queue;
-            }
+          if (!options.managed_dx11_bridge && (nvidia_hardware || software_pacing)
+              && options.bridge_copy_order == nullptr && native_queue != nullptr) {
+            owner->handoff->native_application_queue = native_queue;
           }
         }
       }

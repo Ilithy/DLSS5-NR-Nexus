@@ -46,10 +46,13 @@ class Router {
 
   Source Selected() const { return selected_.load(std::memory_order_acquire); }
 
-  void Attach(uintptr_t frontend) {
+  void Attach(uintptr_t frontend, uintptr_t window = 0) {
     if (Selected() == Source::NEXUS) return;
     std::lock_guard lock(mutex_);
-    if (lease_.frontend == 0) Reset(frontend);
+    if (lease_.frontend == 0) {
+      window_ = window;
+      Reset(frontend);
+    }
   }
 
   void Detach(uintptr_t frontend, bool resize = false) {
@@ -65,10 +68,11 @@ class Router {
 
   // SDK calls run unlocked. An old result cannot claim a new swap chain
   // or revive the previous sequence after a viewport/context change.
-  Lease Begin(Source source, uintptr_t context) {
+  Lease Begin(Source source, uintptr_t context, uintptr_t window = 0) {
     if (Selected() != source || source == Source::NEXUS) return {};
     std::lock_guard lock(mutex_);
-    if (lease_.frontend == 0 || lease_.source != source || (claimed_ && lease_.context != context)) return {};
+    if (lease_.frontend == 0 || lease_.source != source || (claimed_ && lease_.context != context)
+        || (window && window != window_)) return {};
     claimed_ = true;
     lease_.context = context;
     return lease_;
@@ -106,6 +110,7 @@ class Router {
   mutable std::mutex mutex_;
   std::atomic<Source> selected_{Source::NEXUS};
   Lease lease_;
+  uintptr_t window_ = 0;
   uint64_t generation_ = 0;
   bool claimed_ = false;
   bool active_ = false;

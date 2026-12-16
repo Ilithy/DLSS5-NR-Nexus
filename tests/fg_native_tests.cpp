@@ -4003,7 +4003,8 @@ int RunNativeOptionsResumeTest(bool delayed_options) {
       route.Configure(input::Source::DLSS_G);
       call(0);
       Check(sent == on.mode && !route.Current(), "leave game untouched when no receiver was created");
-      route.Attach(41);
+      route.Attach(41, 91);
+      Check(!route.Begin(input::Source::DLSS_G, 2, 92), "a foreign swap chain cannot suppress game interpolation");
       call(0);
       const auto first = route.Current();
       Check(sent == sl::DLSSGMode::eOff && on.mode == sl::DLSSGMode::eOn && first.frontend == 41,

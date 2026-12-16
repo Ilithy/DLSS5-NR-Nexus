@@ -4111,7 +4111,7 @@ inline HRESULT CreateIndependentDxgi(
       return decline(result == WindowResult::INVALID_INPUT ? Startup::UNSUPPORTED : Startup::FAILED);
     }
     if (SUCCEEDED((*output)->SetPrivateData(kIndependentFrontendEngine, sizeof(engine), &engine))) {
-      fg::input::route.Attach(reinterpret_cast<uintptr_t>(*output));
+      fg::input::route.Attach(reinterpret_cast<uintptr_t>(*output), reinterpret_cast<uintptr_t>(request->window));
     }
     if (use_xefg) {
       if (queue != nullptr) {

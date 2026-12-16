@@ -3135,8 +3135,10 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
     const auto& input = state.native_input;
     const bool converted = input.Matches(actual_owner, frame->source_epoch, frame->source_sequence);
     if (converted) {
-      const auto use = [](const native_fg_input::Image& image, auto* resource) {
-        if (image.texture && !image.x && !image.y) {
+      // A mismatched optional layer would invalidate the complete SDK
+      // submission, including an otherwise valid native motion/depth pair.
+      const auto use = [&](const native_fg_input::Image& image, auto* resource) {
+        if (image.FitsLayer(color)) {
           resource->texture = image.texture.Get();
           resource->state = image.state;
         }

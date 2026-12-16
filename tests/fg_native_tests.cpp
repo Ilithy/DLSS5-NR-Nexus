@@ -6206,6 +6206,15 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
           Check(!submit(1, 0) && converted.standalone_guides.HasGuides(7, 1)
                     && submit(2, 1) && !submit(3, 1) && !submit(4, 2) && submit(5, 3),
                 "native FG warms once, consumes each SDK token once and warms again after a gap");
+          auto layer = game::Capture(game::Role::HUDLESS, motion.Get(),
+              D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, 0, 0, width, height, true, nullptr);
+          auto base_shape = motion->GetDesc();
+          Check(layer.FitsLayer(base_shape), "a matching auxiliary texture survives handoff");
+          base_shape.Format = DXGI_FORMAT_R10G10B10A2_UNORM;
+          Check(!layer.FitsLayer(base_shape) && converted.native_input.Matches(frontend, 7, 5),
+                "a foreign color format cannot cancel a valid motion/depth pair");
+          layer.width--;
+          Check(!layer.FitsLayer(motion->GetDesc()), "a partial auxiliary texture cannot cover the full base");
           input::route.Complete(lease, false, true);
           Check(!converted.native_input.Matches(frontend, 7, 5), "an SDK off edge revokes the ready pair immediately");
           input::route.Configure(original_input);

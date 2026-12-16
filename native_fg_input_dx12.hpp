@@ -49,6 +49,14 @@ struct Image {
         && (!snapshot || snapshot->Order(queue));
   }
 
+  // The optional XeFG inputs share the base's color and texel domain.
+  // A scene-linear auxiliary buffer cannot be tagged as an HDR10 backbuffer.
+  bool FitsLayer(const D3D12_RESOURCE_DESC& base) const {
+    if (!texture || x || y || width != base.Width || height != base.Height) return false;
+    const auto layer = texture->GetDesc();
+    return layer.Format == base.Format && layer.Width == base.Width && layer.Height == base.Height;
+  }
+
   void MarkRead(const GuideSubmission::ReadPoint& point) const {
     if (snapshot) snapshot->read = point;
   }

@@ -602,7 +602,8 @@
           "temporal_window.hpp",
           "const bool dlaa_requested = EffectiveNativeDlaaEnabled()"
         ],
-        ["present_path.hpp", "const bool produce_guides = native_only || (estimation &&"],
+        ["present_path.hpp", "const bool produce_guides = converted || native_only"],
+        ["present_path.hpp", "|| (estimation && (needs_motion || needs_depth || target.temporal_fg_consumer))"],
         ["d3d11_bridge.hpp", "const bool native_only = !estimation && shared_policy_source && present->temporal_fg_consumer"],
         ["temporal/vk_estimator.hpp", "api.record_native_guides(context"],
         [

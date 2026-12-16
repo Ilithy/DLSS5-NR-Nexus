@@ -1543,6 +1543,15 @@ class Window {
       // The application has handed us its rendered source. Mark our submit
       // before queuing ingress and XeFG work, not after the last SDK callback.
       output_timing_->streamline->BeginSubmit(frame.source_epoch, frame.source_sequence);
+      // XeFG submits its own latency markers inside its SDK Present, even
+      // when SL owns the display. Match the Intel source ID, not the SL
+      // token, and never run a second input wait.
+      xell_submit_id_ = 0;
+      if (std::exchange(xell_simulation_id_, 0u) == frame.present_id
+          && runtime_->xellAddMarkerData(latency_, frame.present_id, XELL_SIMULATION_END) == XELL_RESULT_SUCCESS
+          && runtime_->xellAddMarkerData(latency_, frame.present_id, XELL_RENDERSUBMIT_START) == XELL_RESULT_SUCCESS) {
+        xell_submit_id_ = frame.present_id;
+      }
     }
     const bool interpolation_eligible = frame.enabled && generation_available_
                                         && frame.camera_valid && settings_.InterpolationUsable();
@@ -2141,9 +2150,12 @@ class Window {
         return current_.present_result;
       }
     }
-    // Intel still needs the latency context and Present ID. Only the SL
-    // writer has a real Present to bracket when it owns the display chain.
-    if (current_.PresentIdBound() && !UsesStreamlineOutput()) {
+    // These markers bracket Intel's SDK call; the separate Reflex timeline
+    // brackets the physical SL Present. A retry cannot replay the interval.
+    const bool mark_present = current_.PresentIdBound()
+        && (!UsesStreamlineOutput() || (std::exchange(xell_submit_id_, 0u) == current_.present_id
+            && runtime_->xellAddMarkerData(latency_, current_.present_id, XELL_RENDERSUBMIT_END) == XELL_RESULT_SUCCESS));
+    if (mark_present) {
       current_.present_start_marker = runtime_->xellAddMarkerData(latency_, current_.present_id, XELL_PRESENT_START);
     }
     const auto applied_interpolations = settings_.status.applied_interpolations;
@@ -2196,7 +2208,7 @@ class Window {
     if (output_timing_ != nullptr) {
       output_timing_->EndApplicationCall();
     }
-    if (current_.PresentIdBound() && !UsesStreamlineOutput()) {
+    if (mark_present) {
       current_.present_end_marker = runtime_->xellAddMarkerData(latency_, current_.present_id, XELL_PRESENT_END);
     }
     if (relay != nullptr) {
@@ -2364,6 +2376,10 @@ class Window {
       // The game's Present return is our last boundary before the next
       // input sample. The asynchronous display worker only claims matching tokens.
       output_timing_->streamline->BeginFrame(current_.source_epoch, current_.source_sequence + 1);
+      const uint32_t next_id = current_.present_id + 1;
+      if (next_id != 0 && runtime_->xellAddMarkerData(latency_, next_id, XELL_SIMULATION_START) == XELL_RESULT_SUCCESS) {
+        xell_simulation_id_ = next_id;
+      }
     }
     if (receipt != nullptr) *receipt = current_;
     return current_.present_result;
@@ -2566,6 +2582,7 @@ class Window {
       const auto result = runtime_->xellDestroyContext(latency_);
       if (result != XELL_RESULT_SUCCESS) return XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE;
       latency_ = nullptr;
+      xell_simulation_id_ = xell_submit_id_ = 0;
     }
     tensor_adapter_.Reset();
     fence_.Reset();
@@ -3022,6 +3039,8 @@ class Window {
   HANDLE event_ = nullptr;
   xefg_swapchain_handle_t context_ = nullptr;
   xell_context_handle_t latency_ = nullptr;
+  uint32_t xell_simulation_id_ = 0;
+  uint32_t xell_submit_id_ = 0;
 #if defined(NR_NEXUS_DEV_CONTROL)
   bool latency_log_registered_ = false;
 #endif

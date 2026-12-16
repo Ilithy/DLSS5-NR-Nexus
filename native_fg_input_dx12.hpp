@@ -199,6 +199,14 @@ struct Batch {
 inline Batch batch;
 
 #if defined(NR_NEXUS_DEV_CONTROL)
+struct Fsr30Diagnostics {
+  std::atomic_uint32_t factories{}, sdk{}, creations{}, flags{}, tracked{}, configurations{}, requested{}, enabled{};
+  std::atomic_uint32_t dispatches{}, accepted{};
+  std::atomic_uintptr_t context{}, window{}, motion{}, depth{};
+  std::atomic_int32_t result{};
+};
+inline Fsr30Diagnostics legacy_trace;
+
 // The SL call can precede ETW start by many frames. Record the last observed
 // handoff alongside each still-live input set, before Present consumes it.
 inline void TracePending(uintptr_t frontend, uint64_t epoch, uint64_t sequence, uintptr_t color) {
@@ -206,6 +214,19 @@ inline void TracePending(uintptr_t frontend, uint64_t epoch, uint64_t sequence, 
   if (!trace::Enabled()) return;
   const auto& options = fg::native_options::internal::sl_options;
   const auto current = fg::input::route.Current();
+  if (fg::input::route.Selected() == Source::FSR_30_FG) {
+    const auto& legacy = legacy_trace;
+    TraceLoggingWrite(trace::Provider(), "NativeFgFsr30State", TraceLoggingLevel(5),
+        TraceLoggingUInt64(epoch, "Epoch"), TraceLoggingUInt64(sequence, "Sequence"),
+        TraceLoggingUInt32(legacy.factories.load(), "Factories"), TraceLoggingUInt32(legacy.sdk.load(), "SDK"),
+        TraceLoggingUInt32(legacy.creations.load(), "Creations"), TraceLoggingUInt32(legacy.flags.load(), "Flags"),
+        TraceLoggingUInt32(legacy.tracked.load(), "Tracked"), TraceLoggingUInt64(legacy.context.load(), "Context"),
+        TraceLoggingUInt32(legacy.configurations.load(), "Configurations"), TraceLoggingUInt64(legacy.window.load(), "Window"),
+        TraceLoggingUInt32(legacy.requested.load(), "Requested"), TraceLoggingUInt32(legacy.enabled.load(), "Forwarded"),
+        TraceLoggingInt32(legacy.result.load(), "ConfigureResult"), TraceLoggingUInt32(legacy.dispatches.load(), "Calls"),
+        TraceLoggingUInt32(legacy.accepted.load(), "Accepted"), TraceLoggingUInt64(legacy.motion.load(), "Motion"),
+        TraceLoggingUInt64(legacy.depth.load(), "Depth"));
+  }
   if (fg::input::route.Selected() == Source::XESS_FG) {
     const auto& xe = fg::xefg::input_trace;
     TraceLoggingWrite(trace::Provider(), "NativeFgXeState", TraceLoggingLevel(5),

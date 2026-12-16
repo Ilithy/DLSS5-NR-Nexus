@@ -60,7 +60,12 @@ int32_t Factory(void* output, void* device, void* scratch, size_t bytes, uint32_
   uint32_t (*version)(void*);
   std::memcpy(&version, output, sizeof(version));
   // Only ask a real DX12 factory. SDK 1.1+ has a larger function table.
-  if (!version || version(output) != abi::SDK_1_0_1) return result;
+  const auto sdk = version ? version(output) : 0;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  ++legacy_trace.factories;
+  legacy_trace.sdk = sdk;
+#endif
+  if (sdk != abi::SDK_1_0_1) return result;
   const auto& table = *static_cast<const abi::LegacyInterface*>(output);
   if (table.device == device) {
     try {
@@ -79,6 +84,10 @@ int32_t Create(void* context, const Creation* descriptor) {
   const auto original = reinterpret_cast<int32_t (*)(void*, const Creation*)>(call.slot.real[0]);
   if (!original) return abi::BACKEND_ERROR;
   const auto result = original(context, descriptor);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  ++legacy_trace.creations;
+  legacy_trace.flags = descriptor ? descriptor->flags : 0;
+#endif
   if (!result && call.ready && context && descriptor && !(descriptor->flags & abi::UPSCALING_ONLY)) {
     try {
       RuntimeLock lock(runtime_mutex);
@@ -91,6 +100,9 @@ int32_t Create(void* context, const Creation* descriptor) {
         if (fg::input::route.Selected() != Source::FSR_30_FG) return result;
         const auto key = reinterpret_cast<uintptr_t>(context);
         fg::input::route.Forget(Source::FSR_30_FG, key);
+#if defined(NR_NEXUS_DEV_CONTROL)
+        ++legacy_trace.tracked;
+#endif
         contexts[key] = Context{call.slot.module, call.slot.generation, table.device,
                                 descriptor->flags, descriptor->max_render, descriptor->display};
       }
@@ -131,6 +143,12 @@ int32_t Configure(void* context, const Configuration* descriptor) {
     return original(context, descriptor);
   }
   const auto key = reinterpret_cast<uintptr_t>(context);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  ++legacy_trace.configurations;
+  legacy_trace.context = key;
+  legacy_trace.requested = descriptor->enabled;
+  legacy_trace.enabled = descriptor->enabled;
+#endif
   bool registered = false;
   {
     RuntimeLock lock(runtime_mutex);
@@ -139,6 +157,9 @@ int32_t Configure(void* context, const Configuration* descriptor) {
   }
   if (!registered) return original(context, descriptor);
   const auto window = ffx::Window(descriptor->swapchain);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  legacy_trace.window = window;
+#endif
   if (!window) {
     fg::input::route.Forget(Source::FSR_30_FG, key);
     return original(context, descriptor);
@@ -149,6 +170,10 @@ int32_t Configure(void* context, const Configuration* descriptor) {
   request.enabled = false;
   request.only_generated = false;
   const auto result = original(context, &request);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  legacy_trace.enabled = request.enabled;
+  legacy_trace.result = result;
+#endif
   fg::input::route.Complete(ticket, descriptor->enabled, result == 0);
   if (ticket != fg::input::route.Current()) return result;
   RuntimeLock lock(runtime_mutex);
@@ -170,6 +195,9 @@ int32_t Upscale(void* context, const Dispatch* request) {
   const auto original = reinterpret_cast<int32_t (*)(void*, const Dispatch*)>(call.slot.real[3]);
   if (!original) return abi::BACKEND_ERROR;
   const auto ticket = fg::input::route.Current();
+#if defined(NR_NEXUS_DEV_CONTROL)
+  ++legacy_trace.dispatches;
+#endif
   if (!call.ready || !request || ticket.source != Source::FSR_30_FG
       || ticket.context != reinterpret_cast<uintptr_t>(context)) return original(context, request);
   ComPtr<ID3D12GraphicsCommandList> list;
@@ -196,6 +224,11 @@ int32_t Upscale(void* context, const Dispatch* request) {
   if (frame.token && !result) {
     RuntimeLock lock(runtime_mutex);
     if (ticket == fg::input::route.Current()) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+      ++legacy_trace.accepted;
+      legacy_trace.motion = frame.motion.identity;
+      legacy_trace.depth = frame.depth.identity;
+#endif
       frame.prepared = true;
       batch.For(ticket, frame.token) = std::move(frame);
     }

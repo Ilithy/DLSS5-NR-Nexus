@@ -42793,6 +42793,7 @@ inline void OnDestroyDevice(reshade::api::device* device) {
   dx11_lifetime::DestroyDevice(device);
 #endif
   if (device->get_api() == reshade::api::device_api::d3d12) {
+    NexusStreamlineSession::EndDevice(reinterpret_cast<ID3D12Device*>(device->get_native()));
     ForgetMediaColorDevice(device);
     std::unique_lock lock(native_renderer::device_mutex);
     std::erase_if(native_renderer::devices, [device](const auto& entry) { return entry.second->host == device; });

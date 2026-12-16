@@ -3477,8 +3477,35 @@ enum class StandaloneXeFGHandoff { NONE, DX12, DX11, DX11_LEGACY };
 class NexusStreamlineSession final : public temporal_backend::standalone_xefg::streamline::Session,
                                      public std::enable_shared_from_this<NexusStreamlineSession> {
  public:
-  explicit NexusStreamlineSession(std::filesystem::path directory, bool native_inference = false)
-      : directory_(std::move(directory)), native_inference_(native_inference) {}
+  NexusStreamlineSession(std::filesystem::path directory, bool native_inference, bool device_scoped)
+      : directory_(std::move(directory)), native_inference_(native_inference), device_scoped_(device_scoped) {}
+
+  static std::shared_ptr<NexusStreamlineSession> Acquire(const std::filesystem::path& directory,
+      ID3D12CommandQueue* queue, bool native_inference, bool device_scoped) {
+    if (device_scoped && queue && !HoldingRuntimeLock()) {
+      renodx::utils::directx::NativeFromReShadeProxy(&queue);
+      Microsoft::WRL::ComPtr<ID3D12Device> device;
+      if (queue && SUCCEEDED(queue->GetDevice(IID_PPV_ARGS(&device)))) {
+        RuntimeLock lock(runtime_mutex);
+        if (idle_ && idle_->host.UsesNgxDevice(device.Get()) && native_inference == idle_->native_inference_
+            && directory == idle_->directory_) {
+          return std::static_pointer_cast<NexusStreamlineSession>(std::move(std::exchange(idle_, nullptr)->keep_alive_));
+        }
+      }
+    }
+    return std::make_shared<NexusStreamlineSession>(directory, native_inference, device_scoped);
+  }
+
+  static void EndDevice(ID3D12Device* device) noexcept {
+    if (!device || HoldingRuntimeLock()) return;
+    std::shared_ptr<Session> retired;
+    {
+      RuntimeLock lock(runtime_mutex);
+      if (!idle_ || !idle_->host.UsesNgxDevice(device)) return;
+      retired = std::move(std::exchange(idle_, nullptr)->keep_alive_);
+    }
+    if (FAILED(retired->Session::Close())) Log(reshade::log::level::error, "Streamline device shutdown failed");
+  }
 
   HRESULT Create(IDXGIFactory2* factory, IUnknown* queue, HWND window, const DXGI_SWAP_CHAIN_DESC1* description,
                  const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fullscreen, IDXGIOutput* restrict_output,
@@ -3537,8 +3564,10 @@ class NexusStreamlineSession final : public temporal_backend::standalone_xefg::s
               std::string("Streamline output: ") + message);
         };
 #endif
-        const auto result = host.Create(directory_, factory, queue, window, description, fullscreen, restrict_output, &proxy,
-            report, dlss_mfg, recording.Get(), dlss_mfg ? &fg::native_options::PrepareOutputReflex : nullptr);
+        const auto result = host.Initialized()
+            ? host.Recreate(factory, queue, window, description, fullscreen, restrict_output, &proxy)
+            : host.Create(directory_, factory, queue, window, description, fullscreen, restrict_output, &proxy,
+                  report, dlss_mfg, recording.Get(), dlss_mfg ? &fg::native_options::PrepareOutputReflex : nullptr);
         if (FAILED(result)) {
 #if defined(NR_NEXUS_DEV_CONTROL)
           Log(reshade::log::level::warning, std::string("Streamline output creation failed at ")
@@ -3575,6 +3604,7 @@ class NexusStreamlineSession final : public temporal_backend::standalone_xefg::s
         provider.BindCoreSlot(slot);
       }
       *output = proxy.Detach();
+      attached_ = true;
       return S_OK;
     } catch (...) {
       return E_FAIL;
@@ -3608,11 +3638,26 @@ class NexusStreamlineSession final : public temporal_backend::standalone_xefg::s
 #endif
     const auto result = Disable();
     if (FAILED(result)) return result;
+    // On a physical D3D12 game device the host may span many swapchains.
+    // Its raw-device lease cannot keep the ReShade device wrapper alive.
+    // Wrapped game SL sessions and private D3D11 bridges shut down below.
+    const bool reuse = attached_ && device_scoped_ && host.PrivateOnly() && !Unavailable();
+    if (reuse) {
+      host.DetachOutput();
+      provider.Close();
+      attached_ = false;
+    }
     {
       RuntimeLock lock(runtime_mutex);
       const bool nr_drain = teardown_pending.load(std::memory_order_acquire) || teardown_owned.load(std::memory_order_acquire);
       const bool nr_lease = nr_drain && (parameter_runtime_via_core.load() || std::ranges::any_of(retired_nr_features,
           [](const RetiredNrFeature& feature) { return feature.via_core; }));
+      if (reuse && !nr_drain) {
+        keep_alive_ = weak_from_this().lock();
+        if (!keep_alive_) return E_UNEXPECTED;
+        idle_ = this;
+        return S_OK;
+      }
       if (nr_lease || NeedsGameCoreLocked()) {
         // Host::Create already enforces a single live private SL instance.
         keep_alive_ = weak_from_this().lock();
@@ -3637,10 +3682,13 @@ class NexusStreamlineSession final : public temporal_backend::standalone_xefg::s
 
  private:
   // The unresolved lease must never invoke driver shutdown from DLL detach.
+  inline static NexusStreamlineSession* idle_ = nullptr;
   inline static NexusStreamlineSession* retiring_ = nullptr;
   std::shared_ptr<Session> keep_alive_;
   const std::filesystem::path directory_;
   const bool native_inference_;
+  const bool device_scoped_;
+  bool attached_ = false;
 };
 
 inline void FinishStreamlineGameRelease(bool released) noexcept {
@@ -3659,6 +3707,7 @@ inline void FinishStreamlineGameRelease(bool released) noexcept {
   }
 }
 
+template <bool DeviceScoped>
 inline temporal_backend::WindowResult CreateStandaloneDlssMfg(
     const temporal_backend::CreateWindowDx12* info, void** owner, IDXGISwapChain4** output) noexcept {
   using namespace temporal_backend;
@@ -3669,7 +3718,7 @@ inline temporal_backend::WindowResult CreateStandaloneDlssMfg(
   *output = nullptr;
   try {
     if (!fg::PinRuntimeCallback()) return WindowResult::FAILED;
-    auto session = std::make_shared<NexusStreamlineSession>(info->library_path, true);
+    auto session = NexusStreamlineSession::Acquire(info->library_path, info->queue, true, DeviceScoped);
     auto window = std::make_unique<dlss_mfg::Window>(session, &ResolveStandaloneXeFGInputs,
         dlss_mfg_startup.load(std::memory_order_acquire).multiplier - 1);
     auto native = *info;
@@ -3689,7 +3738,7 @@ inline temporal_backend::WindowResult CreateStandaloneDlssMfg(
   }
 }
 
-inline constexpr auto kDlssMfgFunctions = temporal_backend::dlss_mfg::Functions(&CreateStandaloneDlssMfg);
+inline constexpr auto kDlssMfgFunctions = temporal_backend::dlss_mfg::Functions(&CreateStandaloneDlssMfg<true>);
 
 inline temporal_backend::WindowResult PrepareStandaloneXeFGWindow(
     void* context, const temporal_backend::WindowFrameDx12* frame, temporal_backend::WindowReceiptDx12* receipt,
@@ -3874,7 +3923,8 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
       options.read_output_fps = nullptr;
     }
     if (options.streamline_presentation && managed_handoff && bind_application_latency != nullptr) {
-      options.streamline_session = std::make_shared<NexusStreamlineSession>(frame_generation_path.parent_path() / L"streamline");
+      options.streamline_session = NexusStreamlineSession::Acquire(frame_generation_path.parent_path() / L"streamline",
+          window->queue, false, dlss_mfg && !dx11);
     }
     // Window vtables live in the companion; these concrete calls are owned
     // by this add-on and must remain valid while the application has a window.
@@ -4286,6 +4336,7 @@ inline HRESULT CreateIndependentDxgi(
                                                     .submitted = AfterIndependentWindowFrame<Dx11SourceFrame>,
                                                     .context = &temporal_callbacks_active}};
       auto dx11_functions = functions;
+      if (native_dlss) dx11_functions.create = &CreateStandaloneDlssMfg<false>;
       if (use_xefg && GetProcAddress(module->image, SUPPORTS_XEFG_HANDOFF_DX11) != nullptr) {
         dx11_functions.create = +[](const CreateWindowDx12* window, void** configured, IDXGISwapChain4** chain) noexcept {
           auto* const copy_order = (standalone_xefg_dx11_copy_order.load(std::memory_order_relaxed)

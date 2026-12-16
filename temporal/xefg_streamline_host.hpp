@@ -170,7 +170,6 @@ class Host {
       if (module_ == interposer) return fail(DXGI_ERROR_NOT_CURRENTLY_AVAILABLE);
       PFun_slInit* init = nullptr;
       PFun_slSetD3DDevice* set_device = nullptr;
-      PFun_slUpgradeInterface* upgrade = nullptr;
       PFun_slGetFeatureFunction* lookup = nullptr;
       PFun_slIsFeatureLoaded* loaded = nullptr;
       const auto bind = [this]<class T>(T** function, const char* name) {
@@ -179,7 +178,7 @@ class Host {
         return *function != nullptr;
       };
       if (!bind(&init, "slInit") || !bind(&shutdown_, "slShutdown") || !bind(&set_device, "slSetD3DDevice")
-          || !bind(&upgrade, "slUpgradeInterface") || !bind(&lookup, "slGetFeatureFunction")
+          || !bind(&upgrade_, "slUpgradeInterface") || !bind(&lookup, "slGetFeatureFunction")
           || !bind(&loaded, "slIsFeatureLoaded") || !bind(&new_token_, "slGetNewFrameToken")
           || !bind(&set_tags_, "slSetTagForFrame") || !bind(&set_constants_, "slSetConstants")
           || !bind(&free_resources_, "slFreeResources")) {
@@ -228,23 +227,26 @@ class Host {
       minimum_size_ = state.minWidthOrHeight;
       if (!Check("slReflexSetOptions", SetReflex(true))) return fail(DXGI_ERROR_UNSUPPORTED);
 
-      // DLSS-G must participate in creation to get the presenting queue and
-      // allocate its own flip buffers. Upgrade just this factory reference.
-      factory_ = factory;
-      void* upgraded = factory_.Get();
-      if (!Check("slUpgradeInterface", upgrade(&upgraded)) || upgraded == nullptr || upgraded == factory) {
-        return fail(DXGI_ERROR_UNSUPPORTED);
-      }
-      factory_.Detach();
-      factory_.Attach(static_cast<IDXGIFactory2*>(upgraded));
-      stage_ = "CreateSwapChainForHwnd";
-      const auto hr = factory_->CreateSwapChainForHwnd(queue, window, description, fullscreen, restrict_output, output);
-      if (FAILED(hr) || *output == nullptr) return fail(FAILED(hr) ? hr : E_UNEXPECTED);
-      stage_ = "ready";
-      return S_OK;
+      const auto hr = CreateOutput(factory, queue, window, description, fullscreen, restrict_output, output);
+      return FAILED(hr) ? fail(hr) : hr;
     } catch (...) {
       return fail(E_OUTOFMEMORY);
     }
+  }
+
+  // An SL instance belongs to a device, not to a resolution. Drop the old
+  // output references while keeping its token counter and loaded plugins.
+  void DetachOutput() noexcept {
+    factory_.Reset();
+    presented_epoch_ = presented_sequence_ = previous_sequence_ = 0;
+  }
+
+  HRESULT Recreate(IDXGIFactory2* factory, IUnknown* queue, HWND window,
+                   const DXGI_SWAP_CHAIN_DESC1* description, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fullscreen,
+                   IDXGIOutput* restrict_output, IDXGISwapChain1** output) noexcept {
+    if (!initialized_ || factory_ || !factory || !queue || !window || !description || !output) return E_INVALIDARG;
+    if (!Check("slReflexSetOptions", SetReflex(true))) return DXGI_ERROR_UNSUPPORTED;
+    return CreateOutput(factory, queue, window, description, fullscreen, restrict_output, output);
   }
 
   // Called at the end of the previous source Present, before the game can
@@ -614,6 +616,25 @@ class Host {
   }
 
  private:
+  HRESULT CreateOutput(IDXGIFactory2* factory, IUnknown* queue, HWND window,
+                       const DXGI_SWAP_CHAIN_DESC1* description, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fullscreen,
+                       IDXGIOutput* restrict_output, IDXGISwapChain1** output) noexcept {
+    // DLSS-G must participate in creation to get the presenting queue and
+    // allocate its own flip buffers. Upgrade just this factory reference.
+    factory_ = factory;
+    void* upgraded = factory_.Get();
+    if (!Check("slUpgradeInterface", upgrade_(&upgraded)) || upgraded == nullptr || upgraded == factory) {
+      return DXGI_ERROR_UNSUPPORTED;
+    }
+    factory_.Detach();
+    factory_.Attach(static_cast<IDXGIFactory2*>(upgraded));
+    stage_ = "CreateSwapChainForHwnd";
+    const auto hr = factory_->CreateSwapChainForHwnd(queue, window, description, fullscreen, restrict_output, output);
+    if (FAILED(hr) || *output == nullptr) return FAILED(hr) ? hr : E_UNEXPECTED;
+    stage_ = "ready";
+    return S_OK;
+  }
+
   sl::Result SetReflex(bool enabled) noexcept {
     const auto limit = enabled && game_reflex_ ? sl_game::game_limit_us.load(std::memory_order_acquire) : 0u;
     const auto boost = enabled && game_reflex_ && sl_game::game_boost.load(std::memory_order_acquire);
@@ -751,6 +772,7 @@ class Host {
   std::array<Interval, sl::MAX_FRAMES_IN_FLIGHT> intervals_{};
   uint32_t next_slot_ = 0;
   sl::float4x4 previous_world_{}, previous_projection_{};
+  PFun_slUpgradeInterface* upgrade_ = nullptr;
   PFun_slShutdown* shutdown_ = nullptr;
   PFun_slFreeResources* free_resources_ = nullptr;
   PFun_slGetNewFrameToken* new_token_ = nullptr;

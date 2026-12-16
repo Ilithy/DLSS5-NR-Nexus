@@ -1366,7 +1366,7 @@ class FrontendDx12 final : public IDXGISwapChain4 {
       explicit_queue = reinterpret_cast<uintptr_t>(queues[index]);
       constexpr GUID native_id{0x7f2c9a11, 0x3b4e, 0x4d6a, {0x81, 0x2f, 0x5e, 0x9c, 0xd3, 0x7a, 0x1b, 0x42}};
       ComPtr<IUnknown> base;
-      if (queues[index] && SUCCEEDED(queues[index]->QueryInterface(native_id, reinterpret_cast<void**>(&base)))) {
+      if (queues[index] && SUCCEEDED(queues[index]->QueryInterface(native_id, reinterpret_cast<void**>(base.GetAddressOf())))) {
         explicit_base = reinterpret_cast<uintptr_t>(base.Get());
       }
 #endif

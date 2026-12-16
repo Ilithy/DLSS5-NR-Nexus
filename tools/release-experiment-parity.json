@@ -690,11 +690,11 @@
         ["temporal/standalone_xefg_present_adapter.hpp", "runtime = sdk::Runtime::Load(options->paths, capacity)"],
         [
           "temporal_window.hpp",
-          "inline temporal_backend::standalone_xefg::Settings RequestedStandaloneXeFGSettings()"
+          "inline temporal_backend::standalone_xefg::Settings RequestedStandaloneXeFGSettings(void* context = nullptr)"
         ],
         [
           "temporal_window.hpp",
-          "const auto& functions = (use_xefg ? kStandaloneXeFGWindowFunctions"
+          "const auto& functions = (native_dlss ? kDlssMfgFunctions : use_xefg ? kStandaloneXeFGWindowFunctions"
         ],
         [
           "temporal/standalone_xefg_dx12.hpp",
@@ -1670,7 +1670,7 @@
         ["fg_native.hpp", "submission::OnCommandListReset(slot.list);"],
         ["fg_native.hpp", "if (stream.awaiting_xefg_delivery || keep_resources)"],
         ["present_path.hpp", "const auto write_access = fg::xefg::QueryOrdinaryPresent("],
-        ["fg_xefg.hpp", "access.requires_off_turn = service_requested && !temporal_owned;"],
+        ["fg_xefg.hpp", "access.requires_off_turn = service_requested && !temporal_owned && access.game_input_generation == 0;"],
         ["present_path.hpp", "Domain::FINAL_PRESENT && write_access.requires_off_turn)"],
         ["present_path.hpp", "fg::xefg::CurrentOrdinaryOffPresent()"],
         ["present_path.hpp", "fg::xefg::MatchesOrdinaryOffAccess(*turn, write_access)"],

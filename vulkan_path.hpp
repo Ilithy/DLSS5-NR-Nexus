@@ -5173,7 +5173,10 @@ inline NVSDK_NGX_Result EvaluateBody(
       }
       // The present route owns the one write. We must not feed its estimator
       // a scene already edited by this older Vulkan Upscaled fallback.
-      if (present_owns_nr) return;
+      if (present_owns_nr) {
+        CountNrDecline(NrDeclineReason::kPresentHook);
+        return;
+      }
       if (present_fallback.fetch_add(1, std::memory_order_relaxed) == 0) {
         Log(reshade::log::level::warning,
             "No compatible Vulkan Present route for this device; NR uses the existing Upscaled hook point");

@@ -518,7 +518,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                                      &runtime::kSetIndependentXeFGDynamic, &runtime::kSetIndependentXeFGDynamicMaximum,
                                      &runtime::kSetIndependentVfgTargetLimit, &runtime::kSetIndependentXeFGTargetLimit,
                                      &runtime::kSetXeFGTensorCore, &runtime::kSetXeFGStreamline,
-                                     &runtime::kSetAmdFlowRefinement};
+                                     &runtime::kSetFgInput, &runtime::kSetAmdFlowRefinement};
     const size_t fg_setting_count = fg_settings.size() - (amd_flow_snapshot ? 0 : 1);
     const bool nvof_requested = fg_panel_snapshot && scenario.language == 1;
     const float fixture_engine = (fg_monitor_snapshot ? static_cast<float>(fg_panel::Engine::INTEL_XEFG)
@@ -528,7 +528,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                                           runtime::kSetIndependentVfgMultiplier.fallback, runtime::kSetIndependentVfgModel.fallback,
                                           0.f, runtime::kSetIndependentVfgDynamicMaximum.fallback, 0.f,
                                           0.f, runtime::kSetIndependentXeFGDynamicMaximum.fallback, 0.f, 0.f,
-                                          0.f, 0.f, 0.f};
+                                          0.f, 0.f, 0.f, 0.f};
     std::array<float, fg_settings.size()> saved_fg_settings{};
     std::array<std::array<char, 32>, fg_settings.size()> saved_fg_ini{};
     std::optional<std::string> saved_xefg_multiplier_ini;
@@ -1194,7 +1194,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       check(scroller, "fixed viewport must expose the production vertical scroller");
     }
     std::string interaction = (scenario.action == "doc-default" ? "production default folds" : "real expand_all/collapse_all button");
-    const auto restart_line = std::string(ui::Tr("Restart required")) + ": " + ui::Tr("Independent FG engine");
+    const auto restart_line = std::string(ui::Tr("Restart required")) + ": " + ui::Tr("FG engine");
     const auto shows_temporal_text = [&](const std::string& phrase) {
       return std::ranges::any_of(rendered_text, [&](const auto& text) { return text.text == phrase; });
     };
@@ -1455,6 +1455,23 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                 && !shows(cap_guidance) && !shows(vfg_guidance)
                 && shows(ui::Tr("With estimation off, only frames with game motion and depth can generate extra frames.")),
             "without estimation the player can explicitly request native-only FG");
+      {
+        namespace input = renodx::addons::dlss5::fg::input;
+        const auto prior = input::available.load();
+        input::Expose(input::Source::DLSS_G);
+        settle();
+        choose_setting(fg_window, runtime::kSetFgInput, "DLSS-G");
+        settle();
+        check(runtime::kSetFgInput.Get() == 1.f && runtime::kSetIndependentDxgiBackend.Get() == fixture_engine
+                  && shows(std::string(ui::Tr("Restart required")) + ": " + ui::Tr("FG input"))
+                  && input::route.Selected() == input::Source::NEXUS,
+              "a native request is separate from the engine and does not transfer the live swap chain");
+        choose_setting(fg_window, runtime::kSetFgInput, "Nexus FG");
+        input::available.store(prior);
+        settle();
+        check(runtime::kSetFgInput.Get() == 0.f && shows(ui::Tr("Optical flow estimation")),
+              "switching back to Nexus FG restores the existing independent control");
+      }
       const auto match_id = ImHashStr("##value", 0, ImHashStr("NRNativeGuideSingleView", 0, fg_window->ID));
       check(!items.contains(match_id) && !shows(ui::Tr("Match single-view guides")),
             "standalone FSR does not offer manual guide matching");

@@ -2853,6 +2853,7 @@ inline void PublishIndependentWindowFrame(uintptr_t frontend, uint64_t buffer_ge
       const temporal_backend::client::GuideSubmission::ReadPoint read{receipt.first_read_fence, receipt.first_read_value};
       native.hudless.MarkRead(read);
       native.edited_hudless.MarkRead(read);
+      native.edited_ui.MarkRead(read);
       native.ui.MarkRead(read);
     }
     const auto prepared = std::exchange(entry->second.prepared_fg_motion, {});
@@ -3144,9 +3145,12 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
           resource->state = image.state;
         }
       };
-      // Never substitute an unedited game scene for an enhanced base.
-      use(frame->nr_edited ? input.edited_hudless : input.hudless, &inputs->hudless);
-      if (!inputs->ui.texture) use(input.ui, &inputs->ui);
+      // Keep the scene and premultiplied game UI in the same color edit.
+      // A separate overlay already supplied by the presenter owns its own UI.
+      if (!inputs->ui.texture) {
+        use(frame->nr_edited ? input.edited_hudless : input.hudless, &inputs->hudless);
+        use(frame->nr_edited && inputs->hudless.texture ? input.edited_ui : input.ui, &inputs->ui);
+      }
     }
     const auto& delivery = (!converted && matches(state.temporal_delivery) ? state.temporal_delivery : standalone);
     const bool shared_estimate = matches(delivery) && delivery.depth_policy && !delivery.native_depth;

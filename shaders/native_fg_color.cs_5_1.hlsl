@@ -1,6 +1,6 @@
 // Preserve the final NR image. Distribute its edit into the auxiliary FG
 // colors while keeping B = U + (1-a)H and valid premultiplied UI values.
-// Coupled UI uses normalized code values. HUD-less only keeps the source domain.
+// CodeMax is zero for floating-point scene colors and their premultiplied UI.
 Texture2D<float4> EnhancedBack : register(t0);
 Texture2D<float4> OriginalBack : register(t1);
 Texture2D<float4> OriginalHudless : register(t2);
@@ -11,6 +11,7 @@ RWTexture2D<float4> UiOutput : register(u1);
 cbuffer ColorConstants : register(b0) {
   uint2 Size;
   uint HudlessOnly;
+  uint CodeMax;
 };
 
 [numthreads(16, 16, 1)]
@@ -29,9 +30,13 @@ void main(uint3 id : SV_DispatchThreadID) {
   float3 scene;
   float3 ui;
   if (a == 0.0) {
-    scene = round(b * 65535.0) / 65535.0;
+    scene = b;
     ui = 0.0;
+  } else if (CodeMax == 0) {
+    scene = h.rgb + (b - original);
+    ui = b - (1.0 - a) * scene;
   } else {
+    const float scale = float(CodeMax);
     float3 lower = 0.0;
     float3 upper = 1.0;
     if (a < 1.0) {
@@ -40,8 +45,8 @@ void main(uint3 id : SV_DispatchThreadID) {
     }
     // Choose representable scene codes before deriving UI. Clipping a UI
     // residual instead would change the final NR color at translucent UI.
-    scene = clamp(round((h.rgb + b - original) * 65535.0),
-                  ceil(lower * 65535.0), floor(upper * 65535.0)) / 65535.0;
+    scene = clamp(round((h.rgb + b - original) * scale),
+                  ceil(lower * scale), floor(upper * scale)) / scale;
     ui = b - (1.0 - a) * scene;
   }
   HudlessOutput[id.xy] = float4(scene, h.a);

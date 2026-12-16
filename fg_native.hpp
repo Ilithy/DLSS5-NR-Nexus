@@ -542,7 +542,10 @@ inline void DispatchNativeLayers(ID3D12Device* device, ID3D12GraphicsCommandList
   list->SetComputeRootDescriptorTable(3, DescriptorHeapSlot(gpu, 6, stride));
   list->SetComputeRootDescriptorTable(4, DescriptorHeapSlot(gpu, 7, stride));
   list->SetComputeRootDescriptorTable(5, DescriptorHeapSlot(gpu, 8, stride));
-  const uint32_t size[4]{width, height, renderer == nullptr && outputs[1] == nullptr ? 1u : 0u};
+  const uint32_t max_code = format == DXGI_FORMAT_R16G16B16A16_UNORM ? 65535u
+      : format == DXGI_FORMAT_R10G10B10A2_UNORM ? 1023u : format == DXGI_FORMAT_R8G8B8A8_UNORM ? 255u : 0u;
+  const uint32_t size[4]{width, height, renderer == nullptr && outputs[1] == nullptr ? 1u : 0u,
+                         renderer == nullptr ? max_code : 0u};
   list->SetComputeRoot32BitConstants(2, 4, size, 0);
   if (renderer != nullptr) {
     static_assert(sizeof(renderer->profile) == 4 * sizeof(float));

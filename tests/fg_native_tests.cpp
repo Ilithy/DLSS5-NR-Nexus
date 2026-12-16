@@ -6272,6 +6272,40 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
           }
           std::cout << "NR_RELEASE_PARITY native-fg-input hudless base=64 edit=80 original=96 enhanced="
                     << unsigned(pixels[0]) << " alpha=" << unsigned(pixels[3]) << '\n';
+          auto overlay = gpu.Texture(width, height, color_format);
+          std::vector<uint8_t> original_ui(width * height * 4, 16);
+          for (size_t i = 3; i < original_ui.size(); i += 4) original_ui[i] = 128;
+          auto upload = gpu.CreateTextureTransfer(overlay.Get());
+          gpu.Transition(overlay.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+          gpu.UploadTexture(overlay.Get(), upload, original_ui.data(), original_ui.size(), width * 4);
+          gpu.Transition(overlay.Get(), D3D12_RESOURCE_STATE_COPY_DEST, NATIVE_INPUT_STATE);
+          layers.ui = game::Capture(game::Role::UI, overlay.Get(), NATIVE_INPUT_STATE, 0, 0, width, height, true, nullptr);
+          game::TransferEdit(&layers, gpu.device.Get(), gpu.list.Get(), enhanced.Get(), color.Get(), NATIVE_INPUT_STATE);
+          auto* scene = layers.edited_hudless.texture.Get();
+          auto* ui = layers.edited_ui.texture.Get();
+          Check(scene && ui && ui != overlay.Get(), "derive an owned scene and UI pair");
+          auto scene_copy = gpu.CreateTextureTransfer(scene);
+          auto ui_copy = gpu.CreateTextureTransfer(ui);
+          const auto read_layer = [&](ID3D12Resource* texture, auto& copy) {
+            gpu.Transition(texture, NATIVE_INPUT_STATE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            gpu.RecordTextureReadback(texture, copy);
+            gpu.Transition(texture, D3D12_RESOURCE_STATE_COPY_SOURCE, NATIVE_INPUT_STATE);
+          };
+          read_layer(scene, scene_copy);
+          read_layer(ui, ui_copy);
+          submit();
+          const auto h = gpu.ReadTexture(scene_copy);
+          const auto u = gpu.ReadTexture(ui_copy);
+          for (size_t i = 0; i < pixels.size(); i += 4) {
+            Check(h[i + 3] == 96 && u[i + 3] == 128, "preserve scene and UI alpha");
+            for (size_t c = 0; c < 3; ++c) {
+              const auto composed = u[i + c] + (1.0f - u[i + 3] / 255.0f) * h[i + c];
+              Check(h[i + c] == 112 && u[i + c] == 24 && std::abs(composed - 80.0f) < 1.0f,
+                  "premultiplied UI retains the complete NR edit under 50 percent alpha");
+            }
+          }
+          std::cout << "NR_RELEASE_PARITY native-fg-input paired scene=" << unsigned(h[0]) << " ui="
+                    << unsigned(u[0]) << " alpha=" << unsigned(u[3]) << " enhanced=80\n";
         }
         native::independent_fg_enabled.store(previous_request);
         native::temporal_guide_estimation_enabled.store(previous_estimation);

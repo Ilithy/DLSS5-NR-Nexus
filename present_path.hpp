@@ -4847,6 +4847,10 @@ inline void native_fg_input::TransferEdit(Receipt* receipt, ID3D12Device* device
   if (!receipt->hudless.FitsLayer(shape) || source == base || result.Width != shape.Width || result.Height != shape.Height
       || CodecViewFormat(ConcreteResourceFormat(result.Format)) != shape.Format
       || ((shape.Flags | result.Flags) & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)) return;
+  const auto& h = receipt->hudless;
+  const auto& ui = receipt->ui;
+  if (h.texture.Get() == source || h.texture.Get() == base
+      || (h.texture->GetDesc().Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)) return;
   const auto surface = Acquire(Role::EDITED_HUDLESS, device, shape);
   if (!surface || !fg_service::EnsureNativeLayerHeap(device, surface->heap.GetAddressOf())
       || !EnsureCodecRootSignature(device)
@@ -4855,13 +4859,24 @@ inline void native_fg_input::TransferEdit(Receipt* receipt, ID3D12Device* device
   surface->recording = submission::ObserveRecording(commands);
   if (!surface->recording) return;
 
+  // Editing H alone with an unchanged U loses alpha * (B' - B) on composition.
+  const auto paired = ui.FitsLayer(shape) && ui.texture.Get() != h.texture.Get() && ui.texture.Get() != source && ui.texture.Get() != base
+          && !(ui.texture->GetDesc().Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)
+      ? Acquire(Role::EDITED_UI, device, shape) : nullptr;
+  if (paired) paired->recording = surface->recording;
   constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-  const auto& h = receipt->hudless;
   Transition(commands, source, D3D12_RESOURCE_STATE_COPY_SOURCE, read);
   Transition(commands, base, base_state, read, 0u);
   Transition(commands, h.texture.Get(), h.state, read, 0u);
+  if (paired) Transition(commands, ui.texture.Get(), ui.state, read, 0u);
   fg_service::DispatchNativeLayers(device, commands, codec_pipeline.native_hudless, surface->heap.Get(),
-      {source, base, h.texture.Get(), nullptr, nullptr}, {surface->image.Get(), nullptr}, shape.Format, h.width, h.height);
+      {source, base, h.texture.Get(), paired ? ui.texture.Get() : nullptr, nullptr},
+      {surface->image.Get(), paired ? paired->image.Get() : nullptr}, shape.Format, h.width, h.height);
+  if (paired) {
+    Transition(commands, ui.texture.Get(), read, ui.state, 0u);
+    receipt->edited_ui = {.texture = paired->image, .state = read, .identity = ui.identity,
+                          .width = ui.width, .height = ui.height, .snapshot = paired};
+  }
   Transition(commands, h.texture.Get(), read, h.state, 0u);
   Transition(commands, base, read, base_state, 0u);
   Transition(commands, source, read, D3D12_RESOURCE_STATE_COPY_SOURCE);

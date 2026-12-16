@@ -35,7 +35,7 @@ struct Copy {
   }
 };
 
-enum class Role : uint8_t { MOTION, DEPTH, HUDLESS, UI, EDITED_HUDLESS, COUNT };
+enum class Role : uint8_t { MOTION, DEPTH, HUDLESS, UI, EDITED_HUDLESS, EDITED_UI, COUNT };
 struct Image {
   ComPtr<ID3D12Resource> texture;
   D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
@@ -86,9 +86,10 @@ inline std::shared_ptr<Copy> Acquire(Role role, ID3D12Device* device, D3D12_RESO
   }
   constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
   if (!copy.image) {
-    if (role == Role::EDITED_HUDLESS && !SupportsCodecFormat(device, shape.Format)) return {};
+    const bool edited = role == Role::EDITED_HUDLESS || role == Role::EDITED_UI;
+    if (edited && !SupportsCodecFormat(device, shape.Format)) return {};
     D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
-    shape.Flags = role == Role::EDITED_HUDLESS ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE;
+    shape.Flags = edited ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE;
     shape.Alignment = 0;
     shape.MipLevels = 1;
     shape.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
@@ -159,7 +160,7 @@ struct Receipt {
   Lease lease;
   uint64_t epoch = 0, sequence = 0, token = 0;
   bool ready = false;
-  Image hudless, ui, edited_hudless;
+  Image hudless, ui, edited_hudless, edited_ui;
 
   bool Matches(uintptr_t frontend, uint64_t generation, uint64_t frame) const {
     return ready && lease.frontend == frontend && epoch == generation && frame == sequence

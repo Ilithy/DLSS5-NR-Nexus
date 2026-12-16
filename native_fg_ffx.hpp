@@ -107,14 +107,41 @@ inline Image CaptureResource(Role role, const Resource& resource, Dimensions reg
 inline bool Consume(uint64_t generation, void* context, const Header* description) {
   if (description->type != sdk::DISPATCH_PREPARE && description->type != sdk::DISPATCH_PREPARE_V2) return false;
   const auto owner = fg::input::route.Current();
-  if (owner.source != Source::FSR_FG || owner.context != reinterpret_cast<uintptr_t>(context)) return false;
+  if (fg::input::route.Selected() != Source::FSR_FG) return false;
   Prepare request;
   std::memcpy(&request, description, sizeof(request));
+#if defined(NR_NEXUS_DEV_CONTROL)
+  namespace trace = temporal_backend::xefg_stage_timing;
+  if (trace::Enabled()) {
+    TraceLoggingWrite(trace::Provider(), "NativeFgFfxPrepare", TraceLoggingLevel(5),
+        TraceLoggingUInt64(generation, "ApiGeneration"), TraceLoggingPointer(context, "Context"),
+        TraceLoggingUInt64(owner.context, "ActiveContext"), TraceLoggingUInt64(owner.generation, "Generation"),
+        TraceLoggingUInt64(description->type, "Type"), TraceLoggingUInt64(request.id, "FrameToken"),
+        TraceLoggingPointer(request.commands, "Commands"), TraceLoggingUInt32(request.render.width, "RenderWidth"),
+        TraceLoggingUInt32(request.render.height, "RenderHeight"),
+        TraceLoggingPointer(request.motion.image, "Motion"), TraceLoggingUInt32(request.motion.state, "MotionState"),
+        TraceLoggingUInt32(request.motion.type, "MotionType"), TraceLoggingUInt32(request.motion.width, "MotionWidth"),
+        TraceLoggingPointer(request.depth.image, "Depth"), TraceLoggingUInt32(request.depth.state, "DepthState"),
+        TraceLoggingUInt32(request.depth.type, "DepthType"), TraceLoggingUInt32(request.depth.width, "DepthWidth"));
+  }
+#endif
+  if (owner.source != Source::FSR_FG || owner.context != reinterpret_cast<uintptr_t>(context)) return false;
   ComPtr<ID3D12GraphicsCommandList> list;
   list.Attach(NativeStreamlineCommandList(reinterpret_cast<sl::CommandBuffer*>(request.commands)));
-  if (!list || !InstallPresentSourceHooks(list.Get())) return false;
+  const bool tracked = list && InstallPresentSourceHooks(list.Get());
   RuntimeLock lock(runtime_mutex);
   auto it = contexts.find(owner.context);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (trace::Enabled()) {
+    TraceLoggingWrite(trace::Provider(), "NativeFgFfxState", TraceLoggingLevel(5),
+        TraceLoggingUInt64(request.id, "FrameToken"), TraceLoggingPointer(list.Get(), "List"),
+        TraceLoggingUInt32(tracked, "Tracked"),
+        TraceLoggingUInt64(it != contexts.end() ? it->second.generation : 0, "ApiGeneration"),
+        TraceLoggingUInt32(it != contexts.end() ? it->second.max_render.width : 0, "MaxWidth"),
+        TraceLoggingUInt32(it != contexts.end() ? it->second.max_render.height : 0, "MaxHeight"));
+  }
+#endif
+  if (!tracked) return false;
   if (it == contexts.end() || it->second.generation != generation || owner != fg::input::route.Current()) return false;
   const auto& entry = it->second;
   const auto render = request.render;
@@ -174,6 +201,21 @@ inline uint32_t Configure(HMODULE module, api::DispatchApiFn original, void** co
   request.only_generated = false;
   const auto result = original(context, reinterpret_cast<const Header*>(&request));
   fg::input::route.Complete(ticket, enabled, result == 0 && key == reinterpret_cast<uintptr_t>(*context));
+#if defined(NR_NEXUS_DEV_CONTROL)
+  namespace trace = temporal_backend::xefg_stage_timing;
+  if (trace::Enabled()) {
+    TraceLoggingWrite(trace::Provider(), "NativeFgFfxConfigure", TraceLoggingLevel(5),
+        TraceLoggingUInt64(entry.generation, "ApiGeneration"), TraceLoggingUInt64(key, "Context"),
+        TraceLoggingUInt64(ticket.generation, "Generation"), TraceLoggingUInt64(request.frame_id, "FrameToken"),
+        TraceLoggingUInt32(enabled, "Requested"), TraceLoggingUInt32(request.enabled, "Forwarded"),
+        TraceLoggingUInt32(result, "Result"), TraceLoggingUInt32(entry.flags, "Flags"),
+        TraceLoggingUInt32(entry.display.width, "Width"), TraceLoggingUInt32(entry.display.height, "Height"),
+        TraceLoggingPointer(request.hudless.resource, "Hudless"),
+        TraceLoggingUInt32(request.hudless.description[0], "HudlessType"),
+        TraceLoggingUInt32(request.hudless.description[2], "HudlessWidth"),
+        TraceLoggingUInt32(request.hudless.state, "HudlessState"));
+  }
+#endif
   if (ticket != fg::input::route.Current()) return result;
   const auto chain = reinterpret_cast<uintptr_t>(
       renodx::utils::directx::NativeIdentity(static_cast<IUnknown*>(request.swapchain)));

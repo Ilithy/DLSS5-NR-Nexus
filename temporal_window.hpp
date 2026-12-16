@@ -1384,8 +1384,8 @@ inline void SubmitGameFgGuides(PresentStream& stream, ID3D12CommandQueue* queue,
   frame.motion_view_scale_y = static_cast<float>(motion.height) / motion_size.Height;
   frame.motion_view_offset_x = static_cast<float>(motion.x) / static_cast<float>(motion_size.Width);
   frame.motion_view_offset_y = static_cast<float>(motion.y) / motion_size.Height;
-  frame.motion_to_uv_x = params.scale_x;
-  frame.motion_to_uv_y = params.scale_y;
+  frame.motion_to_uv_x = params.pixel_units ? params.scale_x / motion.width : params.scale_x;
+  frame.motion_to_uv_y = params.pixel_units ? params.scale_y / motion.height : params.scale_y;
   frame.depth_view_scale_x = static_cast<float>(depth.width) / static_cast<float>(depth_size.Width);
   frame.depth_view_scale_y = static_cast<float>(depth.height) / depth_size.Height;
   frame.depth_view_offset_x = static_cast<float>(depth.x) / static_cast<float>(depth_size.Width);
@@ -3945,6 +3945,7 @@ inline HRESULT CreateIndependentDxgi(
       }
       if (fg::input::route.Selected() == fg::input::Source::FSR_FG
           && native_fg_input::ffx::configuration.Find(caller).module) return {};
+      if (fg::input::route.Selected() == fg::input::Source::XESS_FG && fg::xefg::HasGameHooks(caller)) return {};
       if (_wcsicmp(name.c_str(), L"libxess_fg.dll") == 0
           || _wcsicmp(name.c_str(), L"libxess_fg_dx12.dll") == 0
           || _wcsicmp(name.c_str(), L"nvngx_dlssg.dll") == 0

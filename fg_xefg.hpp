@@ -27,6 +27,7 @@
 #include <mutex>
 #include <new>
 #include <optional>
+#include <optional>
 #include <shared_mutex>
 #include <string>
 #include <type_traits>
@@ -37,6 +38,7 @@
 
 #include "detour_guard.hpp"
 #include "fg_frame.hpp"
+#include "fg_input.hpp"
 #include "output_framerate.hpp"
 #include "submission_tracker.hpp"
 #include "temporal_dxgi_native.hpp"
@@ -374,6 +376,15 @@ static_assert(sizeof(Constants) == 152 && offsetof(Constants, reset) == 144);
 static_assert(sizeof(Init) == 72 && offsetof(Init, ui_mode) == 64);
 }  // namespace abi
 
+// Game XeSS-FG and the output backend are separate SDK contexts. Hooked
+// exports belong only to game images, never to reserved standalone images.
+struct GameInput {
+  void (*tag)(void*, ID3D12CommandList*, uint32_t, const abi::Resource&, uint32_t);
+  void (*constants)(void*, uint32_t, const abi::Constants&, uint32_t);
+  void (*present)(void*, uint32_t);
+};
+inline std::atomic<const GameInput*> game_input = nullptr;
+
 namespace internal {
 inline std::atomic<Retire> retire{nullptr};
 inline std::atomic<PrepareRuntime> prepare_runtime{nullptr};
@@ -580,6 +591,7 @@ struct Context {
   uintptr_t proxy_identity = 0;
   uintptr_t observed_receiver_identity = 0;
   HWND observed_receiver_window = nullptr;
+  HWND game_input_window = nullptr;
   std::shared_ptr<ReceiverLifetime> observed_receiver_lifetime;
   bool receiver_waiting_release = false;
   // A lifecycle change invalidates entered reads. Within one lifecycle only
@@ -1293,11 +1305,12 @@ inline void Initialize(void* handle, ID3D12CommandQueue* queue, const abi::Init*
 #if defined(NR_NEXUS_DEV_CONTROL) && defined(NR_NEXUS_TEST_XEFG_PRESENT_PROBE)
                         , uint64_t present_probe_serial = 0
 #endif
-                        ) {
+                        , HWND game_window = nullptr) {
   if (handle == nullptr || queue == nullptr || parameters == nullptr) return;
   auto context = std::make_shared<Context>();
   context->queue = queue;
   context->init = *parameters;
+  context->game_input_window = game_window;
   context->application_swapchain_identity = reinterpret_cast<uintptr_t>(
       renodx::utils::directx::NativeIdentity(parameters->application_swapchain));
   context->bridge_init_kind = init_kind;
@@ -1325,6 +1338,10 @@ inline void Initialize(void* handle, ID3D12CommandQueue* queue, const abi::Init*
       }
     }
   }
+  if (!opti_init_origin && parameters->application_swapchain && !context->bridge_application_device11) {
+    DXGI_SWAP_CHAIN_DESC desc{};
+    if (SUCCEEDED(parameters->application_swapchain->GetDesc(&desc))) context->game_input_window = desc.OutputWindow;
+  }
   context->device_identity = renodx::utils::directx::NativeIdentity(context->device.Get());
   std::unique_lock lock(state.mutex);
   context->bridge_context_ready = BridgeDeviceCaptureReady(
@@ -1346,6 +1363,10 @@ inline void Initialize(void* handle, ID3D12CommandQueue* queue, const abi::Init*
     state.retired_contexts.push_back(it->second);
   }
   state.contexts[handle] = context;
+  if (sdk_module && !opti_init_origin && !context->bridge_application_device11) {
+    input::route.Forget(input::Source::XESS_FG, reinterpret_cast<uintptr_t>(handle));
+    input::Expose(input::Source::XESS_FG);
+  }
 #if defined(NR_NEXUS_DEV_CONTROL) && defined(NR_NEXUS_TEST_XEFG_PRESENT_PROBE)
   xefg_present_probe::Observe([&] {
     const auto& registered = state.contexts.at(handle);
@@ -3196,7 +3217,7 @@ struct SdkHooks {
 #if defined(NR_NEXUS_DEV_CONTROL) && defined(NR_NEXUS_TEST_XEFG_PRESENT_PROBE)
                    , present_probe_init.serial
 #endif
-                   );
+                   , window);
       } catch (...) { PublishResult(Result::FAILED); }
     }
     FinishReceiverChange(handle, declaration);
@@ -3317,8 +3338,29 @@ struct SdkHooks {
     }
     return status;
   }
+  static std::optional<uint32_t> InputFlags(void* handle) {
+    const auto lease = input::route.Current();
+    if (lease.source != input::Source::XESS_FG || lease.context != reinterpret_cast<uintptr_t>(handle)) return {};
+    std::shared_lock lock(state.mutex);
+    auto it = state.contexts.find(handle);
+    if (it == state.contexts.end() || it->second->enabled) return {};
+    return it->second->init.flags;
+  }
+
   static int32_t Resource(void* handle, ID3D12CommandList* list, uint32_t id, const abi::Resource* data) {
     if (!stopped.load()) PinRuntimeCallback();
+    if (const auto* input = game_input.load(); input && data) {
+      if (const auto flags = InputFlags(handle)) {
+        // The game's SDK proxy remains responsible for application status.
+        // Our native batch owns the only copies; skip the legacy NR service.
+        const auto status = reinterpret_cast<int32_t (*)(void*, ID3D12CommandList*, uint32_t, const abi::Resource*)>(
+            modules[Index].real[3])(handle, list, id, data);
+        if (status == 0) {
+          try { input->tag(handle, list, id, *data, *flags); } catch (...) { PublishResult(Result::FAILED); }
+        }
+        return status;
+      }
+    }
     std::shared_ptr<Context> context;
     std::shared_ptr<Frame> frame;
     TaggedResource tagged;
@@ -3564,6 +3606,12 @@ struct SdkHooks {
 #endif
     const auto status = reinterpret_cast<int32_t (*)(void*, uint32_t, const abi::Constants*)>(modules[Index].real[4])(
         handle, id, data);
+    if (const auto* input = game_input.load(); input && data && status == 0) {
+      if (const auto flags = InputFlags(handle)) {
+        try { input->constants(handle, id, *data, *flags); } catch (...) { PublishResult(Result::FAILED); }
+        return status;
+      }
+    }
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (edit_fg_generation != 0) {
       const auto returned_ns = edit_fg_observation::NowNs();
@@ -3591,6 +3639,9 @@ struct SdkHooks {
   static int32_t PresentId(void* handle, uint32_t id) {
     if (!stopped.load()) PinRuntimeCallback();
     const auto status = reinterpret_cast<int32_t (*)(void*, uint32_t)>(modules[Index].real[5])(handle, id);
+    if (const auto* input = game_input.load(); input && status == 0) {
+      try { input->present(handle, id); } catch (...) { PublishResult(Result::FAILED); }
+    }
     if (status == 0) {
       std::unique_lock lock(state.mutex);
       if (const auto it = state.contexts.find(handle); it != state.contexts.end()) {
@@ -3603,6 +3654,8 @@ struct SdkHooks {
   static int32_t Enable(void* handle, uint32_t enabled) {
     if (!stopped.load()) PinRuntimeCallback();
     std::shared_ptr<Context> attempt;
+    input::Lease ticket;
+    const bool intended = enabled != 0;
     uint64_t declaration = 0;
     uint64_t epoch = 0;
     uintptr_t device11 = 0;
@@ -3635,6 +3688,13 @@ struct SdkHooks {
         initial_link_generation = attempt->bridge_link_generation;
 #endif
         overlapping_enable = ++attempt->bridge_enable_inflight > 1;
+        const auto window = attempt->game_input_window ? attempt->game_input_window : attempt->observed_receiver_window;
+        if (window && game_input.load() && !attempt->opti_init_origin && !attempt->bridge_application_device11
+            && !attempt->bridge_proxy_device11 && !attempt->receiver_changing) {
+          ticket = input::route.Begin(input::Source::XESS_FG, reinterpret_cast<uintptr_t>(handle),
+                                      reinterpret_cast<uintptr_t>(window));
+          if (ticket) enabled = 0;
+        }
         if (overlapping_enable) {
           attempt->bridge_enable_ambiguous = true;
         }
@@ -3701,6 +3761,11 @@ struct SdkHooks {
       const bool same_contract = same_context && attempt->epoch == epoch && attempt->proxy_identity == proxy;
       const bool ordered = same_contract && attempt->bridge_declaration == declaration
           && attempt->bridge_enable_inflight == 0 && !overlapping_enable;
+      if (ticket) {
+        input::route.Complete(ticket, intended, ordered && status == 0);
+      } else if (status == 0 && enabled) {
+        input::route.Forget(input::Source::XESS_FG, reinterpret_cast<uintptr_t>(handle));
+      }
       const bool current = ordered && attempt->bridge_context_ready && attempt->bridge_proxy_ready
           && (!uses_source_link || (BridgeSourceLinkCurrentLocked(*attempt)
               && attempt->bridge_link_generation == link_generation && attempt->bridge_link_source == linked_source));
@@ -3851,6 +3916,7 @@ struct SdkHooks {
     constexpr int32_t pointer_still_in_use = -19;
     const bool receiver_held = status == pointer_still_in_use;
     if (status == 0 || receiver_held) {
+      input::route.Forget(input::Source::XESS_FG, reinterpret_cast<uintptr_t>(handle));
       std::array<uintptr_t, 2> affected{};
       std::map<uint32_t, std::shared_ptr<Frame>> released_frames;
       std::unique_lock lock(state.mutex);
@@ -5099,6 +5165,15 @@ inline bool AdmitStandaloneImages(const wchar_t* frame_generation, const wchar_t
 inline void ReleaseStandaloneImages() noexcept {
   std::unique_lock lock(internal::install_mutex);
   internal::standalone_images = {};
+}
+
+inline bool HasGameHooks(HMODULE image) noexcept {
+  std::shared_lock lock(internal::install_mutex, std::try_to_lock);
+  if (!lock.owns_lock()) return false;
+  for (const auto& slot : internal::modules) {
+    if (slot.complete && slot.module == image) return true;
+  }
+  return false;
 }
 
 inline bool OwnsStandaloneImage(HMODULE image) noexcept {

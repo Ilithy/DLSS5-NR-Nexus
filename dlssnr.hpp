@@ -42404,6 +42404,8 @@ inline void LoadConfiguration() {
   load_explicit_setting(&kSetFgInput);
   const auto input_source = static_cast<fg::input::Source>(requested_fg_input.load(std::memory_order_relaxed));
   fg::input::route.Configure(hooks_enabled ? input_source : fg::input::Source::NEXUS);
+  fg::xefg::game_input.store(fg::input::route.Selected() == fg::input::Source::XESS_FG
+      ? &native_fg_input::xe::kCallbacks : nullptr);
   if (!hook_mode_stored && input_source == fg::input::Source::DLSS_G) streamline_hooks_enabled = true;
   for (const auto* setting : {&kSetIndependentDxgiBackend, &kSetIndependentVfgMultiplier, &kSetIndependentVfgModel}) {
     auto value = static_cast<uint32_t>(setting->fallback);
@@ -43139,6 +43141,7 @@ inline void DetachLite(bool terminating) {
   if (!terminating) {
     sr::provider_resolution::Uninstall();
     sr::ffx::internal::frame_callbacks.store(nullptr);
+    fg::xefg::game_input.store(nullptr);
     native_fg_input::ffx::configuration.Uninstall();
     sr::ffx::Uninstall();
     sr::fsr2::Uninstall();

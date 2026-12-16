@@ -118,6 +118,7 @@ inline Image Capture(Role role, ID3D12Resource* resource, D3D12_RESOURCE_STATES 
 
 struct Parameters {
   float scale_x = 0.f, scale_y = 0.f;
+  bool pixel_units = false;
   float jitter_x = 0.f, jitter_y = 0.f;
   bool inverted = false, jittered = false, reset = false;
   std::optional<StreamlineCameraConstants> camera;
@@ -183,7 +184,7 @@ struct Batch {
       if (match) return std::nullopt;
       match = &frame;
     }
-    if (!match || match->token == last) return std::nullopt;
+    if (!match || match->token == last || (owner.source == Source::XESS_FG && !target)) return std::nullopt;
     if (legacy && recorded.size() == 2 && (!legacy->backbuffer || legacy->backbuffer == color)) {
       if (!match->motion.texture) match->motion = std::move(legacy->motion);
       if (!match->depth.texture) match->depth = std::move(legacy->depth);
@@ -281,4 +282,67 @@ inline void ObserveTags(uint32_t view, std::optional<uint32_t> index, const sl::
                    tag.lifecycle == sl::ResourceLifecycle::eValidUntilPresent, list.Get());
   }
 }
+
+// Intel carries its own integer frame ID; only the ID selected by
+// SetPresentId can be consumed by the frontend. A tag can precede constants.
+namespace xe {
+namespace abi = fg::xefg::abi;
+
+inline void Tag(void* context, ID3D12CommandList* commands, uint32_t id, const abi::Resource& data, uint32_t flags) {
+  const auto lease = fg::input::route.Current();
+  if (lease.source != Source::XESS_FG || lease.context != reinterpret_cast<uintptr_t>(context)) return;
+  ComPtr<ID3D12GraphicsCommandList> list;
+  if (commands) {
+    list.Attach(NativeStreamlineCommandList(reinterpret_cast<sl::CommandBuffer*>(commands)));
+  }
+  RuntimeLock lock(runtime_mutex);
+  auto& frame = batch.For(lease, id);
+  Role role;
+  Image* dst = nullptr;
+  switch (data.type) {
+    case 0: role = Role::HUDLESS; dst = &frame.hudless; break;
+    case 1: role = Role::DEPTH; dst = &frame.depth; break;
+    case 2: role = Role::MOTION; dst = &frame.motion; break;
+    case 3:
+      if (flags & (1u << 5)) return;  // Standalone input is premultiplied.
+      role = Role::UI;
+      dst = &frame.ui;
+      break;
+    case 4:
+      frame.backbuffer = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(data.resource));
+      return;
+    default: return;
+  }
+  *dst = Capture(role, data.resource, data.state, data.base.x, data.base.y, data.size.x, data.size.y,
+                 data.validity == 0, list.Get());
+}
+
+inline void Constants(void* context, uint32_t id, const abi::Constants& data, uint32_t flags) {
+  const auto lease = fg::input::route.Current();
+  if (lease.source != Source::XESS_FG || lease.context != reinterpret_cast<uintptr_t>(context)) return;
+  RuntimeLock lock(runtime_mutex);
+  auto& frame = batch.For(lease, id);
+  const bool ndc = (flags & (1u << 3)) != 0;
+  StreamlineCameraConstants camera{.jitter_x = data.jitter_x, .jitter_y = data.jitter_y,
+      .depth_inverted = (flags & 1) != 0, .motion_jittered = (flags & (1u << 4)) != 0, .reset = data.reset != 0};
+  std::copy_n(data.view, 16, camera.view.begin());
+  std::copy_n(data.projection, 16, camera.projection.begin());
+  frame.parameters = Parameters{
+      .scale_x = data.motion_scale_x * (ndc ? .5f : 1.f), .scale_y = data.motion_scale_y * (ndc ? -.5f : 1.f),
+      .pixel_units = !ndc, .jitter_x = data.jitter_x, .jitter_y = data.jitter_y, .inverted = camera.depth_inverted,
+      .jittered = camera.motion_jittered, .reset = camera.reset, .camera = camera};
+  frame.prepared = true;
+}
+
+inline void PresentId(void* context, uint32_t id) {
+  const auto lease = fg::input::route.Current();
+  if (lease.source != Source::XESS_FG || lease.context != reinterpret_cast<uintptr_t>(context)) return;
+  RuntimeLock lock(runtime_mutex);
+  batch.For(lease, id);
+  batch.present_id = id;
+}
+
+inline constexpr fg::xefg::GameInput kCallbacks{Tag, Constants, PresentId};
+
+}  // namespace xe
 }  // namespace native_fg_input

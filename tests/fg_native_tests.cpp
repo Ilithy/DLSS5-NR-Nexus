@@ -6221,6 +6221,28 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
           game::batch = {};
           backend::client::modules.current = previous_module;
         }
+        {
+          namespace game = native::native_fg_input;
+          auto enhanced = gpu.Texture(width, height, color_format);
+          gpu.Write(enhanced.Get(), 80);
+          gpu.Transition(enhanced.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+          game::Receipt layers;
+          layers.hudless = game::Capture(game::Role::HUDLESS, hudless.Get(), NATIVE_INPUT_STATE,
+              0, 0, width, height, true, nullptr);
+          game::TransferEdit(&layers, gpu.device.Get(), gpu.list.Get(), enhanced.Get(), color.Get(), NATIVE_INPUT_STATE);
+          auto* result = layers.edited_hudless.texture.Get();
+          Check(result && result != hudless.Get(), "native FG derives a distinct, frame-owned HUD-less layer");
+          auto transfer = gpu.CreateTextureTransfer(result);
+          gpu.Transition(result, NATIVE_INPUT_STATE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+          gpu.RecordTextureReadback(result, transfer);
+          gpu.Transition(result, D3D12_RESOURCE_STATE_COPY_SOURCE, NATIVE_INPUT_STATE);
+          submit();
+          const auto pixels = gpu.ReadTexture(transfer);
+          Check(pixels.size() == width * height * 4, "HUD-less transfer dimension");
+          for (size_t i = 0; i < pixels.size(); ++i) {
+            Check(pixels[i] == (i % 4 == 3 ? 96 : 112), "preserve B-H and alpha after a +16 base edit");
+          }
+        }
         native::independent_fg_enabled.store(previous_request);
         native::temporal_guide_estimation_enabled.store(previous_estimation);
         const auto previous = delivery;

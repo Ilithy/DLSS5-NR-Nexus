@@ -39,6 +39,7 @@ struct PresentNativeRecording {
   reshade::api::device* api = nullptr;
   std::shared_ptr<GuideSubmitProof> proof;
   uint64_t acquire = 0;
+  bool intermediate = false;
   std::array<reshade::api::resource, 2> buffers{};
   std::array<uint64_t, 2> capacity{};
   vulkan_backend::NativeGuides guides;
@@ -970,14 +971,22 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
       if (full_view && (fg || (nr && (optional_guides || require_native)) || dlaa_estimate_allowed)) {
         std::shared_lock lock(window->native_guides_mutex);
         uint64_t newest = 0;
+        const PresentNativeRecording* scene = nullptr;
+        size_t views = 0;
         for (const auto& capture : slot.native_guides) {
           if (capture->acquire != slot.acquire_id) continue;
           const auto submitted = capture->proof->latest.load(std::memory_order_acquire);
-          if (submitted > newest) {
+          if (capture->intermediate && submitted != 0) {
+            scene = capture.get();
+            ++views;
+          } else if (submitted > newest) {
             native = capture->guides;
             newest = submitted;
           }
         }
+        // Exact swapchain writes win. Never guess which offscreen view
+        // belongs to this presentation if more than one was submitted.
+        if (!newest && views == 1) native = scene->guides;
       }
       const bool has_native_motion = native.motion.buffer != VK_NULL_HANDLE && (!native.motion_jittered || native.jitter_known);
       const bool has_native_depth = native.depth.buffer != VK_NULL_HANDLE;

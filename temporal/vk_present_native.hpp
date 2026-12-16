@@ -94,15 +94,24 @@ inline uint32_t RecordNativePresentGuides(
   PresentSlot* slot = nullptr;
   {
     std::shared_lock lock(present_windows.mutex);
+    size_t matching_outputs = 0;
     for (const auto& [identity, window] : present_windows.windows) {
       if (window->device.device != native
           || (!window->nr_capable && window->proxy == nullptr && (!dlaa || !window->dlaa_color))) continue;
       const auto image = std::ranges::find_if(window->images, [&](const PresentSlot& item) { return item.image == output->Image; });
-      if (image == window->images.end()) continue;
-      owner = window;
-      slot = &*image;
-      break;
+      if (image != window->images.end()) {
+        owner = window;
+        slot = &*image;
+        break;
+      }
+      if (fg && window->extent.width == output->Width && window->extent.height == output->Height) {
+        ++matching_outputs;
+        if (window->mfg) owner = window;
+      }
     }
+    // A full-size SR intermediate can feed a single active MFG output.
+    // The acquisition below and its actual queue submission delimit use.
+    if (!slot && matching_outputs != 1) owner.reset();
   }
   const bool has_owner = owner != nullptr && owner->device.game_queue != VK_NULL_HANDLE
       && ((nr && owner->nr_capable) || (fg && owner->proxy != nullptr) || (dlaa && owner->dlaa_color));
@@ -112,8 +121,7 @@ inline uint32_t RecordNativePresentGuides(
   if (!has_owner) return 0;
   std::shared_lock calls(owner->calls);
   if (!owner->accepting) return 0;
-  // The native write must cover the same actual output. The exact image
-  // match above is the identity; these checks only describe valid geometry.
+  // Sub-view output must never supply whole-window motion or depth.
   const auto& extent = owner->extent;
   const bool cropped_output = GetInt(parameters, NVSDK_NGX_Parameter_DLSS_Enable_Output_Subrects,
                                       feature.output_subrects_enabled ? 1 : 0) != 0;
@@ -127,7 +135,15 @@ inline uint32_t RecordNativePresentGuides(
   const auto copy = reinterpret_cast<PFN_vkCmdCopyImageToBuffer>(owner->device.device_proc(native, "vkCmdCopyImageToBuffer"));
   if (barrier == nullptr || copy == nullptr) return 0;
   std::unique_lock lock(owner->native_guides_mutex);
-  if (slot->acquire_id == 0 || slot->acquire_id == slot->presented_acquire) return 0;
+  const bool intermediate = slot == nullptr;
+  if (intermediate) {
+    for (auto& image : owner->images) {
+      if (!image.acquire_id || image.acquire_id == image.presented_acquire) continue;
+      if (slot) return 0;
+      slot = &image;
+    }
+  }
+  if (!slot || !slot->acquire_id || slot->acquire_id == slot->presented_acquire) return 0;
   const auto motion = get_resource(NVSDK_NGX_Parameter_MotionVectors);
   const auto depth = get_resource(NVSDK_NGX_Parameter_Depth);
   if (motion == nullptr && depth == nullptr) return 0;
@@ -141,6 +157,7 @@ inline uint32_t RecordNativePresentGuides(
   auto& record = **reuse;
   record.api = api;
   record.acquire = slot->acquire_id;
+  record.intermediate = intermediate;
   record.guides = {};
   record.proof = std::make_shared<GuideSubmitProof>();
   record.proof->expected = owner->device.game_queue;

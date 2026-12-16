@@ -515,7 +515,8 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
       {
         namespace presets = renodx::addons::dlss5::presets;
         constexpr uint32_t kVfgTestMaxMultiplier = 4;
-        for (const auto* setting : {&engine, &vfg_multiplier, &vfg_model, &runtime::kSetFgInput}) {
+        for (const auto* setting : {&engine, &vfg_multiplier, &vfg_model, &runtime::kSetFgInput,
+                                    &runtime::kSetDlssMfgModel, &runtime::kSetDlssMfgMultiplier}) {
           const auto index = runtime::IndependentFgConfigurationIndex(setting->key);
           const auto* rule = presets::FindRule(setting->key);
           check(index && rule && rule->category == presets::FieldRule::COMPATIBILITY
@@ -549,10 +550,12 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
         }
         const auto captured = runtime::preset_ui::Capture(presets::Scope::FULL, runtime::preset_ui::Json::object());
         check(captured.settings.value(runtime::kSetFgInput.key, 0u) == 4u
-                  && captured.settings.value(engine.key, 0u) == 2u
+                  && captured.settings.value(engine.key, 0u) == 3u
+                  && captured.settings.value(runtime::kSetDlssMfgModel.key, 0u) == 1u
+                  && captured.settings.value(runtime::kSetDlssMfgMultiplier.key, 0u) == 6u
                   && captured.settings.value(vfg_multiplier.key, 0u) == kVfgTestMaxMultiplier
                   && captured.settings.value(vfg_model.key, 0u) == 2u && runtime::kSetXeFGInterpolations.Get() == 1.f,
-              "full presets capture VFG separately from the existing XeFG multiplier");
+              "full presets preserve distinct DLSS MFG, VFG and XeFG options");
         load_theme_case((section + "UiTheme=cyber_neon\nNRIndependentFGBackend=2.5\n"
                           "NRIndependentVFGMultiplier=1\nNRIndependentVFGModel=3\n").c_str(), ui::ThemeId::CYBER_NEON);
         check(engine.Get() == 1.f && vfg_multiplier.Get() == 2.f && vfg_model.Get() == 1.f,

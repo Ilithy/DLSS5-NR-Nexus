@@ -790,7 +790,7 @@ class FrontendDx12 final : public IDXGISwapChain4 {
       if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&slot.allocator)))
           || FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, slot.allocator.Get(), nullptr,
                                               IID_PPV_ARGS(&slot.commands)))) return false;
-      backend::MarkCameraNeutralCommandsDx12(slot.commands.Get());
+      backend::MarkFrontendTransferDx12(slot.commands.Get());
       if (FAILED(slot.commands->Close())
           || FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &texture,
                                                     D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&slot.closed_color)))) return false;
@@ -985,7 +985,7 @@ class FrontendDx12 final : public IDXGISwapChain4 {
                              : slot.commands->Reset(slot.allocator.Get(), nullptr));
       if (FAILED(open)) return open;
       if (create_list) {
-        backend::MarkCameraNeutralCommandsDx12(slot.commands.Get());
+        backend::MarkFrontendTransferDx12(slot.commands.Get());
       }
       auto transition = [&](ID3D12Resource* image, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
         if (before == after) return;

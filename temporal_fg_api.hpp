@@ -99,6 +99,25 @@ inline bool IsCameraNeutralCommandsDx12(ID3D12CommandList* commands) noexcept {
       && size == sizeof(version) && version == CAMERA_NEUTRAL_COMMANDS_DX12_VERSION;
 }
 
+// The DXGI frontend closes an application frame and transfers it to the
+// physical output. That delivery is not a new game producer even when the
+// application and physical swapchain share backbuffers. Its command list
+// remains private across Reset. Camera neutrality alone is insufficient.
+inline constexpr GUID FRONTEND_TRANSFER_DX12{0x4546cea1, 0x3709, 0x4085, {0x89, 0x0c, 0xfb, 0xad, 0xd6, 0x49, 0x41, 0xbe}};
+
+inline void MarkFrontendTransferDx12(ID3D12CommandList* commands) noexcept {
+  MarkCameraNeutralCommandsDx12(commands);
+  constexpr uint32_t transfer = 1;
+  if (commands != nullptr) commands->SetPrivateData(FRONTEND_TRANSFER_DX12, sizeof(transfer), &transfer);
+}
+
+inline bool IsFrontendTransferDx12(ID3D12CommandList* commands) noexcept {
+  uint32_t transfer = 0;
+  UINT size = sizeof(transfer);
+  return commands != nullptr && SUCCEEDED(commands->GetPrivateData(FRONTEND_TRANSFER_DX12, &size, &transfer))
+      && size == sizeof(transfer) && transfer == 1;
+}
+
 enum class WindowResult : uint32_t { READY,
                                      WARMING,
                                      DISABLED,

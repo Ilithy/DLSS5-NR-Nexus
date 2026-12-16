@@ -6395,6 +6395,7 @@ inline void ObservePresentSourceCopy(ID3D12GraphicsCommandList* list, ID3D12Reso
     lock.emplace(runtime_mutex);
   }
   if (output_owner) {
+    const bool frontend_transfer = temporal_backend::IsFrontendTransferDx12(list);
 #if defined(NR_NEXUS_DEV_CONTROL)
     namespace trace = temporal_backend::xefg_stage_timing;
     if (trace::Enabled()) {
@@ -6402,9 +6403,11 @@ inline void ObservePresentSourceCopy(ID3D12GraphicsCommandList* list, ID3D12Reso
       TraceLoggingWrite(trace::Provider(), "PresentColorCopySource", TraceLoggingLevel(5),
           TraceLoggingUInt64(identity.first, "List"), TraceLoggingUInt64(identity.second, "Recording"),
           TraceLoggingPointer(input, "Source"), TraceLoggingPointer(output, "Backbuffer"),
-          TraceLoggingPointer(list, "Commands"), TraceLoggingBool(full, "Whole"));
+          TraceLoggingPointer(list, "Commands"), TraceLoggingBool(full, "Whole"),
+          TraceLoggingBool(frontend_transfer, "FrontendTransfer"));
     }
 #endif
+    if (frontend_transfer) return;
     ObserveOrdinaryPresentProducerLocked(output, list);
   }
   if (!watched) return;

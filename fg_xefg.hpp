@@ -1297,6 +1297,27 @@ inline bool InitCallerIsOpti(const void* address) noexcept {
   return false;
 }
 
+// InitFromSwapChain can release the application's swap chain and create
+// another flip-model chain for the same HWND. Snapshot before the call:
+// dereferencing the old pointer afterwards is invalid, and holding an
+// extra chain reference prevents DXGI from creating its replacement.
+struct ApplicationBinding {
+  uintptr_t identity = 0;
+  HWND window = nullptr;
+  BridgeDeviceObservation observation;
+  ComPtr<IUnknown> device11;
+  ComPtr<ID3D12Device> device12;
+
+  void Capture(IDXGISwapChain* chain) {
+    if (!chain) return;
+    identity = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(chain));
+    device11 = BridgeDeviceIdentity(chain, &observation);
+    DXGI_SWAP_CHAIN_DESC desc{};
+    if (!device11 && SUCCEEDED(chain->GetDesc(&desc))) window = desc.OutputWindow;
+    if (!device11) chain->GetDevice(IID_PPV_ARGS(&device12));
+  }
+};
+
 inline void Initialize(void* handle, ID3D12CommandQueue* queue, const abi::Init* parameters,
                         HMODULE sdk_module = nullptr, const char* init_kind = "Init", bool opti_init_origin = false
 #if defined(NR_NEXUS_DEV_CONTROL) && defined(NR_NEXUS_TEST_FG_OUTPUT_PROBE)
@@ -1305,19 +1326,18 @@ inline void Initialize(void* handle, ID3D12CommandQueue* queue, const abi::Init*
 #if defined(NR_NEXUS_DEV_CONTROL) && defined(NR_NEXUS_TEST_XEFG_PRESENT_PROBE)
                         , uint64_t present_probe_serial = 0
 #endif
-                        , HWND game_window = nullptr) {
+                        , ApplicationBinding application = {}) {
   if (handle == nullptr || queue == nullptr || parameters == nullptr) return;
   auto context = std::make_shared<Context>();
   context->queue = queue;
   context->init = *parameters;
   context->init.application_swapchain = nullptr;
-  context->game_input_window = game_window;
-  context->application_swapchain_identity = reinterpret_cast<uintptr_t>(
-      renodx::utils::directx::NativeIdentity(parameters->application_swapchain));
+  context->game_input_window = application.window;
+  context->application_swapchain_identity = application.identity;
   context->bridge_init_kind = init_kind;
   context->opti_init_origin = opti_init_origin;
-  context->bridge_application_device11 = BridgeDeviceIdentity(parameters->application_swapchain,
-      &context->bridge_application_observation);
+  context->bridge_application_observation = application.observation;
+  context->bridge_application_device11 = std::move(application.device11);
   context->omit_optional_hudless = block_optional_hudless.load(std::memory_order_acquire)
       && parameters->ui_mode == kUiModeAuto;
   if (sdk_module != nullptr) {
@@ -1329,19 +1349,10 @@ inline void Initialize(void* handle, ID3D12CommandQueue* queue, const abi::Init*
   auto* queue_device_native = context->device.Get();
   if (renodx::utils::directx::NativeFromReShadeProxy(&queue_device_native)) {
     context->proxy_recording_device = context->device;
-  } else if (parameters->application_swapchain != nullptr) {
-    ComPtr<ID3D12Device> application_device;
-    if (SUCCEEDED(parameters->application_swapchain->GetDevice(IID_PPV_ARGS(&application_device)))) {
-      auto* native_device = application_device.Get();
-      if (renodx::utils::directx::NativeFromReShadeProxy(&native_device)
-          && renodx::utils::directx::SameNativeObject(application_device.Get(), context->device.Get())) {
-        context->proxy_recording_device = std::move(application_device);
-      }
-    }
-  }
-  if (!opti_init_origin && parameters->application_swapchain && !context->bridge_application_device11) {
-    DXGI_SWAP_CHAIN_DESC desc{};
-    if (SUCCEEDED(parameters->application_swapchain->GetDesc(&desc))) context->game_input_window = desc.OutputWindow;
+  } else if (auto* native_device = application.device12.Get();
+             native_device && renodx::utils::directx::NativeFromReShadeProxy(&native_device)
+             && renodx::utils::directx::SameNativeObject(application.device12.Get(), context->device.Get())) {
+    context->proxy_recording_device = std::move(application.device12);
   }
   context->device_identity = renodx::utils::directx::NativeIdentity(context->device.Get());
   std::unique_lock lock(state.mutex);
@@ -3162,9 +3173,8 @@ struct SdkHooks {
 #endif
     if (!stopped.load()) PinRuntimeCallback();
     const auto declaration = InvalidateBridgeOff(handle, "context_initializing", ReceiverOperation::INITIALIZE);
-    // InitFromSwapChain may replace/release the caller's chain while creating its proxy.
-    // Keep the original COM interface alive through our post-call observation only.
-    const ComPtr<IDXGISwapChain> application(parameters ? parameters->application_swapchain : nullptr);
+    ApplicationBinding application;
+    if (!stopped.load() && parameters && modules[Index].complete) application.Capture(parameters->application_swapchain);
     const auto status = reinterpret_cast<int32_t (*)(void*, ID3D12CommandQueue*, const abi::Init*)>(modules[Index].real[0])(
         handle, queue, parameters);
     if (status == 0 && modules[Index].complete && !stopped.load()) {
@@ -3176,7 +3186,7 @@ struct SdkHooks {
 #if defined(NR_NEXUS_DEV_CONTROL) && defined(NR_NEXUS_TEST_XEFG_PRESENT_PROBE)
                    , present_probe_init.serial
 #endif
-                   );
+                   , std::move(application));
       } catch (...) { PublishResult(Result::FAILED); }
     }
     FinishReceiverChange(handle, declaration);
@@ -3221,7 +3231,7 @@ struct SdkHooks {
 #if defined(NR_NEXUS_DEV_CONTROL) && defined(NR_NEXUS_TEST_XEFG_PRESENT_PROBE)
                    , present_probe_init.serial
 #endif
-                   , window);
+                   , ApplicationBinding{.window = window});
       } catch (...) { PublishResult(Result::FAILED); }
     }
     FinishReceiverChange(handle, declaration);
@@ -3242,15 +3252,6 @@ struct SdkHooks {
                                                   &receiver_read_lifecycle);
     const auto status = reinterpret_cast<int32_t (*)(void*, REFIID, void**)>(modules[Index].real[2])(handle, iid, output);
     if (status == 0 && output != nullptr && *output != nullptr && !stopped.load()) {
-      // With a D3D12 game input the application's HWND is known at Init.
-      // Leave the Intel proxy to the application. Probing it here is unsafe
-      // before its underlying receiver has been connected.
-      if (input::route.Selected() == input::Source::XESS_FG && game_input.load()) {
-        std::shared_lock lock(state.mutex);
-        const auto it = state.contexts.find(handle);
-        if (it != state.contexts.end() && it->second->game_input_window
-            && !it->second->opti_init_origin && !it->second->bridge_application_device11) return status;
-      }
       try {
         auto* const returned = static_cast<IUnknown*>(*output);
         const auto identity = Identity(returned);

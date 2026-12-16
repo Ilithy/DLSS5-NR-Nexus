@@ -3374,7 +3374,9 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
     inputs->depth.state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     inputs->motion_scale_x = static_cast<float>(color.Width);
     inputs->motion_scale_y = static_cast<float>(color.Height);
-    if (converted && independent_dxgi_backend.load(std::memory_order_relaxed) != kDlssMfgEngine
+    // Use the same owner as the game sleep hook. Editing the next engine in
+    // the menu must not transfer a running window's low-latency token.
+    if (converted && !sl_game::output_reflex.load(std::memory_order_acquire)
         && input.lease.source == fg::input::Source::DLSS_G
         && fg::native_reflex::active.load(std::memory_order_acquire) && input.lease == fg::input::route.Current()) {
       inputs->reflex_input = input.lease;

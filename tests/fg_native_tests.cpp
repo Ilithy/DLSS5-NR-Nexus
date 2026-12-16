@@ -4081,7 +4081,7 @@ int RunNativeOptionsResumeTest(bool delayed_options) {
             "private DLSS-G keeps Boost and cap without an extra game Reflex or XeLL wait");
       clock::output_reflex.store(false);
       hooks::HookedGameReflexSleep(FakeFrameToken{8});
-      Check(statistics == before + 1 && waits == 6, "return Sleep to the game after private output stops");
+      Check(statistics == before + 1 && waits == 7, "return Sleep to the game after private output stops");
       reflex::target.Unbind(&ids);
       route.Configure(input::Source::NEXUS);
       std::cout << "NR_RELEASE_PARITY native-fg-input reflex wait=single token=matched stats=retained native=restored\n";

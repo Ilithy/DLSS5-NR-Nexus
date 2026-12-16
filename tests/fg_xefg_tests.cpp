@@ -1492,6 +1492,9 @@ int main(int argc, char** argv) {
         };
         Check(Hooks::Enable(context_handle, 1) == 0, "D3D12 Enable succeeds at the real hook");
         receipt_during_sdk = nullptr;
+        const auto unknown_owner = xefg::ReadStatus({}, true);
+        Check(unknown_owner && !unknown_owner->owned && !unknown_owner->outcome,
+            "an ambiguous live external XeFG owner still waits for its own result");
         Check(!xefg::QueryBridgeOff(receipt_source).available && xefg::BlocksHostWrite(before_enable)
                   && context->output_identity && xefg::BlocksHostWrite(context->output_identity),
             "D3D12 Enable revokes Off and keeps the current output claimed before another Present");
@@ -1920,6 +1923,8 @@ int main(int argc, char** argv) {
     adapter::proxies[0].real[0] = reinterpret_cast<void*>(&FakePresent);
     adapter::proxies[0].real[1] = reinterpret_cast<void*>(&FakePresent1);
     xefg::Configure(&Service, &Prepare, nullptr, &Requested);
+    Check(adapter::Requested() && !xefg::Enabled() && !xefg::ReadStatus({}, true),
+        "an unmatched output without an external XeFG owner preserves the native NR verdict");
     Gpu gpu;
     TestColdOrdinaryOffReceipt(&gpu);
     TestRouteDiagnostics(&gpu);

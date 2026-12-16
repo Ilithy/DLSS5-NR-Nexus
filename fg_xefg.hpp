@@ -5261,7 +5261,13 @@ struct StatusSnapshot {
 // outcome is not a refused frame, and never borrows another owner's result.
 inline std::optional<StatusSnapshot> ReadStatus(const output_framerate::OutputIdentity& output, bool ambiguous = false) {
   if (!internal::Requested()) return std::nullopt;
-  if (ambiguous) return StatusSnapshot{};
+  // Vulkan and private DXGI presenters may have no ReShade output mapping.
+  // That is only an unresolved external XeFG frame when a public SDK proxy
+  // actually owns a stream; otherwise keep the source's own NR verdict.
+  if (ambiguous) {
+    if (!Enabled()) return std::nullopt;
+    return StatusSnapshot{};
+  }
   if (!output || output.view == 0) return std::nullopt;
   std::shared_lock lock(internal::state.mutex);
   for (const auto& [handle, context] : internal::state.contexts) {

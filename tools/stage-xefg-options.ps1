@@ -15,14 +15,14 @@ if (-not ($Tensor -or $Streamline)) { throw 'Select -Tensor, -Streamline or both
 $root = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot 'project-paths.ps1')
 $release = Resolve-NexusProjectPath -Root $root -Path $(if ($DevControl) { 'build/dev-control/Release' } else { 'build/Release' })
-foreach ($name in 'renodx-dlss5.addon64', 'nexus-temporal/nexus-temporal.dll') {
+foreach ($name in 'renodx-dlss5.addon64', 'NR-Nexus/nexus-temporal.dll') {
     $path = Resolve-NexusProjectPath -Root $release -Path $name
     if (-not (Test-Path -LiteralPath $path -PathType Leaf) -or (Get-Item -LiteralPath $path).Length -eq 0) {
         throw "Build the selected Release configuration first. Missing or empty file: $path"
     }
 }
 
-$target = Join-Path $release 'nexus-temporal'
+$target = Join-Path $release 'NR-Nexus'
 $files = @(
     if ($Tensor) {
         $source = & (Join-Path $PSScriptRoot 'setup-xefg-tensor.ps1') -VerifyOnly

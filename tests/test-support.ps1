@@ -376,20 +376,20 @@ function Get-TestTemporalRuntimeInputs {
     . (Join-Path $Root 'tools/project-paths.ps1')
     $buildRoot = Split-Path -Parent ([IO.Path]::GetFullPath($BuildProject))
     if (-not (Test-Path -LiteralPath (Join-Path $buildRoot '.nr-nexus-test-build') -PathType Leaf)) {
-        Get-ChildItem -LiteralPath (Join-Path $buildRoot 'Release/nexus-temporal') -File -ErrorAction Stop | ForEach-Object {
-            [pscustomobject]@{ source=$_.FullName; relative=('nexus-temporal/' + $_.Name); sha256=$null }
+        Get-ChildItem -LiteralPath (Join-Path $buildRoot 'Release/NR-Nexus') -File -ErrorAction Stop | Where-Object Name -ine 'nvngx_dlss.dll' | ForEach-Object {
+            [pscustomobject]@{ source=$_.FullName; relative=('NR-Nexus/' + $_.Name); sha256=$null }
         }
         return
     }
-    $companion = Resolve-NexusProjectPath -Root $Root -Path (Join-Path $buildRoot 'nexus-temporal/Release/nexus-temporal.dll')
+    $companion = Resolve-NexusProjectPath -Root $Root -Path (Join-Path $buildRoot 'NR-Nexus/Release/nexus-temporal.dll')
     if (-not (Test-Path -LiteralPath $companion -PathType Leaf)) { throw 'Test build temporal companion is missing.' }
-    [pscustomobject]@{ source=$companion; relative='nexus-temporal/nexus-temporal.dll'; sha256=$null }
+    [pscustomobject]@{ source=$companion; relative='NR-Nexus/nexus-temporal.dll'; sha256=$null }
     $lock = Get-Content -LiteralPath (Join-Path $Root 'host/temporal-lock.json') -Raw | ConvertFrom-Json
     $depot = Join-Path $Root '.local/temporal'
     foreach ($entry in $lock.redistributables) {
         # Native fixtures inject their own explicitly identified SR input.
-        if ($entry.package -ceq 'nvngx_dlss.dll') { continue }
-        if ($entry.package -notmatch '^nexus-temporal/[a-zA-Z0-9_.-]+$' -or $entry.sha256 -notmatch '^[A-Fa-f0-9]{64}$') {
+        if ($entry.package -ceq 'NR-Nexus/nvngx_dlss.dll') { continue }
+        if ($entry.package -notmatch '^NR-Nexus/[a-zA-Z0-9_.-]+$' -or $entry.sha256 -notmatch '^[A-Fa-f0-9]{64}$') {
             throw 'Invalid locked temporal fixture entry.'
         }
         $source = Resolve-NexusProjectPath -Root $depot -Path $entry.source

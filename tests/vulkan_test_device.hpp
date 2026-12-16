@@ -6,6 +6,7 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -31,10 +32,23 @@ uint64_t ApiHandle(T value) {
   return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(value));
 }
 
+struct ProviderRequirements {
+  bool amd_upscaler = false;
+  uint32_t minimum_api = VK_API_VERSION_1_2;
+  int32_t (*xess_features)(VkInstance, VkPhysicalDevice, void**) = nullptr;
+};
+
 class VulkanContext {
  public:
-  explicit VulkanContext(bool require_formatless_storage_read = false) {
-    Initialize(require_formatless_storage_read);
+  using QueryExtensions = std::function<std::vector<std::string>(VkInstance, VkPhysicalDevice)>;
+  explicit VulkanContext(bool require_formatless_storage_read = false, const QueryExtensions& query = {},
+                         const ProviderRequirements& provider = {}) {
+    try {
+      Initialize(require_formatless_storage_read, query, provider);
+    } catch (...) {
+      Shutdown();
+      throw;
+    }
   }
   VulkanContext(const VulkanContext&) = delete;
   VulkanContext& operator=(const VulkanContext&) = delete;
@@ -76,7 +90,7 @@ class VulkanContext {
   PFN_vkGetInstanceProcAddr get_instance_proc = nullptr;
   PFN_vkGetDeviceProcAddr get_device_proc = nullptr;
 
-  void Initialize(bool require_formatless_storage_read) {
+  void Initialize(bool require_formatless_storage_read, const QueryExtensions& query, const ProviderRequirements& provider) {
     loader = LoadLibraryW(L"vulkan-1.dll");
     if (loader == nullptr) throw std::runtime_error("vulkan-1.dll unavailable");
     get_instance_proc = reinterpret_cast<PFN_vkGetInstanceProcAddr>(
@@ -85,9 +99,14 @@ class VulkanContext {
 
     VkApplicationInfo application{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     application.pApplicationName = "NR Nexus Vulkan ControlMask test";
-    application.apiVersion = VK_API_VERSION_1_2;
+    application.apiVersion = std::max(VK_API_VERSION_1_2, provider.minimum_api);
     VkInstanceCreateInfo instance_info{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     instance_info.pApplicationInfo = &application;
+    const auto required_instance = query ? query(VK_NULL_HANDLE, VK_NULL_HANDLE) : std::vector<std::string>{};
+    std::vector<const char*> instance_names;
+    for (const auto& name : required_instance) instance_names.push_back(name.c_str());
+    instance_info.enabledExtensionCount = static_cast<uint32_t>(instance_names.size());
+    instance_info.ppEnabledExtensionNames = instance_names.data();
     const auto create_instance = reinterpret_cast<PFN_vkCreateInstance>(
         GetProcAddress(loader, "vkCreateInstance"));
     Require(create_instance(&instance_info, nullptr, &instance), "vkCreateInstance");
@@ -154,6 +173,14 @@ class VulkanContext {
                                  "VK_KHR_external_semaphore_win32"}) {
       if (has_extension(optional)) enabled_extensions.push_back(optional);
     }
+    const auto required_device = query ? query(instance, physical) : std::vector<std::string>{};
+    for (const auto& name : required_device) {
+      if (!has_extension(name.c_str())) throw std::runtime_error("required Vulkan extension unavailable: " + name);
+      if (std::none_of(enabled_extensions.begin(), enabled_extensions.end(),
+                       [&](const char* enabled) { return name == enabled; })) {
+        enabled_extensions.push_back(name.c_str());
+      }
+    }
 
     VkPhysicalDeviceFeatures supported{};
     InstanceProc<PFN_vkGetPhysicalDeviceFeatures>("vkGetPhysicalDeviceFeatures")(physical, &supported);
@@ -173,11 +200,34 @@ class VulkanContext {
     queue_info.queueCount = 1;
     queue_info.pQueuePriorities = &priority;
     VkDeviceCreateInfo device_info{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+    VkPhysicalDeviceShaderFloat16Int8Features fp16{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES};
+    if (provider.amd_upscaler) {
+      // The FFX backend selects its FP16 permutations from physical capabilities.
+      VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &fp16};
+      InstanceProc<PFN_vkGetPhysicalDeviceFeatures2>("vkGetPhysicalDeviceFeatures2")(physical, &features);
+      fp16.shaderInt8 = VK_FALSE;
+      device_info.pNext = &fp16;
+      enabled_features.shaderInt16 = supported.shaderInt16;
+      enabled_features.shaderStorageImageExtendedFormats = supported.shaderStorageImageExtendedFormats;
+    }
     device_info.queueCreateInfoCount = 1;
     device_info.pQueueCreateInfos = &queue_info;
     device_info.enabledExtensionCount = static_cast<uint32_t>(enabled_extensions.size());
     device_info.ppEnabledExtensionNames = enabled_extensions.data();
     device_info.pEnabledFeatures = &enabled_features;
+    VkPhysicalDeviceFeatures2 patched{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+    if (provider.xess_features) {
+      if (!supported.pipelineStatisticsQuery) throw std::runtime_error("XeSS proof requires compute pipeline statistics");
+      enabled_features.pipelineStatisticsQuery = VK_TRUE;
+      patched.features = enabled_features;
+      void* chain = &patched;
+      // Intel patches a writable chain and retains ownership of any nodes
+      // that it adds. Keep its library alive until device creation returns.
+      const auto result = provider.xess_features(instance, physical, &chain);
+      if (result < 0 || !chain) throw std::runtime_error("xessVKGetRequiredDeviceFeatures: " + std::to_string(result));
+      device_info.pNext = chain;
+      device_info.pEnabledFeatures = nullptr;
+    }
     Require(InstanceProc<PFN_vkCreateDevice>("vkCreateDevice")(physical, &device_info, nullptr, &device),
             "vkCreateDevice");
     InstanceProc<PFN_vkGetDeviceQueue>("vkGetDeviceQueue")(device, queue_family, 0, &queue);
@@ -329,6 +379,15 @@ class Device final : public DeviceApiStubs {
     return found == view_resources.end() ? 0 : found->second;
   }
 
+  reshade::api::resource get_resource_from_view(reshade::api::resource_view view) const override {
+    return {ResourceForView(view)};
+  }
+
+  reshade::api::resource_view_desc get_resource_view_desc(reshade::api::resource_view view) const override {
+    const auto found = view_descriptions.find(view.handle);
+    return found == view_descriptions.end() ? reshade::api::resource_view_desc{} : found->second;
+  }
+
   bool create_resource_view(reshade::api::resource resource, reshade::api::resource_usage,
                             const reshade::api::resource_view_desc& desc,
                             reshade::api::resource_view* output) override {
@@ -350,6 +409,7 @@ class Device final : public DeviceApiStubs {
     const uint64_t handle = ApiHandle(view);
     views.emplace(handle, view);
     view_resources.emplace(handle, resource.handle);
+    view_descriptions.emplace(handle, desc);
     output->handle = handle;
     return true;
   }
@@ -361,6 +421,7 @@ class Device final : public DeviceApiStubs {
         context->device, found->second, nullptr);
     views.erase(found);
     view_resources.erase(view.handle);
+    view_descriptions.erase(view.handle);
   }
 
   bool create_pipeline_layout(uint32_t count, const reshade::api::pipeline_layout_param* params,
@@ -511,6 +572,7 @@ class Device final : public DeviceApiStubs {
   std::unordered_map<uint64_t, Image> images;
   std::unordered_map<uint64_t, VkImageView> views;
   std::unordered_map<uint64_t, uint64_t> view_resources;
+  std::unordered_map<uint64_t, reshade::api::resource_view_desc> view_descriptions;
   std::unordered_map<uint64_t, Layout> layouts;
   std::unordered_map<uint64_t, VkPipeline> pipelines;
 };

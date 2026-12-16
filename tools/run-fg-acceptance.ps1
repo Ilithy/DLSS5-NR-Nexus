@@ -230,10 +230,10 @@ function Get-FgAcceptanceRuntimePlan {
 }
 function Get-FgAcceptanceCompanionPlan {
     param($Expected, [string]$CandidatePath, [string]$GameDirectory, [bool]$CanRestore,
-          [ValidateSet('nexus-temporal.dll','libxess_fg.dll','libxell.dll')][string]$FileName = 'nexus-temporal.dll')
+          [ValidateSet('nexus-temporal.dll','libxess_fg.dll','libxell.dll','nvngx_dlss.dll')][string]$FileName = 'nexus-temporal.dll')
     if ($null -eq $Expected) { return $null }
     if (-not $CanRestore) { throw 'A temporal companion fixture requires a protected game run with -RestoreInstallation.' }
-    $relative = "nexus-temporal/$FileName"
+    $relative = "NR-Nexus/$FileName"
     $source = Join-Path (Split-Path -LiteralPath $CandidatePath) $relative
     $installed = Join-Path $GameDirectory $relative
     if ($Expected.sha256 -notmatch '^[A-Fa-f0-9]{64}$') { throw 'The candidate temporal companion needs its SHA-256.' }
@@ -787,16 +787,24 @@ $taskBackupFiles = @($taskDll, $taskConfig)
 $taskCompanionPlan = Get-FgAcceptanceCompanionPlan $taskManifest.candidate_temporal_companion $taskCandidate.path $taskGame (
     $RestoreInstallation -and -not $InstallOnly -and -not $AddonAbsentControl)
 $taskIntelPlans = @()
+$taskSrRuntimePlan = $null
+if ($UnifiedSr -or $StandaloneXeFg3x) {
+    $taskLock = Get-Content -LiteralPath (Join-Path $taskRoot 'host/temporal-lock.json') -Raw | ConvertFrom-Json
+}
+if ($UnifiedSr) {
+    $taskExpected = @($taskLock.redistributables | Where-Object package -ceq 'NR-Nexus/nvngx_dlss.dll')
+    if ($taskExpected.Count -ne 1) { throw 'Missing or ambiguous DLSS SR runtime lock.' }
+    $taskSrRuntimePlan = Get-FgAcceptanceCompanionPlan $taskExpected[0] $taskCandidate.path $taskGame $RestoreInstallation 'nvngx_dlss.dll'
+}
 if ($StandaloneXeFg3x) {
     if (-not $taskCompanionPlan) { throw 'StandaloneXeFg3x requires candidate_temporal_companion in the manifest.' }
-    $taskLock = Get-Content -LiteralPath (Join-Path $taskRoot 'host/temporal-lock.json') -Raw | ConvertFrom-Json
     foreach ($taskLibrary in 'libxess_fg.dll','libxell.dll') {
-        $taskExpected = @($taskLock.redistributables | Where-Object package -eq "nexus-temporal/$taskLibrary")
+        $taskExpected = @($taskLock.redistributables | Where-Object package -eq "NR-Nexus/$taskLibrary")
         if ($taskExpected.Count -ne 1) { throw "Missing or ambiguous Intel runtime lock: $taskLibrary" }
         $taskIntelPlans += Get-FgAcceptanceCompanionPlan $taskExpected[0] $taskCandidate.path $taskGame $RestoreInstallation $taskLibrary
     }
 }
-foreach ($taskPlan in @($taskCompanionPlan) + $taskIntelPlans) {
+foreach ($taskPlan in @($taskCompanionPlan, $taskSrRuntimePlan) + $taskIntelPlans) {
     if ($taskPlan -and -not $taskPlan.reused) { $taskBackupFiles += $taskPlan.installed_path }
 }
 $taskExtensionConfig = $null
@@ -894,6 +902,7 @@ $taskReceipt = [ordered]@{
     nr_color_test=(Get-NrTestColorSettings $NrCodecMode $NrFeedMode)
     nr_runtime_test=$taskRuntimePlan
     temporal_companion_test=$taskCompanionPlan
+    sr_runtime_test=$taskSrRuntimePlan
     standalone_xefg_3x=$(if ($StandaloneXeFg3x) { @{intel_runtime=$taskIntelPlans} } else { $null })
     nr_stage_test=@{hook=$NrHookPoint; pass2=$NrPass2Stage; pass3=$NrPass3Stage; pass4=$NrPass4Stage}
     nr_edit_reuse_test=$(if ($NrEditReuse -ge 0) { Get-NrEditReuseSettings $NrEditReuse } else { $null })
@@ -968,7 +977,7 @@ if ($DisableOptiScalerFg -or $PassThroughOptiScalerFg) {
 $taskChanged = $false
 $taskCompanionAttempts = @()
 try {
-    foreach ($taskPlan in @($taskCompanionPlan) + $taskIntelPlans) {
+    foreach ($taskPlan in @($taskCompanionPlan, $taskSrRuntimePlan) + $taskIntelPlans) {
         if (-not $taskPlan -or $taskPlan.reused) { continue }
         $taskCompanionOriginal = $taskOriginal | Where-Object { $_.path -eq $taskPlan.installed_path }
         $taskCompanionAttempts += $taskCompanionOriginal
@@ -1255,7 +1264,7 @@ try {
         }
         $taskRestoreIssues = @()
         foreach ($taskFile in $taskOriginal) {
-            $taskProtectedPlan = @($taskCompanionPlan, $taskOptiPlan) + $taskIntelPlans |
+            $taskProtectedPlan = @($taskCompanionPlan, $taskSrRuntimePlan, $taskOptiPlan) + $taskIntelPlans |
                 Where-Object { $_ -and $_.installed_path -eq $taskFile.path }
             if ($taskProtectedPlan) {
                 $taskName = Split-Path -Leaf $taskFile.path

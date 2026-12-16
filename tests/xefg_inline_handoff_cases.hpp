@@ -74,7 +74,7 @@ inline void Run(Gpu& gpu, Session& session, ID3D12Resource* back,
   native::look_accumulation_mode = 0;
   bool real_sr = false;
 #if defined(NR_NEXUS_TEST_NATIVE_NGX)
-  real_sr = native_ngx && std::filesystem::is_regular_file(native::AddonDirectory() / L"nvngx_dlss.dll");
+  real_sr = native_ngx && std::filesystem::is_regular_file(addon::sr::PreferredRuntimePath(native::AddonDirectory()));
 #endif
   const auto nr_calls = [&] {
     return (native_ngx ? native_runtime_evaluation_results.size() : static_cast<size_t>(model_calls));

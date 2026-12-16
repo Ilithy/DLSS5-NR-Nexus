@@ -76,8 +76,9 @@ PROFILES = {
 }
 MODULES = (
     "renodx-dlss5.addon64",
-    "nexus-temporal/nexus-temporal.dll",
-    "nexus-temporal/nexus-ffx-dx12.dll",
+    "NR-Nexus/nexus-temporal.dll",
+    "NR-Nexus/nexus-ffx-dx12.dll",
+    "NR-Nexus/nvngx_dlss.dll",
 )
 FILETIME_EPOCH = 116444736000000000
 # Limit unattended Steam preparation. The parent still protects the files

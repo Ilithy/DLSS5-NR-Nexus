@@ -9,8 +9,11 @@
 #include <thread>
 
 #include <bridge_params.hpp>
+#include <sr/native_resolution.hpp>
 #include <sr/ngx_report.hpp>
 #include <sr/policy.hpp>
+
+#include "sr_runtime_identity_cases.hpp"
 
 namespace {
 namespace sr = renodx::addons::dlss5::sr;
@@ -32,6 +35,7 @@ int Value(const NVSDK_NGX_Parameter& parameters, const char* key) {
 }  // namespace
 
 int main() {
+  sr_runtime_identity_cases::Run(Check);
   OwnedParameters parameters;
   parameters.Set(NVSDK_NGX_Parameter_PerfQualityValue, 1);
   parameters.Set(NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Quality, 10u);
@@ -206,6 +210,67 @@ int main() {
   sr::ObserveEvaluation(reused, &parameters, NVSDK_NGX_Result_Success);
   Check(ignored.token == 0 && ignored.ngx_preset == -1 && sr::Snapshot().ngx_preset == -1,
         "neither a previous handle generation nor a failed creation leaks into the next result");
+  {
+    namespace resolution = sr::native_resolution;
+    OwnedParameters query;
+    query.Set(NVSDK_NGX_Parameter_Width, 3840u);
+    query.Set(NVSDK_NGX_Parameter_Height, 2160u);
+    query.Set(MODE, 0);
+    void* const address = &parameters;
+    query.Set(NVSDK_NGX_Parameter_DLSSOptimalSettingsCallback, address);
+    Check(resolution::Callback(&query) == address, "discover the public SR callback");
+    query.Set(NVSDK_NGX_Parameter_DLSSDOptimalSettingsCallback, address);
+    Check(!resolution::Callback(&query), "reject an ambiguous Ray Reconstruction entry point");
+    query.Set(NVSDK_NGX_Parameter_DLSSDOptimalSettingsCallback, static_cast<void*>(&query));
+    int queries = 0;
+    bool fail = false;
+    uint32_t target_width = 2560;
+    const auto sdk = [&](NVSDK_NGX_Parameter* map) {
+      ++queries;
+      const bool target = Value(*map, MODE) == 2;
+      Check(map == &query && Value(*map, NVSDK_NGX_Parameter_Width) == 3840,
+            "the original capability block and display size reach the SDK");
+      map->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Min_Render_Width, target ? 1712u : 1280u);
+      if (fail && target) return NVSDK_NGX_Result_FAIL_InvalidParameter;
+      if (!target || target_width) map->Set(NVSDK_NGX_Parameter_OutWidth, target ? target_width : 1920u);
+      map->Set(NVSDK_NGX_Parameter_OutHeight, target ? 1440u : 1080u);
+      return NVSDK_NGX_Result_Success;
+    };
+    const auto run_query = [&] {
+      queries = 0;
+      Check(NVSDK_NGX_SUCCEED(resolution::GetOptimalSettings(&query, sdk))
+                && Value(query, MODE) == 0 && resolution::Callback(&query) == address,
+            "each query preserves the game mode and vendor callback");
+      return Value(query, NVSDK_NGX_Parameter_OutWidth);
+    };
+    const auto previous = sr::SizeQuerySnapshot(NATIVE);
+    sr::enabled = false;
+    sr::quality_mode = 3;
+    Check(run_query() == 1920 && queries == 1, "disabled override preserves the original call");
+    sr::enabled = true;
+    sr::quality_mode = 0;
+    Check(run_query() == 1920 && queries == 1 && sr::SizeQuerySnapshot(NATIVE).size_queries == previous.size_queries,
+          "Auto leaves the game and observation untouched");
+    sr::quality_mode = 3;
+    Check(run_query() == 2560 && queries == 2
+              && Value(query, NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Min_Render_Width) == 1712,
+          "Quality returns both the vendor recommendation and its DRS limits");
+    const auto observed = sr::SizeQuerySnapshot(NATIVE);
+    Check(observed.size_quality == 2 && observed.output == sr::RenderExtent{3840, 2160}
+              && observed.original == sr::RenderExtent{1920, 1080} && observed.returned == sr::RenderExtent{2560, 1440},
+          "the query keeps the game recommendation distinct from the returned size");
+    target_width = 2504;
+    Check(run_query() == 2504, "the vendor answer wins over a nominal scale");
+    for (const uint32_t invalid_width : {0u, 4096u, 2560u}) {
+      target_width = invalid_width;
+      fail = invalid_width == 2560;
+      Check(run_query() == 1920 && Value(query, NVSDK_NGX_Parameter_OutHeight) == 1080
+                && Value(query, NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Min_Render_Width) == 1280,
+            "missing, oversized or failed overrides restore the complete game response");
+    }
+    sr::quality_mode = 1;
+    Check(run_query() == 1920 && queries == 1, "matching requests do not query the SDK twice");
+  }
   if (failures != 0) return 1;
   std::cout << "SR policy PASS preset=" << native.create_preset << " quality=" << native.create_quality
             << " native=" << native.successes << " ffx=" << ffx << " xess=" << xess

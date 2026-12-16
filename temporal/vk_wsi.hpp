@@ -21,6 +21,11 @@ struct NativeWsiDevice {
   std::once_flag core_timeline_validation;
   bool core_timeline_proven = false;
   std::atomic_bool sr_retiring{false};
+  std::atomic_bool sr_handoff{false};
+
+  bool SrBlocked() const noexcept {
+    return sr_retiring.load(std::memory_order_acquire) || sr_handoff.load(std::memory_order_acquire);
+  }
 };
 
 struct NativeWsiHook {
@@ -261,10 +266,14 @@ inline std::shared_ptr<NativeWsiDevice> NativeWsiDeviceFor(VkQueue queue) {
 
 // This identifies the only legal queue of a borrowed primary buffer's pool
 // family. It is not a submission receipt and does not replace a GPU barrier.
-inline VkQueue BorrowedPrimaryQueue(VkDevice device, VkCommandBuffer commands) {
+inline VkQueue BorrowedPrimaryQueue(VkDevice device, VkCommandBuffer commands, bool* secondary = nullptr) {
   std::shared_lock lock(native_wsi_mutex);
   const auto owner = native_wsi_devices.find(device);
-  return (owner == native_wsi_devices.end() ? VK_NULL_HANDLE : owner->second->borrowed_primary.Queue(commands));
+  if (owner == native_wsi_devices.end()) {
+    if (secondary) *secondary = false;
+    return VK_NULL_HANDLE;
+  }
+  return owner->second->borrowed_primary.Queue(commands, secondary);
 }
 
 template <typename Function>

@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('all','update','update-lifecycle','report','branding','ui','dev-control','presets','unicode-input','native','lastgasp','sdr-policy','hdr-policy','scope','config','constants','control-mask','control-mask-execution','vulkan-control-mask','vulkan-look-accumulation','foveated-nr','fg-xefg','fg-native','look-motion-ring','lifecycle','bridge-motion','dx11-present-native','stage-plan','edit-reuse-policy','present-frame-policy','capability-policy','adaptive-resolution','copy-slots','temporal-guides','standalone-camera','standalone-xefg','standalone-vfg','standalone-depth-dx11','host-gui-dx12','temporal-submission','temporal-media','temporal-opti-ffx','temporal-ffx-vulkan','sr-policy','sr-driver','sr-ffx-dx12','sr-fsr2-dx12','sr-fsr2-dx11','sr-compute-batch-dx11','sr-fsr2-rhi-dx11','sr-xess-dx12')]
+    [ValidateSet('all','update','update-lifecycle','report','branding','ui','dev-control','presets','unicode-input','native','lastgasp','sdr-policy','hdr-policy','scope','config','constants','control-mask','control-mask-execution','vulkan-control-mask','vulkan-look-accumulation','foveated-nr','fg-xefg','fg-native','look-motion-ring','lifecycle','bridge-motion','dx11-present-native','stage-plan','edit-reuse-policy','present-frame-policy','capability-policy','adaptive-resolution','copy-slots','temporal-guides','standalone-camera','standalone-xefg','standalone-vfg','standalone-depth-dx11','host-gui-dx12','temporal-submission','temporal-media','temporal-opti-ffx','temporal-ffx-vulkan','sr-policy','sr-driver','sr-provider-resolution','sr-ffx-dx12','sr-ffx-vk','sr-fsr2-dx12','sr-fsr2-dx11','sr-fsr2-vk','sr-fsr3-dx11','sr-xess-dx12','sr-xess-vk')]
     [string[]]$Suite = @('all'),
     [string]$SourceRoot = (Split-Path $PSScriptRoot -Parent),
     [string]$HostRoot = (Join-Path (Split-Path $PSScriptRoot -Parent) '.local/renodx'),
@@ -18,8 +18,9 @@ param(
     [string]$LookChainReplayInput,
     [string]$LookChainReplayRois,
     [ValidateSet('Images','Timing')][string]$LookChainReplayMode = 'Images',
-    [ValidateSet('foveated-upscaled','foveated-upscaled-monitor')][string]$VulkanCase,
+    [ValidateSet('foveated-upscaled','foveated-upscaled-monitor','sr-runtime-vk','sr-provider-vk','sr-xess-provider-vk')][string]$VulkanCase,
     [switch]$VulkanNativeNgx,
+    [string]$VulkanFfxDirectory,
     [string]$NativeNgxProjectIdPath,
     [string]$NativeNgxSdkLibraryDirectory,
     [string]$NativeXeFgSdkRoot,
@@ -31,6 +32,7 @@ param(
     [ValidateNotNullOrEmpty()][string]$NativeFfxSrRuntimePath,
     [ValidateNotNullOrEmpty()][string]$NativeXessSrRuntimePath,
     [ValidateSet('dlaa','sr','stage-resolution','same-stage-resolution','render-stage-resolution','present-stage-resolution','ordinary-watchdog','ordinary-present-watchdog','ordinary-present-prequeue','edit-reuse-production','foveated-upscaled','foveated-upscaled-sdr-dual','adaptive','adaptive-hardware','adaptive-native-ngx','adaptive-native-snippet','sr-runtime-dx11')][string[]]$BridgeCase = @(),
+    [ValidateNotNullOrEmpty()][string]$NativeFsr3Dx11SdkDirectory,
     [switch]$BuildOnly,
     [ValidateSet('Standard','Full','Acceptance')][string]$RetentionMode = $(if ($env:NR_NEXUS_TEST_RETENTION) { $env:NR_NEXUS_TEST_RETENTION } else { 'Standard' }),
     [switch]$SoftwareOnly
@@ -89,16 +91,19 @@ $sources = [ordered]@{
     'temporal-ffx-vulkan'='temporal_ffx_vulkan_limit_tests'
     'sr-policy'='sr_policy_tests'
     'sr-driver'='sr_driver_tests'
+    'sr-provider-resolution'='sr_provider_resolution_tests'
     'sr-ffx-dx12'='sr_ffx_dx12_tests'
+    'sr-ffx-vk'='sr_ffx_vk_tests'
     'sr-fsr2-dx12'='sr_fsr2_dx12_tests'
     'sr-fsr2-dx11'='sr_fsr2_dx11_tests'
-    'sr-compute-batch-dx11'='sr_compute_batch_dx11_tests'
-    'sr-fsr2-rhi-dx11'='sr_fsr2_rhi_dx11_tests'
+    'sr-fsr2-vk'='sr_fsr2_vk_tests'
+    'sr-fsr3-dx11'='sr_fsr3_dx11_tests'
     'sr-xess-dx12'='sr_xess_dx12_tests'
+    'sr-xess-vk'='sr_xess_vk_tests'
 }
 $executionPolicySuites = @('edit-reuse-policy','present-frame-policy','capability-policy')
 $dependencyCheckedSuites = $executionPolicySuites + @('adaptive-resolution')
-$macroSuites = @('fg-native','look-motion-ring','bridge-motion','dx11-present-native','adaptive-resolution','vulkan-control-mask','update','update-lifecycle','lastgasp','temporal-guides','temporal-submission','standalone-camera','standalone-xefg','standalone-vfg','temporal-media','temporal-opti-ffx','temporal-ffx-vulkan','sr-policy','sr-driver','sr-ffx-dx12','sr-fsr2-dx12','sr-fsr2-dx11','sr-compute-batch-dx11','sr-fsr2-rhi-dx11','sr-xess-dx12')
+$macroSuites = @('fg-native','look-motion-ring','bridge-motion','dx11-present-native','adaptive-resolution','vulkan-control-mask','update','update-lifecycle','lastgasp','temporal-guides','temporal-submission','standalone-camera','standalone-xefg','standalone-vfg','temporal-media','temporal-opti-ffx','temporal-ffx-vulkan','sr-policy','sr-driver','sr-provider-resolution','sr-ffx-dx12','sr-ffx-vk','sr-fsr2-dx12','sr-fsr2-dx11','sr-fsr2-vk','sr-fsr3-dx11','sr-xess-dx12','sr-xess-vk')
 if ($Suite -contains 'all') {
     $Suite = @($sources.Keys | Where-Object { $_ -notin @('vulkan-look-accumulation','dx11-present-native') -or $Suite -contains $_ })
 }
@@ -121,10 +126,17 @@ $presentEditNative = $NativeCase -contains 'nr-edit-reuse-present-native'
 if ($presentEditNative -and $SoftwareOnly) { throw 'Native NGX Present x2 requires a hardware D3D12 device.' }
 $srRuntimeDx12 = $NativeCase -contains 'sr-runtime-dx12'
 if ($srRuntimeDx12 -and $SoftwareOnly) { throw 'Native DLSS SR requires a hardware D3D12 device.' }
-if (($NativeFfxSrRuntimePath -or $NativeXessSrRuntimePath) -and -not $srRuntimeDx12) {
-    throw 'FFX and XeSS runtime inputs require -NativeCase sr-runtime-dx12.'
+$vulkanXess = $VulkanCase -eq 'sr-xess-provider-vk'
+if ($vulkanXess -and -not $NativeXessSrRuntimePath) {
+    throw 'sr-xess-provider-vk requires -NativeXessSrRuntimePath pointing to the Intel libxess.dll.'
 }
-if ($srRuntimeDx12) {
+if ($NativeFfxSrRuntimePath -and -not $srRuntimeDx12) {
+    throw '-NativeFfxSrRuntimePath requires -NativeCase sr-runtime-dx12.'
+}
+if ($NativeXessSrRuntimePath -and -not ($srRuntimeDx12 -or $vulkanXess)) {
+    throw '-NativeXessSrRuntimePath requires -NativeCase sr-runtime-dx12 or -VulkanCase sr-xess-provider-vk.'
+}
+if ($srRuntimeDx12 -or $vulkanXess) {
     . (Join-Path $PSScriptRoot 'project-paths.ps1')
     function Resolve-SrProviderRuntime([string]$Path, [string]$FileName, [string]$Publisher) {
         $resolved = Resolve-NexusProjectPath -Root $repositoryRoot -Path $Path
@@ -178,10 +190,44 @@ if (@($NativeCase | Where-Object {
 if ($VulkanCase -and $Suite -notcontains 'vulkan-control-mask') { throw '-VulkanCase requires -Suite vulkan-control-mask (or all).' }
 if ($VulkanNativeNgx -and $Suite -notcontains 'vulkan-control-mask') { throw '-VulkanNativeNgx requires -Suite vulkan-control-mask (or all).' }
 if ($VulkanNativeNgx -and $SoftwareOnly) { throw '-VulkanNativeNgx requires a native Vulkan GPU.' }
+$vulkanSr = $vulkanXess -or $VulkanCase -in @('sr-runtime-vk','sr-provider-vk')
+if ($vulkanSr -and -not $VulkanNativeNgx) { throw "$VulkanCase requires -VulkanNativeNgx." }
+$vkProviderInputs = @()
+if ($vulkanXess) { $vkProviderInputs += $NativeXessSrRuntimePath }
+if ($VulkanCase -eq 'sr-provider-vk') {
+    if (-not $VulkanFfxDirectory) { throw 'sr-provider-vk requires -VulkanFfxDirectory with the AMD loader and upscaler.' }
+    foreach ($dll in @('amd_fidelityfx_loader_vk.dll','amd_fidelityfx_upscaler_vk.dll')) {
+        $path = (Resolve-Path -LiteralPath (Join-Path $VulkanFfxDirectory $dll) -ErrorAction Stop).Path
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing Vulkan provider input: $dll" }
+        $vkProviderInputs += $path
+    }
+} elseif ($VulkanFfxDirectory) { throw '-VulkanFfxDirectory requires -VulkanCase sr-provider-vk.' }
 $bridgeCases = if ($BridgeCase.Count) { $BridgeCase }
     elseif ($SoftwareOnly) { @('', 'ordinary-present-prequeue') }
     else { @('') }
 $bridgeNativeNgx = @($bridgeCases | Where-Object { $_ -in @('adaptive-native-ngx','adaptive-native-snippet','sr-runtime-dx11') }).Count -gt 0
+if ($NativeFsr3Dx11SdkDirectory) {
+    if ($Suite -notcontains 'bridge-motion' -or $BridgeCase -notcontains 'sr-runtime-dx11') {
+        throw '-NativeFsr3Dx11SdkDirectory requires -Suite bridge-motion -BridgeCase sr-runtime-dx11.'
+    }
+    . (Join-Path $PSScriptRoot 'project-paths.ps1')
+    # A project or explicitly supplied same-volume SDK is a read-only compiler
+    # input. Only our linked test fixture is created in the output directory.
+    $sdkPath = [IO.Path]::GetFullPath($NativeFsr3Dx11SdkDirectory, $repositoryRoot)
+    if ([IO.Path]::GetPathRoot($sdkPath) -ine [IO.Path]::GetPathRoot($repositoryRoot)) {
+        throw 'The DX11 FidelityFX SDK must be on the same volume as the checkout.'
+    }
+    $NativeFsr3Dx11SdkDirectory = $sdkPath
+    $fsr3Libraries = @('backend_dx11','fsr3','fsr3upscaler','frameinterpolation','opticalflow') | ForEach-Object {
+        Resolve-NexusProjectPath -Root $NativeFsr3Dx11SdkDirectory -Path "libs/ffx_${_}_x64.lib"
+    }
+    $fsr3Headers = @('ffx_fsr3.h','ffx_interface.h','backends/dx11/ffx_dx11.h') | ForEach-Object {
+        Resolve-NexusProjectPath -Root $NativeFsr3Dx11SdkDirectory -Path "FidelityFX/host/$_"
+    }
+    foreach ($inputFile in ($fsr3Libraries + $fsr3Headers)) {
+        if (-not (Test-Path -LiteralPath $inputFile -PathType Leaf)) { throw "Missing DX11 FidelityFX input: $inputFile" }
+    }
+}
 if ($SoftwareOnly -and @($BridgeCase | Where-Object { $_ -in @('adaptive-hardware','adaptive-native-ngx','adaptive-native-snippet','sr-runtime-dx11') }).Count) {
     throw 'Explicit Bridge hardware cases conflict with -SoftwareOnly; no hardware or WARP fallback is permitted.'
 }
@@ -226,7 +272,7 @@ if ($usesNativeNgx) {
     if ($presentEditNative -and (-not $NativeNgxSrRuntimePath -or -not (Test-Path -LiteralPath $NativeNgxSrRuntimePath -PathType Leaf))) {
         throw 'Native NGX Present x2 requires the existing SR Runtime via -NativeNgxSrRuntimePath.'
     }
-    if (($resourceStrategyNative -or $foveatedNrNative -or $srRuntimeDx12) -and (-not $NativeNgxSrRuntimePath -or -not (Test-Path -LiteralPath $NativeNgxSrRuntimePath -PathType Leaf))) {
+    if (($resourceStrategyNative -or $foveatedNrNative -or $srRuntimeDx12 -or $vulkanSr) -and (-not $NativeNgxSrRuntimePath -or -not (Test-Path -LiteralPath $NativeNgxSrRuntimePath -PathType Leaf))) {
         throw 'The selected native NGX fixture requires the existing SR Runtime via -NativeNgxSrRuntimePath.'
     }
 }
@@ -242,7 +288,10 @@ if (@($Suite | Where-Object { $_ -in $productionHeaderSuites }).Count -gt 0) {
     if (-not $productionNgx) { throw 'Use the current Release build project containing the production NGX link input.' }
 }
 $vulkanGpuSuites = @('vulkan-control-mask','vulkan-look-accumulation')
-if (@($Suite | Where-Object { $_ -in $productionHeaderSuites -or $_ -in $vulkanGpuSuites -or $_ -eq 'temporal-ffx-vulkan' }).Count -gt 0) {
+# The FFX and FSR 2 fixtures share dispatch code across APIs. The Vulkan
+# provider fixtures use mock resources and run under -SoftwareOnly.
+$vulkanHeaderSuites = @('temporal-ffx-vulkan','sr-ffx-dx12','sr-ffx-vk','sr-fsr2-dx12','sr-fsr2-dx11','sr-fsr2-vk','sr-xess-vk')
+if (@($Suite | Where-Object { $_ -in $productionHeaderSuites -or $_ -in $vulkanGpuSuites -or $_ -in $vulkanHeaderSuites }).Count -gt 0) {
     if (-not $PSBoundParameters.ContainsKey('VulkanIncludeDirectory') -and -not $env:VULKAN_SDK) {
         $VulkanIncludeDirectory = & (Join-Path $PSScriptRoot 'setup-vulkan-headers.ps1')
     }
@@ -326,19 +375,23 @@ foreach ($item in $Suite) {
         $arguments += "/I$HostRoot/external/reshade/include"
     }
     $link = $libraries
-    if ($item -in @('sr-compute-batch-dx11','sr-fsr2-rhi-dx11')) { $link += 'd3dcompiler.lib' }
     if ($item -in @('temporal-ffx-vulkan','sr-policy','sr-driver')) { $link = @() }
     if ($item -eq 'sr-policy') { $arguments += "/I$HostRoot/external/DLSS/include" }
-    if ($item -in @('sr-fsr2-rhi-dx11','sr-ffx-dx12','sr-fsr2-dx12','sr-fsr2-dx11','sr-xess-dx12')) {
+    if ($item -in @('sr-provider-resolution','sr-ffx-dx12','sr-ffx-vk','sr-fsr2-dx12','sr-fsr2-dx11','sr-fsr2-vk','sr-fsr3-dx11','sr-xess-dx12','sr-xess-vk')) {
         $arguments += @('/DWIN32=1', "/I$HostRoot/external/gtl/include")
         $link += 'user32.lib'
     }
-    if ($item -eq 'sr-ffx-dx12' -or ($item -eq 'fg-native' -and $srRuntimeDx12)) {
-        if ((Test-Path -LiteralPath (Join-Path $FidelityFxIncludeDirectory 'ffx_api/ffx_upscale.h') -PathType Leaf) -and
-            (Test-Path -LiteralPath (Join-Path $FidelityFxIncludeDirectory 'ffx_api/dx12/ffx_api_dx12.h') -PathType Leaf)) {
+    if ($item -in @('sr-provider-resolution','sr-ffx-dx12','sr-ffx-vk') -or ($item -eq 'fg-native' -and $srRuntimeDx12)) {
+        $ffxHeaders = @('ffx_api/ffx_upscale.h')
+        if ($item -eq 'sr-ffx-vk') {
+            $ffxHeaders += @('ffx_api/vk/ffx_api_vk.h','ffx_api/ffx_framegeneration.h')
+        } elseif ($item -ne 'sr-provider-resolution') {
+            $ffxHeaders += 'ffx_api/dx12/ffx_api_dx12.h'
+        }
+        if (-not @($ffxHeaders | Where-Object { -not (Test-Path -LiteralPath (Join-Path $FidelityFxIncludeDirectory $_) -PathType Leaf) }).Count) {
             $arguments += "/I$([IO.Path]::GetFullPath($FidelityFxIncludeDirectory))"
             if ($item -eq 'fg-native') { $arguments += '/DNR_NEXUS_TEST_FFX_SR' }
-        } elseif ($item -eq 'sr-ffx-dx12' -or $NativeFfxSrRuntimePath) {
+        } elseif ($item -ne 'fg-native' -or $NativeFfxSrRuntimePath) {
             throw 'FFX SR tests require the pinned FidelityFX 1.1.4 public headers; prepare temporal dependencies first.'
         }
     }
@@ -383,6 +436,7 @@ foreach ($item in $Suite) {
     if ($item -in $dependencyCheckedSuites -or $item -in @('branding','sdr-policy','hdr-policy','scope','stage-plan','control-mask','temporal-guides')) { $link = @() }
     if ($item -in $productionHeaderSuites) {
         $arguments += @('/bigobj','/Gy','/Gw','/DNDEBUG','/DWIN32=1','/DRESHADE_ADDON=1')
+        if ($item -eq 'bridge-motion' -and $NativeFsr3Dx11SdkDirectory) { $arguments += '/DNR_NEXUS_TEST_FSR3_DX11_SDK' }
         $arguments += @($productionInputs.Includes | ForEach-Object { "/I$_" } | Where-Object { $_ -notin $arguments })
         $automaticNativeDev = $item -eq 'fg-native' -and @($NativeCase | Where-Object {
             $_ -in @('inline-restore-roi','nr-edit-reuse-contracts','nr-edit-reuse-native-contracts','native-frame-source',
@@ -452,6 +506,25 @@ foreach ($item in $Suite) {
         $inputPaths += @((Resolve-Path -LiteralPath $BuildProject).Path, (Resolve-Path -LiteralPath $ngxLink).Path)
     }
     $providerFixture = $null
+    $fsr3Fixture = $null
+    if ($item -eq 'bridge-motion' -and $NativeFsr3Dx11SdkDirectory) {
+        $fixtureSource = Join-Path $testRoot 'sr_fsr3_dx11_sdk.cpp'
+        $fsr3Fixture = Join-Path $directory 'nexus-test-fsr3-dx11.dll'
+        $fixtureObject = Join-Path $directory 'nexus-test-fsr3-dx11.obj'
+        $fixtureDependencies = Join-Path $directory 'nexus-test-fsr3-dx11.dependencies.json'
+        Register-TestCompilerOutput $directory -ObjectPath $fixtureObject -ExecutablePath $fsr3Fixture
+        Register-TestDisposable -Directory $directory -Path $fsr3Fixture -Kind 'sdk-test-image'
+        $fixtureArguments = @($common | Where-Object { $_ -ne '/MT' }) + @('/LD','/MD','/DNDEBUG',
+            "/I$NativeFsr3Dx11SdkDirectory", $fixtureSource, "/Fo$fixtureObject", "/Fe$fsr3Fixture",
+            '/sourceDependencies', $fixtureDependencies, '/link', '/INCREMENTAL:NO',
+            'd3d11.lib','dxgi.lib','dxguid.lib','uuid.lib','d3dcompiler.lib','user32.lib') + $fsr3Libraries
+        $fixtureArguments | ConvertTo-Json | Set-Content -LiteralPath "$directory/nexus-test-fsr3-dx11.arguments.json" -Encoding utf8
+        & $compiler @fixtureArguments *> (Join-Path $directory 'nexus-test-fsr3-dx11.compile.log')
+        if ($LASTEXITCODE -ne 0) { throw "Compile/link failed: $fsr3Fixture" }
+        $fsr3FixtureHash = (Get-FileHash -LiteralPath $fsr3Fixture).Hash
+        $inputPaths += @($fixtureSource) + $fsr3Libraries
+        $inputPaths += @((Get-Content -LiteralPath $fixtureDependencies -Raw | ConvertFrom-Json).Data.Includes)
+    }
     if ($item -eq 'temporal-opti-ffx') {
         $fixtureSource = Join-Path $testRoot 'temporal_opti_caller_fixture.cpp'
         $providerFixture = Join-Path $directory 'nexus-test-opti-caller.dll'
@@ -518,7 +591,7 @@ foreach ($item in $Suite) {
                 if ($case) { $bridgeArguments += "--$case"; $suffix = "-$case" }
                 if ($case -in @('adaptive-native-ngx','adaptive-native-snippet','sr-runtime-dx11')) {
                     $runtimeLink = Join-Path $directory 'nvngx_dlssnr.dll'
-                    $srRuntimeLink = Join-Path $directory 'nvngx_dlss.dll'
+                    $srRuntimeLink = Join-Path $directory 'NR-Nexus/nvngx_dlss.dll'
                     if ((Test-Path -LiteralPath $runtimeLink) -or (Test-Path -LiteralPath $srRuntimeLink)) {
                         throw 'Bridge native NGX Runtime link target already exists; no existing file is replaced.'
                     }
@@ -605,7 +678,7 @@ foreach ($item in $Suite) {
                         $runtimeInputs | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $directory 'temporal-runtime-inputs.json') -Encoding utf8
                     }
                     $runtimeLink = Join-Path $directory 'nvngx_dlssnr.dll'
-                    $srRuntimeLink = if ($NativeNgxSrRuntimePath) { Join-Path $directory 'nvngx_dlss.dll' } else { $null }
+                    $srRuntimeLink = if ($NativeNgxSrRuntimePath) { Join-Path $directory 'NR-Nexus/nvngx_dlss.dll' } else { $null }
                     $srLinked = $false
                     if (Test-Path -LiteralPath $runtimeLink) { throw "Runtime link target already exists: $runtimeLink" }
                     if ($srRuntimeLink -and (Test-Path -LiteralPath $srRuntimeLink)) { throw "Runtime link target already exists: $srRuntimeLink" }
@@ -634,7 +707,7 @@ foreach ($item in $Suite) {
                                 try {
                                     [void][IO.Directory]::CreateDirectory($variantDirectory)
                                     foreach ($inputPath in $linkedInputs) {
-                                        $childLink = Join-Path $variantDirectory ([IO.Path]::GetFileName($inputPath))
+                                        $childLink = Join-Path $variantDirectory ([IO.Path]::GetRelativePath($directory, $inputPath))
                                         Add-TestReadOnlyInputLink -Directory $directory -Source $inputPath -Destination $childLink
                                         $createdLinks.Add($childLink)
                                     }
@@ -852,7 +925,7 @@ foreach ($item in $Suite) {
             $depthShader = Join-Path $SourceRoot 'shaders/bridge_depth.cs_5_0.hlsl'
             Invoke-TestProcess $exe $directory 'test' @($depthShader, (Join-Path $SourceRoot 'shaders/bridge_motion.cs_5_0.hlsl'))
         } elseif ($item -eq 'vulkan-control-mask' -and $VulkanCase) {
-            Invoke-TestProcess $exe $directory $VulkanCase @("--$VulkanCase")
+            if (-not $vulkanSr) { Invoke-TestProcess $exe $directory $VulkanCase @("--$VulkanCase") }
         } elseif ($item -eq 'host-gui-dx12' -and $HostGuiShaderDirectory) {
             Invoke-TestProcess $exe $directory 'test' @($HostGuiShaderDirectory)
         } else {
@@ -879,11 +952,35 @@ foreach ($item in $Suite) {
         }
         if ($item -eq 'vulkan-control-mask' -and $VulkanNativeNgx) {
             $runtimeLink = Join-Path $directory 'nvngx_dlssnr.dll'
+            $srRuntimeLink = Join-Path $directory 'NR-Nexus/nvngx_dlss.dll'
             if (Test-Path -LiteralPath $runtimeLink) { throw "Runtime link target already exists: $runtimeLink" }
+            if ($vulkanSr -and (Test-Path -LiteralPath $srRuntimeLink)) { throw "SR Runtime link target already exists: $srRuntimeLink" }
+            $srLinked = $false
+            $vkProviderLinks = @()
             Add-TestReadOnlyInputLink -Directory $directory -Source $NativeNgxRuntimePath -Destination $runtimeLink -SharedFixtureRoot (Get-TestSharedNgxDepot)
             try {
-                Invoke-TestProcess $exe $directory 'native-ngx' @('--native-ngx', $NativeNgxProjectIdPath) -TimeoutMilliseconds 90000
+                $case = if ($vulkanSr) { $VulkanCase } else { 'native-ngx' }
+                $runtimeInputs = @($NativeNgxRuntimePath)
+                if ($vulkanSr) {
+                    Add-TestReadOnlyInputLink -Directory $directory -Source $NativeNgxSrRuntimePath -Destination $srRuntimeLink -SharedFixtureRoot (Get-TestSharedNgxDepot -SuperResolution)
+                    $srLinked = $true
+                    $runtimeInputs += $NativeNgxSrRuntimePath
+                }
+                foreach ($inputDll in $vkProviderInputs) {
+                    $inputLink = Join-Path $directory ([IO.Path]::GetFileName($inputDll))
+                    Add-TestReadOnlyInputLink -Directory $directory -Source $inputDll -Destination $inputLink
+                    $vkProviderLinks += $inputLink
+                    $runtimeInputs += $inputDll
+                }
+                $runtimeInputs | ForEach-Object {
+                    @{ path=$_; sha256=(Get-FileHash -LiteralPath $_).Hash }
+                } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $directory 'native-ngx-runtime-inputs.json') -Encoding utf8
+                Invoke-TestProcess $exe $directory $case @("--$case", $NativeNgxProjectIdPath) -TimeoutMilliseconds 90000
             } finally {
+                foreach ($inputLink in $vkProviderLinks) {
+                    Remove-TestReadOnlyInputLink -Directory $directory -Path $inputLink
+                }
+                if ($srLinked -and (Test-Path -LiteralPath $srRuntimeLink)) { Remove-TestReadOnlyInputLink -Directory $directory -Path $srRuntimeLink }
                 if (Test-Path -LiteralPath $runtimeLink) { Remove-TestReadOnlyInputLink -Directory $directory -Path $runtimeLink }
             }
         }
@@ -915,6 +1012,10 @@ foreach ($item in $Suite) {
         }
     }
     if ($item -in $dependencyCheckedSuites) { $result.dependency_policy = 'passed' }
+    if ($fsr3Fixture) {
+        if ((Get-FileHash -LiteralPath $fsr3Fixture).Hash -cne $fsr3FixtureHash) { throw "SDK fixture changed: $fsr3Fixture" }
+        $result['fsr3Dx11Fixture'] = @{ name = [IO.Path]::GetFileName($fsr3Fixture); sha256 = $fsr3FixtureHash }
+    }
     if ($providerFixture) {
         if ((Get-FileHash -LiteralPath $providerFixture).Hash -cne $providerFixtureHash) {
             throw "Test fixture DLL changed: $providerFixture"

@@ -359,7 +359,7 @@ inline int Run(const char* project_id_path, const char* shader_path) {
     Gpu gpu(true, W, H);
     nr_edit_reuse_present_native_cases::Runtime runtime(gpu, project_id_path);
     report["nr_runtime"] = {{"file_version", addon::direct_runtime_requirements.file_version}, {"sha256", addon::direct_runtime_sha256}};
-    const auto sr = addon::AddonDirectory() / "nvngx_dlss.dll";
+    const auto sr = renodx::addons::dlss5::sr::PreferredRuntimePath(addon::AddonDirectory());
     report["sr_runtime"] = {{"file_version", addon::ReadNrRuntimeRequirements(sr, gpu.device.Get()).file_version},
                             {"sha256", addon::ComputeRuntimeSha256(sr)}, {"role", "borrowed Core setup; no SR Evaluate in the measured service"}};
     ComPtr<IDXGIAdapter3> adapter;

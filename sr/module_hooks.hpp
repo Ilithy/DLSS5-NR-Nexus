@@ -36,7 +36,7 @@ struct ProviderCounters {
 // Each loaded copy needs its own dispatch and context lifetime. Backends
 // that also identify resources via a factory must attach that export in
 // the same transaction.
-template <size_t OptionalCount = 0, size_t PrimaryCount = 3, typename Dispatch = DispatchFn>
+template <size_t OptionalCount = 0, size_t PrimaryCount = 3, typename Dispatch = DispatchFn, typename Enabled = EnabledFn>
 struct ModuleHooks {
   static constexpr size_t MAX_MODULES = 8;
 
@@ -47,7 +47,7 @@ struct ModuleHooks {
     std::array<FARPROC, OptionalCount> optional{};
     Dispatch dispatch = nullptr;
     RetireFn retire = nullptr;
-    EnabledFn enabled = nullptr;
+    Enabled enabled{};
   };
 
   struct Call {
@@ -78,6 +78,15 @@ struct ModuleHooks {
     [[nodiscard]] Call Enter() noexcept {
       const std::shared_lock lock(mutex);
       return Call(table, &active);
+    }
+
+    bool Intact() const noexcept {
+      if (!table.module || detour_guard::ImageIdentity(table.module) != image) return false;
+      for (const auto& record : records) {
+        const auto head = detour_guard::Classify(record);
+        if (head != detour_guard::Head::kOurs && head != detour_guard::Head::kForeign) return false;
+      }
+      return true;
     }
 
     // The caller holds the installation lock and this slot's write lock.
@@ -118,33 +127,43 @@ struct ModuleHooks {
 #endif
   }
 
+  // Query exports have no context argument. Check the owning installation
+  // rather than treating the mere presence of a factory symbol as a binding.
+  Table Find(HMODULE module, uint64_t owner = 0) noexcept {
+    const std::shared_lock installation(mutex);
+    for (const auto& slot : slots) {
+      if (module && slot.table.module != module) continue;
+      if (owner && slot.table.generation != owner) continue;
+      if (slot.Intact()) return slot.table;
+    }
+    return {};
+  }
+
   // Called from the periodic module scan, including scans on which no SR
   // library remains. An unloaded provider has no Destroy callback to wait for.
-  template <typename ContextMap, typename Identify, typename SelectRetire = std::nullptr_t>
-  void Sweep(ContextMap* contexts, Source source, Identify identify, SelectRetire select_retire = nullptr) noexcept {
+  auto Sweep() noexcept {
     std::array<std::pair<uint64_t, RetireFn>, MAX_MODULES> dropped{};
     size_t count = 0;
     {
       const std::unique_lock installation(mutex);
       for (auto& slot : slots) {
         if (slot.table.module == nullptr) continue;
-        bool intact = detour_guard::ImageIdentity(slot.table.module) == slot.image;
-        for (const auto& record : slot.records) {
-          if (!intact) break;
-          const auto head = detour_guard::Classify(record);
-          intact = head == detour_guard::Head::kOurs || head == detour_guard::Head::kForeign;
-        }
-        if (intact) continue;
+        if (slot.Intact()) continue;
         const std::unique_lock lock(slot.mutex);
         if (slot.active.load(std::memory_order_acquire) != 0) continue;
         dropped[count++] = {slot.table.generation, slot.table.retire};
         slot.Detach();
       }
     }
+    return dropped;
+  }
+
+  template <typename ContextMap, typename Identify, typename SelectRetire = std::nullptr_t>
+  void Sweep(ContextMap* contexts, Source source, Identify identify, SelectRetire select_retire = nullptr) noexcept {
     // The SDK release can reenter hooks. Do not call it under the module
     // lock or a parallel-map callback, or allocate memory during cleanup.
-    for (size_t i = 0; i < count; ++i) {
-      const auto& [unloaded, retire] = dropped[i];
+    for (const auto& [unloaded, retire] : Sweep()) {
+      if (unloaded == 0) break;
       for (;;) {
         std::optional<typename ContextMap::key_type> stale;
         contexts->for_each([&](const auto& entry) {
@@ -167,10 +186,14 @@ struct ModuleHooks {
   }
 
   template <typename FindDetours>
-  bool Install(HMODULE module, Dispatch dispatch, RetireFn retire, EnabledFn enabled,
+  bool Install(HMODULE module, Dispatch dispatch, RetireFn retire, Enabled enabled,
                const std::array<const char*, PrimaryCount>& names, const std::array<const char*, OptionalCount>& optional_names,
                FindDetours find_detours) noexcept {
-    if (module == nullptr || dispatch == nullptr || retire == nullptr || enabled == nullptr) return false;
+    if (module == nullptr || enabled == nullptr) return false;
+    // Stateless SDK queries do not own a context or a dispatch callback.
+    if constexpr (!std::is_same_v<Dispatch, std::nullptr_t>) {
+      if (dispatch == nullptr || retire == nullptr) return false;
+    }
     const uint64_t image = detour_guard::ImageIdentity(module);
     if (image == 0) return false;
     Table candidate{.module = module, .dispatch = dispatch, .retire = retire, .enabled = enabled};

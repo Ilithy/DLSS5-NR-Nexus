@@ -21,6 +21,8 @@ namespace renodx::addons::dlss5::sr {
 struct DriverStatus {
   bool available = false;
   bool evaluated = false;
+  bool dll_loaded = false;
+  bool dll_selected = false;
   bool preset_overridden = false;
   bool quality_overridden = false;
   bool ratio_overridden = false;
@@ -67,6 +69,8 @@ inline DriverStatus ReadOverride(GetOverride read) noexcept {
   }
   if (result != 0) return {.result = result};
 
+  constexpr uint64_t DLL_LOADED = 1u << 3;
+  constexpr uint64_t DLL_SELECTED = 1u << 4;
   constexpr uint64_t PRESET = 1u << 5;
   constexpr uint64_t PERFORMANCE_MODE = 1u << 6;
   constexpr uint64_t RATIO = 1u << 7;
@@ -89,10 +93,15 @@ inline DriverStatus ReadOverride(GetOverride read) noexcept {
       .reported_mode = query.quality,
       .reported_ratio = query.ratio,
       .result = result};
+  if (status.failed) return status;
+  // DLL selection has its own SR feedback bits, even when RR also runs.
+  // Loading alone does not establish selection or identify an image path.
+  status.dll_loaded = (query.sr_mask & DLL_LOADED) != 0;
+  status.dll_selected = (query.sr_mask & DLL_SELECTED) != 0;
   // Rebuilding SR can clear the process-wide EVALUATE bit while NVAPI
   // continues to report the applied override. The caller separately checks
   // its live feature's Evaluate result. RR shares these value fields.
-  if (status.failed || status.ambiguous) return status;
+  if (status.ambiguous) return status;
   // A valid RenderPreset on evaluated SR is also reportable without an
   // override. "Latest" is a selector, not a model. Zero is a valid mode
   // (Performance), so only consume that field with explicit mode feedback.

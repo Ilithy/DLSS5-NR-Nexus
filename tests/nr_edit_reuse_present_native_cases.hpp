@@ -54,9 +54,9 @@ struct Runtime {
     Check(std::getline(project_id_file, project_id) && project_id.size() == 36,
           "read the existing isolated NGX ProjectID");
     const std::wstring runtime_directory = native::AddonDirectory().wstring();
-    const wchar_t* paths[]{runtime_directory.c_str()};
+    const renodx::addons::dlss5::sr::RuntimePaths paths(runtime_directory);
     NVSDK_NGX_FeatureCommonInfo info{};
-    info.PathListInfo = {paths, 1};
+    info.PathListInfo = paths.Info();
     info.LoggingInfo = {control_mask_gpu_cases::NativeNgxSdkLog, NVSDK_NGX_LOGGING_LEVEL_ON, true};
     const auto core_init = NVSDK_NGX_D3D12_Init_with_ProjectID(
         project_id.c_str(), NVSDK_NGX_ENGINE_TYPE_CUSTOM, "NR-Nexus-ControlMask-P0-offline-1",
@@ -401,7 +401,10 @@ void Run(Runtime& runtime, const Gpu& gpu, const Stats& stats, const PresentFram
     Check(length != 0 && length < buffer.size(), "ordinary Present x2 records the actual NGX module identity");
     const std::filesystem::path module_path(buffer.data());
     if (module != provider.core) {
-      Check(std::filesystem::equivalent(module_path, runtime_directory / module_path.filename()),
+      const auto expected = module == provider.nr_module
+                                ? runtime_directory / module_path.filename()
+                                : renodx::addons::dlss5::sr::PreferredRuntimePath(runtime_directory);
+      Check(std::filesystem::equivalent(module_path, expected),
             "ordinary Present x2 uses the supplied Runtime in the isolated test directory");
     }
     const auto sha256 = native::ComputeRuntimeSha256(module_path);

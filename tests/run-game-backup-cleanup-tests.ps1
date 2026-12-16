@@ -108,11 +108,11 @@ try {
     $bundle = Join-Path $root 'companion-fixture/bundle'
     $oldGame = Join-Path $root 'companion-fixture/installed'
     foreach ($dir in @($bundle, $oldGame)) {
-        [void][IO.Directory]::CreateDirectory((Join-Path $dir 'nexus-temporal'))
+        [void][IO.Directory]::CreateDirectory((Join-Path $dir 'NR-Nexus'))
     }
     $entry = Join-Path $bundle 'renodx-dlss5.addon64'
-    $candidate = Join-Path $bundle 'nexus-temporal/nexus-temporal.dll'
-    $original = Join-Path $oldGame 'nexus-temporal/nexus-temporal.dll'
+    $candidate = Join-Path $bundle 'NR-Nexus/nexus-temporal.dll'
+    $original = Join-Path $oldGame 'NR-Nexus/nexus-temporal.dll'
     [IO.File]::WriteAllText($candidate, 'synthetic fixture candidate')
     [IO.File]::WriteAllText($original, 'synthetic fixture original')
     $expect = @{sha256=(Get-FileHash -LiteralPath $candidate).Hash}
@@ -197,7 +197,7 @@ try {
     if (-not $inner) { throw 'Missing game/log finally block' }
     $restoreAndReport = [scriptblock]::Create(($inner.Finally.Statements.Extent.Text -join [char]10))
     & {
-        # Stage a changed companion, a matching XeLL and a changed XeFG. The second write then fails.
+        # Interrupt the XeFG write after staging the companion and private SR.
         $taskGame = $oldGame
         $taskRun = (New-Item -ItemType Directory -Path (Join-Path $root 'intel-restore')).FullName
         $taskReceiptPath = Join-Path $taskRun 'receipt.json'
@@ -206,18 +206,21 @@ try {
         $taskChanged = $false
         $taskOriginal = @($originalRecord)
         [IO.File]::WriteAllText($original, 'synthetic fixture original')
-        foreach ($dll in 'libxell.dll','libxess_fg.dll') {
-            $source = Join-Path $bundle "nexus-temporal/$dll"
-            $installed = Join-Path $oldGame "nexus-temporal/$dll"
+        $gameSr = Join-Path $oldGame 'nvngx_dlss.dll'
+        [IO.File]::WriteAllText($gameSr, 'game-owned SR')
+        foreach ($dll in 'nvngx_dlss.dll','libxell.dll','libxess_fg.dll') {
+            $source = Join-Path $bundle "NR-Nexus/$dll"
+            $installed = Join-Path $oldGame "NR-Nexus/$dll"
             $backup = Join-Path $taskRun $dll
             [IO.File]::WriteAllText($source, "candidate $dll")
             $initial = if ($dll -eq 'libxell.dll') { "candidate $dll" } else { "original $dll" }
             [IO.File]::WriteAllText($installed, $initial)
-            $intel = Get-FgAcceptanceCompanionPlan @{sha256=(Get-FileHash $source).Hash} $entry $oldGame $true $dll
-            $taskIntelPlans += $intel
-            if (-not $intel.reused) {
+            $runtime = Get-FgAcceptanceCompanionPlan @{sha256=(Get-FileHash $source).Hash} $entry $oldGame $true $dll
+            if ($dll -eq 'nvngx_dlss.dll') { $taskSrRuntimePlan = $runtime }
+            else { $taskIntelPlans += $runtime }
+            if (-not $runtime.reused) {
                 [IO.File]::WriteAllText($backup, $initial)
-                $taskOriginal += @{path=$installed; backup=$backup; sha256=$intel.original_sha256}
+                $taskOriginal += @{path=$installed; backup=$backup; sha256=$runtime.original_sha256}
             }
         }
         Assert-BackupTest ($taskIntelPlans[0].reused -and -not $taskIntelPlans[1].reused) 'Intel DLL reuse selection lost'
@@ -228,10 +231,13 @@ try {
         $taskReceipt = [ordered]@{isolated_addons=@(); test_exit_code=1; restored=$false}
         $interrupted = $false
         try { . $stageFiles } catch { $interrupted = $_.Exception.Message -match 'changed before installation' }
-        Assert-BackupTest ($interrupted -and (Get-FileHash $original).Hash -eq $plan.sha256) 'Interrupted Intel fixture did not exercise partial staging'
+        Assert-BackupTest ($interrupted -and (Get-FileHash $original).Hash -eq $plan.sha256 -and
+            (Get-FileHash $taskSrRuntimePlan.installed_path).Hash -eq $taskSrRuntimePlan.sha256) 'Interrupted Intel fixture did not exercise partial staging'
         . $restoreAndReport
         Assert-BackupTest ($taskReceipt.restored -and (Get-FileHash $original).Hash -eq $plan.original_sha256 -and
-            (Get-FileHash $installed).Hash -eq $intel.original_sha256) 'Partial Intel deployment left a changed companion behind'
+            (Get-FileHash $installed).Hash -eq $runtime.original_sha256 -and
+            (Get-FileHash $taskSrRuntimePlan.installed_path).Hash -eq $taskSrRuntimePlan.original_sha256 -and
+            [IO.File]::ReadAllText($gameSr) -ceq 'game-owned SR') 'Partial deployment left a changed private runtime or game SR behind'
     }
     $taskRun = (New-Item -ItemType Directory -Path (Join-Path $root 'failed-log-restore')).FullName
     $taskReceiptPath = Join-Path $taskRun 'receipt.json'

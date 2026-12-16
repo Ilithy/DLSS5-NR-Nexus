@@ -5,35 +5,64 @@
       "state": "ready",
       "intent": ["NRUnifiedDLSSSR", "NRDLSSSRPreset", "NRDLSSSRQuality"],
       "commands": [],
-      "producer": "The game supplies native NGX parameters, a DX12 FFX or XeSS dispatch, a legacy FSR 2 DX11 or DX12 backend, or a matching DX11 FSR 2 graph with verified resource edges.",
-      "consumer": "The original native call and translated DLSS SR share the same creation policy. A translated evaluation writes the caller's output on the original command list or immediate context.",
-      "success": "A supported dispatch selects a single writer. The active feature reports its creation request separately from verified driver override feedback.",
-      "refusal": "A failed evaluation cannot trigger a second writer. Missing, stale or ambiguous driver feedback cannot establish an effective preset.",
-      "fallback": "Disabled or unsupported translation retains the original upscaler. Returning from DLSS restarts the original history. OptiScaler keeps ownership of its public FFX entry.",
+      "producer": "The game supplies native NGX on DX11, DX12 or Vulkan, FFX or XeSS on DX12 or Vulkan, FSR 2 on DX11, DX12 or Vulkan, or FSR 3 on DX11. Supported resolution queries provide the game's original size or ratio.",
+      "consumer": "Native and translated DLSS SR share mode and preset settings. Translation evaluates once into the game's output on its immediate context, command list or command buffer. The native path reuses the game's evaluation.",
+      "success": "A supported dispatch selects one writer. Query responses and actual render dimensions remain distinct. Creation requests, NGX reports, driver overrides and the active runtime version each retain their own evidence.",
+      "refusal": "An attempted evaluation cannot trigger a second writer. A preferred search path cannot identify the loaded runtime. Missing or ambiguous feedback leaves the effective preset unknown.",
+      "fallback": "Disabled or unsupported requests retain the game's queries and upscaler. Returning from DLSS resets the original history. OptiScaler retains its public FFX entry.",
       "sources": [
+        ["dlssnr.hpp", "native_resolution_hooks::Install(family.api, slot, module);"],
+        ["dlssnr.hpp", "native_resolution_hooks::Release(family.api, slot);"],
+        ["sr/native_resolution_hooks.hpp", "return sr::native_resolution::GetOptimalSettings(parameters, real);"],
+        ["sr/native_resolution.hpp", "RecordSizeQuery(Source::NATIVE, requested, output, original, returned);"],
+        ["sr/render_size.hpp", "inline int RequestedQuality() noexcept"],
+        ["sr/render_size.hpp", "inline constexpr RenderExtent TargetRenderSize("],
+        ["dlssnr.hpp", "sr::provider_resolution::Install(module, Kind::FFX,"],
+        ["sr/fsr2.hpp", "provider_resolution::Install(module, provider_resolution::Kind::FSR2, internal::QueryEnabled)"],
+        ["sr/fsr3_dx11.hpp", "provider_resolution::Install(module, provider_resolution::Kind::FSR3, internal::Provider<true>::QueryEnabled)"],
+        ["sr/fsr3_dx11.hpp", "provider_resolution::Install(module, provider_resolution::Kind::FSR3_UPSCALER, internal::Provider<false>::QueryEnabled)"],
+        ["dlssnr.hpp", "sr::provider_resolution::Install(module, Kind::XESS,"],
+        ["sr/provider_resolution.hpp", "RecordRatioQuery(Source::FFX,"],
+        ["sr/provider_resolution.hpp", "RecordSizeQuery(Source::FFX,"],
+        ["sr/provider_resolution.hpp", "RecordSizeQuery(Source::XESS,"],
         ["dlssnr.hpp", "sr::ffx::Install("],
         ["dlssnr.hpp", "sr::fsr2::Install("],
-        ["dlssnr.hpp", "if (!temporal_backend::opti_ffx::OwnsPublicUpscaleEntry(module))"],
+        ["dlssnr.hpp", "sr::fsr3::dx11::Install("],
+        ["dlssnr.hpp", "!temporal_backend::opti_ffx::OwnsPublicUpscaleEntry(module)"],
         ["dlssnr.hpp", "sr::xess::Install("],
+        ["dlssnr.hpp", "sr::xess::vk::Install("],
         ["dlssnr.hpp", "sr::CallCreate(sr::Api::DX12,"],
         ["d3d11_bridge.hpp", "sr::CallCreate(sr::Api::DX11,"],
         ["vulkan_path.hpp", "sr::CallCreate(sr::Api::VULKAN,"],
         ["sr/policy.hpp", "ApplySettings(parameters, overrides);"],
         ["sr/policy.hpp", "inline void ObserveEvaluation("],
+        ["sr/policy.hpp", "request->runtime = ResolveRuntime("],
+        ["sr/runtime_identity.hpp", "inline RuntimeIdentity ResolveRuntime("],
+        ["sr/runtime_identity.hpp", "inline RuntimeIdentity ReadSessionRuntime("],
+        ["d3d11_bridge.hpp", "ConfirmNativeSrRuntime(sr_binding, ngx11_slot_module[Slot]"],
+        ["dlssnr.hpp", "ConfirmNativeSrRuntime(sr_binding, ngx_slot_module[Slot]"],
+        ["vulkan_path.hpp", "ConfirmNativeSrRuntime(sr_binding, feature_module, core)"],
+        ["sr/runtime_identity.hpp", "inline std::filesystem::path PreferredRuntimePath("],
+        ["sr/ngx_report.hpp", "inline void NVSDK_CONV ReceiveNgxLog("],
         ["sr/driver.hpp", "inline DriverStatus ReadOverride("],
         ["sr/ffx_dx12.hpp", "result = slot.dispatch("],
+        ["sr/ffx_dx12.hpp", "slot.dispatch.vk != nullptr"],
+        ["sr/ffx_vk.hpp", "inline bool Bind("],
         ["sr/fsr2.hpp", "return evaluate(frame);"],
         ["sr/fsr2_dx11.hpp", "inline bool MapFrame("],
         ["sr/fsr2_dx12.hpp", "inline bool MapFrame("],
+        ["sr/fsr2_vk.hpp", "inline bool MapFrame("],
         ["sr/fsr2_clock.hpp", "float Observe("],
-        ["sr/rhi_dx11.hpp", "const auto result = dispatch(frame);"],
-        ["sr/rhi_passes_dx11.hpp", "bool Resolve("],
-        ["sr/compute_batch_dx11.hpp", "bool Replay()"],
-        ["sr/ordered_compute_events_dx11.hpp", "inline void Register("],
-        ["sr/runtime_dx11.hpp", "const auto result = api.evaluate("],
+        ["sr/fsr3_dx11.hpp", "result = slot.dispatch(frame);"],
         ["sr/xess_dx12.hpp", "result = slot.dispatch("],
+        ["sr/xess_vk.hpp", "const auto result = slot.dispatch(frame);"],
+        ["sr/runtime_dx11.hpp", "params->Set(NVSDK_NGX_Parameter_Output, frame.output.resource);"],
+        ["sr/runtime_dx11.hpp", "const auto result = api.evaluate("],
         ["sr/runtime_dx12.hpp", "const auto result = dlss->EvaluateFeature("],
-        ["sr/runtime_dx12.hpp", ".output = frame.output.resource"]
+        ["sr/runtime_dx12.hpp", ".output = frame.output.resource"],
+        ["sr/runtime_vk.hpp", "Add(input.output, Input::OUTPUT,"],
+        ["sr/runtime_vk.hpp", "const auto result = owner::EvaluateBody("],
+        ["sr/runtime_vk.hpp", "return runtime->api.evaluate(input.command_buffer,"]
       ],
       "cases": [
         {
@@ -61,11 +90,27 @@
           }
         },
         {
+          "suite": "sr-provider-resolution", "name": "test", "log": "test", "existingTrace": true,
+          "receipt": "^SR PROVIDER SIZE PASS .+$",
+          "scenarios": ["provider-size-queries"],
+          "expect": {
+            "provider-size-queries": "^SR PROVIDER SIZE PASS ffx=2 fsr2=2 fsr3=2 xess=2$"
+          }
+        },
+        {
           "suite": "sr-ffx-dx12", "name": "test", "log": "test", "existingTrace": true,
           "receipt": "^SR FFX PASS .+$",
           "scenarios": ["ffx-dispatch"],
           "expect": {
             "ffx-dispatch": "^SR FFX PASS replaced=6 fallback=13 failed=2 retired=5$"
+          }
+        },
+        {
+          "suite": "sr-ffx-vk", "name": "test", "log": "test", "existingTrace": true,
+          "receipt": "^SR FFX Vulkan PASS .+$",
+          "scenarios": ["ffx-vulkan-dispatch"],
+          "expect": {
+            "ffx-vulkan-dispatch": "^SR FFX Vulkan PASS replaced=5 fallback=15 failed=1 retired=4 external=1$"
           }
         },
         {
@@ -85,19 +130,19 @@
           }
         },
         {
-          "suite": "sr-compute-batch-dx11", "name": "test", "log": "test", "existingTrace": true,
-          "receipt": "^PASS case=sr-compute-batch-dx11 evidence=WARP$",
-          "scenarios": ["dx11-prefix-replay"],
+          "suite": "sr-fsr2-vk", "name": "test", "log": "test", "existingTrace": true,
+          "receipt": "^SR FSR2 VK PASS .+$",
+          "scenarios": ["legacy-fsr2-vulkan"],
           "expect": {
-            "dx11-prefix-replay": "^PASS case=sr-compute-batch-dx11 evidence=WARP$"
+            "legacy-fsr2-vulkan": "^SR FSR2 VK PASS evidence=MOCK named=1 compact=1 fallback=1 reset=1 failed=1$"
           }
         },
         {
-          "suite": "sr-fsr2-rhi-dx11", "name": "test", "log": "test", "existingTrace": true,
-          "receipt": "^SR FSR2 RHI DX11 PASS .+$",
-          "scenarios": ["legacy-graph-dx11"],
+          "suite": "sr-fsr3-dx11", "name": "test", "log": "test", "existingTrace": true,
+          "receipt": "^SR FSR3 DX11 PASS .+$",
+          "scenarios": ["fsr3-dx11-combined-and-direct"],
           "expect": {
-            "legacy-graph-dx11": "^SR FSR2 RHI DX11 PASS evaluations=6 replay=6 failed=1 readback=1$"
+            "fsr3-dx11-combined-and-direct": "^SR FSR3 DX11 PASS replaced=8 combined=13 direct=9 failed=1 retired=7 readback=1$"
           }
         },
         {
@@ -114,6 +159,14 @@
           "scenarios": ["xess-execute"],
           "expect": {
             "xess-execute": "^SR XeSS PASS replaced=8 fallback=7 failed=1 retired=4$"
+          }
+        },
+        {
+          "suite": "sr-xess-vk", "name": "test", "log": "test", "existingTrace": true,
+          "receipt": "^SR XeSS Vulkan PASS .+$",
+          "scenarios": ["xess-vulkan-execute"],
+          "expect": {
+            "xess-vulkan-execute": "^SR XeSS Vulkan PASS replaced=6 fallback=10 failed=1 retired=4 dx12=1$"
           }
         }
       ]

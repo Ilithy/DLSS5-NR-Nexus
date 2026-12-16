@@ -163,7 +163,7 @@ NVIDIA VFG 倍率可用 `Client.set("NRIndependentVFGMultiplier", 3)` 调整。�
 `spatial_layout=center` 表示中心优先，`regular` 表示未请求空间取样，`path/guides/resource/size/retry` 表示对应回退。
 同一已完成记录带原始时间戳时才给 `gpu_total_us`，否则为 `null`；它是 NR 整链 GPU 时间，不是屏幕帧时间。
 
-候选需要同版本 temporal companion 时，见同一冻结目录的 `nexus-temporal/nexus-temporal.dll`。验收 manifest 可选 `candidate_temporal_companion.sha256`（该文件的 SHA-256）；只允许 `-RestoreInstallation` 且原位置已有该文件。原文件先备份到 D，哈希相同则直接复用。部署和退出恢复各自持有独占文件句柄完成原件核验、写入和哈希校验；部署断写时先还原，外部同期变化则保留当前文件和 D 备份。日志收集失败仍会做恢复，并在回执标记失败。未提供此项时沿用已安装版本。
+候选需要同版本 temporal companion 时，见同一冻结目录的 `NR-Nexus/nexus-temporal.dll`。验收 manifest 可选 `candidate_temporal_companion.sha256`（该文件的 SHA-256）；只允许 `-RestoreInstallation` 且原位置已有该文件。原文件先备份到 D，哈希相同则直接复用。部署和退出恢复各自持有独占文件句柄完成原件核验、写入和哈希校验；部署断写时先还原，外部同期变化则保留当前文件和 D 备份。日志收集失败仍会做恢复，并在回执标记失败。未提供此项时沿用已安装版本。
 
 在线更新使用 `Client.online_update(action, ...)` 或 `tools/dev_control.py ... online-update <action> [JSON值]`。`status` 读取更新快照，`check`、`download`、`choose_directory`、`open_directory`、`open_release` 调用玩家面板相同的正式业务入口；`auto_check` 接受布尔 `enabled`，`download_directory` 接受绝对目录 `directory`。命令请求受理与检查／下载完成分开查看，使用 `update.busy`、`check_state`、`download_state`、错误和 `completed_path` 跟踪结果。它不受 NR 开关或画质事务限制，设置由独立帧回调保存到 `[RenoDX.DLSS5.Update]`；DEV 只提供脚本通道，普通构建共用更新功能。
 
@@ -322,12 +322,6 @@ SDK成功和标记录制不等于屏幕像素确认，XeFG生成失败还可能�
 
 旧 FSR 2 的 `fsr2.dx11_interfaces`／`dx12_interfaces` 表示已确认的 SDK 后端。
 `raw_delta` 为游戏传入值，`frame_ms` 为提交给 DLSS 的毫秒值。对照同一上下文的连续帧间隔识别秒制。
-部分 DX11 游戏调用 FSR 2 只为构建渲染图，这时 `fsr2.forwarded` 仍会上升。
-核对同一窗口 `rhi_dx11.replaced` 和 `sr.successes` 的增量，检查 `queued`、`replays`、`failed` 和 `last_refusal`。
-每次完整接管暂存前六个计算 Pass，取最后锐化 Pass 的输出，执行前放弃则按原顺序回放。
-用 `client.set("NRUnifiedDLSSSR", False, confirm=True)` 关闭后，原图继续运行，`fsr2.graph_resets` 应停止增长。
-`client.sr_output_marker("compute_dx11")` 启用最多三帧的 DX11 计算观察，窗口限时两秒。
-在 ReShade 日志按 `SR_CS11` 的代次、帧和调度序号关联 CRC、资源槽及 FSR 常量样本。
 DEV 的 LastGasp 日志用 `[dx11]` 记录 NGX 创建、释放、换链和桥设备事件。按 PID 与退出标记分段，
 即使进程返回 0 也须检查其后的异常记录。切换窗口模式不能充当设备销毁凭据。
 
@@ -566,13 +560,14 @@ IME 等交互专项可在 `menu` 场景显式传 `-CaptureHoldSeconds 900`，只
 该组合在备份后临时请求关闭游戏的 RR、DLSS FG、XeFG 和 FSR FG，默认保持 HDR、分辨率和游戏原来的超分设置。
 `-SrProvider Game` 为默认值。指定 `FSR`、`XeSS` 或 `DLSS` 时，切换游戏的超分入口并选择该入口的质量档。
 例如 `-SrProvider XeSS -UnifiedSr -SrPreset 11 -SrQuality 3` 请求由 Nexus 用 DLSS SR 接管 XeSS，采用 K 预设和质量模式。
+`-UnifiedSr` 使用候选和安装目录中的 `NR-Nexus/nvngx_dlss.dll`，沿用伴件的备份与恢复流程，保留游戏根目录的同名文件。
 `-UnifiedSr:$false` 可显式关闭统一入口做对照。预设值 0／10／11／12／13 分别为继承、J、K、L、M。
 `-SrQuality` 的 0–6 分别为继承、性能、平衡、质量、超级性能、超级质量和 DLAA。未传的 Nexus 选项维持原值。
 退出后核对 `receipt.json` 的 `sr_test` 请求和游戏配置恢复哈希。实际执行者、设置生效值以及游戏使用的输出需另查运行回执。
 
 在上述任一超分入口追加 `-StandaloneXeFg3x -NrHookPoint 2 -NrPasses 1`，冷启动时开启单 Pass Present NR 和 Nexus 独立 XeFG 固定 3×。
 仅用游戏的运动与深度，关闭估算和动态倍率。即便游戏内补帧关闭，DLSS-G 插件仍可能参与交换链创建。核对启动日志的 `outcome` 和显示事件，游戏仍持有交换链时独立后端让行。该选项不能与 `-StartNrDisabled` 或独立 VFG 同用。
-候选清单须提供 `candidate_temporal_companion.sha256`。候选和已安装的 `nexus-temporal/` 中均需有伴件、`libxess_fg.dll` 和 `libxell.dll`。
+候选清单须提供 `candidate_temporal_companion.sha256`。候选和已安装的 `NR-Nexus/` 中均需有伴件、`libxess_fg.dll` 和 `libxell.dll`。
 入口按仓库锁定哈希核对候选 Intel DLL，已安装的同字节文件直接复用，其他版本在备份后临时替换并恢复。查看 `standalone_xefg_3x.intel_runtime`，再核对实际加载路径、原生输入标记与插帧显示。
 
 DEV 版的 `ReShade.log` 在独立 XeFG DX12 接收器切换全屏时记录 `Independent XeFG fullscreen`。`requested` 是游戏请求，`actual` 是物理交换链返回的独占状态，`set_result` 和 `query_result` 分别是设置和读回结果，无法读回时显示 `unavailable`。

@@ -19,6 +19,7 @@
 
 #include "../brand.h"
 #include "../direct_call.hpp"
+#include "../sr/ngx_report.hpp"
 
 namespace renodx::addons::dlss5::native_dlaa {
 
@@ -115,6 +116,7 @@ struct RuntimeDx12 {
   bool initialized_here = false;
   DeviceIdentityDx12 identify_device = nullptr;
   const void* device_identity = nullptr;
+  sr::RuntimeIdentity runtime_identity;
 
   const void* Identity(IUnknown* object) const {
     if (object == nullptr) return nullptr;
@@ -166,6 +168,7 @@ struct RuntimeDx12 {
       return {.result = Result::INVALID_INPUT, .reason = "unknown_device_identity"};
     }
     NVSDK_NGX_Result result = NVSDK_NGX_Result_Success;
+    sr::NgxLoadReport load(input.ownership == SessionOwnership::INITIALIZE_OWNED_DEVICE);
     if (input.ownership == SessionOwnership::INITIALIZE_OWNED_DEVICE) {
       progress("official_sr_initializing");
       // A self-assigned project GUID, not a title's numeric NVIDIA application ID.
@@ -194,6 +197,9 @@ struct RuntimeDx12 {
     }
     if (NVSDK_NGX_SUCCEED(result) && capability != nullptr) {
       result = capability->Get(NVSDK_NGX_Parameter_SuperSampling_Available, &available);
+      if (NVSDK_NGX_SUCCEED(result) && available != 0) {
+        runtime->runtime_identity = sr::ResolveRuntime(capability, load.runtime);
+      }
     }
     if (capability != nullptr) {
       api.destroy_parameters(capability);

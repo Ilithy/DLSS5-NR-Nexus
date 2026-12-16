@@ -1,6 +1,6 @@
 get_filename_component(nexus_temporal_root "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
 if(NOT TARGET nexus_temporal)
-  add_subdirectory("${nexus_temporal_root}/temporal" "${CMAKE_BINARY_DIR}/nexus-temporal")
+  add_subdirectory("${nexus_temporal_root}/temporal" "${CMAKE_BINARY_DIR}/NR-Nexus")
 endif()
 # Use with -DCMAKE_PROJECT_renodx_INCLUDE=<this file> in RenoDX's existing build.
 # Defer until its dlss5 target exists; no upstream CMake files are modified.
@@ -75,7 +75,7 @@ function(nr_nexus_apply_version)
   target_include_directories(nexus_temporal PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/dlss5.include/embed")
   add_dependencies(dlss5 nexus_temporal)
   add_custom_command(TARGET dlss5 POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:dlss5>/nexus-temporal"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:dlss5>/NR-Nexus"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
       "$<TARGET_FILE:nexus_temporal>"
       "${nexus_root}/.local/temporal/fidelityfx-v1.1.4/sdk/libs/pix/bin/x64/WinPixEventRuntime.dll"
@@ -85,13 +85,11 @@ function(nr_nexus_apply_version)
       "${nexus_root}/.local/temporal/msvc-crt-x64/vcruntime140_1.dll"
       "${nexus_root}/.local/temporal/intel-xess-v3.0.2/bin/libxess_fg.dll"
       "${nexus_root}/.local/temporal/intel-xess-v3.0.2/bin/libxell.dll"
-      "$<TARGET_FILE_DIR:dlss5>/nexus-temporal/"
+      "${nexus_root}/.local/temporal/nvidia-dlss-sr-v310.9.16/lib/Windows_x86_64/rel/nvngx_dlss.dll"
+      "$<TARGET_FILE_DIR:dlss5>/NR-Nexus/"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
       "${nexus_root}/.local/temporal/fidelityfx-v1.1.4/PrebuiltSignedDLL/amd_fidelityfx_dx12.dll"
-      "$<TARGET_FILE_DIR:dlss5>/nexus-temporal/nexus-ffx-dx12.dll"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-      "${nexus_root}/.local/temporal/nvidia-dlss-sr-v310.9.16/lib/Windows_x86_64/rel/nvngx_dlss.dll"
-      "$<TARGET_FILE_DIR:dlss5>/nvngx_dlss.dll")
+      "$<TARGET_FILE_DIR:dlss5>/NR-Nexus/nexus-ffx-dx12.dll")
   message(STATUS "NR Nexus: v${nexus_version}; loader: renodx-dlss5.addon64")
 endfunction()
 

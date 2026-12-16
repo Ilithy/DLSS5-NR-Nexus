@@ -51,7 +51,7 @@ static_assert(sizeof(Creation) == 152 && sizeof(Image) == 184);
 static_assert(sizeof(Dispatch) == 1560 && offsetof(Dispatch, reset) == 1336);
 
 bool enabled = true, fail = false, original_reset = false;
-int factory_status = 0, originals = 0, replacements = 0, failures = 0, retired = 0, wrong_api = 0;
+int factory_status = 0, originals = 0, replacements = 0, failures = 0, retired_count = 0, wrong_api = 0;
 sr::FrameDx11 accepted;
 
 bool Enabled() noexcept { return enabled; }
@@ -61,7 +61,7 @@ sr::DispatchResult Evaluate12(const sr::FrameDx12&) noexcept {
   return sr::DispatchResult::BYPASS;
 }
 void Retire11(sr::Source source, uintptr_t id) noexcept {
-  if (source == sr::Source::FFX && id == accepted.context && id != 0) ++retired;
+  if (source == sr::Source::FFX && id == accepted.context && id != 0) ++retired_count;
 }
 sr::DispatchResult Evaluate11(const sr::FrameDx11& frame) noexcept {
   accepted = frame;
@@ -157,12 +157,12 @@ int main() {
   factory_status = 1;
   CHECK(factory(&creation.backend, device.Get(), &context, sizeof(context)) == 1);
   CHECK(create(&context, &creation) == 0 && dispatch(&context, &graph) == 0 && originals == 2);
-  CHECK(destroy(&context) == 0 && retired == 0);
+  CHECK(destroy(&context) == 0 && retired_count == 0);
   factory_status = 0;
   CHECK(factory(&creation.backend, device.Get(), &context, sizeof(context)) == 0);
   ++creation.backend.callbacks[4];
   CHECK(create(&context, &creation) == 0 && dispatch(&context, &graph) == 0 && originals == 3);
-  CHECK(destroy(&context) == 0 && retired == 0);
+  CHECK(destroy(&context) == 0 && retired_count == 0);
   --creation.backend.callbacks[4];
   enabled = false;
   CHECK(create(&context, &creation) == 0 && dispatch(&context, &frame) == 0 && originals == 4);
@@ -202,8 +202,8 @@ int main() {
   const auto first = accepted.context;
   CHECK(dispatch(&context, &frame) == 0 && replacements == 2 && !accepted.reset);
   enabled = false;
-  CHECK(dispatch(&context, &frame) == 0 && originals == 8 && original_reset && !frame.reset && retired == 1);
-  CHECK(destroy(&context) == 0 && retired == 2);
+  CHECK(dispatch(&context, &frame) == 0 && originals == 8 && original_reset && !frame.reset && retired_count == 1);
+  CHECK(destroy(&context) == 0 && retired_count == 2);
   creation.flags = 2 | 32;
   enabled = true;
   CHECK(create(&context, &creation) == 0 && dispatch(&context, &frame) == 0 && originals == 9);
@@ -213,10 +213,10 @@ int main() {
         && accepted.motion.resource == high.Get());
   fail = true;
   CHECK(dispatch(&context, &frame) == sr::fsr2::abi::BACKEND_ERROR && failures == 1 && originals == 9);
-  CHECK(destroy(&context) == 0 && retired == 3 && wrong_api == 0 && context == 0);
+  CHECK(destroy(&context) == 0 && retired_count == 3 && wrong_api == 0 && context == 0);
   sr::fsr2::Sweep();
   sr::fsr2::Uninstall();
   CHECK(dispatch(&context, &frame) == 0 && originals == 10);
   std::printf("SR FSR2 DX11 PASS replaced=%d fallback=%d failed=%d retired=%d readback=%d\n",
-              replacements, originals, failures, retired, static_cast<int>(readback));
+              replacements, originals, failures, retired_count, static_cast<int>(readback));
 }

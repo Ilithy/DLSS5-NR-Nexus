@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -22,6 +23,7 @@
 
 #include "../brand.h"
 #include "../direct_call.hpp"
+#include "../sr/ngx_report.hpp"
 
 namespace renodx::addons::dlss5::native_dlaa {
 
@@ -158,6 +160,14 @@ struct RuntimeVk {
   PFN_vkGetFenceStatus fence_status = nullptr;
   uint32_t outputs = 0;
   bool initialized_here = false;
+  sr::RuntimeIdentity identity;
+  // A replayable recording can outlive the SDK session on this VkDevice.
+  // Test the token while holding the same NGX turn as the game's Init/Shutdown.
+  std::shared_ptr<std::atomic_bool> session_current;
+
+  bool Current() const noexcept {
+    return !session_current || session_current->load(std::memory_order_acquire);
+  }
 
   static StatusVk Create(const ApiVk& api, const InitializeVk& input, RuntimeVk** output) {
     if (output == nullptr || *output != nullptr || !api || input.instance == VK_NULL_HANDLE
@@ -174,6 +184,7 @@ struct RuntimeVk {
     const DirectCallScope direct;
     auto runtime = std::unique_ptr<RuntimeVk>(new (std::nothrow) RuntimeVk{.api = api, .device = input, .fence_status = fence_status});
     if (runtime == nullptr) return {.reason = "runtime_allocation_failed"};
+    sr::NgxLoadReport load;
     auto result = NVSDK_NGX_Result_Success;
     if (input.ownership == OwnershipVk::INITIALIZE_OWNED_DEVICE) {
       result = api.initialize(PROJECT_ID_VK, NVSDK_NGX_ENGINE_TYPE_CUSTOM, NR_NEXUS_NAME, input.application_data,
@@ -188,6 +199,7 @@ struct RuntimeVk {
     }
     if (NVSDK_NGX_SUCCEED(result) && capability != nullptr) {
       result = capability->Get(NVSDK_NGX_Parameter_SuperSampling_Available, &available);
+      runtime->identity = sr::ResolveRuntime(capability, load.runtime);
     }
     if (capability != nullptr) {
       api.destroy_parameters(capability);
@@ -212,8 +224,9 @@ struct RuntimeVk {
     const ngx_serial::PresentTurn turn(true);
     if (!turn.owns()) return {.result = ResultVk::BUSY, .reason = "ngx_busy"};
     const DirectCallScope direct;
-    const auto result = (runtime->initialized_here ? runtime->api.shutdown_device(runtime->device.device)
-                                                   : NVSDK_NGX_Result_Success);
+    const auto result = (runtime->initialized_here && runtime->Current()
+                             ? runtime->api.shutdown_device(runtime->device.device)
+                             : NVSDK_NGX_Result_Success);
     if (NVSDK_NGX_FAILED(result)) return {.sdk = result, .reason = "vulkan_session_shutdown_failed"};
     delete runtime;
     *value = nullptr;
@@ -358,6 +371,13 @@ struct ContextVk {
   bool reset_pending = true, pending_created = false;
 
   static StatusVk Create(RuntimeVk* runtime, const ConfigurationVk& config, ContextVk** output) {
+    return CreateConfigured(runtime, config, output, [](NVSDK_NGX_Parameter*) {});
+  }
+
+  // Size scratch after setting the actual output dimensions, preset and quality.
+  template <typename Configure>
+  static StatusVk CreateConfigured(RuntimeVk* runtime, const ConfigurationVk& config, ContextVk** output,
+                                   Configure configure) {
     if (runtime == nullptr || output == nullptr || *output != nullptr || config.width == 0 || config.height == 0) {
       return {.result = ResultVk::INVALID_INPUT, .reason = "invalid_vulkan_dlaa_configuration"};
     }
@@ -399,6 +419,7 @@ struct ContextVk {
       flags |= NVSDK_NGX_DLSS_Feature_Flags_AutoExposure;
     }
     params->Set(NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags, flags);
+    configure(params);
     size_t scratch_bytes = 0;
     result = runtime->api.scratch_size(NVSDK_NGX_Feature_SuperSampling, params, &scratch_bytes);
     if (NVSDK_NGX_FAILED(result)) {
@@ -491,6 +512,25 @@ struct ContextVk {
     const DirectCallScope direct;
     uses.push_back({.recording = frame.recording, .generation = frame.generation, .sequence = frame.sequence, .lifetime = frame.lifetime});
     auto& use = uses.back();
+    pending = frame.recording;
+    pending_created = feature == nullptr;
+    auto result = NVSDK_NGX_Result_Success;
+    if (feature == nullptr) {
+      result = runtime->api.create(frame.device, frame.commands, NVSDK_NGX_Feature_SuperSampling, parameters, &feature);
+    }
+    if (NVSDK_NGX_FAILED(result) || feature == nullptr) {
+      reset_pending = true;
+      return {.sdk = result, .reason = "vulkan_create_feature_failed"};
+    }
+    BindEvaluation(frame, use, configuration.width, configuration.height,
+                   reset_pending || frame.reset || frame.generation != generation || frame.sequence != sequence + 1);
+    result = runtime->api.evaluate(frame.commands, feature, parameters, nullptr);
+    use.evaluated = NVSDK_NGX_SUCCEED(result);
+    reset_pending = !use.evaluated;
+    return {.result = (use.evaluated ? ResultVk::READY : ResultVk::FAILED), .sdk = result, .reason = (use.evaluated ? nullptr : "vulkan_evaluate_feature_failed")};
+  }
+
+  void BindEvaluation(const FrameVk& frame, Use& use, uint32_t render_width, uint32_t render_height, bool reset) {
     const std::array<const ImageVk*, 6> images{&frame.color, &frame.output, &frame.depth,
                                                &frame.motion, &frame.exposure, &frame.bias_current_color};
     for (size_t index = 0; index < images.size(); ++index) {
@@ -505,16 +545,6 @@ struct ContextVk {
       resource.Resource.ImageViewInfo.Format = image.format;
       resource.ReadWrite = index == 1;
     }
-    pending = frame.recording;
-    pending_created = feature == nullptr;
-    auto result = NVSDK_NGX_Result_Success;
-    if (feature == nullptr) {
-      result = runtime->api.create(frame.device, frame.commands, NVSDK_NGX_Feature_SuperSampling, parameters, &feature);
-    }
-    if (NVSDK_NGX_FAILED(result) || feature == nullptr) {
-      reset_pending = true;
-      return {.sdk = result, .reason = "vulkan_create_feature_failed"};
-    }
     parameters->Set(NVSDK_NGX_Parameter_Color, static_cast<void*>(&use.resources[0]));
     parameters->Set(NVSDK_NGX_Parameter_Output, static_cast<void*>(&use.resources[1]));
     parameters->Set(NVSDK_NGX_Parameter_Depth, static_cast<void*>(&use.resources[2]));
@@ -528,8 +558,7 @@ struct ContextVk {
     parameters->Set(NVSDK_NGX_Parameter_Jitter_Offset_X, frame.jitter_x);
     parameters->Set(NVSDK_NGX_Parameter_Jitter_Offset_Y, frame.jitter_y);
     parameters->Set(NVSDK_NGX_Parameter_Sharpness, 0.f);
-    parameters->Set(NVSDK_NGX_Parameter_Reset, int(reset_pending || frame.reset
-                                                   || frame.generation != generation || frame.sequence != sequence + 1));
+    parameters->Set(NVSDK_NGX_Parameter_Reset, int(reset));
     parameters->Set(NVSDK_NGX_Parameter_FrameTimeDeltaInMsec, frame.delta_ms);
     parameters->Set(NVSDK_NGX_Parameter_DLSS_Pre_Exposure, frame.pre_exposure);
     parameters->Set(NVSDK_NGX_Parameter_DLSS_Exposure_Scale, frame.exposure_scale);
@@ -541,12 +570,8 @@ struct ContextVk {
     parameters->Set(NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_Y, frame.motion_y);
     parameters->Set(NVSDK_NGX_Parameter_DLSS_Output_Subrect_Base_X, frame.output_x);
     parameters->Set(NVSDK_NGX_Parameter_DLSS_Output_Subrect_Base_Y, frame.output_y);
-    parameters->Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, configuration.width);
-    parameters->Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, configuration.height);
-    result = runtime->api.evaluate(frame.commands, feature, parameters, nullptr);
-    use.evaluated = NVSDK_NGX_SUCCEED(result);
-    reset_pending = !use.evaluated;
-    return {.result = (use.evaluated ? ResultVk::READY : ResultVk::FAILED), .sdk = result, .reason = (use.evaluated ? nullptr : "vulkan_evaluate_feature_failed")};
+    parameters->Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, render_width);
+    parameters->Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, render_height);
   }
 
   // Submit once, then commit its actual unsignaled-to-signaled completion.
@@ -608,6 +633,14 @@ struct ContextVk {
 
   void Reset() noexcept { reset_pending = true; }
 
+  NVSDK_NGX_Result ReleaseParameters() {
+    if (parameters == nullptr || !runtime->Current()) return NVSDK_NGX_Result_Success;
+    const DirectCallScope direct;
+    const auto result = runtime->api.destroy_parameters(parameters);
+    if (NVSDK_NGX_SUCCEED(result)) parameters = nullptr;
+    return result;
+  }
+
   static StatusVk Destroy(ContextVk** value) {
     if (value == nullptr || *value == nullptr) return {.result = ResultVk::READY, .sdk = NVSDK_NGX_Result_Success};
     auto* context = *value;
@@ -618,17 +651,33 @@ struct ContextVk {
     }
     const ngx_serial::PresentTurn turn(true);
     if (!turn.owns()) return {.result = ResultVk::BUSY, .reason = "ngx_busy"};
+    return Release(value, false);
+  }
+
+  // Called under the NGX turn after the owner has retired all recordings.
+  // A device about to be destroyed gives us exactly one last opportunity
+  // to release the SDK objects and free our Vulkan scratch allocation.
+  static StatusVk Release(ContextVk** value, bool destroying_device) {
+    auto* context = *value;
     const DirectCallScope direct;
-    if (context->feature != nullptr) {
-      const auto result = context->runtime->api.release(context->feature);
-      if (NVSDK_NGX_FAILED(result)) return {.sdk = result, .reason = "vulkan_feature_release_failed"};
+    auto feature_result = NVSDK_NGX_Result_Success;
+    if (context->feature != nullptr && context->runtime->Current()) {
+      feature_result = context->runtime->api.release(context->feature);
+      if (NVSDK_NGX_FAILED(feature_result) && !destroying_device) {
+        return {.sdk = feature_result, .reason = "vulkan_feature_release_failed"};
+      }
       context->feature = nullptr;
     }
-    const auto result = context->runtime->api.destroy_parameters(context->parameters);
-    if (NVSDK_NGX_FAILED(result)) return {.sdk = result, .reason = "vulkan_parameter_release_failed"};
+    const auto result = context->ReleaseParameters();
+    if (NVSDK_NGX_FAILED(result) && !destroying_device) return {.sdk = result, .reason = "vulkan_parameter_release_failed"};
     --context->runtime->outputs;
     delete context;
     *value = nullptr;
+    if (NVSDK_NGX_FAILED(feature_result)) {
+      return {.sdk = feature_result, .reason = NVSDK_NGX_FAILED(result) ? "vulkan_feature_and_parameter_release_failed"
+                                                                        : "vulkan_feature_release_failed"};
+    }
+    if (NVSDK_NGX_FAILED(result)) return {.sdk = result, .reason = "vulkan_parameter_release_failed"};
     return {.result = ResultVk::READY, .sdk = result};
   }
 };

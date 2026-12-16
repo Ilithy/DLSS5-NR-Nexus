@@ -10,11 +10,13 @@
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include <DirectXPackedVector.h>
+#include <nvsdk_ngx_helpers.h>
 
 #include "../sr/runtime_dx11.hpp"
 
@@ -34,14 +36,23 @@ inline int Run(const char* project_id_path) {
   Check(input && std::getline(input, project_id) && project_id.size() == 36, "read the caller's test ProjectID");
   ComPtr<ID3D11Device> device;
   ComPtr<ID3D11DeviceContext> context, deferred;
-  Check(SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0,
+  // Passing a null list cannot request 11.1, which the DX11 FidelityFX
+  // backend needs for its full set of compute UAV slots.
+#if defined(NR_NEXUS_TEST_FSR3_DX11_SDK)
+  constexpr D3D_FEATURE_LEVEL levels[]{D3D_FEATURE_LEVEL_11_1};
+  constexpr auto level_count = UINT(std::size(levels));
+#else
+  constexpr const D3D_FEATURE_LEVEL* levels = nullptr;
+  constexpr UINT level_count = 0;
+#endif
+  Check(SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, levels, level_count,
                   D3D11_SDK_VERSION, &device, nullptr, &context)) && SUCCEEDED(device->CreateDeferredContext(0, &deferred)),
         "create the application's D3D11 hardware contexts");
   const auto* identity = renodx::utils::directx::NativeIdentity(device.Get());
   native::hooks_enabled = true;
-  native::d3d11_swapchain_seen = true;
-  native::d3d11_present_seen = true;
-  native::dx11_source = native::kDx11SourceNative;
+  native::d3d11_swapchain_seen = false;
+  native::d3d11_present_seen = false;
+  native::dx11_source = native::kDx11SourceAuto;
   native::hook_point = native::kHookUpscaled;
   native::enabled = false;
   native::stack_passes = 1;
@@ -54,10 +65,51 @@ inline int Run(const char* project_id_path) {
   native::look_mode = false;
   native::norm_governor = 0;
   native::dedupe_mode = addon::kDedupePerEvaluate;
-  native::InstallHooks();
-  Check(native::Dx11NativeRoute(), "production source selects D3D11");
+  native::InstallHooks(false, true);
+  Check(!native::Dx11NativeRoute(), "a D3D11 device alone does not determine the presentation route");
 
-  constexpr uint32_t WIDTH = 640, HEIGHT = 360, OUTPUT_WIDTH = 960, OUTPUT_HEIGHT = 540;
+  constexpr uint32_t OUTPUT_WIDTH = 960, OUTPUT_HEIGHT = 540;
+#if defined(NR_NEXUS_TEST_FSR3_DX11_SDK)
+  const auto module_path = native::AddonDirectory() / L"nexus-test-fsr3-dx11.dll";
+  const auto module = LoadLibraryExW(module_path.c_str(), nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+  Check(module != nullptr, "load the DX11 SDK fixture beside the executable");
+#endif
+  // The SDK appeared after device creation. Its first size query and
+  // context creation can both precede the application's first Present.
+  native::d3d11_swapchain_seen = true;
+  native::InstallHooks(false, true);
+  Check(native::Dx11NativeRoute() && !native::d3d11_present_seen, "swapchain scan selects native D3D11");
+#if defined(NR_NEXUS_TEST_FSR3_DX11_SDK)
+  using QueryFn = int (*)(uint32_t*, uint32_t*, uint32_t, uint32_t, uint32_t);
+  const auto query = reinterpret_cast<QueryFn>(GetProcAddress(module, "ffxFsr3GetRenderResolutionFromQualityMode"));
+  Check(query != nullptr, "bind the public FSR3 render size query");
+  const auto performance_size = [&](bool replace) {
+    sr::enabled = replace;
+    sr::RenderExtent result{};
+    constexpr uint32_t FSR3_PERFORMANCE = 3;
+    Check(query(&result.width, &result.height, OUTPUT_WIDTH, OUTPUT_HEIGHT, FSR3_PERFORMANCE) == 0,
+          "query FSR3 Performance at a fixed presentation resolution");
+    return result;
+  };
+  constexpr auto QUALITY = NVSDK_NGX_PerfQuality_Value_MaxQuality;
+  const auto saved_quality = sr::quality_mode.exchange(QUALITY + 1);
+  const auto original_size = performance_size(false);
+  const auto prior_query = sr::SizeQuerySnapshot(sr::Source::FFX);
+  const auto selected_size = performance_size(true);
+  const auto receipt = sr::SizeQuerySnapshot(sr::Source::FFX);
+  Check(original_size == sr::RenderExtent{480, 270} && selected_size == sr::RenderExtent{640, 360}
+            && receipt.size_queries == prior_query.size_queries + 1 && receipt.size_quality == QUALITY
+            && receipt.output == sr::RenderExtent{OUTPUT_WIDTH, OUTPUT_HEIGHT}
+            && receipt.original == original_size && receipt.returned == selected_size,
+        "production query replaces the SDK's Performance dimensions with the requested DLSS Quality dimensions");
+  sr::quality_mode = saved_quality;
+  const auto [WIDTH, HEIGHT] = selected_size;
+  std::cout << "D3D11 FSR3 query Performance=" << original_size.width << 'x' << original_size.height
+            << " Quality=" << WIDTH << 'x' << HEIGHT << " output=" << OUTPUT_WIDTH << 'x' << OUTPUT_HEIGHT << '\n';
+#else
+  constexpr uint32_t WIDTH = 640, HEIGHT = 360;
+#endif
+  native::d3d11_present_seen = true;
   constexpr auto FP16 = DXGI_FORMAT_R16G16B16A16_FLOAT;
   using Pixel = std::array<uint16_t, 4>;
   std::vector<Pixel> pixels(WIDTH * HEIGHT);
@@ -110,6 +162,32 @@ inline int Run(const char* project_id_path) {
   Check(sr::DispatchDx11(invalid) == sr::DispatchResult::BYPASS && !sr::HasDeviceDx11(identity),
         "reject non-UAV destinations before device startup");
   const std::vector<Pixel> blank(OUTPUT_WIDTH * OUTPUT_HEIGHT);
+  const auto check_bindings = [&] {
+    ComPtr<ID3D11ShaderResourceView> restored;
+    D3D11_PRIMITIVE_TOPOLOGY topology{};
+    context->PSGetShaderResources(5, 1, &restored);
+    context->IAGetPrimitiveTopology(&topology);
+    Check(restored.Get() == game_srv.Get() && topology == D3D11_PRIMITIVE_TOPOLOGY_LINESTRIP,
+          "both the game resource and input assembler state survive NGX");
+  };
+  const auto read_output = [&] {
+    context->CopyResource(readback.Get(), output.Get());
+    std::vector<Pixel> image(blank.size());
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    Check(SUCCEEDED(context->Map(readback.Get(), 0, D3D11_MAP_READ, 0, &mapped)), "read the next application copy");
+    for (size_t row = 0; row < OUTPUT_HEIGHT; ++row) {
+      std::memcpy(image.data() + row * OUTPUT_WIDTH, static_cast<uint8_t*>(mapped.pData) + row * mapped.RowPitch,
+                  OUTPUT_WIDTH * sizeof(Pixel));
+    }
+    context->Unmap(readback.Get(), 0);
+    const auto sample = [&](size_t x) {
+      const auto& pixel = image[OUTPUT_WIDTH * (OUTPUT_HEIGHT / 2) + x];
+      return DirectX::PackedVector::XMConvertHalfToFloat(pixel[0]) - DirectX::PackedVector::XMConvertHalfToFloat(pixel[1]);
+    };
+    Check(sample(OUTPUT_WIDTH / 4) > 0 && sample(OUTPUT_WIDTH * 3 / 4) < 0,
+          "application texture contains the red and green halves at output resolution");
+    return image;
+  };
   const auto run = [&](bool startup) {
     context->UpdateSubresource(output.Get(), 0, nullptr, blank.data(), UINT(OUTPUT_WIDTH * sizeof(Pixel)), 0);
     const auto before = sr::Snapshot();
@@ -129,28 +207,8 @@ inline int Run(const char* project_id_path) {
               && observed.render_width == WIDTH && observed.render_height == HEIGHT
               && observed.output_width == OUTPUT_WIDTH && observed.output_height == OUTPUT_HEIGHT,
           "a single D3D11 dispatch carries the shared settings and original dimensions");
-    ComPtr<ID3D11ShaderResourceView> restored;
-    D3D11_PRIMITIVE_TOPOLOGY topology{};
-    context->PSGetShaderResources(5, 1, &restored);
-    context->IAGetPrimitiveTopology(&topology);
-    Check(restored.Get() == game_srv.Get() && topology == D3D11_PRIMITIVE_TOPOLOGY_LINESTRIP,
-          "both the game resource and input assembler state survive NGX");
-    context->CopyResource(readback.Get(), output.Get());
-    std::vector<Pixel> image(blank.size());
-    D3D11_MAPPED_SUBRESOURCE mapped{};
-    Check(SUCCEEDED(context->Map(readback.Get(), 0, D3D11_MAP_READ, 0, &mapped)), "read the next application copy");
-    for (size_t row = 0; row < OUTPUT_HEIGHT; ++row) {
-      std::memcpy(image.data() + row * OUTPUT_WIDTH, static_cast<uint8_t*>(mapped.pData) + row * mapped.RowPitch,
-                  OUTPUT_WIDTH * sizeof(Pixel));
-    }
-    context->Unmap(readback.Get(), 0);
-    const auto sample = [&](size_t x) {
-      const auto& pixel = image[OUTPUT_WIDTH * (OUTPUT_HEIGHT / 2) + x];
-      return DirectX::PackedVector::XMConvertHalfToFloat(pixel[0]) - DirectX::PackedVector::XMConvertHalfToFloat(pixel[1]);
-    };
-    Check(sample(OUTPUT_WIDTH / 4) > 0 && sample(OUTPUT_WIDTH * 3 / 4) < 0,
-          "application texture contains the red and green halves at output resolution");
-    return image;
+    check_bindings();
+    return read_output();
   };
   run(true);
   const auto first = sr::Snapshot();
@@ -165,17 +223,163 @@ inline int Run(const char* project_id_path) {
   sr::RetireDx11(frame.source, frame.context);
   sr::CollectDx11();
   Check(!sr::Snapshot().active && native::create_contracts.empty(), "completed streams retire on the D3D11 fence");
+#if defined(NR_NEXUS_TEST_FSR3_DX11_SDK)
+  // Use the warmed device, but a fresh SDK-owned context. None of the
+  // three calls below submits a synthetic FrameDx11 to the translator.
+  using PrepareFn = int (*)(ID3D11DeviceContext*, ID3D11Texture2D*, ID3D11Texture2D*, ID3D11Texture2D*,
+                            ID3D11Texture2D*, void**, const void**);
+  using DispatchFn = int (*)(void*, const void*);
+  using DestroyFn = int (*)(void*);
+  const auto prepare = reinterpret_cast<PrepareFn>(GetProcAddress(module, "NexusPrepareFsr3Dx11"));
+  const auto dispatch = reinterpret_cast<DispatchFn>(GetProcAddress(module, "ffxFsr3ContextDispatchUpscale"));
+  const auto destroy = reinterpret_cast<DestroyFn>(GetProcAddress(module, "ffxFsr3ContextDestroy"));
+  Check(prepare && dispatch && destroy && GetProcAddress(module, "ffxGetInterfaceDX11")
+            && GetProcAddress(module, "ffxFsr3ContextCreate"), "bind real FidelityFX SDK exports");
+  sr::enabled = false;
+  sr::quality_mode = QUALITY + 1;
+  for (auto* input_texture : {color.Get(), motion.Get(), depth.Get()}) {
+    D3D11_TEXTURE2D_DESC input_desc{};
+    input_texture->GetDesc(&input_desc);
+    Check(input_desc.Width == selected_size.width && input_desc.Height == selected_size.height,
+          "allocate all three input textures at the size returned by the SDK query");
+  }
+  void* effect = nullptr;
+  const void* request = nullptr;
+  Check(prepare(context.Get(), color.Get(), motion.Get(), depth.Get(), output.Get(), &effect, &request) == 0
+            && effect && request, "create the real FSR3 upscaling-only effect");
+  sr::fsr3::abi::Parameters region{};
+  std::memcpy(&region, static_cast<const std::byte*>(request) + offsetof(sr::fsr3::abi::Dispatch, values), sizeof(region));
+  Check(region.render.width == WIDTH && region.render.height == HEIGHT
+            && region.upscale.width == OUTPUT_WIDTH && region.upscale.height == OUTPUT_HEIGHT,
+        "the SDK dispatch consumes the queried input region and keeps the presentation size");
+  const auto submit = [&](bool replace) {
+    sr::enabled = replace;
+    context->ClearState();
+    context->UpdateSubresource(output.Get(), 0, nullptr, blank.data(), UINT(OUTPUT_WIDTH * sizeof(Pixel)), 0);
+    context->PSSetShaderResources(5, 1, game_srv.GetAddressOf());
+    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_LINESTRIP);
+    ++native::present_generation;
+    const auto prior = sr::Snapshot();
+    Check(dispatch(effect, request) == 0, "dispatch through the FSR3 SDK boundary");
+    const auto observed = sr::Snapshot();
+    std::cout << "D3D11 FSR3 sdk replace=" << replace << " evaluations=" << observed.evaluations - prior.evaluations
+              << " successes=" << observed.successes - prior.successes << '\n';
+    Check(observed.evaluations == prior.evaluations + replace && observed.successes == prior.successes + replace,
+          "exactly one NGX evaluation on takeover and none on pass-through");
+    if (replace) {
+      check_bindings();
+      Check(observed.active && observed.api == sr::Api::DX11 && observed.source == sr::Source::FFX
+                && observed.create_preset == int(sr::preset.load()) && observed.create_quality == NVSDK_NGX_PerfQuality_Value_MaxQuality
+                && observed.render_width == WIDTH && observed.render_height == HEIGHT
+                && observed.output_width == OUTPUT_WIDTH && observed.output_height == OUTPUT_HEIGHT,
+            "the FSR3 takeover preserves the input rectangle, output rectangle and unified settings");
+      const auto& streams = sr::internal::registry11.devices->front().streams;
+      Check(streams.size() == 1 && streams.front().parameters, "one live translated FSR3 stream");
+      const auto* parameters = streams.front().parameters;
+      Check(addon::bridge::GetD3D11Resource(parameters, NVSDK_NGX_Parameter_Color) == color.Get()
+                && addon::bridge::GetD3D11Resource(parameters, NVSDK_NGX_Parameter_MotionVectors) == motion.Get()
+                && addon::bridge::GetD3D11Resource(parameters, NVSDK_NGX_Parameter_Depth) == depth.Get()
+                && addon::bridge::GetD3D11Resource(parameters, NVSDK_NGX_Parameter_Output) == output.Get(),
+            "the NGX parameters reference the SDK's original textures");
+    }
+    return read_output();
+  };
+  const auto sdk_before = submit(false);
+  const auto translated = submit(true);
+  const auto sdk_after = submit(false);
+  Check(performance_size(false) == original_size, "disabling conversion restores the SDK size recommendation");
+  sr::quality_mode = saved_quality;
+  Check(sdk_before != translated && sdk_after != translated, "the downstream copy distinguishes both SDK controls from DLSS");
+  context->ClearState();
+  Check(destroy(effect) == 0, "release the SDK context after all three downstream reads");
+  sr::CollectDx11();
+  Check(!sr::Snapshot().active && native::create_contracts.empty()
+            && sr::internal::registry11.devices->front().streams.empty(), "no pending SR resources after the fallback and destroy");
+  sr::provider_resolution::Uninstall();
+  sr::fsr3::dx11::Uninstall();
+  Check(FreeLibrary(module), "release the FSR3 test image after hook removal");
+  sr::enabled = true;
+  context->PSSetShaderResources(5, 1, game_srv.GetAddressOf());
+  context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_LINESTRIP);
+  std::cout << "D3D11 FSR3 SDK 640x360->960x540 OFF_ON_OFF=passed ngx=0,1,0 application_reads=3\n";
+#endif
   Check(!native::bridge_nr_init_generation && native::Shutdown(false) && !sr::HasDeviceDx11(identity),
         "a self-managed SR-only session has no bridge NR context to close");
 
   const auto& directory = native::AddonDirectory();
-  const wchar_t* paths[]{directory.c_str()};
-  const NVSDK_NGX_FeatureCommonInfo common{.PathListInfo = {paths, 1},
+  const sr::RuntimePaths paths(directory);
+  const NVSDK_NGX_FeatureCommonInfo common{.PathListInfo = paths.Info(),
       .LoggingInfo = {+[](const char*, NVSDK_NGX_Logging_Level, NVSDK_NGX_Feature) {}, NVSDK_NGX_LOGGING_LEVEL_ON, true}};
   Check(NVSDK_NGX_SUCCEED(NVSDK_NGX_D3D11_Init_with_ProjectID(project_id.c_str(), NVSDK_NGX_ENGINE_TYPE_CUSTOM,
               "Nexus-SR-fixture", directory.c_str(), device.Get(), &common)), "the game opens its own NGX session");
   native::InstallHooks();
   sr::preset = 11;
+  // Exercise the game's own SDK entry points before a translated stream
+  // has a chance to query the session's capability map.
+  sr::RuntimeIdentity native_version;
+  try {
+    NVSDK_NGX_Parameter* allocated = nullptr;
+    Check(NVSDK_NGX_SUCCEED(NVSDK_NGX_D3D11_AllocateParameters(&allocated)) && allocated,
+          "game allocates an empty D3D11 parameter map");
+    std::unique_ptr<NVSDK_NGX_Parameter, decltype(&NVSDK_NGX_D3D11_DestroyParameters)> parameters(
+        allocated, &NVSDK_NGX_D3D11_DestroyParameters);
+    const auto has_sr_callback = [&] {
+      for (const auto* key : {NVSDK_NGX_Parameter_DLSSOptimalSettingsCallback, NVSDK_NGX_Parameter_DLSSGetStatsCallback}) {
+        void* callback = nullptr;
+        if (NVSDK_NGX_SUCCEED(allocated->Get(key, &callback)) && callback) return true;
+      }
+      return false;
+    };
+    Check(!has_sr_callback(), "AllocateParameters omits both SR callbacks");
+    context->ClearState();
+    context->UpdateSubresource(output.Get(), 0, nullptr, blank.data(), UINT(OUTPUT_WIDTH * sizeof(Pixel)), 0);
+    ++native::present_generation;
+    const auto prior = sr::Snapshot();
+    NVSDK_NGX_DLSS_Create_Params creation{
+        .Feature = {WIDTH, HEIGHT, OUTPUT_WIDTH, OUTPUT_HEIGHT, NVSDK_NGX_PerfQuality_Value_MaxQuality},
+        .InFeatureCreateFlags = NVSDK_NGX_DLSS_Feature_Flags_IsHDR | NVSDK_NGX_DLSS_Feature_Flags_AutoExposure
+                                | NVSDK_NGX_DLSS_Feature_Flags_MVLowRes,
+        .InEnableOutputSubrects = true};
+    NVSDK_NGX_Handle* created = nullptr;
+    Check(NVSDK_NGX_SUCCEED(NGX_D3D11_CREATE_DLSS_EXT(context.Get(), &created, allocated, &creation)) && created,
+          "game creates native D3D11 SR through the public SDK");
+    std::unique_ptr<NVSDK_NGX_Handle, decltype(&NVSDK_NGX_D3D11_ReleaseFeature)> feature(
+        created, &NVSDK_NGX_D3D11_ReleaseFeature);
+    const auto binding = native::create_contracts.at(created).sr_binding;
+    Check(!has_sr_callback() && binding.token == prior.creates + 1 && binding.source == sr::Source::NATIVE
+              && binding.api == sr::Api::DX11 && binding.create_preset == 11
+              && binding.create_quality == NVSDK_NGX_PerfQuality_Value_MaxQuality,
+          "the native create keeps the game's map free of capability callbacks and uses the shared preset");
+    NVSDK_NGX_D3D11_DLSS_Eval_Params evaluation{
+        .Feature = {color.Get(), output.Get()}, .pInDepth = depth.Get(), .pInMotionVectors = motion.Get(),
+        .InJitterOffsetX = frame.jitter_x, .InJitterOffsetY = frame.jitter_y,
+        .InRenderSubrectDimensions = {WIDTH, HEIGHT}, .InReset = 1, .InFrameTimeDeltaInMsec = frame.frame_time_ms};
+    Check(NVSDK_NGX_SUCCEED(NGX_D3D11_EVALUATE_DLSS_EXT(context.Get(), created, allocated, &evaluation)),
+          "game evaluates the same native feature once");
+    read_output();
+    const auto observed = sr::Snapshot();
+    native_version = observed.runtime;
+    std::cout << "D3D11 SR native allocated_callbacks=0 creates=" << observed.creates - prior.creates
+              << " evaluations=" << observed.evaluations - prior.evaluations << " successes=" << observed.successes - prior.successes
+              << " version=" << native_version.major << '.' << native_version.minor << '.' << native_version.patch << '.'
+              << native_version.revision << " evidence=" << static_cast<unsigned>(native_version.evidence) << std::endl;
+    Check(observed.active && observed.token == binding.token && observed.creates == prior.creates + 1
+              && observed.evaluations == prior.evaluations + 1 && observed.successes == prior.successes + 1
+              && native_version && native_version.evidence == sr::RuntimeEvidence::CALLBACK_IMAGE
+              && native_version == binding.runtime && !sr::HasDeviceDx11(identity),
+          "one successful native evaluation retains its creation's Core callback identity without translation");
+    Check(NVSDK_NGX_SUCCEED(NVSDK_NGX_D3D11_ReleaseFeature(feature.release())) && !sr::Snapshot().active
+              && native::create_contracts.empty(), "retire the native feature through the game SDK");
+    Check(NVSDK_NGX_SUCCEED(NVSDK_NGX_D3D11_DestroyParameters(parameters.release())),
+          "release the game's original allocated map");
+  } catch (...) {
+    native::Shutdown(false);
+    NVSDK_NGX_D3D11_Shutdown1(device.Get());
+    throw;
+  }
+  context->ClearState();
+  context->PSSetShaderResources(5, 1, game_srv.GetAddressOf());
+  context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_LINESTRIP);
   const auto original = run(true);
   const auto borrowed = sr::Snapshot();
   const auto& owner = sr::internal::registry11.devices->front();
@@ -227,9 +431,12 @@ inline int Run(const char* project_id_path) {
             && !native::direct_device && native::owned_original_nr_module == nr_image,
         "release translated streams and NR while the application continues");
   NVSDK_NGX_Parameter* capability = nullptr;
-  Check(NVSDK_NGX_SUCCEED(NVSDK_NGX_D3D11_GetCapabilityParameters(&capability)) && capability != nullptr
-            && NVSDK_NGX_SUCCEED(NVSDK_NGX_D3D11_DestroyParameters(capability)), "the caller still owns its Core");
+  Check(NVSDK_NGX_SUCCEED(NVSDK_NGX_D3D11_GetCapabilityParameters(&capability)) && capability,
+        "the caller still owns its Core");
+  const auto caller_version = sr::ResolveRuntime(capability);
+  Check(NVSDK_NGX_SUCCEED(NVSDK_NGX_D3D11_DestroyParameters(capability)), "game releases its capability map");
   Check(NVSDK_NGX_SUCCEED(NVSDK_NGX_D3D11_Shutdown1(device.Get())), "only the game closes its own session");
+  Check(caller_version == native_version, "the unhooked caller's capability map confirms the native SR version");
   std::cout << "D3D11 SR actual_calls=" << sr::Snapshot().evaluations << " NR bridge_copies="
             << native::bridge_waits11.load() - copies << " independent_nr_context=" << independent << '\n';
   std::cout << "PASS case=sr-runtime-dx11 evidence=NATIVE_NGX+NATIVE_GPU\n";

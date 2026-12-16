@@ -47,11 +47,13 @@ int32_t GetInterfaceDx12(abi::Interface* output, ID3D12Device* device, void* scr
   return result;
 }
 
-inline uintptr_t Lookup(const abi::Creation& request) noexcept {
+inline uintptr_t Lookup(const abi::Creation& request, uint64_t* generation = nullptr) noexcept {
   ID3D12Device* device = nullptr;
   interfaces.for_each([&](const auto& pair) {
     const auto& backend = pair.second;
-    if (backend.device == request.device && backend.callbacks == request.backend.callbacks) device = backend.device;
+    if (backend.device != request.device || backend.callbacks != request.backend.callbacks) return;
+    device = backend.device;
+    if (generation) *generation = pair.first;
   });
   return device == nullptr ? 0 : reinterpret_cast<uintptr_t>(utils::directx::NativeIdentity(device));
 }

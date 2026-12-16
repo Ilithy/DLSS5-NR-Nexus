@@ -57,7 +57,8 @@ int32_t GetInterface(abi::Interface* output, ID3D11Device* device, void* scratch
 
 }  // namespace internal
 
-inline bool Lookup(const abi::Creation& request, uintptr_t* device, DispatchFnDx11* dispatch, RetireFn* retire) noexcept {
+inline bool Lookup(const abi::Creation& request, uintptr_t* device, DispatchFnDx11* dispatch, RetireFn* retire,
+                   uint64_t* generation = nullptr) noexcept {
   // A custom engine can put non-COM pointers in this same wire layout.
   // Only an observed factory and an unchanged callback table prove DX11.
   bool matched = false;
@@ -67,6 +68,7 @@ inline bool Lookup(const abi::Creation& request, uintptr_t* device, DispatchFnDx
     *device = backend.identity;
     *dispatch = backend.dispatch;
     *retire = backend.retire;
+    if (generation) *generation = pair.first.first;
     matched = true;
   });
   return matched;

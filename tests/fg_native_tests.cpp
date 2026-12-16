@@ -1274,6 +1274,8 @@ int main(int argc, char** argv) {
       history.uses.push_back(look_recording);
       native::vk::OnResetCommandList(&first_list);
       native::vk::OnResetCommandList(&second_list);
+      native::vk::scale_samples[0] = {.recorded = true, .recording = &first_list};
+      native::vk::scale_samples[1] = {.recorded = true, .recording = &second_list};
       native::vk::TrackRecordedUse(&first_list, use_id);
       native::vk::guide_submissions.Register(reinterpret_cast<VkCommandBuffer>(second_list.identity), look_recording);
       source_result = NVSDK_NGX_Result_FAIL_InvalidParameter;
@@ -1304,6 +1306,7 @@ int main(int argc, char** argv) {
                        reinterpret_cast<VkCommandBuffer>(first_list.identity),
                        0)
                        == reset_result
+                && !native::vk::scale_samples[0].retired && !native::vk::scale_samples[1].retired
                 && !native::vk::RecordedUseComplete(use_id) && native::vk::released_features.size() == 1 && model_releases == 0,
             "failed native Begin and Reset do not close the old recording or "
             "free the source");
@@ -1313,6 +1316,7 @@ int main(int argc, char** argv) {
                 nullptr)
                     == reset_result
                 && native::vk::RecordedUseComplete(use_id) && !look_recording->recording_ended.load()
+                && native::vk::scale_samples[0].retired && !native::vk::scale_samples[1].retired
                 && native::vk::released_features.size() == 1 && model_releases == 0 && device.destroyed_images == 0
                 && first_list.private_data != 0 && second_list.private_data == 0,
             "successful native Begin closes only its own old lifetime");
@@ -1320,11 +1324,14 @@ int main(int argc, char** argv) {
                 reinterpret_cast<VkCommandBuffer>(second_list.identity), 0)
                     == reset_result
                 && look_recording->recording_ended.load() && native::vk::released_features.empty()
+                && native::vk::scale_samples[1].retired
                 && !native::vk::released_features_pending.load() && model_releases == 1
                 && device.destroyed_images == 5 && device.destroyed_views == 5
                 && native::vk::features.at(source).id == native::kFeatureDlssd,
             "the final successful native reset retires both Look payload and tag halves "
             "without another source callback or touching its replacement");
+      native::vk::scale_samples[0] = {};
+      native::vk::scale_samples[1] = {};
       native::vk::ForgetCommandList(&first_list);
       native::vk::ForgetCommandList(&second_list);
       Check(first_list.private_data == 0 && second_list.private_data == 0,
@@ -5235,9 +5242,9 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
                 && project_id.size() == 36,
             "read the existing isolated NGX ProjectID for FG");
       const std::wstring runtime_directory = native::AddonDirectory().wstring();
-      const wchar_t* runtime_paths[]{runtime_directory.c_str()};
+      const renodx::addons::dlss5::sr::RuntimePaths runtime_paths(runtime_directory);
       NVSDK_NGX_FeatureCommonInfo common_info{};
-      common_info.PathListInfo = {runtime_paths, 1};
+      common_info.PathListInfo = runtime_paths.Info();
       common_info.LoggingInfo = {control_mask_gpu_cases::NativeNgxSdkLog,
           NVSDK_NGX_LOGGING_LEVEL_ON, true};
       const auto core_init = NVSDK_NGX_D3D12_Init_with_ProjectID(

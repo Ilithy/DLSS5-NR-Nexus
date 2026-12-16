@@ -50,27 +50,32 @@ class BorrowedPrimaryQueues {
   }
 
   void ObservePool(VkCommandPool pool, const VkCommandPoolCreateInfo& info) {
-    if (pool == VK_NULL_HANDLE || !IsEligible(info.queueFamilyIndex)
-        || (info.flags & VK_COMMAND_POOL_CREATE_PROTECTED_BIT) != 0) return;
-    pools_.try_emplace(pool, Pool{.family = info.queueFamilyIndex});
+    // Capture runs only after all allocation and destruction hooks attach.
+    if (pool == VK_NULL_HANDLE || info.queueFamilyIndex >= families_.size()) return;
+    // A multi-queue family cannot identify the submitting queue, but its
+    // command buffer level is still definitive until free or pool destruction.
+    pools_.try_emplace(pool, Pool{.family = info.queueFamilyIndex,
+                                 .protected_pool = (info.flags & VK_COMMAND_POOL_CREATE_PROTECTED_BIT) != 0});
   }
 
   void ObserveAllocation(const VkCommandBufferAllocateInfo& info, std::span<const VkCommandBuffer> buffers) {
-    if (info.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY) return;
     const auto pool = pools_.find(info.commandPool);
     if (pool == pools_.end()) return;
+    const bool secondary = info.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY;
+    if (!secondary && (pool->second.protected_pool || !IsEligible(pool->second.family))) return;
     for (const auto buffer : buffers) {
       if (buffer != VK_NULL_HANDLE) {
         pool->second.commands.insert(buffer);
-        commands_.insert_or_assign(buffer, pool->second.family);
+        commands_.insert_or_assign(buffer, Allocation{pool->second.family, secondary});
       }
     }
   }
 
-  VkQueue Queue(VkCommandBuffer buffer) const {
+  VkQueue Queue(VkCommandBuffer buffer, bool* secondary = nullptr) const {
     const auto found = commands_.find(buffer);
-    if (found == commands_.end() || !IsEligible(found->second)) return VK_NULL_HANDLE;
-    return families_[found->second].queue;
+    if (secondary) *secondary = found != commands_.end() && found->second.secondary;
+    if (found == commands_.end() || found->second.secondary || !IsEligible(found->second.family)) return VK_NULL_HANDLE;
+    return families_[found->second.family].queue;
   }
 
   template <typename Retire>
@@ -118,12 +123,18 @@ class BorrowedPrimaryQueues {
 
   struct Pool {
     uint32_t family;
+    bool protected_pool;
     std::unordered_set<VkCommandBuffer> commands;
+  };
+
+  struct Allocation {
+    uint32_t family;
+    bool secondary;
   };
 
   std::vector<Family> families_;
   std::unordered_map<VkCommandPool, Pool> pools_;
-  std::unordered_map<VkCommandBuffer, uint32_t> commands_;
+  std::unordered_map<VkCommandBuffer, Allocation> commands_;
 };
 
 }  // namespace renodx::addons::dlss5::temporal::vulkan

@@ -4,6 +4,13 @@
 #include <windows.h>
 #include <vulkan/vulkan.h>
 #include <dlssnr.hpp>
+#if defined(NR_NEXUS_TEST_NATIVE_NGX)
+#include <DirectXPackedVector.h>
+#include <sr/ffx_dx12.hpp>
+#include <sr/runtime_identity.hpp>
+#include <sr/xess_vk.hpp>
+#include <temporal/native_dlaa_vulkan.hpp>
+#endif
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -107,7 +114,7 @@ void Begin(vk_test::VulkanContext& context, VkCommandBufferUsageFlags usage = 0)
       "vkBeginCommandBuffer");
 }
 
-void SubmitRecordedAndWait(vk_test::VulkanContext& context);
+void SubmitRecordedAndWait(vk_test::VulkanContext& context, bool report_submission = false);
 
 void SubmitAndWait(vk_test::VulkanContext& context) {
   vk_test::Require(context.DeviceProc<PFN_vkEndCommandBuffer>("vkEndCommandBuffer")(
@@ -115,7 +122,7 @@ void SubmitAndWait(vk_test::VulkanContext& context) {
   SubmitRecordedAndWait(context);
 }
 
-void SubmitRecordedAndWait(vk_test::VulkanContext& context) {
+void SubmitRecordedAndWait(vk_test::VulkanContext& context, bool report_submission) {
   VkFenceCreateInfo fence_info{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
   VkFence fence = VK_NULL_HANDLE;
   vk_test::Require(context.DeviceProc<PFN_vkCreateFence>("vkCreateFence")(
@@ -126,6 +133,9 @@ void SubmitRecordedAndWait(vk_test::VulkanContext& context) {
   const VkResult submitted = context.DeviceProc<PFN_vkQueueSubmit>("vkQueueSubmit")(
       context.queue, 1, &submit, fence);
   if (submitted == VK_SUCCESS) {
+    if (report_submission) {
+      addon::vk::guide_submissions.Submitted(context.queue, context.command_buffer);
+    }
     vk_test::Require(context.DeviceProc<PFN_vkWaitForFences>("vkWaitForFences")(
                          context.device, 1, &fence, VK_TRUE, UINT64_MAX), "vkWaitForFences");
   }
@@ -248,7 +258,6 @@ void RunNativeNgx(const wchar_t* project_id_path) {
     Check(addon::get_module_filename_iat == nullptr,
           "public SDK test starts without a caller identity IAT bridge");
     addon::addon_module = GetModuleHandleW(nullptr);
-    CheckBorrowedVulkanQueueContract();
     addon::hooks_enabled = false;
     Begin(context);
     addon::vk::OnResetCommandList(&command_list);
@@ -299,9 +308,9 @@ void RunNativeNgx(const wchar_t* project_id_path) {
               && project_id.size() == 36,
           "read the existing isolated NGX ProjectID");
     const std::wstring runtime_directory = addon::AddonDirectory().wstring();
-    const wchar_t* runtime_paths[] = {runtime_directory.c_str()};
+    renodx::addons::dlss5::sr::RuntimePaths runtime_paths(addon::AddonDirectory());
     NVSDK_NGX_FeatureCommonInfo common_info{};
-    common_info.PathListInfo = {runtime_paths, 1};
+    common_info.PathListInfo = runtime_paths.Info();
     const HMODULE loader = GetModuleHandleW(L"vulkan-1.dll");
     const auto get_instance_proc = reinterpret_cast<PFN_vkGetInstanceProcAddr>(
         GetProcAddress(loader, "vkGetInstanceProcAddr"));
@@ -558,6 +567,7 @@ void RunNativeNgx(const wchar_t* project_id_path) {
   }
 }
 
+#include "sr_runtime_vk_cases.hpp"
 #endif  // NR_NEXUS_TEST_NATIVE_NGX
 
 void RunProductionMaskDispatchMock() {
@@ -1997,6 +2007,15 @@ void CheckBorrowedVulkanQueueContract() {
   const std::array secondary{vk_test::NativeHandle<VkCommandBuffer>(0x7105)};
   const VkCommandPoolCreateInfo pool_info{.queueFamilyIndex = 0};
   VkCommandBufferAllocateInfo allocation{.commandPool = pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY};
+  {
+    BorrowedPrimaryQueues partial;
+    partial.ObservePool(pool, pool_info);
+    allocation.level = VK_COMMAND_BUFFER_LEVEL_SECONDARY;
+    partial.ObserveAllocation(allocation, secondary);
+    bool classified = true;
+    partial.Queue(secondary[0], &classified);
+    Check(!classified, "partial allocation hooks cannot prove secondary handle lifetime");
+  }
   for (const uint32_t count : {1u, 2u}) {
     BorrowedPrimaryQueues queues;
     const std::array effective_declaration{VkDeviceQueueCreateInfo{.queueFamilyIndex = 0, .queueCount = count}};
@@ -2009,9 +2028,19 @@ void CheckBorrowedVulkanQueueContract() {
     queues.ObserveQueue(0, 1, 0, other_queue);
     Check(queues.Queue(commands[0]) == VK_NULL_HANDLE, "first visible queue was mistaken for the only queue");
     queues.ObserveQueue(0, 0, 0, queue);
-    Check(queues.Queue(secondary[0]) == VK_NULL_HANDLE, "secondary command buffer admitted as a primary");
-    Check(queues.Queue(commands[0]) == (count == 1 ? queue : VK_NULL_HANDLE),
+    bool is_secondary = false;
+    Check(queues.Queue(secondary[0], &is_secondary) == VK_NULL_HANDLE && is_secondary,
+          "a known secondary must remain distinct from an ambiguous primary");
+    Check(queues.Queue(commands[0], &is_secondary) == (count == 1 ? queue : VK_NULL_HANDLE) && !is_secondary,
           "the actual device queue census was ignored");
+    queues.ResetPool(pool, [](VkCommandBuffer) {});
+    queues.Queue(secondary[0], &is_secondary);
+    Check(is_secondary, "reset changed a secondary allocation's level");
+    queues.Free(pool, secondary, [](VkCommandBuffer) {});
+    allocation.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    queues.ObserveAllocation(allocation, secondary);
+    Check(queues.Queue(secondary[0], &is_secondary) == (count == 1 ? queue : VK_NULL_HANDLE) && !is_secondary,
+          "stale secondary classification survived free and primary handle reuse");
     if (count != 1) continue;
     addon::vk::GuideSubmissions submissions;
     auto receipt = std::make_shared<addon::vk::GuideSubmitProof>();
@@ -2029,12 +2058,105 @@ void CheckBorrowedVulkanQueueContract() {
   }
 }
 
+void CheckSrVulkanDepthLayouts() {
+  namespace sr = renodx::addons::dlss5::sr;
+  using sr::vk_runtime::Images;
+  const auto depth = vk_test::NativeHandle<VkImage>(0x7401);
+  const auto address = reinterpret_cast<uint64_t>(depth);
+  constexpr VkImageSubresourceRange range{VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+  constexpr VkImageAspectFlags joint = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+  constexpr auto sampled = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+  for (const auto format : {VK_FORMAT_D24_UNORM_S8_UINT, VK_FORMAT_D32_SFLOAT_S8_UINT}) {
+    const auto view = vk_test::NativeHandle<VkImageView>(0x7402);
+    const auto device = vk_test::NativeHandle<VkDevice>(0x7403);
+    sr::vk_runtime::Recording recording;
+    recording.device = device;
+    Images images{.recording = recording};
+    sr::ResourceVk input{.image = depth, .view = view, .format = format, .range = range, .layout = sampled};
+    auto selected = view;
+    Check(images.SelectDepthView(input, format, selected) && selected == view,
+          "a declared depth-only view was lost without a native observation");
+    input.range.aspectMask = joint;
+    Check(images.SelectDepthView(input, format, selected) && !selected,
+          "a combined view must be narrowed before shader sampling");
+    input.range.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    selected = view;
+    Check(!images.SelectDepthView(input, format, selected), "unproven depth view accepted as a color alias");
+    auto& views = addon::vk::native_depth_pass.views;
+    const auto key = std::pair{device, view};
+    for (const auto declared : {VkImageAspectFlags{VK_IMAGE_ASPECT_COLOR_BIT}, range.aspectMask, joint}) {
+      input.range.aspectMask = declared;
+      selected = view;
+      views[key] = {depth, format, range};
+      Check(images.SelectDepthView(input, format, selected) && selected == view,
+            "native depth-only view did not establish the sampling plane");
+      views.at(key).range.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
+      Check(!images.SelectDepthView(input, format, selected), "stencil-only native view accepted as depth");
+      views.at(key).range.aspectMask = joint;
+      Check(images.SelectDepthView(input, format, selected) && !selected,
+            "native combined view was forwarded without narrowing it to depth");
+    }
+    selected = view;
+    input.range = range;
+    views.at(key).image = vk_test::NativeHandle<VkImage>(0x7404);
+    Check(!images.SelectDepthView(input, format, selected), "native view on another image accepted as declared depth");
+    views.erase(key);
+    input.range.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
+    Check(!images.SelectDepthView(input, format, selected), "stencil-only input accepted as depth");
+  }
+  const auto barrier = +[](VkCommandBuffer, VkPipelineStageFlags, VkPipelineStageFlags, VkDependencyFlags,
+                           uint32_t memory_count, const VkMemoryBarrier* memory, uint32_t, const VkBufferMemoryBarrier*,
+                           uint32_t image_count, const VkImageMemoryBarrier* images) {
+    Check((memory_count == 1 && memory && !image_count)
+              || (!memory_count && image_count == 1 && images[0].subresourceRange.aspectMask == joint),
+          "unexpected depth synchronization or partial layout transition");
+  };
+  for (const auto format : {VK_FORMAT_D24_UNORM_S8_UINT, VK_FORMAT_D32_SFLOAT_S8_UINT}) {
+    addon::vk::ComputeShadow shadow{};
+    sr::vk_runtime::Recording recording;
+    sr::ResourceVk input{.image = depth, .format = format, .range = range, .layout = VK_IMAGE_LAYOUT_GENERAL};
+    Images transitions{.recording = recording, .shadow = &shadow, .barrier = barrier};
+    Check(!transitions.PrepareBarrier(input, format, range, sampled, false),
+          "a single depth view cannot establish the stencil layout");
+    shadow.image_states[address] = {input.layout, VK_IMAGE_ASPECT_DEPTH_BIT};
+    Check(!transitions.PrepareBarrier(input, format, range, sampled, false),
+          "depth-only layout promoted to a joint barrier");
+    shadow.image_states[address] = {input.layout, joint, true};
+    Check(!transitions.PrepareBarrier(input, format, range, sampled, false), "queue transfer accepted as local state");
+    if (format == VK_FORMAT_D24_UNORM_S8_UINT) {
+      shadow.image_states.clear();
+      shadow.native_depth_pass.ended = {depth, {input.layout, joint}};
+    } else {
+      shadow.image_states[address] = {input.layout, joint};
+    }
+    Check(transitions.PrepareBarrier(input, format, range, sampled, false), "proven joint layout rejected");
+    transitions.Transition();
+    Check(shadow.image_states.at(address).layout == sampled, "inline readers missed the temporary layout");
+    transitions.Transition();
+    Check(shadow.image_states.at(address).layout == input.layout && shadow.image_states.at(address).aspects == joint,
+          "combined layout not restored after SR");
+
+    shadow.native_depth_pass.Reset();
+    shadow.image_states.clear();
+    input.layout = sampled;
+    Images unchanged{.recording = recording, .shadow = &shadow, .barrier = barrier};
+    Check(unchanged.PrepareBarrier(input, format, range, sampled, false), "already readable depth was rejected");
+    unchanged.Transition();
+    Check(unchanged.depth_access.srcAccessMask == VK_ACCESS_SHADER_READ_BIT && shadow.image_states.empty(),
+          "memory synchronization invented a stencil layout for a downstream guide");
+    unchanged.Transition();
+    Check(unchanged.depth_access.dstAccessMask == VK_ACCESS_SHADER_READ_BIT && shadow.image_states.empty(),
+          "depth memory dependency did not reverse without changing layout evidence");
+  }
+}
+
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
   try {
     addon::addon_module = GetModuleHandleW(nullptr);
     CheckBorrowedVulkanQueueContract();
+    CheckSrVulkanDepthLayouts();
     if (argc == 2 && std::wstring(argv[1]) == L"--evaluate-recovery") {
       RunEvaluateRecovery(false);
     } else if (argc == 2 && std::wstring(argv[1]) == L"--evaluate-recovery-hdr") {
@@ -2045,6 +2167,18 @@ int wmain(int argc, wchar_t** argv) {
       RunEvaluateRecovery(false, true, true);
     } else if (argc == 3 && std::wstring_view(argv[1]) == L"--present-guide-return-failure") {
       RunPresentGuideReturnFailure(argv[2]);
+    } else if (argc > 1 && (std::wstring_view(argv[1]) == L"--sr-runtime-vk"
+                            || std::wstring_view(argv[1]) == L"--sr-provider-vk"
+                            || std::wstring_view(argv[1]) == L"--sr-xess-provider-vk")) {
+#if defined(NR_NEXUS_TEST_NATIVE_NGX)
+      Check(argc == 3, "Vulkan SR requires an existing ProjectIDPath argument");
+      const std::wstring_view name(argv[1]);
+      using sr_test_vk::Case;
+      sr_test_vk::Run(argv[2], name == L"--sr-provider-vk" ? Case::AMD :
+          name == L"--sr-xess-provider-vk" ? Case::INTEL : Case::RUNTIME);
+#else
+      throw std::runtime_error("Vulkan SR requires NR_NEXUS_TEST_NATIVE_NGX and the public NGX SDK library");
+#endif
     } else if (argc > 1 && std::wstring(argv[1]) == L"--native-ngx") {
 #if defined(NR_NEXUS_TEST_NATIVE_NGX)
       Check(argc == 3, "--native-ngx requires an existing ProjectIDPath argument");

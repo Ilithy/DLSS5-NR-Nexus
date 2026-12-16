@@ -375,7 +375,7 @@ inline DispatchResult DispatchDx12(const FrameDx12& input) noexcept {
       return stream->Report("resource_or_region_mismatch");
     }
 
-    const SourceScope scope(frame.source, settings, frame.output.state);
+    const SourceScope scope(frame.source, settings, frame.output.state, runtime->runtime_identity);
     nexus::ComputeStateEnvelope state(frame.command_list);
     state.StopCapture();
     if (!state.CanInject()) return stream->Report("awaiting_command_list_reset");

@@ -251,9 +251,9 @@ int Run(const char* project_id_path, const char* manifest_path, const char* outp
     std::string project_id;
     Check(std::getline(project_file, project_id) && project_id.size() == 36, "read existing NGX replay ProjectID");
     const auto path = native::AddonDirectory().wstring();
-    const wchar_t* paths[]{path.c_str()};
+    const renodx::addons::dlss5::sr::RuntimePaths paths(path);
     NVSDK_NGX_FeatureCommonInfo common{};
-    common.PathListInfo = {paths, 1};
+    common.PathListInfo = paths.Info();
     common.LoggingInfo = {control_mask_gpu_cases::NativeNgxSdkLog, NVSDK_NGX_LOGGING_LEVEL_ON, true};
     Check(NVSDK_NGX_SUCCEED(NVSDK_NGX_D3D12_Init_with_ProjectID(project_id.c_str(), NVSDK_NGX_ENGINE_TYPE_CUSTOM,
               "NR-Nexus-Look-Chain-Replay-1", path.c_str(), gpu.device.Get(), &common)),

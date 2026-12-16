@@ -2,6 +2,7 @@
 #pragma once
 
 #include <DirectXPackedVector.h>
+#include <nvsdk_ngx_helpers.h>
 #if defined(NR_NEXUS_TEST_FFX_SR)
 #include <ffx_api/ffx_api_types.h>
 #endif
@@ -10,10 +11,13 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <string>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -26,6 +30,85 @@ namespace sr_runtime_dx12_cases {
 inline NVSDK_NGX_Result NVSDK_CONV RejectEvaluation(ID3D12GraphicsCommandList*, const NVSDK_NGX_Handle*,
                                                    const NVSDK_NGX_Parameter*, PFN_NVSDK_NGX_ProgressCallback) {
   return NVSDK_NGX_Result_Fail;
+}
+
+inline const char* ImageSource(HMODULE image, const std::filesystem::path& directory) {
+  namespace sr = renodx::addons::dlss5::sr;
+  if (!image) return "unknown";
+  std::wstring buffer(32768, L'\0');
+  const auto length = GetModuleFileNameW(image, buffer.data(), static_cast<DWORD>(buffer.size()));
+  if (!length || length >= buffer.size()) return "unknown";
+  const auto file = std::filesystem::path(buffer.substr(0, length)).lexically_normal();
+  const auto same = [](const std::filesystem::path& left, const std::filesystem::path& right) {
+    return CompareStringOrdinal(left.c_str(), -1, right.c_str(), -1, TRUE) == CSTR_EQUAL;
+  };
+  // Classify the actual load path, not the target of a shared test hard link.
+  if (same(file, sr::PreferredRuntimePath(directory))) return "private";
+  if (same(file, directory / L"nvngx_dlss.dll")) return "game";
+  const auto size = GetEnvironmentVariableW(L"ProgramData", buffer.data(), static_cast<DWORD>(buffer.size()));
+  if (size && size < buffer.size()) {
+    const auto versions = std::filesystem::path(buffer.substr(0, size)) / L"NVIDIA/NGX/models/dlss/versions";
+    const auto files = file.parent_path();
+    if (same(files.filename(), L"files") && same(files.parent_path().parent_path(), versions.lexically_normal())
+        && same(file.extension(), L".bin")) return "driver";
+  }
+  return "unknown";
+}
+
+inline void ReportProxyImage(const std::filesystem::path& directory, const renodx::addons::dlss5::sr::Status& status,
+                             const renodx::addons::dlss5::native_dlaa::ContextDx12& dlaa) {
+  namespace addon = renodx::addons::dlss5;
+  namespace sr = addon::sr;
+  using d3d12_test::Check;
+  const auto* devices = sr::internal::registry.devices;
+  Check(devices && devices->streams.size() == 1 && devices->streams.front().binding == status.token,
+        "identify the active translated SR feature at readback");
+  const auto* translated = devices->streams.front().dlss;
+  auto* runtime = dlaa.runtime;
+  Check(translated && translated->runtime == runtime && runtime && translated->feature && dlaa.feature
+            && translated->feature != dlaa.feature, "two distinct features share the same live SR provider");
+
+  // Allocated feature maps need not expose the public callbacks. Keep a
+  // capability-only observation distinct from a callback on either feature.
+  std::unique_ptr<std::remove_pointer_t<HMODULE>, decltype(&FreeLibrary)> image(nullptr, &FreeLibrary);
+  bool conflict = false;
+  const auto observe = [&](const void* address, sr::RuntimeEvidence evidence) noexcept {
+    HMODULE module = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, static_cast<LPCWSTR>(address), &module)) {
+      return sr::RuntimeIdentity{};
+    }
+    const auto value = sr::internal::RuntimeFromAddress(address, evidence);
+    if (value && !image) {
+      image.reset(module);
+    } else {
+      if (value && image.get() != module) conflict = true;
+      FreeLibrary(module);
+    }
+    return value;
+  };
+  sr::RuntimeIdentity sr_map, dlaa_map, session;
+  {
+    const addon::DirectCallScope direct;
+    sr_map = sr::internal::RuntimeFromParameters(translated->parameters, {}, observe);
+    dlaa_map = sr::internal::RuntimeFromParameters(dlaa.parameters, {}, observe);
+    NVSDK_NGX_Parameter* capability = nullptr;
+    const auto result = runtime->api.capabilities(&capability);
+    if (NVSDK_NGX_SUCCEED(result)) session = sr::internal::RuntimeFromParameters(capability, {}, observe);
+    if (capability) Check(NVSDK_NGX_SUCCEED(runtime->api.destroy_parameters(capability)), "release SR capability map");
+  }
+  auto version = sr::MergeRuntime(status.runtime, runtime->runtime_identity);
+  for (const auto& value : {sr_map, dlaa_map, session}) version = sr::MergeRuntime(version, value);
+  conflict |= version.evidence == sr::RuntimeEvidence::AMBIGUOUS;
+  std::cout << "SR proxy_image session=" << (runtime->initialized_here ? "owned" : "borrowed")
+            << " source=" << (conflict ? "unknown" : ImageSource(image.get(), directory)) << " version=";
+  if (version && !conflict) {
+    std::cout << version.major << '.' << version.minor << '.' << version.patch;
+    if (version.evidence != sr::RuntimeEvidence::NGX_LOG) std::cout << '.' << version.revision;
+  } else {
+    std::cout << "unknown";
+  }
+  std::cout << " sr_callback=" << static_cast<bool>(sr_map) << " dlaa_callback=" << static_cast<bool>(dlaa_map)
+            << " capability_callback=" << static_cast<bool>(session) << " conflict=" << conflict << " guides=MOCK\n";
 }
 
 inline void CheckRetirementAndStartup(ID3D12Device* device) {
@@ -173,8 +256,8 @@ inline int Run(const char* project_id_path, const wchar_t* ffx_path = nullptr, c
     std::string project_id;
     Check(std::getline(project_id_file, project_id) && project_id.size() == 36, "read isolated NGX project ID");
     const auto directory = native::AddonDirectory();
-    const wchar_t* paths[]{directory.c_str()};
-    const NVSDK_NGX_FeatureCommonInfo common{.PathListInfo = {paths, 1}, .LoggingInfo = LOGGING_INFO};
+    const sr::RuntimePaths paths(directory);
+    const NVSDK_NGX_FeatureCommonInfo common{.PathListInfo = paths.Info(), .LoggingInfo = LOGGING_INFO};
     const auto start_caller = [&] {
       Check(NVSDK_NGX_SUCCEED(NVSDK_NGX_D3D12_Init_with_ProjectID(
                 project_id.c_str(), NVSDK_NGX_ENGINE_TYPE_CUSTOM, "Nexus-SR-fixture", directory.c_str(),
@@ -323,6 +406,8 @@ inline int Run(const char* project_id_path, const wchar_t* ffx_path = nullptr, c
       }
       Check(status.result == dlss::Result::READY && preparation.Submit(native_queue).result == dlss::Result::READY
                 && preparation.CompletedFeature() != nullptr, "real DLAA preparation and submission");
+      const auto* prepared = *preparation.CompletedFeature();
+      Check(prepared != nullptr, "retain the prepared DLAA feature for the shared provider check");
       for (auto* resource : {motion.Get(), depth.Get()}) {
         gpu.Transition(resource, INPUT, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
       }
@@ -386,6 +471,8 @@ inline int Run(const char* project_id_path, const wchar_t* ffx_path = nullptr, c
       gpu.RecordTextureReadback(output.Get(), readback);
       submit();
       image();
+      // The edit owns the transferred context until Destroy below.
+      ReportProxyImage(directory, before, *prepared);
       Check(lane.fence->GetCompletedValue() >= 2 && turn.edit.Destroy().result == dlss::Result::READY
                 && runtime->outputs == 1 && sr::Snapshot().evaluations == before.evaluations,
             "retiring the DLAA output leaves the original SR feature intact");
@@ -733,6 +820,42 @@ inline int Run(const char* project_id_path, const wchar_t* ffx_path = nullptr, c
     dlss::ContextDx12* feature = nullptr;
     const auto before = sr::Snapshot();
     sr::quality_mode = 3;
+    NVSDK_NGX_Parameter* optimal = nullptr;
+    Check(NVSDK_NGX_SUCCEED(NVSDK_NGX_D3D12_GetCapabilityParameters(&optimal)) && optimal,
+          "game obtains an actual NGX capability map");
+    std::unique_ptr<NVSDK_NGX_Parameter, decltype(&NVSDK_NGX_D3D12_DestroyParameters)> game_parameters(
+        optimal, &NVSDK_NGX_D3D12_DestroyParameters);
+    const auto callback = sr::native_resolution::Callback(optimal);
+    Check(callback, "game receives a distinct DLSS SR callback");
+    struct Recommendation {
+      sr::RenderExtent size, maximum, minimum;
+      float sharpness{};
+      bool operator==(const Recommendation&) const = default;
+    };
+    const auto query = [&](NVSDK_NGX_PerfQuality_Value mode) {
+      Recommendation answer{};
+      Check(NVSDK_NGX_SUCCEED(NGX_DLSS_GET_OPTIMAL_SETTINGS(optimal, 3840, 2160, mode,
+                &answer.size.width, &answer.size.height, &answer.maximum.width, &answer.maximum.height,
+                &answer.minimum.width, &answer.minimum.height, &answer.sharpness))
+                && answer.size.width && answer.size.height, "game uses the SDK optimal-size helper");
+      int saved_mode = -1;
+      Check(NVSDK_NGX_SUCCEED(optimal->Get(NVSDK_NGX_Parameter_PerfQualityValue, &saved_mode))
+                && saved_mode == static_cast<int>(mode) && sr::native_resolution::Callback(optimal) == callback,
+            "the game keeps its exact callback and requested mode");
+      return answer;
+    };
+    sr::enabled = false;
+    const auto performance = query(NVSDK_NGX_PerfQuality_Value_MaxPerf);
+    const auto quality = query(NVSDK_NGX_PerfQuality_Value_MaxQuality);
+    const auto initial_queries = sr::SizeQuerySnapshot(sr::Source::NATIVE).size_queries;
+    sr::enabled = true;
+    const auto overridden = query(NVSDK_NGX_PerfQuality_Value_MaxPerf);
+    const auto feedback = sr::SizeQuerySnapshot(sr::Source::NATIVE);
+    Check(overridden == quality && feedback.size_queries == initial_queries + 1 && feedback.size_quality == 2
+              && feedback.original == performance.size && feedback.returned == overridden.size,
+          "the public SDK returns its actual Quality recommendation and dynamic range for a Performance query");
+    std::cout << "SR NGX query 3840x2160 original=" << performance.size.width << 'x' << performance.size.height
+              << " quality=" << overridden.size.width << 'x' << overridden.size.height << '\n';
     Check(dlss::ContextDx12::Create(&caller,
               {.width = WIDTH, .height = HEIGHT, .depth_inverted = false, .motion_low_resolution = true},
               &feature, dlss::ContextDx12::ScratchAllocation::INLINE, [](NVSDK_NGX_Parameter* parameters) {
@@ -791,6 +914,10 @@ inline int Run(const char* project_id_path, const wchar_t* ffx_path = nullptr, c
     std::cout << "SR real calls=" << sr::Snapshot().evaluations << " creates=" << sr::Snapshot().creates
               << " NR reads=" << native_runtime_evaluations.size() << " fence=" << gpu.serial << '\n';
     Check(native::Shutdown(false), "successful add-on teardown");
+    Check(query(NVSDK_NGX_PerfQuality_Value_MaxPerf) == performance,
+          "the same game capability map remains usable after detour removal");
+    Check(NVSDK_NGX_SUCCEED(NVSDK_NGX_D3D12_DestroyParameters(game_parameters.release())),
+          "the application destroys its original capability map once");
     NVSDK_NGX_Parameter* capability = nullptr;
     Check(NVSDK_NGX_SUCCEED(NVSDK_NGX_D3D12_GetCapabilityParameters(&capability)) && capability != nullptr
               && NVSDK_NGX_SUCCEED(NVSDK_NGX_D3D12_DestroyParameters(capability)),

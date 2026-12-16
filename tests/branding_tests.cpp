@@ -176,13 +176,15 @@ int main() {
       text::kReportNativeFg, text::kReportColour, text::kReportVisual,
       text::kReportXefg, text::kReportCompatibility};
   const char* preset_strings[] = {
-      "Use DLSS SR for supported FSR and XeSS games on DX12. Native DLSS SR uses the same settings.",
+      "DLSS SR replaces compatible FSR or XeSS upscaling. Native DLSS SR shares these settings.",
       "Request a DLSS model preset. Auto keeps the original choice.",
-      "Set the quality mode sent to DLSS. The game still controls render resolution.",
+      "Supported games use this mode when querying the render size. You may need to reselect the upscaler or restart the game.",
       "Ultra Performance", "Ultra Quality",
       "Changes apply when DLSS restarts. Toggle upscaling in the game or restart the game.",
       "Waiting for a successful DLSS SR call.",
       "Last DLSS SR call", "At creation", "Driver override", "Driver report",
+      "DLSS SR version", "Target render size", "Actual size differs",
+      "Driver selected the DLSS SR runtime.",
       "NGX preset report", "Override applied", "Not reported", "NGX and the driver reported different presets.",
       "The driver reported an override error.", "No driver override reported.",
       "Scaling ratio", "With estimation off, only frames with game motion and depth can generate extra frames.",

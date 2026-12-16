@@ -16,16 +16,15 @@
 
 #include "driver.hpp"
 #include "ngx_report.hpp"
+#include "render_size.hpp"
+#include "runtime_identity.hpp"
 #include "source.hpp"
 
 namespace renodx::addons::dlss5::sr {
 
 enum class Api : uint8_t { DX12, DX11, VULKAN };
 
-inline std::atomic_bool enabled{false};
 inline std::atomic_uint32_t preset{0};
-// Zero keeps the game's choice. NGX itself numbers Performance from zero.
-inline std::atomic_uint32_t quality_mode{0};
 
 struct Settings {
   bool enabled = false;
@@ -35,7 +34,6 @@ struct Settings {
 };
 
 inline constexpr bool ValidPreset(uint32_t value) { return value == 0 || (value >= 10 && value <= 13); }
-inline constexpr bool ValidQualityMode(uint32_t value) { return value <= 6; }
 
 inline Settings ReadSettings() {
   const auto hint = preset.load();
@@ -52,11 +50,12 @@ struct SourceScope {
   Settings settings;
   // State returned to the upscaler client, distinct from NGX's own UAV.
   uint32_t output_state;
+  RuntimeIdentity runtime;
   const SourceScope* previous;
   static inline thread_local const SourceScope* current = nullptr;
 
-  SourceScope(Source origin, const Settings& requested, uint32_t output = UINT32_MAX)
-      : source(origin), settings(requested), output_state(output), previous(std::exchange(current, this)) {}
+  SourceScope(Source origin, const Settings& requested, uint32_t output = UINT32_MAX, RuntimeIdentity identity = {})
+      : source(origin), settings(requested), output_state(output), runtime(identity), previous(std::exchange(current, this)) {}
   ~SourceScope() { current = previous; }
   SourceScope(const SourceScope&) = delete;
   SourceScope& operator=(const SourceScope&) = delete;
@@ -98,6 +97,7 @@ struct Binding {
   uint32_t render_height = 0;
   uint32_t output_width = 0;
   uint32_t output_height = 0;
+  RuntimeIdentity runtime{};
 };
 
 struct Status : Binding {
@@ -134,10 +134,14 @@ inline uint32_t Dimension(const NVSDK_NGX_Parameter* parameters, const char* key
 
 template <typename Create>
 inline NVSDK_NGX_Result CallCreate(Api api, NVSDK_NGX_Feature feature, NVSDK_NGX_Parameter* parameters,
-                                   NVSDK_NGX_Handle** output_handle, Binding* binding, Create&& real) {
+                                   NVSDK_NGX_Handle** output_handle, Binding* binding, Create&& real,
+                                   HMODULE feature_module = nullptr) {
   const auto invoke = [&](Binding* request) {
-    internal::NgxCreateReport report((api == Api::DX12 || api == Api::DX11) && request != nullptr);
+    internal::NgxCreateReport report(request != nullptr);
     const auto result = real();
+    if (request != nullptr && NVSDK_NGX_SUCCEED(result) && *output_handle != nullptr) {
+      request->runtime = ResolveRuntime(parameters, MergeRuntime(report.runtime, request->runtime), feature_module);
+    }
     if (request != nullptr && !report.ambiguous && report.preset > 0) {
       request->ngx_preset = report.preset;
       request->ngx_preset_override = report.applied;
@@ -191,6 +195,7 @@ inline NVSDK_NGX_Result CallCreate(Api api, NVSDK_NGX_Feature feature, NVSDK_NGX
       .render_height = Dimension(parameters, NVSDK_NGX_Parameter_Height),
       .output_width = Dimension(parameters, NVSDK_NGX_Parameter_OutWidth),
       .output_height = Dimension(parameters, NVSDK_NGX_Parameter_OutHeight),
+      .runtime = scope != nullptr ? scope->runtime : RuntimeIdentity{},
   };
   int quality = -1;
   if (NVSDK_NGX_SUCCEED(parameters->Get(NVSDK_NGX_Parameter_PerfQualityValue, &quality))

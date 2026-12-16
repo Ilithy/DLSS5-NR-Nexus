@@ -1020,14 +1020,6 @@ inline Json Execute(const Json& request) {
     const bool observing = action == "status";
     response["state"] = ProcessIdentityState();
     response["reason"] = "invalid_sr_marker_request";
-    if (action == "compute_dx11" && request.size() == 3 && !shutting_down.load()) {
-      const auto capture = sr::dev_compute_dx11::Arm();
-      response.update({{"ok", capture.enabled}, {"status", capture.enabled ? "accepted" : "rejected"},
-          {"reason", capture.enabled ? "sr_compute_dx11" : "capture_unavailable"},
-          {"generation", capture.generation}, {"frames", capture.frames}, {"dispatches", capture.dispatches},
-          {"unknown", capture.unknown}});
-      return finish();
-    }
     const auto coordinate = [&](const char* key) {
       const auto value = request.find(key);
       return value != request.end() && value->is_number_unsigned() && *value <= UINT32_MAX;
@@ -1103,19 +1095,12 @@ inline Json Execute(const Json& request) {
             {"last_flags", fsr2.last_create_type.load()}, {"resource_stride", fsr2.last_dispatch_type.load()},
             {"dx12_interfaces", diagnostics.dx12_interfaces.load()}, {"compact_contexts", diagnostics.compact_contexts.load()},
             {"dx11_interfaces", sr::fsr2::dx11::internal::backends.counters.created.load()},
-            {"graph_sequence", sr::rhi11::LatestSequence()},
             {"raw_delta", diagnostics.raw_delta.load()}, {"frame_ms", diagnostics.frame_ms.load()},
-            {"graph_resets", diagnostics.graph_resets.load()},
             {"named_contexts", diagnostics.named_contexts.load()}, {"unmatched_backends", diagnostics.unmatched_backends.load()},
             {"unknown_layouts", diagnostics.unknown_layouts.load()}, {"callbacks_in_module", diagnostics.callbacks_in_module.load()},
             {"render_width", diagnostics.render_width.load()}, {"render_height", diagnostics.render_height.load()},
             {"jitter_x", diagnostics.jitter_x.load()}, {"jitter_y", diagnostics.jitter_y.load()}});
         response["xess"] = provider_counts(sr::xess::internal::hooks.counters);
-        const auto& graph = sr::rhi11::stats;
-        response["rhi_dx11"] = {{"starts", graph.starts.load()}, {"queued", graph.queued.load()},
-            {"replays", graph.replays.load()}, {"replaced", graph.replaced.load()}, {"failed", graph.failed.load()},
-            {"bypass", graph.bypass.load()}, {"rejected", graph.rejected.load()}, {"last_step", graph.last_step.load()},
-            {"last_refusal", graph.reason.load()}};
         for (const auto* setting : {&kSetUnifiedDlssSr, &kSetDlssSrPreset, &kSetDlssSrQuality}) {
           response["settings"][setting->key] = preset_ui::ReadSetting(setting->key);
         }

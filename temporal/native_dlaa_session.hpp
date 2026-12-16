@@ -20,6 +20,7 @@
 
 #include <nvsdk_ngx_defs.h>
 
+#include "../sr/runtime_identity.hpp"
 #include "native_dlaa_bridge_dx11.hpp"
 #include "native_dlaa_prepare_owner.hpp"
 
@@ -132,9 +133,9 @@ class SessionDx12 final : public std::enable_shared_from_this<SessionDx12> {
             }
           }
           if (api) {
-            const wchar_t* paths[]{data.c_str()};
+            const sr::RuntimePaths paths(data);
             NVSDK_NGX_FeatureCommonInfo info{
-                .PathListInfo = {paths, static_cast<unsigned>(std::size(paths))},
+                .PathListInfo = paths.Info(),
                 .LoggingInfo = {.LoggingCallback = +[](const char*, NVSDK_NGX_Logging_Level, NVSDK_NGX_Feature) {},
                                 .MinimumLoggingLevel = NVSDK_NGX_LOGGING_LEVEL_OFF, .DisableOtherLoggingSinks = true}};
             // Only SDK Init consumes this record. A successful capability

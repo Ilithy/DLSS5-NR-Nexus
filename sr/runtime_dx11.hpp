@@ -117,6 +117,7 @@ struct DeviceDx11 {
   decltype(&NVSDK_NGX_D3D11_Shutdown1) shutdown = nullptr;
   HMODULE retained_core = nullptr;
   bool owned = false;
+  RuntimeIdentity runtime_identity{};
 
   // The registry retains a starting device. The render thread only polls
   // its result and the lifetime drain refuses to release a starting owner.
@@ -140,6 +141,7 @@ struct DeviceDx11 {
         return;
       }
       const DirectCallScope direct;
+      NgxLoadReport load;
       NVSDK_NGX_Parameter* capability = nullptr;
       auto result = NVSDK_NGX_Result_FAIL_NotInitialized;
       if (GetModuleHandleExW(0, L"_nvngx.dll", &retained_core)
@@ -159,9 +161,9 @@ struct DeviceDx11 {
       }
       if (result == NVSDK_NGX_Result_FAIL_NotInitialized && capability == nullptr) {
         api = {};
-        const wchar_t* paths[]{directory.c_str()};
+        const RuntimePaths paths(directory);
         const NVSDK_NGX_FeatureCommonInfo info{
-            .PathListInfo = {paths, 1},
+            .PathListInfo = paths.Info(),
             .LoggingInfo = {&ReceiveNgxLog, NVSDK_NGX_LOGGING_LEVEL_ON, true}};
         result = NVSDK_NGX_D3D11_Init_with_ProjectID("95f9bf23-1056-4aac-b5a7-da6e2644abf1", NVSDK_NGX_ENGINE_TYPE_CUSTOM,
                                                     NR_NEXUS_NAME, directory.c_str(), device.Get(), &info);
@@ -175,6 +177,7 @@ struct DeviceDx11 {
       if (capability != nullptr) {
         if (NVSDK_NGX_SUCCEED(result)) {
           result = capability->Get(NVSDK_NGX_Parameter_SuperSampling_Available, &available);
+          if (NVSDK_NGX_SUCCEED(result) && available) runtime_identity = ResolveRuntime(capability, load.runtime);
         }
         api.destroy(capability);
       }
@@ -536,7 +539,7 @@ inline DispatchResult DispatchDx11(const FrameDx11& input) noexcept {
       owner->phase.store(Phase::EXPIRED, std::memory_order_release);
       registry.pending = true;
     };
-    const SourceScope source(frame.source, settings);
+    const SourceScope source(frame.source, settings, UINT32_MAX, owner->runtime_identity);
     if (!stream->handle) {
       size_t bytes = 0;
       auto result = api.allocate(&stream->parameters);

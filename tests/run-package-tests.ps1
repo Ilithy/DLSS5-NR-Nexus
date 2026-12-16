@@ -17,7 +17,7 @@ $taskHost = (Resolve-Path -LiteralPath $HostRoot).Path
 $taskVersion = & (Join-Path $taskRoot 'tools/check-version.ps1') -BinaryPath $taskBinary
 $taskTemporalLock = Get-Content -LiteralPath (Join-Path $taskRoot 'host/temporal-lock.json') -Raw | ConvertFrom-Json
 $taskReShadeNotices = Get-Content -LiteralPath (Join-Path $taskRoot 'host/reshade-notices.lock.json') -Raw | ConvertFrom-Json
-$taskCompanionName = 'nexus-temporal/nexus-temporal.dll'
+$taskCompanionName = 'NR-Nexus/nexus-temporal.dll'
 $taskCompanionPath = Join-Path (Split-Path $taskBinary -Parent) $taskCompanionName
 # 仅在新项目的隔离输出下生成测试夹具；不替换真实输入或安装环境。
 . (Join-Path $PSScriptRoot 'test-support.ps1')
@@ -113,9 +113,9 @@ $taskArguments = @{
 $taskTensorLock = Get-Content -Raw -LiteralPath (Join-Path $taskRoot 'host/xefg-tensor-lock.json') | ConvertFrom-Json
 $taskStreamlineLock = Get-Content -Raw -LiteralPath (Join-Path $taskRoot 'host/xefg-streamline-lock.json') | ConvertFrom-Json
 $taskXeFgExpected = [ordered]@{}
-$taskXeFgExpected["nexus-temporal/$($taskTensorLock.fatbin.file)"] = $taskTensorLock.fatbin.sha256
+$taskXeFgExpected["NR-Nexus/$($taskTensorLock.fatbin.file)"] = $taskTensorLock.fatbin.sha256
 foreach ($taskEntry in $taskStreamlineLock.runtime + $taskStreamlineLock.licenses) {
-    $taskXeFgExpected["nexus-temporal/streamline/$([IO.Path]::GetFileName($taskEntry.path))"] = $taskEntry.sha256
+    $taskXeFgExpected["NR-Nexus/streamline/$([IO.Path]::GetFileName($taskEntry.path))"] = $taskEntry.sha256
 }
 $taskVfgExpected = [ordered]@{}
 $taskVfgLock = $null
@@ -123,7 +123,7 @@ if ($PSBoundParameters.ContainsKey('NvidiaVfgWheelPath')) {
     $taskArguments.NvidiaVfgWheelPath = (Resolve-Path -LiteralPath $NvidiaVfgWheelPath).Path
     $taskVfgLock = Get-Content -LiteralPath (Join-Path $taskRoot 'host/nvidia-vfg-lock.json') -Raw | ConvertFrom-Json
     foreach ($taskName in $taskVfgLock.runtime) {
-        $taskVfgExpected["nexus-temporal/nvidia-vfg/nvvfx/libs/$taskName"] = "nvvfx/libs/$taskName"
+        $taskVfgExpected["NR-Nexus/nvidia-vfg/nvvfx/libs/$taskName"] = "nvvfx/libs/$taskName"
     }
     foreach ($taskName in $taskVfgLock.licenses) {
         $taskVfgExpected["licenses/temporal/NVIDIA-VFG/$taskName"] = "nvidia_vfx-$($taskVfgLock.wheel.version).dist-info/licenses/packaging/$taskName"
@@ -140,7 +140,7 @@ try {
         'licenses/ReShade/LICENSE.md', 'licenses/DearImGui/LICENSE.txt', 'licenses/nlohmann-json/LICENSE.MIT',
         'licenses/nlohmann-json/NOTICE.txt', 'licenses/Streamline/license.txt', 'licenses/Streamline/NOTICE.txt',
         'licenses/NVIDIA-DLSS/LICENSE.txt')
-    $taskExpected += @($taskCompanionName, 'nexus-temporal/DEPENDENCIES.json', 'dxgi.dll', 'licenses/ReShade/SOURCE.json')
+    $taskExpected += @($taskCompanionName, 'NR-Nexus/DEPENDENCIES.json', 'dxgi.dll', 'licenses/ReShade/SOURCE.json')
     $taskExpected += @($taskReShadeNotices.notices | ForEach-Object { "licenses/ReShade/Runtime/$($_.name)" })
     $taskExpected += @($taskTemporalLock.redistributables | ForEach-Object package)
     $taskExpected += @($taskTemporalLock.licenses | ForEach-Object package)
@@ -148,7 +148,7 @@ try {
     $taskExpected += @($taskVfgExpected.Keys)
     $taskImageNames = @('quality', 'multipass', 'results', 'diagnostics', 'advanced', 'themes', 'presets',
         'quality-zh', 'multipass-zh', 'results-zh', 'diagnostics-zh', 'advanced-zh', 'themes-zh', 'presets-zh',
-        'overview', 'overview-zh')
+        'overview', 'overview-zh', 'dlss-sr', 'dlss-sr-zh')
     $taskExpected += @($taskImageNames | ForEach-Object { "images/ui/$_.webp" })
     Assert-Test ($taskNames.Count -eq $taskExpected.Count -and
         -not (Compare-Object $taskExpected $taskNames -CaseSensitive)) 'Complete ZIP whitelist mismatch.'
@@ -167,8 +167,8 @@ try {
         $taskReShadeReceipt.fullAddonLevel -eq 2) 'Archived ReShade differs from the verified full add-on source build.'
     $taskDa2Files = @($taskNames | Where-Object { $_ -match '(?i)\.onnx$|(^|/)(DirectML|onnxruntime(?:_providers_shared)?)\.dll$' })
     Assert-Test ($taskDa2Files.Count -eq 0) 'The ZIP contains a DA2 graph or runtime.'
-    foreach ($taskPrivateDll in @('msvcp140.dll', 'msvcp140_1.dll', 'vcruntime140.dll', 'vcruntime140_1.dll', 'WinPixEventRuntime.dll')) {
-        Assert-Test ($taskNames -ccontains "nexus-temporal/$taskPrivateDll" -and $taskNames -notcontains $taskPrivateDll) "Temporal dependency must stay out of the game root: $taskPrivateDll"
+    foreach ($taskPrivateDll in @('nvngx_dlss.dll', 'msvcp140.dll', 'msvcp140_1.dll', 'vcruntime140.dll', 'vcruntime140_1.dll', 'WinPixEventRuntime.dll')) {
+        Assert-Test ($taskNames -ccontains "NR-Nexus/$taskPrivateDll" -and $taskNames -notcontains $taskPrivateDll) "Temporal dependency must stay out of the game root: $taskPrivateDll"
     }
     foreach ($taskTemporalInput in @($taskTemporalLock.redistributables) + @($taskTemporalLock.licenses)) {
         $taskInputStream = $taskZip.GetEntry($taskTemporalInput.package).Open()
@@ -177,7 +177,7 @@ try {
         finally { $taskHasher.Dispose(); $taskInputStream.Dispose() }
         Assert-Test ($taskHash -ieq $taskTemporalInput.sha256) "Temporal input identity changed: $($taskTemporalInput.package)"
     }
-    $taskTemporalSummary = Read-ZipText 'nexus-temporal/DEPENDENCIES.json' | ConvertFrom-Json
+    $taskTemporalSummary = Read-ZipText 'NR-Nexus/DEPENDENCIES.json' | ConvertFrom-Json
     Assert-Test ($taskTemporalSummary.FidelityFX.Commit -ceq $taskTemporalLock.fidelityfx.commit -and
         $taskTemporalSummary.DlssSR.Commit -ceq $taskTemporalLock.dlss_sr.commit -and
         $taskTemporalSummary.DlssSR.Version -ceq $taskTemporalLock.dlss_sr.version -and
@@ -204,7 +204,7 @@ try {
             $taskVfgSummary.Wheel.url -ceq $taskVfgLock.wheel.url -and
             $taskVfgSummary.Wheel.version -ceq $taskVfgLock.wheel.version -and
             $taskVfgSummary.Wheel.sha256 -ceq $taskVfgLock.wheel.sha256 -and
-            $taskVfgSummary.EmbeddedModelPackage -ceq 'nexus-temporal/nvidia-vfg/nvvfx/libs/nvVFXVideoFrameGeneration.dll') 'NVIDIA VFG source metadata mismatch.'
+            $taskVfgSummary.EmbeddedModelPackage -ceq 'NR-Nexus/nvidia-vfg/nvvfx/libs/nvVFXVideoFrameGeneration.dll') 'NVIDIA VFG source metadata mismatch.'
         Assert-Test ($taskVfgSummary.Inputs.Count -eq $taskVfgExpected.Count -and
             -not (Compare-Object @($taskVfgExpected.Keys) @($taskVfgSummary.Inputs.package) -CaseSensitive)) 'NVIDIA VFG receipt whitelist mismatch.'
         $taskVfgWheelZip = [IO.Compression.ZipFile]::OpenRead($taskArguments.NvidiaVfgWheelPath)
@@ -414,6 +414,9 @@ $taskFixtureCompanion = Join-Path $taskTemporalFixture $taskCompanionName
 [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($taskFixtureCompanion))
 Copy-Item -LiteralPath $taskCompanionPath -Destination $taskFixtureCompanion
 $taskFirstTemporalInput = $taskTemporalLock.redistributables[0]
+Assert-Test ($taskFirstTemporalInput.package -ceq 'NR-Nexus/nvngx_dlss.dll') 'Expected a private DLSS SR input.'
+[IO.File]::WriteAllText((Join-Path $taskTemporalFixture 'nvngx_dlss.dll'), 'Game-owned SR must not be packaged.')
+Assert-PackageRejected $taskNegative 'Missing temporal candidate input: NR-Nexus/nvngx_dlss.dll'
 $taskWrongRuntime = Join-Path $taskTemporalFixture $taskFirstTemporalInput.package
 [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($taskWrongRuntime))
 [IO.File]::WriteAllText($taskWrongRuntime, 'Not the pinned runtime.')

@@ -3916,9 +3916,9 @@ int RunNativeNgx(const char* project_id_path, bool hot_toggle = false,
               && project_id.size() == 36,
           "read the existing isolated NGX ProjectID");
     const std::wstring runtime_directory = addon::AddonDirectory().wstring();
-    const wchar_t* runtime_paths[]{runtime_directory.c_str()};
+    const renodx::addons::dlss5::sr::RuntimePaths runtime_paths(runtime_directory);
     NVSDK_NGX_FeatureCommonInfo common_info{};
-    common_info.PathListInfo = {runtime_paths, 1};
+    common_info.PathListInfo = runtime_paths.Info();
     common_info.LoggingInfo = {NativeNgxSdkLog, NVSDK_NGX_LOGGING_LEVEL_ON, true};
     const std::wstring application_data_path = addon::AddonDirectory().wstring();
     const auto core_init = NVSDK_NGX_D3D12_Init_with_ProjectID(

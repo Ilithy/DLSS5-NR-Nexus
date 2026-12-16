@@ -146,7 +146,7 @@ inline void Load() {
   if (length == 0 || length >= file.size()) return;
   file.resize(length);
   const auto directory = std::filesystem::path(file).parent_path();
-  candidate->assets = directory / L"nexus-temporal";
+  candidate->assets = directory / L"NR-Nexus";
   candidate->image = LoadLibraryExW((candidate->assets / L"nexus-temporal.dll").c_str(), nullptr,
                                     LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
   if (candidate->image == nullptr) {

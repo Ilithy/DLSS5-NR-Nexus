@@ -3287,8 +3287,10 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedCreateFeature11Slot(
   const NVSDK_NGX_Result result = [&] {
     const BridgeDeviceLock device_lock(context);
     const ngx_serial::Call ngx_turn;
-    return sr::CallCreate(sr::Api::DX11, feature, parameters, output_handle, &sr_binding,
-                          [&] { return real(context, feature, parameters, output_handle); });
+    const auto result = sr::CallCreate(sr::Api::DX11, feature, parameters, output_handle, &sr_binding,
+                                      [&] { return real(context, feature, parameters, output_handle); }, ngx11_slot_module[Slot]);
+    ConfirmNativeSrRuntime(sr_binding, ngx11_slot_module[Slot], !ngx11_slot_noncore[Slot].load(std::memory_order_relaxed));
+    return result;
   }();
   if (id_bit != 0
       && (logged_create11_result_ids.fetch_or(id_bit) & id_bit) == 0) {

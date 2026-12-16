@@ -109,13 +109,14 @@
 #include "runtime_lock.hpp"
 #include "runtime_image.hpp"
 #include "sr/driver.hpp"
+#include "sr/native_resolution.hpp"
 #include "sr/ffx_dx12.hpp"
+#include "sr/frame_vk.hpp"
 #include "sr/fsr2.hpp"
-#include "sr/rhi_dx11.hpp"
+#include "sr/fsr3_dx11.hpp"
+#include "sr/provider_resolution.hpp"
 #include "sr/xess_dx12.hpp"
-#if defined(NR_NEXUS_DEV_CONTROL)
-#include "sr/dev_compute_dx11.hpp"
-#endif
+#include "sr/xess_vk.hpp"
 #include "nr_model.hpp"
 #include "stage_plan.hpp"
 #include "capability.hpp"
@@ -23584,6 +23585,22 @@ inline std::string GameCreateFailureNote(NVSDK_NGX_Result result) {
 
 inline thread_local uint32_t ngx12_call_depth = 0;
 
+// Keep the query on the same API and Core that just created this native
+// feature, under its NGX turn. Other loaded copies can use different models.
+inline void ConfirmNativeSrRuntime(sr::Binding& binding, HMODULE module, bool core) {
+  if (!core || !module || !binding.token || binding.source != sr::Source::NATIVE
+      || binding.runtime.evidence != sr::RuntimeEvidence::UNKNOWN) return;
+  const auto get_name = binding.api == sr::Api::DX11 ? "NVSDK_NGX_D3D11_GetCapabilityParameters"
+      : binding.api == sr::Api::DX12 ? "NVSDK_NGX_D3D12_GetCapabilityParameters" : "NVSDK_NGX_VULKAN_GetCapabilityParameters";
+  const auto destroy_name = binding.api == sr::Api::DX11 ? "NVSDK_NGX_D3D11_DestroyParameters"
+      : binding.api == sr::Api::DX12 ? "NVSDK_NGX_D3D12_DestroyParameters" : "NVSDK_NGX_VULKAN_DestroyParameters";
+  const auto get = reinterpret_cast<decltype(&NVSDK_NGX_D3D12_GetCapabilityParameters)>(GetProcAddress(module, get_name));
+  const auto destroy = reinterpret_cast<decltype(&NVSDK_NGX_D3D12_DestroyParameters)>(GetProcAddress(module, destroy_name));
+  if (!get || !destroy) return;
+  const DirectCallScope direct;
+  binding.runtime = sr::ReadSessionRuntime(get, destroy);
+}
+
 template <int Slot>
 inline NVSDK_NGX_Result NVSDK_CONV HookedCreateFeatureSlot(
     ID3D12GraphicsCommandList* command_list,
@@ -23675,8 +23692,10 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedCreateFeatureSlot(
   sr::Binding sr_binding;
   const NVSDK_NGX_Result result = [&] {
     const ngx_serial::Call ngx_turn;
-    return sr::CallCreate(sr::Api::DX12, feature, (source_call ? parameters : nullptr), output_handle,
-                          &sr_binding, [&] { return real(command_list, feature, parameters, output_handle); });
+    const auto result = sr::CallCreate(sr::Api::DX12, feature, (source_call ? parameters : nullptr), output_handle,
+                                      &sr_binding, [&] { return real(command_list, feature, parameters, output_handle); }, ngx_slot_module[Slot]);
+    ConfirmNativeSrRuntime(sr_binding, ngx_slot_module[Slot], !ngx_slot_noncore[Slot].load(std::memory_order_relaxed));
+    return result;
   }();
   // One-shot result line per feature ID (see logged_create_result_ids).  Our
   // own direct creates skip this wrapper's bookkeeping via
@@ -27385,6 +27404,8 @@ inline void NoteDetourRemoval(detour_guard::Removal removal) {
   }
 }
 
+#include "sr/native_resolution_hooks.hpp"
+
 // What a slot holds besides its real pointers: the detour_guard records of
 // its four detours (NgxModuleReal order) and the identity of the image they
 // patched.  An HMODULE is only a base address - a module unloaded and loaded
@@ -27488,6 +27509,7 @@ inline size_t AttachNgxSlot(const NgxSlotFamily& family, int slot,
   size_t failed = 0;
   const size_t attached = detour_guard::AttachAll(hooks, &failed);
   if (attached == 0) return 0;
+  native_resolution_hooks::Install(family.api, slot, module);
   if (&family == &kNgx12Slots) {
     const auto destroy = NativeParameterDestroyHook(slot);
     *destroy.real = reinterpret_cast<void*>(GetProcAddress(module, destroy.name));
@@ -27518,6 +27540,7 @@ inline size_t AttachNgxSlot(const NgxSlotFamily& family, int slot,
 // not the one they patched (unloaded, or another module mapped there since)
 // nothing is read or written there at all.
 inline void ReleaseNgxSlot(const NgxSlotFamily& family, int slot) {
+  native_resolution_hooks::Release(family.api, slot);
   const bool same_image = detour_guard::ImageIdentity(family.module[slot])
                           == family.guard[slot].image;
   for (const detour_guard::Hook& hook : family.hooks(slot)) {
@@ -27890,11 +27913,57 @@ inline std::optional<std::string> ReadPresentRestoreRaw(const char* key);
 // and submission tracking as the game's own SuperSampling features.
 #include "sr/runtime_dx11.hpp"
 #include "sr/runtime_dx12.hpp"
+#include "sr/runtime_vk.hpp"
 
 namespace renodx::addons::dlss5 {
 namespace internal {
 
-inline void InstallHooks(bool initializing_dx12 = false) {
+inline bool UnifiedSrRequested() noexcept {
+  return sr::enabled.load(std::memory_order_relaxed)
+      && hooks_enabled.load(std::memory_order_acquire)
+      && !shutting_down.load(std::memory_order_acquire) && !InsideDirectCall();
+}
+
+inline bool UnifiedSrDx11Requested() noexcept {
+  return UnifiedSrRequested() && Dx11NativeRoute() && D3D11OnlySession();
+}
+
+inline bool UnifiedSrDx12Requested() noexcept {
+  return UnifiedSrRequested() && !D3D11OnlySession()
+      && (d3d12_device_seen.load(std::memory_order_acquire) || D3D12SessionKnown());
+}
+
+inline void InstallUpscalerHooks(HMODULE module, bool dx11, bool dx12, bool vulkan) noexcept {
+  using Kind = sr::provider_resolution::Kind;
+  const auto exports = [module](const char* name) { return GetProcAddress(module, name) != nullptr; };
+  // A factory can be exported separately from the FSR 2 context API. The
+  // backend verifies the returned device and callbacks before each takeover.
+  const bool backend11 = dx11 && exports("ffxFsr2GetInterfaceDX11");
+  const bool backend12 = dx12 && (exports("ffxFsr2GetInterfaceDX12")
+      || exports("?ffxFsr2GetInterfaceDX12@@YAHPEAUFfxFsr2Interface@@PEAUID3D12Device@@PEAX_K@Z"));
+  const bool backend_vk = vulkan && exports("ffxFsr2GetInterfaceVK");
+  const bool legacy_core = exports("ffxFsr2ContextDestroy") || exports("?ffxFsr2ContextDestroy@@YAHPEAUFfxFsr2Context@@@Z");
+  if (legacy_core || backend11 || backend12 || backend_vk) {
+    sr::fsr2::Install(module, sr::DispatchDx12, sr::RetireDx12, UnifiedSrRequested,
+                      dx11 ? sr::DispatchDx11 : nullptr, sr::RetireDx11,
+                      vulkan ? sr::DispatchVk : nullptr, sr::RetireVk,
+                      nullptr, UnifiedSrDx11Requested, dx12 ? UnifiedSrDx12Requested : nullptr);
+  }
+  if (dx11 && (exports("ffxGetInterfaceDX11") || exports("ffxFsr3ContextDispatchUpscale")
+               || exports("ffxFsr3UpscalerContextDispatch"))) {
+    sr::fsr3::dx11::Install(module, sr::DispatchDx11, sr::RetireDx11, UnifiedSrDx11Requested);
+  }
+  if ((dx12 || vulkan) && exports("ffxDispatch")
+      && !temporal_backend::opti_ffx::OwnsPublicUpscaleEntry(module)
+      && sr::ffx::Install(module, sr::DispatchDx12, sr::RetireDx12, UnifiedSrRequested, sr::DispatchVk, sr::RetireVk)) {
+    sr::provider_resolution::Install(module, Kind::FFX, UnifiedSrRequested);
+  }
+  const bool xess12 = dx12 && sr::xess::Install(module, sr::DispatchDx12, sr::RetireDx12, UnifiedSrRequested);
+  const bool xess_vk = vulkan && sr::xess::vk::Install(module, sr::DispatchVk, sr::RetireVk, UnifiedSrRequested);
+  if (xess12 || xess_vk) sr::provider_resolution::Install(module, Kind::XESS, UnifiedSrRequested);
+}
+
+inline void InstallHooks(bool initializing_dx12 = false, bool initializing_dx11 = false, bool initializing_vk = false) {
   ArmForeignDetourTransaction();
   if (!hooks_enabled.load(std::memory_order_acquire)) return;
   // A-6: DX11Source=off detours nothing until the process shows a D3D12
@@ -27907,6 +27976,21 @@ inline void InstallHooks(bool initializing_dx12 = false) {
           " so no NGX export is detoured and Neural Rendering stays off here");
     }
     return;
+  }
+  // A global size query can precede device creation. During attach, only
+  // inspect already mapped SDK entry points. The normal device-time scan
+  // covers late loads and renamed libraries without a snapshot in DllMain.
+  if (InsideDllMain() && sr::enabled.load(std::memory_order_relaxed)) {
+    static constexpr const wchar_t* upscalers[]{
+        nullptr, L"amd_fidelityfx_dx12.dll", L"amd_fidelityfx_vk.dll",
+        L"amd_fidelityfx_loader_dx12.dll", L"amd_fidelityfx_loader_vk.dll",
+        L"amd_fidelityfx_upscaler_dx12.dll", L"amd_fidelityfx_upscaler_vk.dll",
+        L"ffx_fsr2_api_x64.dll", L"ffx_fsr2_api_dx12_x64.dll", L"ffx_fsr2_api_vk_x64.dll"};
+    for (const auto name : upscalers) {
+      if (const auto module = GetModuleHandleW(name); module && module != addon_module) {
+        InstallUpscalerHooks(module, false, true, true);
+      }
+    }
   }
   // Robust NGX detouring.  We no longer rely on a hard-coded name list alone:
   // we first try the well-known copies, then scan every loaded module whose
@@ -28075,14 +28159,19 @@ inline void InstallHooks(bool initializing_dx12 = false) {
   //    legal there (runtime_lock.hpp says why, from the Detours source).
   const bool do_full_scan =
       !InsideDllMain()
-      && (initializing_dx12 || (count <= 5) || (count % 90 == 0) || ProcessModuleSetChanged());
+      && (initializing_dx12 || initializing_dx11 || initializing_vk
+          || (count <= 5) || (count % 90 == 0) || ProcessModuleSetChanged());
   module_scan_presents.fetch_add(1, std::memory_order_relaxed);
   if (do_full_scan) module_scans.fetch_add(1, std::memory_order_relaxed);
   bool opti_ffx_seen = false;
+  std::vector<HMODULE> upscalers;
   if (do_full_scan) {
     sr::ffx::Sweep();
     sr::fsr2::Sweep();
+    sr::fsr3::dx11::Sweep();
+    sr::provider_resolution::Sweep();
     sr::xess::Sweep();
+    sr::xess::vk::Sweep();
     // NRCrashDump's dbghelp, loaded here: outside DllMain (the full scan's
     // own condition) and before any crash needs it.
     if (lastgasp::dumps_on.load(std::memory_order_relaxed) && lastgasp::PrepareDumps()) {
@@ -28115,45 +28204,12 @@ inline void InstallHooks(bool initializing_dx12 = false) {
         opti_ffx_seen |= (w == L"amd_fidelityfx_loader_dx12.dll"
                           || w == L"amd_fidelityfx_framegeneration_dx12.dll"
                           || w == L"amd_fidelityfx_dx12.dll");
-        // Track creation even before the player enables replacement. FFX
-        // dispatch does not repeat the context's motion or depth convention.
-        // Some engines statically link and export the public FFX API in
-        // the executable. Install still requires the full context lifecycle
-        // and the adapter accepts only a declared DX12 backend.
-        const bool ffx_sr = w == L"amd_fidelityfx_loader_dx12.dll" || w == L"amd_fidelityfx_upscaler_dx12.dll"
-            || w == L"amd_fidelityfx_dx12.dll"
-            || (me.hModule == executable && GetProcAddress(executable, "ffxDispatch") != nullptr);
-        const bool fsr2_sr = (w.starts_with(L"ffx_fsr2_api") && w.ends_with(L".dll"))
-            || (me.hModule == executable && (GetProcAddress(executable, "ffxFsr2ContextDestroy") != nullptr
-                || GetProcAddress(executable, "?ffxFsr2ContextDestroy@@YAHPEAUFfxFsr2Context@@@Z") != nullptr));
-        const bool dx12_sr = initializing_dx12 || d3d12_device_seen.load(std::memory_order_acquire);
-        if ((dx12_sr && (ffx_sr || fsr2_sr || w == L"libxess.dll"))
-            || (fsr2_sr && d3d11_swapchain_seen.load(std::memory_order_acquire) && Dx11NativeRoute())) {
-          // The snapshot itself holds no module references. Keep this exact
-          // image loaded while resolving and installing its export table.
-          HMODULE module = nullptr;
-          if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(me.hModule), &module)) continue;
-          const std::unique_ptr<std::remove_pointer_t<HMODULE>, decltype(&FreeLibrary)> reference(module, FreeLibrary);
-          if (module != me.hModule) continue;
-          constexpr auto requested = []() noexcept {
-            return sr::enabled.load(std::memory_order_relaxed)
-                && hooks_enabled.load(std::memory_order_acquire)
-                && !shutting_down.load(std::memory_order_acquire) && !InsideDirectCall();
-          };
-          if (fsr2_sr) {
-            if (d3d11_swapchain_seen.load(std::memory_order_acquire) && Dx11NativeRoute()) {
-              sr::fsr2::SetObserver(sr::rhi11::Observe);
-            }
-            sr::fsr2::Install(module, sr::DispatchDx12, sr::RetireDx12, requested, sr::DispatchDx11, sr::RetireDx11);
-          }
-          if (dx12_sr && ffx_sr) {
-            if (!temporal_backend::opti_ffx::OwnsPublicUpscaleEntry(module)) {
-              sr::ffx::Install(module, sr::DispatchDx12, sr::RetireDx12, requested);
-            }
-          } else if (dx12_sr && w == L"libxess.dll") {
-            sr::xess::Install(module, sr::DispatchDx12, sr::RetireDx12, requested);
-          }
-        }
+        // Track contexts while replacement is disabled too. The game or
+        // another add-on may statically link the SDK and export its API.
+        const bool candidate = me.hModule == executable || w.find(L"fidelityfx") != std::wstring::npos
+            || w.find(L"ffx") != std::wstring::npos || w.find(L"fsr") != std::wstring::npos
+            || w.find(L"xess") != std::wstring::npos || w.ends_with(L".addon") || w.ends_with(L".addon64");
+        if (candidate && me.hModule != addon_module) upscalers.push_back(me.hModule);
         if (w.find(L"nvngx") == std::wstring::npos) continue;   // only NGX copies
         if (w.find(L"dlssnr") != std::wstring::npos) continue;   // never hook our NR runtime
         if (w.find(L"dlssg") != std::wstring::npos) continue;    // never detour the frame-generation plugin
@@ -28175,6 +28231,27 @@ inline void InstallHooks(bool initializing_dx12 = false) {
       CloseHandle(snap);
     }
   }
+  // A game can create its only FSR context before the first Present.
+  // Resolve auto after the full tool scan, then use that same snapshot.
+  DecideDx11Route();
+  if (!upscalers.empty()) {
+    const auto source = dx11_source.load(std::memory_order_relaxed);
+    // Track pre-swapchain factories, without changing any sizes or dispatches
+    // until the swapchain establishes the native DX11 route.
+    const bool early11 = initializing_dx11 && !D3D12SessionKnown()
+        && (source == kDx11SourceNative || (source == kDx11SourceAuto && !foreign_dx11_tool_seen.load()));
+    const bool dx11 = early11 || (Dx11NativeRoute() && D3D11OnlySession());
+    const bool dx12 = initializing_dx12 || d3d12_device_seen.load(std::memory_order_acquire);
+    const bool vulkan = initializing_vk || vulkan_device_seen.load(std::memory_order_acquire);
+    if (dx11 || dx12 || vulkan) {
+      for (const auto candidate : upscalers) {
+        HMODULE module = nullptr;
+        if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(candidate), &module)) continue;
+        const std::unique_ptr<std::remove_pointer_t<HMODULE>, decltype(&FreeLibrary)> reference(module, FreeLibrary);
+        if (module == candidate) InstallUpscalerHooks(module, dx11, dx12, vulkan);
+      }
+    }
+  }
   if (opti_ffx_seen && ExternalIndependentFgGuideFeedEnabled()) {
     std::shared_ptr<temporal_backend::client::Module> module;
     {
@@ -28183,9 +28260,6 @@ inline void InstallHooks(bool initializing_dx12 = false) {
     }
     if (module != nullptr) temporal_backend::opti_ffx::Configure(module->image);
   }
-  // After the scan (auto's tool detection needs one), before the empty
-  // check: a D3D11 process that never loads NGX still states its route.
-  DecideDx11Route();
   if (candidates.empty()) return;
 
   // Phase 2 - hook the candidates under runtime_mutex.  Slots whose detours
@@ -29343,7 +29417,8 @@ inline void OnInitDevice(reshade::api::device* device) {
   }
   // The game may create its FFX context before it makes a swapchain. The
   // device is not published until ServeD3D12Device finishes below.
-  InstallHooks(d3d12_device);
+  InstallHooks(d3d12_device, device && device->get_api() == reshade::api::device_api::d3d11,
+               device && device->get_api() == reshade::api::device_api::vulkan);
   // A-6: under DX11Source=off a D3D12 device is not yet a D3D12 game - a
   // third-party tool in a D3D11 game creates one too - so its half waits
   // for a D3D12 swapchain.
@@ -29411,7 +29486,7 @@ inline void OnInitSwapchain(reshade::api::swapchain* swapchain, bool /*resize*/)
     // The earliest moment the D3D11 route can be decided, and the D3D11
     // detours installed: before the game's first frame and, in most games,
     // before its DLSS create.
-    InstallHooks();
+    InstallHooks(/*initializing_dx12=*/false, /*initializing_dx11=*/true);
     fg::xefg::RegisterBridgeSourceSwapchain(
         reinterpret_cast<uintptr_t>(swapchain),
         reinterpret_cast<IDXGISwapChain*>(swapchain->get_native()));
@@ -32821,7 +32896,6 @@ inline void OnPresent(
   if (shutting_down.load(std::memory_order_acquire)) return;
   const auto api = (swapchain != nullptr && swapchain->get_device() != nullptr
       ? swapchain->get_device()->get_api() : reshade::api::device_api{});
-  if (api == reshade::api::device_api::d3d11) sr::rhi11::PresentBoundary();
   if (api == reshade::api::device_api::d3d11 || api == reshade::api::device_api::d3d12) {
     auto* chain = reinterpret_cast<IDXGISwapChain*>(swapchain->get_native());
     temporal_backend::ApplicationFrameIdentityDxgi retry;
@@ -36288,11 +36362,25 @@ inline void DrawAmdMotionAnalysis(const temporal_backend::AmdAnalysisUse& amd, b
 
 inline void DrawUnifiedDlssSr(const ui::PanelText& text) {
   ToggleSetting(text, kSetUnifiedDlssSr, "Unified DLSS SR",
-      "Use DLSS SR for supported FSR and XeSS games on DX12. Native DLSS SR uses the same settings.",
+      "DLSS SR replaces compatible FSR or XeSS upscaling. Native DLSS SR shares these settings.",
       /*wrap_label=*/true);
   const auto status = sr::Snapshot();
   const bool requested = sr::enabled.load();
-  if (!requested && !status.pending) return;
+  const auto draw_version = [&] {
+    ui::RowLabel("DLSS SR version", nullptr, true);
+    const auto& version = status.runtime;
+    if (!version) {
+      ImGui::TextWrapped("%s", text.Tr("Not reported"));
+    } else if (version.revision != 0) {
+      ImGui::TextWrapped("%u.%u.%u.%u", version.major, version.minor, version.patch, version.revision);
+    } else {
+      ImGui::TextWrapped("%u.%u.%u", version.major, version.minor, version.patch);
+    }
+  };
+  if (!requested && !status.pending) {
+    if (status.active) draw_version();
+    return;
+  }
 
   constexpr const char* modes[] = {"Auto", "Performance", "Balanced", "Quality", "Ultra Performance", "Ultra Quality", "DLAA"};
   if (requested) {
@@ -36301,7 +36389,7 @@ inline void DrawUnifiedDlssSr(const ui::PanelText& text) {
     ChoiceSetting(text, kSetDlssSrPreset, "DLSS SR preset", presets,
         "Request a DLSS model preset. Auto keeps the original choice.", {}, hints, true);
     ChoiceSetting(text, kSetDlssSrQuality, "DLSS SR mode", modes,
-        "Set the quality mode sent to DLSS. The game still controls render resolution.", {}, {}, true);
+        "Supported games use this mode when querying the render size. You may need to reselect the upscaler or restart the game.", {}, {}, true);
   }
   if (status.pending) {
     ImGui::TextWrapped("%s", text.Tr("Changes apply when DLSS restarts. Toggle upscaling in the game or restart the game."));
@@ -36326,8 +36414,24 @@ inline void DrawUnifiedDlssSr(const ui::PanelText& text) {
   if (status.render_width != 0 && status.render_height != 0 && status.output_width != 0 && status.output_height != 0) {
     ImGui::TextWrapped("%s · %s · %ux%u -> %ux%u", api, source, status.render_width, status.render_height,
                        status.output_width, status.output_height);
+    const auto quality = sr::RequestedQuality();
+    if (quality >= 0) {
+      const auto target = sr::TargetRenderSize(quality, {status.output_width, status.output_height});
+      if (target.width && target.height && !sr::MatchesRenderSize({status.render_width, status.render_height}, target)) {
+        ui::StyleScope notice;
+        notice.Color(ImGuiCol_Text, ui::CurrentTheme().warn);
+        ui::RowLabel("Target render size", nullptr, true);
+        ImGui::TextWrapped("%ux%u · %s", target.width, target.height, text.Tr("Actual size differs"));
+      }
+    }
   } else {
     ImGui::TextWrapped("%s · %s", api, source);
+  }
+  draw_version();
+  const auto driver = sr::DriverSnapshot();
+  const bool selected_runtime = driver.available && driver.evaluated && !driver.failed && driver.dll_selected;
+  if (selected_runtime) {
+    ImGui::TextWrapped("%s", text.Tr("Driver selected the DLSS SR runtime."));
   }
   ui::RowLabel("At creation", nullptr, true);
   ImGui::TextWrapped("%s · %s", preset_name(status.create_preset).c_str(), mode_name(status.create_quality));
@@ -36342,7 +36446,6 @@ inline void DrawUnifiedDlssSr(const ui::PanelText& text) {
     ImGui::TextWrapped("%s", preset_name(status.ngx_preset).c_str());
   }
 
-  const auto driver = sr::DriverSnapshot();
   const bool overridden = driver.preset_overridden || driver.quality_overridden
       || driver.ratio_overridden || driver.dlaa_overridden;
   const bool confirmed = driver.available && !driver.failed && !driver.ambiguous;
@@ -36359,6 +36462,7 @@ inline void DrawUnifiedDlssSr(const ui::PanelText& text) {
     ImGui::TextWrapped("%s %s", text.Tr("DLSS SR preset"), preset_name(driver.preset).c_str());
     if (!overridden) return;
   }
+  if (confirmed && selected_runtime && !overridden) return;
   // NVAPI can retain the process override after its evaluation bit clears.
   // The active SR call above establishes execution independently.
   const bool confirmed_override = overridden && confirmed;
@@ -42684,9 +42788,6 @@ inline void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize) 
   temporal_backend::client::GuideSubmission::CollectRetired();
   temporal_backend::StandaloneDepthDx11::PollRetired(depth_section && depth_section->OwnsSection() ? bridge.context_native : nullptr);
   destroy_swapchain_events.fetch_add(1, std::memory_order_relaxed);
-  if (device && device->get_api() == reshade::api::device_api::d3d11) {
-    sr::rhi11::Finish(renodx::utils::directx::NativeIdentity(reinterpret_cast<IUnknown*>(device->get_native())));
-  }
   // The bridge can hold its private device before NR itself ever
   // initialized on it (no evaluate reached the runtime yet).
   const bool bridge_live = bridge_device_live.load(std::memory_order_acquire);
@@ -42795,6 +42896,11 @@ inline void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize) 
 inline void UnhookInstalledDetours(bool keep_d3d12_source_hooks = false) {
   UnhookNgx11Detours();
   vk::Unhook();
+  if (!keep_d3d12_source_hooks) {
+    for (auto& entry : native_resolution_hooks::callbacks) {
+      if (entry.real) entry.Remove();
+    }
+  }
   // detour_guard takes each detour off only where it still heads its target,
   // and passes another hooker's chain through our trampoline instead of
   // overwriting it (Detours' own detach restores its saved bytes blindly).
@@ -42831,14 +42937,12 @@ inline void DetachLite(bool terminating) {
   // Process termination may have killed a thread holding the provider's
   // table lock. Only a live add-on unload needs to unhook those exports.
   if (!terminating) {
+    sr::provider_resolution::Uninstall();
     sr::ffx::Uninstall();
     sr::fsr2::Uninstall();
+    sr::fsr3::dx11::Uninstall();
+    sr::xess::vk::Uninstall();
     sr::xess::Uninstall();
-  } else {
-    sr::rhi11::AbandonAtProcessExit();
-#if defined(NR_NEXUS_DEV_CONTROL)
-    sr::dev_compute_dx11::AbandonAtProcessExit();
-#endif
   }
   UnhookMixedPresentCopyHooks();
   UnhookCommandListStateHooks();
@@ -42946,7 +43050,6 @@ inline bool Shutdown(bool proof_gated) {
   // swapchain teardown keeps it, hooks included: a later teardown, or the
   // same device's next evaluate, proceeds from it, and a device that is gone
   // for good keeps it until process exit - a leak, never a crash.
-  sr::rhi11::Finish();
   const bool bridge_drained = DrainBridgeQueue();
   const bool sr11_drained = sr::DrainDx11();
   const bool queues_finished = WaitForTrackedQueues();
@@ -43203,16 +43306,6 @@ inline void RegisterReShadeCallbacks() {
         });
       });
   reshade::register_event<reshade::addon_event::init_pipeline>(internal::native_renderer::OnHostPipeline);
-  if (internal::hooks_enabled.load(std::memory_order_acquire)) {
-    sr::rhi11::Install(sr::DispatchDx11, sr::RetireDx11, []() noexcept {
-      return sr::enabled.load(std::memory_order_relaxed) && internal::hooks_enabled.load(std::memory_order_acquire)
-          && !internal::shutting_down.load(std::memory_order_acquire) && internal::Dx11NativeRoute()
-          && !InsideDirectCall();
-    });
-#if defined(NR_NEXUS_DEV_CONTROL)
-    sr::dev_compute_dx11::Install();
-#endif
-  }
   reshade::register_event<reshade::addon_event::init_resource_view>(internal::RememberMediaColorView);
   reshade::register_event<reshade::addon_event::destroy_resource>(
       +[](reshade::api::device* device, reshade::api::resource resource) {

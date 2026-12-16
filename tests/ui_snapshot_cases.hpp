@@ -1234,6 +1234,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       click(items.at(toggle_id));
       fit_settings_page();
       check(sr::enabled.load() && shows_temporal_text(ui::Tr("Waiting for a successful DLSS SR call."))
+                && !shows_temporal_text(ui::Tr("DLSS SR version"))
                 && !shows_temporal_text(ui::Tr("NGX preset report")),
             "an SR request alone does not claim a successful evaluation");
       choose_setting(settings, preset, "K");
@@ -1245,7 +1246,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       const bool fsr = scenario.doc_role.empty() && scenario.language == 14;
       sr::Binding binding{.token = 1, .source = (fsr ? sr::Source::FFX : sr::Source::XESS),
                           .requested = sr::ReadSettings(), .create_preset = 11, .create_quality = 1,
-                          .render_width = 2227, .render_height = 1253, .output_width = 3840, .output_height = 2160};
+                          .render_width = 2228, .render_height = 1252, .output_width = 3840, .output_height = 2160};
+      binding.runtime = {.major = 310, .minor = 9, .patch = 16};
       const auto report_row = [&](const char* label, const std::string& value) {
         const auto row = std::ranges::find_if(rendered_text, [&](const auto& text) {
           return text.window == settings && text.text == ui::Tr(label);
@@ -1258,16 +1260,37 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       check(cache.Begin(cache.next_query_ms), "synthetic SR evaluation requests driver feedback");
       cache.Publish({.available = true, .evaluated = true, .preset = 11});
       fit_settings_page();
+      check(report_row("DLSS SR version", ui::Tr("Not reported"))
+                && !shows_temporal_text(ui::Tr("Target render size")),
+            "a version without runtime evidence stays unknown and one-pixel rounding does not flag a mismatch");
       check(report_row("NGX preset report", ui::Tr("Not reported"))
                 && report_row("Driver report", std::string(ui::Tr("DLSS SR preset")) + " K")
                 && !shows_temporal_text(ui::Tr("Driver override")),
             "the driver cannot supply a missing per-feature NGX report");
+      sr::RequestDriverRefresh();
+      check(cache.Begin(cache.next_query_ms), "the driver can select a runtime independently of the preset");
+      cache.Publish({.available = true, .evaluated = true, .dll_loaded = true, .dll_selected = true});
+      fit_settings_page();
+      check(shows_temporal_text(ui::Tr("Driver selected the DLSS SR runtime."))
+                && !shows_temporal_text(ui::Tr("No driver override reported."))
+                && !shows_temporal_text(ui::Tr("Driver override")),
+            "DLL selection alone reports neither a preset override nor a conflicting negative message");
       ++binding.token;
       binding.ngx_preset = 11;
+      binding.runtime.evidence = sr::RuntimeEvidence::FEATURE_IMAGE;
+      binding.runtime.revision = 7;
+      binding.render_width = 2560;
+      binding.render_height = 1440;
       sr::ObserveEvaluation(binding, nullptr, NVSDK_NGX_Result_Success);
       check(cache.Begin(cache.next_query_ms), "the driver can report a mode-only override");
       cache.Publish({.available = true, .evaluated = true, .quality_overridden = true, .preset = 13, .quality = 2});
       fit_settings_page();
+      check(report_row("DLSS SR version", "310.9.16.7")
+                && report_row("Target render size", std::string("2227x1253 · ") + ui::Tr("Actual size differs"))
+                && shows_temporal_text(fsr
+                    ? "DX12 · FSR -> DLSS SR · 2560x1440 -> 3840x2160"
+                    : "DX12 · XeSS -> DLSS SR · 2560x1440 -> 3840x2160"),
+            "a different target never replaces the actual render size or asserts why it differs");
       check(report_row("NGX preset report", "K")
                 && shows_temporal_text(ui::Tr("NGX and the driver reported different presets."))
                 && report_row("Driver report", std::string(ui::Tr("DLSS SR preset")) + " M")
@@ -1276,6 +1299,10 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       ++binding.token;
       binding.ngx_preset = 13;
       binding.ngx_preset_override = true;
+      binding.runtime.evidence = sr::RuntimeEvidence::NGX_LOG;
+      binding.runtime.revision = 0;
+      binding.render_width = 2227;
+      binding.render_height = 1253;
       sr::ObserveEvaluation(binding, nullptr, NVSDK_NGX_Result_Success);
       check(cache.Begin(cache.next_query_ms), "the driver feedback can refresh");
       cache.Publish({.available = true, .evaluated = scenario.language != 14, .preset_overridden = true, .preset = 13});
@@ -1284,6 +1311,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                 ? "DX12 · FSR -> DLSS SR · 2227x1253 -> 3840x2160"
                 : "DX12 · XeSS -> DLSS SR · 2227x1253 -> 3840x2160"),
             "the SR source and dimensions use arrows supported by the default font");
+      check(report_row("DLSS SR version", "310.9.16")
+                && !shows_temporal_text(ui::Tr("Target render size")),
+            "the confirmed SR runtime omits its zero revision and the actual size matches the requested target");
       check(report_row("NGX preset report", std::string("M · ") + ui::Tr("Override applied"))
                 && !shows_temporal_text(ui::Tr("NGX and the driver reported different presets."))
                 && report_row("Driver override", std::string(ui::Tr("DLSS SR preset")) + " M")

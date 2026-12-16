@@ -2976,9 +2976,9 @@ int main(int argc, char** argv) {
             "read only the existing private test ProjectID, without logging it");
         bridge_private_project_id = project_id;
         const auto runtime_directory = native::AddonDirectory().wstring();
-        const wchar_t* runtime_paths[]{runtime_directory.c_str()};
+        const renodx::addons::dlss5::sr::RuntimePaths runtime_paths(runtime_directory);
         NVSDK_NGX_FeatureCommonInfo common_info{};
-        common_info.PathListInfo = {runtime_paths, 1};
+        common_info.PathListInfo = runtime_paths.Info();
         common_info.LoggingInfo = {BridgeSdkLog, NVSDK_NGX_LOGGING_LEVEL_ON, true};
         const auto sr_init = NVSDK_NGX_D3D11_Init_with_ProjectID(project_id.c_str(), NVSDK_NGX_ENGINE_TYPE_CUSTOM,
             "NR-Nexus-Bridge-offline-1", runtime_directory.c_str(), device.Get(), &common_info);

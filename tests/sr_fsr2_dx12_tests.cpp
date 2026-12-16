@@ -68,24 +68,19 @@ static_assert(sizeof(Frame<56>) == 456 && sizeof(Frame<184>) == 1352 && sizeof(E
 static_assert(sizeof(FfxFsr2ContextDescription) == 144);
 static_assert(offsetof(Frame<56>, reset) == 440 && offsetof(Frame<184>, reset) == 1336);
 
-bool requested = true;
+bool fixture_requested = true;
 int create_count = 0, destroy_count = 0, original_count = 0, replaced_count = 0;
 int failed_count = 0, retired_count = 0, bypass_count = 0;
 int interface_result = 0;
-int original_error = 0, snapshot_count = 0;
-sr::fsr2::Snapshot observed{};
+int original_error = 0;
 uintptr_t retired_id = 0;
 const void* original_argument = nullptr;
 bool observed_reset = false, extended_tail_default = false;
 size_t current_size = sizeof(Frame<56>);
 sr::FrameDx12 accepted;
-sr::DispatchResult result = sr::DispatchResult::SUCCESS;
+sr::DispatchResult dispatch_result = sr::DispatchResult::SUCCESS;
 
-bool Enabled() noexcept { return requested; }
-void Observe(const sr::fsr2::Snapshot& snapshot) noexcept {
-  observed = snapshot;
-  ++snapshot_count;
-}
+bool Enabled() noexcept { return fixture_requested; }
 void Retire(sr::Source source, uintptr_t context) noexcept {
   if (source == sr::Source::FFX && context != 0) {
     retired_id = context;
@@ -94,13 +89,16 @@ void Retire(sr::Source source, uintptr_t context) noexcept {
 }
 sr::DispatchResult Evaluate(const sr::FrameDx12& frame) noexcept {
   accepted = frame;
-  if (result == sr::DispatchResult::SUCCESS) ++replaced_count;
-  if (result == sr::DispatchResult::FAILED) ++failed_count;
-  if (result == sr::DispatchResult::BYPASS) ++bypass_count;
-  return result;
+  if (dispatch_result == sr::DispatchResult::SUCCESS) ++replaced_count;
+  if (dispatch_result == sr::DispatchResult::FAILED) ++failed_count;
+  if (dispatch_result == sr::DispatchResult::BYPASS) ++bypass_count;
+  return dispatch_result;
 }
 }  // namespace
 
+extern "C" __declspec(dllexport) __declspec(noinline) float ffxFsr2GetUpscaleRatioFromQualityMode(uint32_t mode) {
+  return mode == 1 ? 1.5f : 0.f;
+}
 __declspec(dllexport) __declspec(noinline) int ffxFsr2GetInterfaceDX12(
     FfxFsr2Interface* output, ID3D12Device*, void* scratch, size_t bytes) {
   for (uintptr_t i = 0; i < 12; ++i) output->functions[i] = i + 1;
@@ -119,9 +117,9 @@ __declspec(dllexport) __declspec(noinline) int ffxFsr2ContextDestroy(FfxFsr2Cont
 }
 __declspec(dllexport) __declspec(noinline) int ffxFsr2ContextDispatch(
     FfxFsr2Context*, const FfxFsr2DispatchDescription* input) {
+  original_argument = input;
   if (original_error != 0) return original_error;
   ++original_count;
-  original_argument = input;
   const auto* bytes = reinterpret_cast<const std::byte*>(input);
   observed_reset = bytes[current_size == 456 ? 440 : 1336] == std::byte{1};
   if (current_size == sizeof(Extended)) {
@@ -142,8 +140,7 @@ static int CheckFrameClock() {
   FrameClock seconds;
   FrameClock milliseconds;
   FrameClock fast;
-  // Three graph samples from the same legacy UE context. The first
-  // dispatch establishes a time anchor, not the unit.
+  // The first dispatch establishes a time anchor, not the unit.
   CHECK(seconds.Observe(0.011f, start) == 0.011f);
   CHECK(seconds.Observe(0.011577599f, start + 11ms) == 0.011577599f);
   CHECK(seconds.Observe(0.011617001f, start + 25ms) == 0.011617001f);
@@ -239,7 +236,11 @@ int main() {
   CHECK(!sr::fsr2::Install(nullptr, Evaluate, Retire, Enabled));
   CHECK(sr::fsr2::Install(module, Evaluate, Retire, Enabled));
   CHECK(sr::fsr2::Install(module, Evaluate, Retire, Enabled));
-  sr::fsr2::SetObserver(Observe);
+  const auto ratio = reinterpret_cast<decltype(&ffxFsr2GetUpscaleRatioFromQualityMode)>(
+      GetProcAddress(module, "ffxFsr2GetUpscaleRatioFromQualityMode"));
+  sr::enabled = true;
+  sr::quality_mode = 1;
+  CHECK(ratio && ratio(1) == 2.f);
   const auto dispatch = [&](const auto& input) {
     current_size = sizeof(input);
     return game_dispatch(&context, reinterpret_cast<const FfxFsr2DispatchDescription*>(&input));
@@ -248,35 +249,28 @@ int main() {
   interface_result = 1;
   CHECK(get_interface(&creation.table, device.Get(), &context, 1) == 1);
   CHECK(create(&context, &creation) == 0);
-  auto graph = compact;
-  graph.commands = &context;  // Not a COM object.
-  graph.sharpen = true;
-  graph.sharpness = 0.75f;
-  requested = false;
+  CHECK(ratio(1) == 1.5f);
+  auto opaque = compact;
+  opaque.commands = &context;  // Not a COM object.
+  fixture_requested = false;
   original_error = -3;
-  CHECK(dispatch(graph) == -3 && snapshot_count == 0);
+  CHECK(dispatch(opaque) == -3 && original_argument == &opaque);
   original_error = 0;
-  CHECK(dispatch(graph) == 0 && original_count == 2 && replaced_count == 0);
-  CHECK(snapshot_count == 1 && observed.context != 0 && observed.sequence != 0 && observed.stride == 56);
-  CHECK(observed.flags == creation.flags && observed.values.sharpen && observed.values.sharpness == 0.75f
-        && observed.values.pre_exposure == 2.f && observed.values.scale_y == -54.f
-        && observed.values.jitter_y == -0.25f && observed.color.width == 96 && observed.output.height == 81);
-  const auto first_graph = observed;
+  CHECK(dispatch(opaque) == 0 && original_count == 2 && replaced_count == 0 && original_argument == &opaque);
   CHECK(destroy(&context) == 0 && retired_count == 0);
   interface_result = 0;
   CHECK(get_interface(&creation.table, device.Get(), &context, 1) == 0);
   CHECK(sr::fsr2::dx12::interfaces.size() == 1);
   ++creation.table.functions[5];
   CHECK(create(&context, &creation) == 0);
-  requested = true;
-  auto second_graph = named;
-  second_graph.commands = &context;
-  CHECK(dispatch(second_graph) == 0 && original_count == 3);
-  CHECK(snapshot_count == 2 && observed.context != first_graph.context && observed.sequence > first_graph.sequence
-        && observed.stride == 184 && observed.values.render.width == 96 && observed.display.width == 144);
+  fixture_requested = true;
+  auto unmatched = named;
+  CHECK(ratio(1) == 1.5f);
+  unmatched.commands = &context;
+  CHECK(dispatch(unmatched) == 0 && original_count == 3 && replaced_count == 0 && original_argument == &unmatched);
   CHECK(destroy(&context) == 0 && retired_count == 0);
   --creation.table.functions[5];
-  requested = false;
+  fixture_requested = false;
   CHECK(create(&context, &creation) == 0);
   CHECK(sr::fsr2::internal::contexts.size() == 1);
   sr::fsr2::internal::Context created;
@@ -291,7 +285,8 @@ int main() {
   CHECK(mapped.color.state == D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
         && mapped.output.state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
   CHECK(dispatch(compact) == 0 && original_count == 4);
-  requested = true;
+  fixture_requested = true;
+  CHECK(ratio(1) == 2.f);
   Frame<56> invalid{};
   CHECK(dispatch(invalid) == 0 && original_count == 5);
   CHECK(dispatch(compact) == 0 && replaced_count == 1 && accepted.reset && original_count == 5);
@@ -310,13 +305,13 @@ int main() {
   bad_motion.Bind(2, motion.Get(), 1);
   CHECK(dispatch(bad_motion) == 0 && original_count == 6 && observed_reset && !bad_motion.reset);
   CHECK(retired_count == 1 && retired_id == first_id);
-  result = sr::DispatchResult::FAILED;
+  dispatch_result = sr::DispatchResult::FAILED;
   CHECK(dispatch(compact) == sr::fsr2::abi::BACKEND_ERROR && failed_count == 1 && original_count == 6);
-  result = sr::DispatchResult::BYPASS;
+  dispatch_result = sr::DispatchResult::BYPASS;
   CHECK(dispatch(compact) == 0 && original_count == 7 && observed_reset && retired_count == 1);
   CHECK(dispatch(compact) == 0 && original_count == 8 && !observed_reset && bypass_count == 2);
   CHECK(destroy(&context) == 0 && retired_count == 2);
-  result = sr::DispatchResult::SUCCESS;
+  dispatch_result = sr::DispatchResult::SUCCESS;
   creation.flags = 2 | 32;
   named.Bind(2, full_motion.Get(), 2);
   named.exposure = 0.f;
@@ -324,22 +319,28 @@ int main() {
   CHECK(dispatch(named) == 0 && replaced_count == 3 && accepted.context != first_id);
   CHECK(!accepted.motion_low_res && accepted.auto_exposure && accepted.exposure.resource == nullptr
         && accepted.motion.resource == full_motion.Get() && accepted.pre_exposure == 1.f);
-  requested = false;
+  fixture_requested = false;
   CHECK(dispatch(named) == 0 && original_count == 9 && observed_reset && !named.reset && retired_count == 3);
   CHECK(destroy(&context) == 0 && retired_count == 4);
   Extended extended{.input = named, .meters = 0.01f, .reactive = true};
-  requested = true;
+  fixture_requested = true;
   CHECK(create(&context, &creation) == 0);
   CHECK(dispatch(extended) == 0 && replaced_count == 4);
-  requested = false;
+  CHECK(ratio(1) == 2.f);
+  sr::fsr2::dx12::Uninstall();
+  CHECK(ratio(1) == 1.5f);
+  CHECK(sr::fsr2::dx12::Install(module, Evaluate, Retire, Enabled));
+  CHECK(ratio(1) == 1.5f);  // A newly loaded factory cannot inherit the old match.
+  fixture_requested = false;
   CHECK(dispatch(extended) == 0 && original_count == 10 && observed_reset && extended_tail_default);
   CHECK(extended.reactive && extended.meters == 0.01f && !extended.input.reset && original_argument != &extended);
   CHECK(dispatch(extended) == 0 && original_count == 11 && !observed_reset && !extended_tail_default);
   CHECK(destroy(&context) == 0 && retired_count == 6 && destroy_count == create_count);
-  CHECK(snapshot_count == 2);
   sr::fsr2::Sweep();
   sr::fsr2::Uninstall();
-  requested = true;
+  fixture_requested = true;
+  CHECK(ratio(1) == 1.5f);
+  sr::provider_resolution::Uninstall();
   CHECK(dispatch(compact) == 0 && original_count == 12 && replaced_count == 4);
   std::printf("SR FSR2 PASS replaced=%d fallback=%d failed=%d retired=%d\n",
               replaced_count, original_count, failed_count, retired_count);

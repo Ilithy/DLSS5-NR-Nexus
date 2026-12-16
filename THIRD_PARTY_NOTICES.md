@@ -236,24 +236,38 @@ player package rather than downloaded by a game's rendering thread.
 
 | Component | Exact source and terms | Distributed form and adaptation |
 | --- | --- | --- |
-| AMD FidelityFX SDK 1.1.4 | [Commit c6efa6bf7f2027b3ec94f28578bb5965eabb9e55](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/c6efa6bf7f2027b3ec94f28578bb5965eabb9e55), MIT, Copyright (C) 2024 Advanced Micro Devices, Inc. | Optical Flow 1.1.2 and Frame Interpolation/Swapchain 1.1.3 APIs; SDK code linked into `nexus-temporal.dll` and the unmodified official `amd_fidelityfx_dx12.dll` (packaged as `nexus-ffx-dx12.dll`). Nexus supplies resource, source-frame, guide and window adapters; the upstream algorithms are not rewritten. The Vulkan window target compiles the four pinned upstream swapchain sources unmodified. A local Vulkan dispatch shim and the required SDK format mappings in temporal/vk_sdk_formats.hpp preserve upstream MIT notices. The DX12 backend also preserves Microsoft's included MIT notice. |
-| Intel XeSS Frame Generation (XeFG) and Xe Low Latency (XeLL) | [Intel XeSS SDK v3.0.2](https://github.com/intel/xess/releases/tag/v3.0.2), commit `8fe81bdbbaf00b3c1b733fd0d830c333dc84e6f0`. [Intel Simplified Software License (Version October 2022)](https://raw.githubusercontent.com/intel/xess/8fe81bdbbaf00b3c1b733fd0d830c333dc84e6f0/LICENSE.txt). Copyright (C) 2025 Intel Corporation. See Intel's [third-party programs notice](https://raw.githubusercontent.com/intel/xess/8fe81bdbbaf00b3c1b733fd0d830c333dc84e6f0/third-party-programs.txt). | Unmodified Windows x64 `nexus-temporal/libxess_fg.dll` (PE 1.3.1.78) and `nexus-temporal/libxell.dll` (PE 1.3.2.10). Nexus supplies the D3D12 presentation adapter and D3D11 bridge. The package includes both original texts as `licenses/temporal/IntelXeSS/LICENSE.txt` and `licenses/temporal/IntelXeSS/third-party-programs.txt`. |
+| AMD FidelityFX SDK 1.1.4 | [Commit c6efa6bf7f2027b3ec94f28578bb5965eabb9e55](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/c6efa6bf7f2027b3ec94f28578bb5965eabb9e55), MIT, Copyright (C) 2024 Advanced Micro Devices, Inc. | Optical Flow 1.1.2 and Frame Interpolation/Swapchain 1.1.3 APIs; SDK code linked into `NR-Nexus/nexus-temporal.dll` and the unmodified official `amd_fidelityfx_dx12.dll` (packaged as `NR-Nexus/nexus-ffx-dx12.dll`). Nexus supplies resource, source-frame, guide and window adapters; the upstream algorithms are not rewritten. The Vulkan window target compiles the four pinned upstream swapchain sources unmodified. A local Vulkan dispatch shim and the required SDK format mappings in temporal/vk_sdk_formats.hpp preserve upstream MIT notices. The DX12 backend also preserves Microsoft's included MIT notice. |
+| Intel XeSS Frame Generation (XeFG) and Xe Low Latency (XeLL) | [Intel XeSS SDK v3.0.2](https://github.com/intel/xess/releases/tag/v3.0.2), commit `8fe81bdbbaf00b3c1b733fd0d830c333dc84e6f0`. [Intel Simplified Software License (Version October 2022)](https://raw.githubusercontent.com/intel/xess/8fe81bdbbaf00b3c1b733fd0d830c333dc84e6f0/LICENSE.txt). Copyright (C) 2025 Intel Corporation. See Intel's [third-party programs notice](https://raw.githubusercontent.com/intel/xess/8fe81bdbbaf00b3c1b733fd0d830c333dc84e6f0/third-party-programs.txt). | Unmodified Windows x64 `NR-Nexus/libxess_fg.dll` (PE 1.3.1.78) and `NR-Nexus/libxell.dll` (PE 1.3.2.10). Nexus supplies the D3D12 presentation adapter and D3D11 bridge. The package includes both original texts as `licenses/temporal/IntelXeSS/LICENSE.txt` and `licenses/temporal/IntelXeSS/third-party-programs.txt`. |
 | ONNX Runtime DirectML 1.24.4 | [Microsoft.ML.OnnxRuntime.DirectML NuGet](https://www.nuget.org/packages/Microsoft.ML.OnnxRuntime.DirectML/1.24.4), source commit `2d924974ef147392ced8409d36bd6d2e7fcc8a74`, MIT and included third-party notices. | Source research dependency for DA2. The Windows x64 `onnxruntime.dll` is excluded from the player archive. |
 | Microsoft DirectML 1.15.4 | [Microsoft.AI.DirectML NuGet](https://www.nuget.org/packages/Microsoft.AI.DirectML/1.15.4). The binary uses the Microsoft DirectML Software License Terms; headers/build files use the separately supplied MIT license. | Source research dependency for DA2. `DirectML.dll` is excluded from the player archive. |
 | WinPixEventRuntime 1.0.240308001 | [Official NuGet](https://www.nuget.org/packages/WinPixEventRuntime/1.0.240308001), MIT and included third-party notices. | Unmodified x64 `WinPixEventRuntime.dll` used by the FidelityFX backend. It is the same binary supplied in the pinned SDK. No PIX capture/debugger application is included. |
 | Depth Anything V2 Small | [Source commit a561b849ebae10a6f5ef49e26c83cbbcd36c71bf](https://github.com/DepthAnything/Depth-Anything-V2/tree/a561b849ebae10a6f5ef49e26c83cbbcd36c71bf), [official Small weights](https://huggingface.co/depth-anything/Depth-Anything-V2-Small), Apache-2.0. | The official Small weights (SHA-256 `715fade13be8f229f8a70cc02066f656f2423a59effd0579197bbf57860e1378`) are converted by `tools/export-temporal-depth.py` to an intermediate fixed `1x3x294x518`, opset-17 FP32 ONNX graph. `tools/fuse-temporal-depth.py` produces the retained research graph, `depth-anything-v2-small-nexus.onnx`, by replacing 12 attention subgraphs with `com.microsoft.MultiHeadAttention` and reordering the corresponding QKV weights and biases. The research graph retains the original DINOv2 notice. The player archive excludes the graph and its runtime. No Base/Large/Giant weights are included; their different licenses are not covered by Small's Apache terms. |
-| Microsoft Visual C++ x64 Release runtime 14.44.35211.0 | [Visual Studio 2022 distributable-code list](https://learn.microsoft.com/en-us/visualstudio/releases/2022/redistribution#visual-c-runtime-files) and the [Visual C++ Runtime 2015-2022 terms](https://visualstudio.microsoft.com/license-terms/vs2022-cruntime/). Redistribution is under the applicable Visual Studio license. | Four unmodified app-local files from `Microsoft.VC143.CRT`: `msvcp140.dll`, `msvcp140_1.dll`, `vcruntime140.dll`, `vcruntime140_1.dll`. The files stay in the bundled `nexus-temporal/` directory with their consumers. No compiler, SDK, debug CRT, installer or system-wide installation is included. |
+| Microsoft Visual C++ x64 Release runtime 14.44.35211.0 | [Visual Studio 2022 distributable-code list](https://learn.microsoft.com/en-us/visualstudio/releases/2022/redistribution#visual-c-runtime-files) and the [Visual C++ Runtime 2015-2022 terms](https://visualstudio.microsoft.com/license-terms/vs2022-cruntime/). Redistribution is under the applicable Visual Studio license. | Four unmodified app-local files from `Microsoft.VC143.CRT`: `msvcp140.dll`, `msvcp140_1.dll`, `vcruntime140.dll`, `vcruntime140_1.dll`. The files stay in the bundled `NR-Nexus/` directory with their consumers. No compiler, SDK, debug CRT, installer or system-wide installation is included. |
 
 Original texts and notices are retained under `third_party/temporal/` in the
 source tree and `licenses/temporal/` in the binary package. Legal text is not
 translated. PyTorch, torchvision, ONNX, OpenCV and their exporter environment
 are build tools only; their binaries are not included in the player package.
 
-The D3D12 adapters in `sr/ffx_dx12.hpp` and `sr/xess_dx12.hpp` implement the
-public FidelityFX Upscale and XeSS Super Resolution interfaces described by
-the AMD and Intel SDKs listed above. They use local ABI declarations to
-read calls to the game's existing runtimes. No game DLL, Intel XeSS-SR
-binary or third-party upscaler implementation is included with these adapters.
+The Direct3D 12 and Vulkan adapters in `sr/ffx_dx12.hpp`, `sr/ffx_vk.hpp`,
+`sr/xess_dx12.hpp` and `sr/xess_vk.hpp` use local ABI declarations for
+FidelityFX Upscale and XeSS Super Resolution. The Vulkan references are
+the [FidelityFX API headers](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/c6efa6bf7f2027b3ec94f28578bb5965eabb9e55/ffx-api/include/ffx_api)
+(`ffx_upscale.h`, `ffx_api_types.h` and `vk/ffx_api_vk.h`) and Intel's
+[`xess.h`](https://github.com/intel/xess/blob/8fe81bdbbaf00b3c1b733fd0d830c333dc84e6f0/inc/xess/xess.h)
+(Copyright (C) 2021 Intel Corporation) and
+[`xess_vk.h`](https://github.com/intel/xess/blob/8fe81bdbbaf00b3c1b733fd0d830c333dc84e6f0/inc/xess/xess_vk.h)
+(Copyright (C) 2023 Intel Corporation), under the respective SDK terms
+above. The adapters read calls to the game's existing runtimes.
+
+`tests/sr_ffx_vk_tests.cpp` checks the ABI against the pinned FidelityFX
+SDK 1.1.4 headers. The optional native test in `tests/sr_vk_provider_cases.hpp`
+uses the public Vulkan loader and version queries from
+[AMD FSR SDK 2.4.0](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/releases/tag/v2.4.0)
+([SDK terms](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/blob/v2.4.0/Kits/FidelityFX/docs/license.md)).
+The Vulkan loader and upscaler DLLs and the Intel XeSS-SR DLL are separate
+local test inputs. The player package excludes these DLLs and game files.
+The packaged FidelityFX DX12 runtime is listed above.
 
 The standalone FSR 2 adapters in `sr/fsr2*.hpp` use local declarations of
 the public x64 interfaces documented in [FSR 2.0.1](https://github.com/GPUOpen-Effects/FidelityFX-FSR2/tree/v2.0.1/src/ffx-fsr2-api)
@@ -263,10 +277,32 @@ Copyright (c) 2022-2023 Advanced Micro Devices, Inc. All rights reserved.)
 and AMD's [DX11 backend interface](https://github.com/GPUOpen-Effects/FidelityFX-FSR2-Unity-URP/blob/main/src/patch/0001-fsr-2.2-dx11-backend.patch)
 ([MIT license](https://github.com/GPUOpen-Effects/FidelityFX-FSR2-Unity-URP/blob/main/LICENSE),
 Copyright (c) 2023 Advanced Micro Devices, Inc. All Rights Reserved.).
-These are interface references. The adapters read the game's descriptors
-and translate supported calls to DLSS. The DX11 render graph matcher uses
-shader checksums and resource bindings observed at runtime. No FSR 2 SDK
-source, shader bytecode, engine plug-in or game assets are bundled.
+The Vulkan adapter in `sr/fsr2_vk.hpp` also references the public
+[Vulkan backend interface and resource layout](https://github.com/GPUOpen-Effects/FidelityFX-FSR2/tree/v2.2.1/src/ffx-fsr2-api/vk)
+in `ffx_fsr2_vk.h` and `ffx_fsr2_vk.cpp` from FSR 2.2.1.
+
+The local Direct3D 11 declarations in `sr/fsr3_abi.hpp` and adapter in
+`sr/fsr3_dx11.hpp` reference the FSR 3.1.2 context ABI in
+[FidelityFX SDK 1.1.2](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/blob/v1.1.2/sdk/include/FidelityFX/host/ffx_fsr3.h)
+and the FSR 3.1.4 context ABI in
+[FidelityFX SDK 1.1.4](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/blob/c6efa6bf7f2027b3ec94f28578bb5965eabb9e55/sdk/include/FidelityFX/host/ffx_fsr3upscaler.h).
+The DX11 interface was checked against
+[`ffx_dx11.h`](https://github.com/metarutaiga/FidelityFX-SDK-DX11/blob/2e7f534b589857587a34bc99f58c9a30d58c3e09/FidelityFX/host/backends/dx11/ffx_dx11.h)
+and [`ffx_fsr3upscaler.h`](https://github.com/metarutaiga/FidelityFX-SDK-DX11/blob/2e7f534b589857587a34bc99f58c9a30d58c3e09/FidelityFX/host/ffx_fsr3upscaler.h)
+from the third-party metarutaiga/FidelityFX-SDK-DX11 fork
+(MIT, Copyright (C) 2024 Advanced Micro Devices, Inc.).
+
+A separate Direct3D 11 port pairs FSR 3.1.2 with the shorter SDK 1.0.1
+backend interface. The optional `tests/sr_fsr3_dx11_sdk.cpp` fixture includes
+that port's `ffx_dx11.h` and `ffx_fsr3.h` and links locally supplied static
+libraries into a test DLL. These headers, static libraries and the test DLL
+are excluded from the player package.
+
+These standalone FSR interfaces are interoperability references. Nexus
+reads the game's descriptors and translates supported calls to DLSS.
+No third-party backend implementation was copied into these adapters.
+No standalone FSR 2 SDK source, shader bytecode, engine plug-in or game
+assets are bundled.
 
 ### NVIDIA Maxine Video Frame Generation
 
@@ -276,7 +312,7 @@ NVIDIA Maxine VFX 1.3.0.0 Video Frame Generation runtime from NVIDIA's official
 The source wheel is `nvidia_vfx-0.2.0.0-cp312-abi3-win_amd64.whl`. The package
 includes `cudart64_12.dll`, `NVCVImage.dll`, `nvngxruntime.dll`,
 `NVVideoEffects.dll`, and `nvVFXVideoFrameGeneration.dll` under
-`nexus-temporal/nvidia-vfg/nvvfx/libs`. The VFG model weights are embedded in
+`NR-Nexus/nvidia-vfg/nvvfx/libs`. The VFG model weights are embedded in
 the `MODEL_WEIGHT` PE resource of `nvVFXVideoFrameGeneration.dll`.
 
 The five original documents from the wheel are retained under
@@ -286,7 +322,8 @@ License Agreements, `THIRD_PARTY.md`, and `ThirdPartyLicenses_VFX_SDK.txt`.
 
 ### NVIDIA DLSS Super Resolution runtime for DLSS SR and Nexus DLAA
 
-The release includes the unmodified Windows x64 `nvngx_dlss.dll` from the
+The Windows package built from this source includes the unmodified x64
+`NR-Nexus/nvngx_dlss.dll` from the
 [NVIDIA DLSS SDK v310.9.16](https://github.com/NVIDIA/DLSS/tree/9981c6350dc58c0ce21f024fd65e31e851c31689).
 Copyright NVIDIA Corporation. NVIDIA DLSS and NVIDIA NGX are NVIDIA technologies.
 The binary is distributed only as part of NR Nexus, under the
@@ -406,7 +443,7 @@ No binary from these projects is required.
 
 The Windows package includes the unmodified x64 production runtime from
 [NVIDIA Streamline SDK 2.14.16](https://github.com/NVIDIA-RTX/Streamline/releases/tag/v2.14.16)
-in `nexus-temporal/streamline/`: `sl.interposer.dll`, `sl.common.dll`,
+in `NR-Nexus/streamline/`: `sl.interposer.dll`, `sl.common.dll`,
 `sl.dlss_g.dll`, `sl.pcl.dll`, `sl.reflex.dll`, and `nvngx_dlssg.dll`.
 Streamline is covered by its MIT license; DLSS-G is provided only as part
 of NR Nexus for compatible NVIDIA GPU systems under the NVIDIA RTX SDK
@@ -415,7 +452,7 @@ third-party, DLSS and Reflex notices are included alongside the DLLs.
 `host/xefg-streamline-lock.json` pins the archive, DLLs and notices.
 The package does not contain developer tooling or debug libraries.
 
-The package also contains `nexus-temporal/xefg_cuda_layers.fatbin`,
+The package also contains `NR-Nexus/xefg_cuda_layers.fatbin`,
 device code compiled from the MIT-licensed CUDA source credited above
 with the compiler identified in `host/xefg-tensor-lock.json`. The CUDA
 Toolkit, driver, compiler and CUDA runtime DLLs are not included.

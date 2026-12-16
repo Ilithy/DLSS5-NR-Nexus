@@ -187,8 +187,11 @@ inline VkResult VKAPI_CALL HookedNativeCreateFramebuffer(VkDevice device, const 
     try {
       std::unique_lock lock(native_depth_pass.mutex);
       const auto attachments = std::span(info->pAttachments, info->attachmentCount);
+      // Only D24S8 render passes produce a final-layout witness. Other
+      // packed views are tracked for SR sampling, not framebuffer matching.
       const bool has_depth = std::ranges::any_of(attachments, [device](VkImageView view) {
-        return native_depth_pass.views.contains({device, view});
+        const auto found = native_depth_pass.views.find({device, view});
+        return found != native_depth_pass.views.end() && found->second.format == VK_FORMAT_D24_UNORM_S8_UINT;
       });
       if (has_depth && native_depth_pass.buffers.size() < 8192) {
         native_depth_pass.buffers.emplace(std::make_pair(device, *framebuffer),
@@ -230,7 +233,8 @@ inline VkResult VKAPI_CALL HookedNativeCreateImageView(VkDevice device, const Vk
   const auto create = UnownedNativeEntry<PFN_vkCreateImageView>("vkCreateImageView", Slot);
   if (create == nullptr) return VK_ERROR_INITIALIZATION_FAILED;
   const auto result = create(device, info, allocator, view);
-  if (result==VK_SUCCESS && info && view && info->format==VK_FORMAT_D24_UNORM_S8_UINT) {
+  if (result == VK_SUCCESS && info && view
+      && (info->format == VK_FORMAT_D24_UNORM_S8_UINT || info->format == VK_FORMAT_D32_SFLOAT_S8_UINT)) {
     try {
       std::unique_lock lock(native_depth_pass.mutex);
       if (native_depth_pass.views.size()<4096)

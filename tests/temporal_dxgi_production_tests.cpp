@@ -226,7 +226,7 @@ int wmain(int argc, wchar_t** argv) {
     SetEnvironmentVariableW(L"RESHADE_DISABLE_INPUT_HOOK", L"1");
     SetEnvironmentVariableW(L"RESHADE_DISABLE_NETWORK_HOOK", L"1");
     LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    const auto companion = LoadLibraryExW((directory / L"nexus-temporal" / L"nexus-temporal.dll").c_str(), nullptr,
+    const auto companion = LoadLibraryExW((directory / L"NR-Nexus" / L"nexus-temporal.dll").c_str(), nullptr,
                                           LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
     d3d12_test::Check(companion != nullptr, "prepared real companion");
     create_window_original = reinterpret_cast<backend::CreateWindowDx12Fn>(GetProcAddress(companion, "NexusTemporalCreateWindowDx12"));

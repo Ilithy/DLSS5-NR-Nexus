@@ -88,7 +88,7 @@ foreach ($taskFile in @('LICENSE', 'THIRD_PARTY_NOTICES.md')) {
 # installation or a different build. The lock checks vendor/model identities;
 # the companion loads from the same private directory as its CRT and vendor DLLs.
 $taskTemporalLock = Get-Content -LiteralPath (Join-Path $taskRoot 'host/temporal-lock.json') -Raw | ConvertFrom-Json
-$taskCompanionName = 'nexus-temporal/nexus-temporal.dll'
+$taskCompanionName = 'NR-Nexus/nexus-temporal.dll'
 $taskCompanion = Join-Path $taskBinaryDirectory $taskCompanionName
 if (-not (Test-Path -LiteralPath $taskCompanion -PathType Leaf)) { throw "Missing temporal companion in the candidate tree: $taskCompanionName" }
 $taskFiles[$taskCompanionName] = [IO.File]::ReadAllBytes($taskCompanion)
@@ -96,6 +96,9 @@ if ($taskFiles[$taskCompanionName].Length -lt 64 -or [BitConverter]::ToUInt16($t
     throw 'Temporal companion is not a PE DLL.'
 }
 foreach ($taskTemporalInput in $taskTemporalLock.redistributables) {
+    if ($taskTemporalInput.package -cnotmatch '^NR-Nexus/[a-zA-Z0-9_.-]+\.dll$') {
+        throw "Invalid private runtime destination: $($taskTemporalInput.package)"
+    }
     $taskInputPath = [IO.Path]::GetFullPath((Join-Path $taskBinaryDirectory $taskTemporalInput.package))
     if (-not $taskInputPath.StartsWith($taskBinaryDirectory + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase) -or
         -not (Test-Path -LiteralPath $taskInputPath -PathType Leaf)) {
@@ -125,7 +128,7 @@ if ($PSBoundParameters.ContainsKey('NvidiaVfgWheelPath')) {
     $taskVfgLock = Get-Content -LiteralPath (Join-Path $taskRoot 'host/nvidia-vfg-lock.json') -Raw | ConvertFrom-Json
     $taskVfgWheel = (Resolve-Path -LiteralPath $NvidiaVfgWheelPath).Path
     $taskVfgEntries = [ordered]@{}
-    $taskVfgRuntimeDirectory = 'nexus-temporal/nvidia-vfg/nvvfx/libs'
+    $taskVfgRuntimeDirectory = 'NR-Nexus/nvidia-vfg/nvvfx/libs'
     foreach ($taskName in $taskVfgLock.runtime) {
         $taskVfgEntries["$taskVfgRuntimeDirectory/$taskName"] = "nvvfx/libs/$taskName"
     }
@@ -181,13 +184,13 @@ $taskXeFgTensorLock = Get-Content -LiteralPath (Join-Path $taskRoot 'host/xefg-t
 $taskXeFgStreamlineLock = Get-Content -LiteralPath (Join-Path $taskRoot 'host/xefg-streamline-lock.json') -Raw | ConvertFrom-Json
 $taskXeFgTensorPath = & (Join-Path $PSScriptRoot 'setup-xefg-tensor.ps1') -OutputDirectory $XeFgTensorDirectory -VerifyOnly
 $taskXeFgStreamlinePath = & (Join-Path $PSScriptRoot 'setup-xefg-streamline.ps1') -OutputDirectory $XeFgStreamlineDirectory -VerifyOnly
-$taskXeFgTensorEntry = 'nexus-temporal/' + $taskXeFgTensorLock.fatbin.file
+$taskXeFgTensorEntry = 'NR-Nexus/' + $taskXeFgTensorLock.fatbin.file
 $taskXeFgInputs = @(
     [pscustomobject]@{ path = $taskXeFgTensorPath; package = $taskXeFgTensorEntry; sha256 = $taskXeFgTensorLock.fatbin.sha256 }
     foreach ($taskInput in $taskXeFgStreamlineLock.runtime + $taskXeFgStreamlineLock.licenses) {
         $taskInputName = [IO.Path]::GetFileName($taskInput.path)
         [pscustomobject]@{ path = (Join-Path $taskXeFgStreamlinePath $taskInputName);
-            package = "nexus-temporal/streamline/$taskInputName"; sha256 = $taskInput.sha256 }
+            package = "NR-Nexus/streamline/$taskInputName"; sha256 = $taskInput.sha256 }
     }
 )
 foreach ($taskInput in $taskXeFgInputs) {
@@ -202,7 +205,7 @@ $taskTemporalSummary['XeFg'] = [ordered]@{
     StreamlineSdkVersion = $taskXeFgStreamlineLock.sdkVersion
     Inputs = @($taskXeFgInputs | Select-Object package, sha256)
 }
-$taskFiles['nexus-temporal/DEPENDENCIES.json'] = [Text.Encoding]::UTF8.GetBytes(($taskTemporalSummary | ConvertTo-Json -Depth 8) + "`n")
+$taskFiles['NR-Nexus/DEPENDENCIES.json'] = [Text.Encoding]::UTF8.GetBytes(($taskTemporalSummary | ConvertTo-Json -Depth 8) + "`n")
 
 # The app-local DXGI proxy comes from a pinned source build with full add-on support.
 $taskReShadeSource = Join-Path $ReShadePackageDirectory 'SOURCE.json'
@@ -251,7 +254,7 @@ foreach ($taskNotice in $taskReShadeNoticeLock.notices) {
 }
 $taskImageNames = @('quality', 'multipass', 'results', 'diagnostics', 'advanced', 'themes', 'presets',
     'quality-zh', 'multipass-zh', 'results-zh', 'diagnostics-zh', 'advanced-zh', 'themes-zh', 'presets-zh',
-    'overview', 'overview-zh')
+    'overview', 'overview-zh', 'dlss-sr', 'dlss-sr-zh')
 $taskLocalPaths = [ordered]@{
     'LICENSE' = 'LICENSE'; 'THIRD_PARTY_NOTICES.md' = 'THIRD_PARTY_NOTICES.md'
     'README.md' = 'README.md'; 'docs/USER_GUIDE.md' = 'USER_GUIDE.md'

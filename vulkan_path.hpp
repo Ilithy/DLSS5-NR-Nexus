@@ -56,6 +56,11 @@
 #include <thread>
 #include <nvsdk_ngx_vk.h>
 
+namespace renodx::addons::dlss5::sr {
+inline void ServiceVk() noexcept;
+inline void ShutdownVk(VkDevice device, bool destroying) noexcept;
+}  // namespace renodx::addons::dlss5::sr
+
 #elif !defined(RENODX_DLSS5_VULKAN_BODY)
 #define RENODX_DLSS5_VULKAN_BODY
 
@@ -425,8 +430,13 @@ inline RequirementsFn real_requirements = nullptr;
 // NGX_ENABLE_DEPRECATED_SHUTDOWN; the core still exports it.
 using ShutdownVoidFn = NVSDK_NGX_Result(NVSDK_CONV*)();
 using ShutdownDeviceFn = decltype(&NVSDK_NGX_VULKAN_Shutdown1);
+// The SDK and a feature DLL accept just the device. On the SDK-to-Core
+// boundary the wrapper also passes storage for the remaining instance
+// count. Only forward that pointer, never manufacture it or read it here.
+using CoreShutdownDeviceFn = NVSDK_NGX_Result(NVSDK_CONV*)(VkDevice, unsigned int*);
 inline ShutdownVoidFn real_shutdown = nullptr;
-inline detour_guard::Record init_records[7];
+inline CoreShutdownDeviceFn real_core_shutdown1 = nullptr;
+inline detour_guard::Record init_records[8];
 inline std::atomic<HMODULE> init_hooked_core{nullptr};
 inline std::atomic<HMODULE> fully_observed_sr_init_core{nullptr};
 inline std::atomic<HMODULE> fully_observed_sr_core{nullptr};
@@ -548,9 +558,13 @@ inline void VKAPI_CALL HookedDlaaLoaderDestroyInstance(VkInstance instance, cons
   real_loader_destroy_instance(instance, allocator);
 }
 
+inline bool NeedsSuperSamplingDevice() {
+  return EffectiveNativeDlaaEnabled() || sr::enabled.load(std::memory_order_relaxed);
+}
+
 inline VkResult VKAPI_CALL HookedDlaaLoaderCreateDevice(VkPhysicalDevice physical, const VkDeviceCreateInfo* info,
                                                       const VkAllocationCallbacks* allocator, VkDevice* output) {
-  if (!dlaa_loader_hooks_installed.load(std::memory_order_acquire) || !EffectiveNativeDlaaEnabled()
+  if (!dlaa_loader_hooks_installed.load(std::memory_order_acquire) || !NeedsSuperSamplingDevice()
       || !hooks_enabled.load(std::memory_order_relaxed) || info == nullptr || physical == VK_NULL_HANDLE) {
     return real_loader_create_device(physical, info, allocator, output);
   }
@@ -573,8 +587,10 @@ inline VkResult VKAPI_CALL HookedDlaaLoaderCreateDevice(VkPhysicalDevice physica
       // The app-facing handle is still valid here, and the public loader has
       // not entered its CreateDevice lock or unwrapped the physical device.
       const auto& directory = AddonDirectory();
+      sr::RuntimePaths paths(directory);
+      const NVSDK_NGX_FeatureCommonInfo common{.PathListInfo = paths.Info()};
       const auto status = native_dlaa::QueryExtensionsVk(native_dlaa::ApiVk::Sdk(), directory.c_str(),
-          creation.loader.instance, physical, &creation.extensions);
+          creation.loader.instance, physical, &creation.extensions, &common);
       if (status.result == native_dlaa::ResultVk::READY) {
         creation.availability = Availability::READY;
       }
@@ -586,6 +602,10 @@ inline VkResult VKAPI_CALL HookedDlaaLoaderCreateDevice(VkPhysicalDevice physica
   const auto result = real_loader_create_device(physical, info, allocator, output);
   if (result == VK_SUCCESS && creation.matched_owner != nullptr && output != nullptr
       && *output == creation.matched_owner->dispatch.device) {
+    // An application that uses only FFX or XeSS will not supply an NGX Init
+    // later. Inline NR needs the loader's physical handle, not the unwrapped
+    // layer handle used by the private presentation dispatch.
+    NoteInstance(creation.loader.instance, creation.loader.physical, *output);
     creation.matched_owner->sr_loader_ready.store(true, std::memory_order_release);
   }
   return result;
@@ -668,7 +688,7 @@ inline int32_t VKAPI_CALL HookedLayerCreateDevice(
   std::span<const std::string> dlaa_extensions;
   auto* const application_creation = dlaa_application_creation;
   using Dlaa = temporal::vulkan::DlaaDeviceAvailability;
-  auto dlaa = (hooks_enabled.load(std::memory_order_relaxed) && EffectiveNativeDlaaEnabled()
+  auto dlaa = (hooks_enabled.load(std::memory_order_relaxed) && NeedsSuperSamplingDevice()
       ? Dlaa::DISCOVERY_UNAVAILABLE : Dlaa::NOT_REQUESTED);
   if (instance_proc != nullptr && instance != VK_NULL_HANDLE) {
     const auto enumerate = reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(
@@ -1416,6 +1436,7 @@ struct __declspec(uuid("6a3f1e52-8c1d-4b7e-9f2a-5d0c3b4e7a91")) ComputeShadow {
   struct ImageState {
     VkImageLayout layout;
     VkImageAspectFlags aspects;
+    bool ownership_transfer = false;
   };
   std::unordered_map<uint64_t, ImageState> image_states;
   temporal_backend::vulkan::NativeDepthPassState native_depth_pass;
@@ -1558,7 +1579,7 @@ inline void ObserveImageBarriers(VkCommandBuffer command_buffer, uint32_t count,
       auto& state = shadow->image_states[image];
       if (proven_aspects || state.layout != barrier.newLayout
           || barrier.srcQueueFamilyIndex != barrier.dstQueueFamilyIndex) {
-        state = {barrier.newLayout, proven_aspects};
+        state = {barrier.newLayout, proven_aspects, barrier.srcQueueFamilyIndex != barrier.dstQueueFamilyIndex};
       }
     }
   }
@@ -1792,6 +1813,7 @@ struct SampledInputScope {
 inline void OnBindPipeline(reshade::api::command_list* cmd_list,
                            reshade::api::pipeline_stage stages,
                            reshade::api::pipeline pipeline) {
+  if (sr::SourceScope::current != nullptr) return;
   if (stages != reshade::api::pipeline_stage::all_compute) return;
   if (ComputeShadow* const shadow = Shadow(cmd_list)) shadow->pipeline = pipeline;
 }
@@ -1801,6 +1823,7 @@ inline void OnBindDescriptorTables(reshade::api::command_list* cmd_list,
                                    reshade::api::pipeline_layout layout, uint32_t first,
                                    uint32_t count,
                                    const reshade::api::descriptor_table* tables) {
+  if (sr::SourceScope::current != nullptr) return;
   if (stages != reshade::api::shader_stage::all_compute) return;
   ComputeShadow* const shadow = Shadow(cmd_list);
   if (shadow == nullptr) return;
@@ -1821,6 +1844,7 @@ inline void OnPushDescriptors(reshade::api::command_list* cmd_list,
                               reshade::api::shader_stage stages,
                               reshade::api::pipeline_layout layout, uint32_t layout_param,
                               const reshade::api::descriptor_table_update& update) {
+  if (sr::SourceScope::current != nullptr) return;
   if (stages != reshade::api::shader_stage::all_compute) return;
   ComputeShadow* const shadow = Shadow(cmd_list);
   if (shadow == nullptr) return;
@@ -1866,6 +1890,7 @@ inline void OnPushConstants(reshade::api::command_list* cmd_list,
                             reshade::api::shader_stage stages,
                             reshade::api::pipeline_layout layout, uint32_t, uint32_t first,
                             uint32_t count, const void* values) {
+  if (sr::SourceScope::current != nullptr) return;
   if ((stages & reshade::api::shader_stage::compute) == 0) return;
   ComputeShadow* const shadow = Shadow(cmd_list);
   if (shadow == nullptr) return;
@@ -2167,6 +2192,7 @@ inline void DrainReleasedFeatures() {
 }
 
 inline void ServiceReleasedFeatures() {
+  sr::ServiceVk();
   if (!released_features_pending.load(std::memory_order_acquire) || HoldingRuntimeLock() || InsideDirectCall() || ngx_serial::inside.load(std::memory_order_relaxed) != 0) {
     return;
   }
@@ -2181,16 +2207,23 @@ inline void ServiceReleasedFeatures() {
 
 inline void ConfirmRecordingReset(VkCommandBuffer buffer, bool one_time = false) {
   guide_submissions.Retire(buffer);
+  reshade::api::command_list* recording = nullptr;
   {
     std::shared_lock lock(command_lists_mutex);
     if (const auto found = command_lists.find(buffer);
         found != command_lists.end()) {
-      RetireScaleSamples(found->second.list);
-      ForgetRecordedUses(found->second.list);
-      if (auto* shadow = Shadow(found->second.list)) {
+      recording = found->second.list;
+      if (auto* shadow = Shadow(recording)) {
         shadow->one_time_submit = one_time;
       }
     }
+  }
+  // SampleScale can reenter a barrier hook while holding the sample lock.
+  // Retire by key only, outside the list registry, so an intervening list
+  // writer cannot block both callbacks.
+  if (recording) {
+    RetireScaleSamples(recording);
+    ForgetRecordedUses(recording);
   }
   ServiceReleasedFeatures();
 }
@@ -2729,6 +2762,7 @@ struct PresentGuideEvidence {
   std::shared_ptr<look::ColorDelivery>* look_delivery = nullptr;
 };
 
+
 inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
                                  const NVSDK_NGX_Handle* handle,
                                  const NVSDK_NGX_Parameter* parameters,
@@ -2810,6 +2844,10 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
   const NVSDK_NGX_ImageViewInfo_VK& out = output->Resource.ImageViewInfo;
   const resource output_image = {reinterpret_cast<uint64_t>(out.Image)};
   resource_desc output_desc = api_device->get_resource_desc(output_image);
+  // An FFX/XeSS output only needs storage for SR. The inline NR codec
+  // additionally copies it before editing, which requires TRANSFER_SRC.
+  if (feature.ngx.sr_binding.source != sr::Source::NATIVE
+      && (output_desc.usage & resource_usage::copy_source) == 0) return NrDeclineReason::kNgxOutputGeometry;
   if (input.vulkan_present_route) {
     // The Present owner created this view from the actual swapchain format.
     // ReShade reports a mutable resource family as typeless, even though this
@@ -4580,7 +4618,7 @@ inline thread_local bool game_sr_shutting_down = false;
 
 template <typename Invoke>
 inline NVSDK_NGX_Result CallGameSrInit(VkInstance instance, VkPhysicalDevice physical, VkDevice device, Invoke invoke) {
-  if (InsideDirectCall() || game_sr_initializing) return invoke();
+  if (InsideDirectCall() || game_sr_initializing || game_sr_shutting_down) return invoke();
   game_sr_initializing = true;
   const auto leave = [](bool* guard) { *guard = false; };
   const std::unique_ptr<bool, decltype(leave)> scope(&game_sr_initializing, leave);
@@ -4590,13 +4628,14 @@ inline NVSDK_NGX_Result CallGameSrInit(VkInstance instance, VkPhysicalDevice phy
     if (owner != nullptr && owner->sr_worker_available) {
       // The game takes precedence if it initializes after our own session.
       // Finish its device's DLAA work before acquiring the NGX call turn.
-      MarkNativeDlaaRetiring(device);
+      MarkNativeDlaaRetiring(device, false);
       RetireNativeDlaaWindows(device);
-      RetireNativeDlaaSession(device);
+      RetireNativeDlaaSession(device, false);
     }
   });
   const ngx_serial::Call turn;
   const auto result = invoke();
+  bool published = false;
   GuardHook([&] {
     const auto core = init_hooked_core.load(std::memory_order_acquire);
     if (NVSDK_NGX_SUCCEED(result) && core != nullptr && device != VK_NULL_HANDLE
@@ -4604,9 +4643,10 @@ inline NVSDK_NGX_Result CallGameSrInit(VkInstance instance, VkPhysicalDevice phy
       std::lock_guard lock(context_mutex);
       game_sr_sessions[device] = {.instance = instance, .physical = physical,
                                   .core = core, .generation = ++game_sr_generation};
-      if (owner != nullptr) owner->sr_retiring.store(false, std::memory_order_release);
+      published = true;
     }
   });
+  GuardHook([&] { FinishGameSrHandoff(device, result, published); });
   return result;
 }
 
@@ -4662,16 +4702,16 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedRequirements(
 
 template <typename Invoke>
 inline NVSDK_NGX_Result CallGameSrShutdown(VkDevice device, Invoke invoke) {
-  if (InsideDirectCall() || game_sr_shutting_down) return invoke();
+  if (InsideDirectCall() || game_sr_initializing || game_sr_shutting_down) return invoke();
   game_sr_shutting_down = true;
   const auto leave = [](bool* guard) { *guard = false; };
   const std::unique_ptr<bool, decltype(leave)> scope(&game_sr_shutting_down, leave);
   // A worker may be in official Init and must be able to finish before the
   // game invalidates the borrowed Core. Do not wait while holding an NGX turn.
   GuardHook([&] {
-    MarkNativeDlaaRetiring(device);
+    MarkNativeDlaaRetiring(device, false);
     RetireNativeDlaaWindows(device);
-    RetireNativeDlaaSession(device);
+    RetireNativeDlaaSession(device, false);
   });
   const ngx_serial::Call turn;
   {
@@ -4688,6 +4728,7 @@ inline NVSDK_NGX_Result CallGameSrShutdown(VkDevice device, Invoke invoke) {
       feature.ngx.sr_binding = {};
     }
   }
+  GuardHook([&] { FinishGameSrHandoff(device, result); });
   if (device == VK_NULL_HANDLE) native_dlaa_global_shutdown.store(false, std::memory_order_release);
   return result;
 }
@@ -4695,6 +4736,11 @@ inline NVSDK_NGX_Result CallGameSrShutdown(VkDevice device, Invoke invoke) {
 inline NVSDK_NGX_Result NVSDK_CONV HookedShutdown() {
   Enter(kShutdown);
   return CallGameSrShutdown(VK_NULL_HANDLE, [] { return real_shutdown(); });
+}
+
+inline NVSDK_NGX_Result NVSDK_CONV HookedCoreShutdown1(VkDevice device, unsigned int* remaining) {
+  Enter(kShutdown);
+  return CallGameSrShutdown(device, [&] { return real_core_shutdown1(device, remaining); });
 }
 
 inline const detour_guard::Hook kInitHooks[] = {
@@ -4713,8 +4759,8 @@ inline const detour_guard::Hook kInitHooks[] = {
      reinterpret_cast<void*>(&HookedInitProjectExt), &init_records[5]},
     {"NVSDK_NGX_VULKAN_Shutdown", reinterpret_cast<void**>(&real_shutdown),
      reinterpret_cast<void*>(&HookedShutdown), &init_records[6]},
-    // The driver's Shutdown1 export is not the public SDK's one-argument
-    // function. Let the SDK's wrapper call it, with its own teardown data.
+    {"NVSDK_NGX_VULKAN_Shutdown1", reinterpret_cast<void**>(&real_core_shutdown1),
+     reinterpret_cast<void*>(&HookedCoreShutdown1), &init_records[7]},
 };
 
 // Metadata exists before an evaluate selects the NR owner. Clean up every
@@ -4794,7 +4840,8 @@ template <typename Real>
 inline NVSDK_NGX_Result CreateBody(Entry entry, VkDevice device,
                                    VkCommandBuffer command_buffer, NVSDK_NGX_Feature feature,
                                    NVSDK_NGX_Parameter* parameters,
-                                   NVSDK_NGX_Handle** output_handle, Real&& real) {
+                                   NVSDK_NGX_Handle** output_handle, Real&& real,
+                                   HMODULE feature_module = nullptr, bool core = false) {
   Enter(entry);
   CallbackScope callback_scope;
   const NgxNesting nesting(&call_depth);
@@ -4802,7 +4849,9 @@ inline NVSDK_NGX_Result CreateBody(Entry entry, VkDevice device,
   const ngx_serial::Call ngx_turn;
   ++intercepted_creates;
   sr::Binding sr_binding;
-  const auto result = sr::CallCreate(sr::Api::VULKAN, feature, parameters, output_handle, &sr_binding, real);
+  const auto result = sr::CallCreate(sr::Api::VULKAN, feature, parameters, output_handle, &sr_binding, real,
+                                     feature_module);
+  ConfirmNativeSrRuntime(sr_binding, feature_module, core);
   {
     std::ostringstream text;
     text << "NGX feature create (Vulkan " << kEntryNames[entry]
@@ -4878,7 +4927,7 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedCreate(
   const auto real = ngx_serial::Serialized(reinterpret_cast<CreateFn>(slot_real[Slot].create));
   return CreateBody(kCreate, nullptr, command_buffer, feature, parameters, output_handle, [&] {
     return real(command_buffer, feature, parameters, output_handle);
-  });
+  }, slot_module[Slot], !slot_noncore[Slot].load(std::memory_order_relaxed));
 }
 
 template <int Slot>
@@ -4889,20 +4938,18 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedCreate1(
       ngx_serial::Serialized(reinterpret_cast<Create1Fn>(slot_real[Slot].create1));
   return CreateBody(kCreate1, device, command_buffer, feature, parameters, output_handle, [&] {
     return real(device, command_buffer, feature, parameters, output_handle);
-  });
+  }, slot_module[Slot], !slot_noncore[Slot].load(std::memory_order_relaxed));
 }
 
-template <int Slot>
-inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluate(
+template <typename Evaluate>
+inline NVSDK_NGX_Result EvaluateBody(
     VkCommandBuffer command_buffer, const NVSDK_NGX_Handle* handle,
-    const NVSDK_NGX_Parameter* parameters, PFN_NVSDK_NGX_ProgressCallback callback) {
+    const NVSDK_NGX_Parameter* parameters, int slot, Evaluate&& real) {
   Enter(kEvaluate);
-  const auto real =
-      ngx_serial::Serialized(reinterpret_cast<EvaluateFn>(slot_real[Slot].evaluate));
   CallbackScope callback_scope;
   const NgxNesting nesting(&call_depth);
   if (!callback_scope || !nesting.outermost || InsideDirectCall()) {
-    return real(command_buffer, handle, parameters, callback);
+    return real();
   }
   const EvaluateChainScope chain_scope;
   // Counted in `seen` from here until this evaluate names its terminal.
@@ -4913,7 +4960,7 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluate(
   // Hold the NGX reservation through NR injection, with the process-wide
   // NGX turn before runtime_mutex just as Present and retirement acquire it.
   const ngx_serial::Call ngx_turn;
-  const NVSDK_NGX_Result result = real(command_buffer, handle, parameters, callback);
+  const NVSDK_NGX_Result result = real();
   {
     RuntimeLock lock(runtime_mutex);
     if (const auto feature = features.find(handle); feature != features.end()) {
@@ -4997,7 +5044,7 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluate(
   }
   if (dlss_evaluates.fetch_add(1, std::memory_order_relaxed) == 0) {
     Log(reshade::log::level::info,
-        "first Vulkan DLSS evaluate intercepted (slot=" + std::to_string(Slot) + ")");
+        "first Vulkan DLSS evaluate intercepted (slot=" + std::to_string(slot) + ")");
   }
   GuardHook([&] {
     const auto input = UpscaledExecutionInput(ray_reconstruction);
@@ -5039,6 +5086,30 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluate(
 }
 
 template <int Slot>
+inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluate(
+    VkCommandBuffer command_buffer, const NVSDK_NGX_Handle* handle,
+    const NVSDK_NGX_Parameter* parameters, PFN_NVSDK_NGX_ProgressCallback callback) {
+  const auto real = ngx_serial::Serialized(reinterpret_cast<EvaluateFn>(slot_real[Slot].evaluate));
+  return EvaluateBody(command_buffer, handle, parameters, Slot, [&] {
+    return real(command_buffer, handle, parameters, callback);
+  });
+}
+
+inline void RetireSuperSamplingSource(const NVSDK_NGX_Handle* handle) {
+  RuntimeLock lock(runtime_mutex);
+  GuardHook([&] {
+    if (const auto feature = features.find(handle); feature != features.end()) {
+      sr::Forget(feature->second.ngx.sr_binding);
+      released_features.push_back(std::move(feature->second));
+      released_features_pending.store(true, std::memory_order_release);
+      features.erase(feature);
+      if (configuration_facts.source == handle) ClearConfigurationFactsLocked();
+    }
+    DrainReleasedFeatures();
+  });
+}
+
+template <int Slot>
 inline NVSDK_NGX_Result NVSDK_CONV HookedRelease(NVSDK_NGX_Handle* handle) {
   Enter(kRelease);
   const auto real = ngx_serial::Serialized(reinterpret_cast<ReleaseFn>(slot_real[Slot].release));
@@ -5047,20 +5118,7 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedRelease(NVSDK_NGX_Handle* handle) {
   const ngx_serial::Call ngx_turn;
   const auto result = real(handle);
   if (callback_scope && nesting.outermost && !InsideDirectCall() && NVSDK_NGX_SUCCEED(result)) {
-    RuntimeLock lock(runtime_mutex);
-    GuardHook([&] {
-      if (const auto feature = features.find(handle);
-          feature != features.end()) {
-        sr::Forget(feature->second.ngx.sr_binding);
-        released_features.push_back(std::move(feature->second));
-        released_features_pending.store(true, std::memory_order_release);
-        features.erase(feature);
-        if (configuration_facts.source == handle) {
-          ClearConfigurationFactsLocked();
-        }
-      }
-      DrainReleasedFeatures();
-    });
+    RetireSuperSamplingSource(handle);
   }
   return result;
 }
@@ -5155,18 +5213,23 @@ inline bool TryHookModule(HMODULE module, const std::wstring& module_path, bool 
     if (detour_guard::AttachAll(kInitHooks, &init_failed) != 0) {
       init_hooked_image = detour_guard::ImageIdentity(module);
       init_hooked_core.store(module, std::memory_order_release);
-      bool init_covered = false, incomplete = false;
-      for (size_t index : {0u, 1u, 2u, 4u, 5u}) {
-        const auto& hook = kInitHooks[index];
-        if (*hook.real == nullptr) continue;
-        incomplete |= hook.record->target == nullptr;
-        init_covered |= hook.record->target != nullptr;
-      }
-      if (init_covered && !incomplete) {
+      // AttachAll also clears real on a failed attach. Check the exports
+      // themselves so a partial install cannot impersonate full coverage.
+      const auto covered = [module](std::initializer_list<size_t> indices) {
+        bool present = false;
+        for (const auto index : indices) {
+          const auto& hook = kInitHooks[index];
+          if (!GetProcAddress(module, hook.name)) continue;
+          if (!*hook.real || !hook.record->target) return false;
+          present = true;
+        }
+        return present;
+      };
+      if (covered({0, 1, 2, 4, 5})) {
         fully_observed_sr_init_core.store(module, std::memory_order_release);
         // Borrowing needs evidence that we can retire before the game's
         // last SDK owner shuts down, not only that its Init was observed.
-        if (init_records[6].target != nullptr && GetProcAddress(module, "NVSDK_NGX_VULKAN_Shutdown1") == nullptr) {
+        if (covered({6, 7})) {
           fully_observed_sr_core.store(module, std::memory_order_release);
         }
       }

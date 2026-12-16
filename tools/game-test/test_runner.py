@@ -353,7 +353,8 @@ class ExitTests(unittest.TestCase):
 
     def test_verified_modules_reuse_observed_paths_once(self):
         addon = self.out / 'renodx-dlss5.addon64'
-        runtime = self.out / 'nvngx_dlss.dll'
+        runtime = self.out / 'NR-Nexus' / 'nvngx_dlss.dll'
+        runtime.parent.mkdir()
         addon.write_bytes(b'addon')
         runtime.write_bytes(b'runtime')
         self.session.cfg.update(required_module=addon.name, addon_sha256=runner.sha(addon))

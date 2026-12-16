@@ -225,10 +225,10 @@ inline void TracePending(uintptr_t frontend, uint64_t epoch, uint64_t sequence, 
         TraceLoggingUInt32(frame.motion.snapshot != nullptr, "MotionCopy"),
         TraceLoggingUInt32(frame.depth.snapshot != nullptr, "DepthCopy"),
         TraceLoggingUInt32(frame.prepared, "Prepared"), TraceLoggingUInt32(frame.Complete(), "Complete"),
-        TraceLoggingFloat(frame.parameters ? frame.parameters->scale_x : 0.f, "ScaleX"),
-        TraceLoggingFloat(frame.parameters ? frame.parameters->scale_y : 0.f, "ScaleY"),
-        TraceLoggingFloat(frame.parameters ? frame.parameters->jitter_x : 0.f, "JitterX"),
-        TraceLoggingFloat(frame.parameters ? frame.parameters->jitter_y : 0.f, "JitterY"));
+        TraceLoggingFloat32(frame.parameters ? frame.parameters->scale_x : 0.f, "ScaleX"),
+        TraceLoggingFloat32(frame.parameters ? frame.parameters->scale_y : 0.f, "ScaleY"),
+        TraceLoggingFloat32(frame.parameters ? frame.parameters->jitter_x : 0.f, "JitterX"),
+        TraceLoggingFloat32(frame.parameters ? frame.parameters->jitter_y : 0.f, "JitterY"));
   }
 }
 #endif

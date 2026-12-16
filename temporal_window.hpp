@@ -3943,6 +3943,8 @@ inline HRESULT CreateIndependentDxgi(
         if (const auto sl2 = GetModuleHandleW(L"sl.interposer.dll");
             sl2 && GetProcAddress(sl2, "slGetNewFrameToken")) return {};
       }
+      if (fg::input::route.Selected() == fg::input::Source::FSR_FG
+          && native_fg_input::ffx::configuration.Find(caller).module) return {};
       if (_wcsicmp(name.c_str(), L"libxess_fg.dll") == 0
           || _wcsicmp(name.c_str(), L"libxess_fg_dx12.dll") == 0
           || _wcsicmp(name.c_str(), L"nvngx_dlssg.dll") == 0

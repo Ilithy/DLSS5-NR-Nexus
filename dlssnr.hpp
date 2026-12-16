@@ -27904,6 +27904,7 @@ inline MonitorDelivery ReadSelectedMonitorDelivery(const output_framerate::Outpu
     const stage_plan::Group& group, int64_t now);
 inline std::optional<std::string> ReadPresentRestoreRaw(const char* key);
 #include "native_fg_input_dx12.hpp"
+#include "native_fg_ffx.hpp"
 #include "present_path.hpp"
 #include "temporal_window.hpp"
 // The NGX Vulkan detours (second inclusion: the body, v8.1).
@@ -27957,12 +27958,16 @@ inline void InstallUpscalerHooks(HMODULE module, bool dx11, bool dx12, bool vulk
     sr::fsr3::dx11::Install(module, sr::DispatchDx11, sr::RetireDx11, UnifiedSrDx11Requested);
   }
   if ((dx12 || vulkan) && exports("ffxDispatch")
-      && !temporal_backend::opti_ffx::OwnsPublicUpscaleEntry(module)
-      && sr::ffx::Install(module, sr::DispatchDx12, sr::RetireDx12, UnifiedSrRequested, sr::DispatchVk, sr::RetireVk)) {
+      && module != GetModuleHandleW(temporal_backend::INDEPENDENT_FFX_DX12_DLL)
+      && !temporal_backend::opti_ffx::OwnsPublicUpscaleEntry(module)) {
+    if (dx12) sr::ffx::internal::frame_callbacks.store(&native_fg_input::ffx::kCallbacks);
+    if (sr::ffx::Install(module, sr::DispatchDx12, sr::RetireDx12, UnifiedSrRequested, sr::DispatchVk, sr::RetireVk)) {
+      if (dx12) native_fg_input::ffx::Install(module);
 #if defined(NR_NEXUS_DEV_CONTROL)
-    sr::provider_resolution::dev::Observe(&sr::ffx::internal::hooks.counters);
+      sr::provider_resolution::dev::Observe(&sr::ffx::internal::hooks.counters);
 #endif
-    sr::provider_resolution::Install(module, Kind::FFX, UnifiedSrRequested);
+      sr::provider_resolution::Install(module, Kind::FFX, UnifiedSrRequested);
+    }
   }
   const bool xess12 = dx12 && sr::xess::Install(module, sr::DispatchDx12, sr::RetireDx12, UnifiedSrRequested);
   const bool xess_vk = vulkan && sr::xess::vk::Install(module, sr::DispatchVk, sr::RetireVk, UnifiedSrRequested);
@@ -27986,7 +27991,8 @@ inline void InstallHooks(bool initializing_dx12 = false, bool initializing_dx11 
   // A global size query can precede device creation. During attach, only
   // inspect already mapped SDK entry points. The normal device-time scan
   // covers late loads and renamed libraries without a snapshot in DllMain.
-  if (InsideDllMain() && sr::enabled.load(std::memory_order_relaxed)) {
+  if (InsideDllMain() && (sr::enabled.load(std::memory_order_relaxed)
+                          || fg::input::route.Selected() == fg::input::Source::FSR_FG)) {
     static constexpr const wchar_t* upscalers[]{
         nullptr, L"amd_fidelityfx_dx12.dll", L"amd_fidelityfx_vk.dll",
         L"amd_fidelityfx_loader_dx12.dll", L"amd_fidelityfx_loader_vk.dll",
@@ -28173,6 +28179,7 @@ inline void InstallHooks(bool initializing_dx12 = false, bool initializing_dx11 
   std::vector<HMODULE> upscalers;
   if (do_full_scan) {
     sr::ffx::Sweep();
+    if (fg::input::route.Selected() == fg::input::Source::FSR_FG) native_fg_input::ffx::Sweep();
     sr::fsr2::Sweep();
     sr::fsr3::dx11::Sweep();
     sr::provider_resolution::Sweep();
@@ -43131,6 +43138,8 @@ inline void DetachLite(bool terminating) {
   // table lock. Only a live add-on unload needs to unhook those exports.
   if (!terminating) {
     sr::provider_resolution::Uninstall();
+    sr::ffx::internal::frame_callbacks.store(nullptr);
+    native_fg_input::ffx::configuration.Uninstall();
     sr::ffx::Uninstall();
     sr::fsr2::Uninstall();
     sr::fsr3::dx11::Uninstall();

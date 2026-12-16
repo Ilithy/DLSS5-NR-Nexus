@@ -65,6 +65,13 @@ struct DispatchInfo {
   uint32_t flags;
 };
 
+struct FrameCallbacks {
+  void (*created)(HMODULE, uint64_t, void*, const Header*);
+  bool (*prepare)(uint64_t, void*, const Header*);
+  void (*destroyed)(uint64_t, void*);
+};
+inline std::atomic<const FrameCallbacks*> frame_callbacks = nullptr;
+
 using CreateFn = uint32_t (*)(void**, Header*, const void*);
 using DispatchApiFn = uint32_t (*)(void**, const Header*);
 using DestroyFn = uint32_t (*)(void**, const void*);
@@ -156,8 +163,9 @@ uint32_t Create(void** context, Header* description, const void* allocator) {
   }
 #endif
   const auto result = original(context, description, allocator);
-  if (result != 0 || scope.nested || !call.ready || context == nullptr || *context == nullptr
-      || description == nullptr || description->type != CREATE_UPSCALE) {
+  if (result != 0 || scope.nested || !call.ready || !context || !*context || !description) return result;
+  if (description->type != CREATE_UPSCALE) {
+    if (const auto* fg = frame_callbacks.load()) fg->created(slot.module, slot.generation, *context, description);
     return result;
   }
   hooks.Count(&ProviderCounters::created);
@@ -282,8 +290,9 @@ uint32_t Dispatch(void** context, const Header* description) {
     hooks.counters.last_dispatch_type.store(description->type, std::memory_order_relaxed);
   }
 #endif
-  if (!call.ready || scope.nested || description == nullptr || description->type != DISPATCH_UPSCALE
-      || context == nullptr || *context == nullptr) {
+  if (!call.ready || scope.nested || !description || !context || !*context) return original(context, description);
+  if (description->type != DISPATCH_UPSCALE) {
+    if (const auto* fg = frame_callbacks.load(); fg && fg->prepare(slot.generation, *context, description)) return 0;
     return original(context, description);
   }
   hooks.Count(&ProviderCounters::calls);
@@ -353,6 +362,7 @@ uint32_t Destroy(void** context, const void* allocator) {
   const auto handle = (context != nullptr ? *context : nullptr);
   const auto result = original(context, allocator);
   if (result == 0 && call.ready && !scope.nested && handle != nullptr) {
+    if (const auto* fg = frame_callbacks.load()) fg->destroyed(slot.generation, handle);
     Forget(Key{slot.generation, handle});
   }
   return result;

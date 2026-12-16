@@ -1459,6 +1459,14 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         namespace input = renodx::addons::dlss5::fg::input;
         const auto prior = input::available.load();
         input::Expose(input::Source::DLSS_G);
+        const bool hooks = runtime::hooks_enabled.exchange(true);
+        const bool sl = runtime::streamline_hooks_enabled.exchange(false);
+        const bool automatic = runtime::streamline_escalation_allowed.exchange(false);
+        settle();
+        check(!runtime::AllowsFgInput(input::Source::DLSS_G) && runtime::AllowsFgInput(input::Source::NEXUS)
+                  && !shows(ui::Tr("DLSS-G")),
+              "explicit NGX-only mode does not offer DLSS-G conversion when its options are detectable");
+        runtime::streamline_escalation_allowed = true;
         settle();
         choose_setting(fg_window, runtime::kSetFgInput, "DLSS-G");
         settle();
@@ -1468,6 +1476,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
               "a native request is separate from the engine and does not transfer the live swap chain");
         choose_setting(fg_window, runtime::kSetFgInput, "Nexus FG");
         input::available.store(prior);
+        runtime::streamline_escalation_allowed = automatic;
+        runtime::streamline_hooks_enabled = sl;
+        runtime::hooks_enabled = hooks;
         settle();
         check(runtime::kSetFgInput.Get() == 0.f && shows(ui::Tr("Optical flow estimation")),
               "switching back to Nexus FG restores the existing independent control");

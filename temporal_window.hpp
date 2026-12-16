@@ -3941,6 +3941,7 @@ inline HRESULT CreateIndependentDxgi(
   try {
     if (const auto route = route_retirement(RecheckStandaloneXeFGWindowRetirement(request->window)); route != S_OK) return route;
     if (!IndependentFgEnabledForEngine(engine)) return decline(Startup::NOT_REQUESTED);
+    if (!AllowsFgInput(fg::input::route.Selected())) return decline(Startup::UNSUPPORTED);
     // An upstream FG provider can reach the native factory through ReShade's
     // trampoline. Its own creation must not acquire a second presenting owner.
     // A provider DLL merely loaded in the process does not claim this call.

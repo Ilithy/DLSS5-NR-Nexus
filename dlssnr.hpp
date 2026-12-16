@@ -2855,6 +2855,20 @@ inline std::atomic_bool present_block_hudless = true;
 // Startup-only XeFG compatibility probe. False leaves the foreign XeFG SDK
 // exports and proxy Present methods completely unhooked for P1-C isolation.
 inline std::atomic_bool xefg_sdk_detours_enabled = true;
+
+// An options export alone is not enough: a forced NGX-only session cannot
+// receive the Streamline resources. Keep the game in charge in that case.
+inline bool AllowsFgInput(fg::input::Source source) {
+  using fg::input::Source;
+  if (source == Source::NEXUS) return true;
+  if (!hooks_enabled.load(std::memory_order_relaxed)) return false;
+  if (source == Source::DLSS_G) {
+    return streamline_hooks_enabled.load(std::memory_order_relaxed)
+        || streamline_escalation_allowed.load(std::memory_order_relaxed);
+  }
+  return source != Source::XESS_FG || xefg_sdk_detours_enabled.load(std::memory_order_relaxed);
+}
+
 inline std::atomic_uint32_t present_mvec_units = defaults::kPresentMvecUnits;
 // Global hotkeys (Windows virtual-key codes, persisted in [RenoDX.DLSS5] as
 // NRToggleKey / NRScreenshotKey).  F6 is the default NR toggle because F5
@@ -36916,7 +36930,8 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     size_t count = 0;
     for (uint32_t i = 0; i <= fg::input::kLastSource; ++i) {
       const auto source = static_cast<Input>(i);
-      if (!panel::SupportsInput(source, dx12_output, static_cast<panel::Engine>(settings.engine.requested), available)) {
+      if (!AllowsFgInput(source)
+          || !panel::SupportsInput(source, dx12_output, static_cast<panel::Engine>(settings.engine.requested), available)) {
         continue;
       }
       names[count] = panel::InputLabel(source);

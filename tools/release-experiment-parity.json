@@ -3,11 +3,11 @@
     {
       "id": "native-fg-input",
       "state": "ready",
-      "intent": ["NRFrameGenerationInput", "NRNativeReflexToXeLL"],
-      "globalIntent": [],
+      "intent": ["NRFrameGenerationInput"],
+      "globalIntent": ["NRNativeReflexToXeLL"],
       "commands": [],
       "producer": "The selected game's SDK yields frame generation to the owner of the DX12 output, then supplies the base frame's motion and depth.",
-      "consumer": "Use the same frame's guide pair for Present NR and Intel XeMFG. AMD FSR and NVIDIA VFG accept Nexus FG only. Preserve HUD layers only in a matching color domain. The default-off DX12 game Reflex option transfers only the matched XeMFG window's pre-input wait."
+      "consumer": "Use the same frame's guide pair for Present NR and Intel XeMFG. AMD FSR and NVIDIA VFG accept Nexus FG only. Preserve HUD layers only in a matching color domain. The default-off DX12 game Reflex option transfers only the matched XeMFG window's pre-input wait.",
       "success": "The current frame enters interpolation once, with any base edit applied to its compatible HUD-less layer.",
       "refusal": "An inactive receiver, foreign viewport, failed handover, stale token, or missing native pair cannot start a second interpolation.",
       "fallback": "Leave the original generator active before handover. After handover deliver base frames when guides are missing; never substitute estimated guides for a native input.",
@@ -1466,7 +1466,7 @@
         ["fg_native.hpp", "native_tag_source::CurrentFrame(hudless, list"],
         ["fg_native.hpp", "fg::native_options::CurrentPresentFrame(owner->native_output_identity, backbuffer)"],
         ["fg_native_options.hpp", "frame_scope.emplace("],
-        ["fg_native_options.hpp", "frame_source::ObserveMarker(reflex_marker.real, marker, frame, NowNs)"],
+        ["fg_native_options.hpp", "frame_source::ObserveMarker(real, marker, frame, NowNs)"],
         ["fg_native_options.hpp", "detour_guard::AttachAll(internal::REFLEX_MARKER_HOOK, &failed)"]
       ],
       "cases": [

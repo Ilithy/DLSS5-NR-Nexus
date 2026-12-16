@@ -630,7 +630,8 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
               cadence.headline_rate.reset();
             }
             cadence.independent_frontend = stream->second.temporal_registered_frontend;
-            cadence.independent_xefg = stream->second.temporal_fg_ui.owner == ui::independent_fg_panel::Owner::NEXUS_XEFG;
+            const bool dlss_mfg = stream->second.temporal_fg_ui.owner == ui::independent_fg_panel::Owner::NEXUS_DLSS_MFG;
+            cadence.independent_xefg = dlss_mfg || stream->second.temporal_fg_ui.owner == ui::independent_fg_panel::Owner::NEXUS_XEFG;
             cadence.independent_vfg = stream->second.temporal_fg_ui.owner == ui::independent_fg_panel::Owner::NEXUS_VFG;
             const auto& vfg = stream->second.temporal_vfg_status;
             const auto vfg_generation = (cadence.independent_vfg && vfg ? vfg->generation : 0);
@@ -643,15 +644,17 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
                 : vfg_generation != 0 && vfg->availability == temporal_backend::VfgAvailability::READY
                     && vfg->generated_presents != 0 ? vfg->multiplier : 0);
             cadence.vfg = {vfg_generation, stream->second.temporal_fg_status_ns, multiplier};
-            const bool dynamic_xefg = fg_requested && cadence.independent_xefg
+            const bool dynamic_xefg = fg_requested && cadence.independent_xefg && !dlss_mfg
                 && independent_xefg_dynamic.load(std::memory_order_relaxed) != 0;
             const auto& facts = stream->second.temporal_xefg_ui;
             cadence.xefg = {.dynamic = dynamic_xefg,
                 .multiplier = dynamic_xefg && facts ? facts->dynamic.applied : 0u,
                 .base_only = dynamic_xefg && facts && facts->dynamic.BaseOnly(),
-                .streamline_hosted = cadence.independent_xefg && facts && facts->streamline_hosted};
+                .streamline_hosted = dlss_mfg || (cadence.independent_xefg && facts && facts->streamline_hosted)};
             if (need_monitor && fg_requested && cadence.independent_xefg && cadence.independent_frontend != 0) {
-              const auto actual_owner = (dynamic_xefg
+              const auto actual_owner = (dlss_mfg && actual.dlss && actual.dlss->model == 0
+                  ? actual.generation_scheduled ? temporal_backend::PacingOwner::STREAMLINE : temporal_backend::PacingOwner::UNCONFIRMED
+                  : dynamic_xefg
                   ? facts && cadence.xefg.multiplier >= 2 ? facts->dynamic.first_owner : temporal_backend::PacingOwner::UNCONFIRMED
                   : facts ? facts->pacing_owner : temporal_backend::PacingOwner::UNCONFIRMED);
               cadence.SamplePacingOwner(cadence.independent_frontend, stream->second.temporal_fg_cadence.application_generation,

@@ -2656,6 +2656,7 @@ inline bool EffectiveNativeDlaaEnabled() {
   return TemporalGuideEstimationEnabled() && native_dlaa_enabled.load(std::memory_order_relaxed) != 0;
 }
 inline std::atomic_uint32_t independent_dxgi_backend{defaults::kIndependentDxgiBackend};
+inline constexpr uint32_t kDlssMfgEngine = static_cast<uint32_t>(ui::independent_fg_panel::Engine::NVIDIA_DLSS_MFG);
 inline constexpr uint32_t kNvidiaVfgEngine = static_cast<uint32_t>(ui::independent_fg_panel::Engine::NVIDIA_VFG);
 
 inline bool IndependentFgEnabledForEngine(uint32_t engine) {
@@ -2670,6 +2671,7 @@ inline bool RequestedIndependentFgEnabled() {
 inline bool ExternalIndependentFgGuideFeedEnabled() {
   return independent_dxgi_backend.load(std::memory_order_relaxed) != kNvidiaVfgEngine && EstimatedIndependentFgEnabled();
 }
+inline std::atomic<ui::independent_fg_panel::DlssMfgChoice> dlss_mfg_startup{};
 inline std::atomic_uint32_t dlss_mfg_model{0};
 inline std::atomic_uint32_t dlss_mfg_multiplier{3};
 inline std::atomic_uint32_t independent_vfg_multiplier{ui::independent_fg_panel::kDefaultVfgMultiplier};
@@ -2708,7 +2710,8 @@ inline constexpr std::array<std::string_view, 38> independent_temporal_parameter
 inline constexpr size_t kMotionPersistenceCount = 14;
 inline constexpr std::array independent_fg_config_keys{
     "NRIndependentFG", "NRIndependentFGBackend", "NRPresentBlockHudless", "EnableHooks",
-    ui::independent_fg_panel::kVfgMultiplierKey, ui::independent_fg_panel::kVfgModelKey, fg::input::kKey};
+    ui::independent_fg_panel::kVfgMultiplierKey, ui::independent_fg_panel::kVfgModelKey, fg::input::kKey,
+    ui::independent_fg_panel::kDlssMfgModelKey, ui::independent_fg_panel::kDlssMfgMultiplierKey};
 struct TemporalParameterSaveState {
   std::optional<double> expected;
   std::optional<double> confirmed;
@@ -33595,7 +33598,7 @@ inline void ApplySettingEffect(SettingEffect effect) {
 inline std::array<ui::independent_fg_panel::SettingState*, independent_fg_config_keys.size()> IndependentFgConfigurationFields(
     ui::independent_fg_panel::Settings* values) {
   return {&values->enabled, &values->engine, &values->xefg_single_color, &values->hook_policy,
-          &values->vfg_multiplier, &values->vfg_model, &values->input};
+          &values->vfg_multiplier, &values->vfg_model, &values->input, &values->dlss_model, &values->dlss_multiplier};
 }
 
 inline constexpr uint32_t kAutomaticIndependentFgHookPolicy = UINT32_MAX;
@@ -34035,6 +34038,7 @@ struct Setting {
     if (u == &sr::preset || u == &dlss_sr_edit_mode || b == &sr::enabled || b == &sr::unified_ratio
         || u == &independent_fg_enabled || u == &independent_dxgi_backend || u == &requested_fg_input
         || u == &independent_vfg_multiplier || u == &independent_vfg_model
+        || u == &dlss_mfg_multiplier || u == &dlss_mfg_model
         || u == &independent_fg_output_fps || u == &independent_xefg_dynamic || u == &independent_xefg_dynamic_maximum
         || u == &independent_vfg_dynamic_target_limit || u == &independent_xefg_dynamic_target_limit) {
       const auto* rule = presets::FindRule(key);
@@ -34106,6 +34110,10 @@ inline constexpr Setting kSetIndependentFg{
     "NRIndependentFG", &independent_fg_enabled, 0u, SettingEffect::kNone};
 inline constexpr Setting kSetFgInput{
     fg::input::kKey, &requested_fg_input, 0u, SettingEffect::kNone};
+inline constexpr Setting kSetDlssMfgModel{
+    ui::independent_fg_panel::kDlssMfgModelKey, &dlss_mfg_model, 0u, SettingEffect::kNone};
+inline constexpr Setting kSetDlssMfgMultiplier{
+    ui::independent_fg_panel::kDlssMfgMultiplierKey, &dlss_mfg_multiplier, 3u, SettingEffect::kNone};
 inline constexpr Setting kSetIndependentDxgiBackend{
     "NRIndependentFGBackend", &independent_dxgi_backend, defaults::kIndependentDxgiBackend, SettingEffect::kNone};
 inline constexpr Setting kSetIndependentVfgMultiplier{
@@ -34807,7 +34815,7 @@ inline constexpr const Setting* kHookPointSettings[] = {
     &kSetNvofOutputGrid, &kSetNvofInputWidth, &kSetNvofTemporalHints, &kSetNvofAnalysisSize, &kSetNvofSourcePercent,
     &kSetPresentWhite, &kSetPresentUiCorrection, &kSetPresentSdrRestorePolicy};
 inline constexpr const Setting* kFrameGenerationSettings[] = {
-    &kSetIndependentFg, &kSetFgInput, &kSetIndependentDxgiBackend, &kSetPresentFrames,
+    &kSetIndependentFg, &kSetFgInput, &kSetIndependentDxgiBackend, &kSetDlssMfgModel, &kSetDlssMfgMultiplier, &kSetPresentFrames,
     &kSetPresentFgSource, &kSetPresentBlockHudless,
     &kSetIndependentVfgMultiplier, &kSetIndependentVfgModel, &kSetVfgPreferDriver,
     &kSetIndependentVfgDynamic, &kSetIndependentVfgDynamicMaximum, &kSetIndependentFgDynamicTarget,
@@ -36961,12 +36969,14 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   const bool estimation = TemporalGuideEstimationEnabled();
   if (!vulkan_output && !external) {
     constexpr const char* kIndependentFgEngines[] = {
-        panel::EngineLabel(panel::Engine::INTEL_XEFG), panel::EngineLabel(panel::Engine::NVIDIA_VFG),
+        panel::EngineLabel(panel::Engine::INTEL_XEFG), panel::EngineLabel(panel::Engine::NVIDIA_DLSS_MFG),
+        panel::EngineLabel(panel::Engine::NVIDIA_VFG),
         panel::EngineLabel(panel::Engine::AMD_FSR)};
     constexpr uint32_t kIndependentFgEngineValues[] = {
-        static_cast<uint32_t>(panel::Engine::INTEL_XEFG), static_cast<uint32_t>(panel::Engine::NVIDIA_VFG),
+        static_cast<uint32_t>(panel::Engine::INTEL_XEFG), static_cast<uint32_t>(panel::Engine::NVIDIA_DLSS_MFG),
+        static_cast<uint32_t>(panel::Engine::NVIDIA_VFG),
         static_cast<uint32_t>(panel::Engine::AMD_FSR)};
-    const size_t count = game_input ? 1u : std::size(kIndependentFgEngines);
+    const size_t count = game_input ? 2u : std::size(kIndependentFgEngines);
     ChoiceSetting(text, kSetIndependentDxgiBackend, "FG engine", std::span(kIndependentFgEngines).first(count),
         "The change takes effect after restarting the game.", {}, std::span(kIndependentFgEngineValues).first(count));
   }
@@ -36975,11 +36985,12 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   const auto settings_engine = (vulkan_output ? panel::Engine::AMD_FSR : requested_engine);
   const bool vfg_controls = !external && settings_engine == panel::Engine::NVIDIA_VFG;
   const bool xefg_controls = !external && settings_engine == panel::Engine::INTEL_XEFG;
+  const bool dlss_controls = !external && settings_engine == panel::Engine::NVIDIA_DLSS_MFG;
   const bool fsr_controls = !external && settings_engine == panel::Engine::AMD_FSR;
   const auto window_engine = actual.installed_engine.value_or(
       actual.vfg_failure ? panel::Engine::NVIDIA_VFG : requested_engine);
   const bool vfg_for_window = !external && !vulkan_output && window_engine == panel::Engine::NVIDIA_VFG;
-  const bool native_only = !game_input && !estimation && (xefg_controls || (fsr_controls && !vulkan_output));
+  const bool native_only = !game_input && !estimation && (xefg_controls || dlss_controls || (fsr_controls && !vulkan_output));
   const bool fg_toggle_available = game_input
       ? panel::SupportsInputRoute(static_cast<Input>(settings.input.requested), dx12_output, settings_engine)
       : (estimation || vfg_controls || vfg_for_window || native_only);
@@ -37042,7 +37053,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     ImGui::SetNextItemWidth((std::min)(ImGui::CalcItemWidth(), 8.f * ImGui::GetFontSize()));
     EditTemporalIntegerSetting(id, setting, 0, panel::kMaxOutputFps, false, shown);
   };
-  if (!dynamic_controls) {
+  if (!dlss_controls && !dynamic_controls) {
     ui::RowLabel("FG output FPS limit", "Caps base and generated frames together. Zero adds no cap.");
     draw_fg_fps("##independent_fg_output_fps", kSetIndependentFgOutputFps, saved_cap.value_or(inherited_fps));
     if (saved_cap) {
@@ -37052,12 +37063,14 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     } else {
       ImGui::TextUnformatted(ui::Tr("No independent FG limit"));
     }
-  } else if (saved_cap.value_or(inherited_fps) != 0) {
+  } else if (!dlss_controls && saved_cap.value_or(inherited_fps) != 0) {
     ImGui::TextWrapped("%s: %u FPS · %s", ui::Tr("Saved"), saved_cap.value_or(inherited_fps),
                        ui::Tr(saved_cap ? "FG output FPS limit" : "Legacy value, XeSS-FG only"));
   }
   ui::RowLabel("Current output limit");
-  if (external) {
+  if (actual.owner == panel::Owner::NEXUS_DLSS_MFG) {
+    ImGui::TextUnformatted(ui::Tr("No independent FG limit"));
+  } else if (external) {
     ImGui::TextWrapped("%s", ui::Tr("External limit unconfirmed"));
   } else if (output_limit) {
     using temporal_backend::PacingOwner;
@@ -37101,7 +37114,15 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   };
   constexpr char kMultiplierLabel[] = "FG multiplier";
   constexpr const char* kMultipliers[] = {"2x", "3x", "4x", "5x", "6x", "7x", "8x"};
-  if (vfg_controls) {
+  if (dlss_controls) {
+    constexpr uint32_t kValues[]{2, 3, 4, 5, 6};
+    constexpr const char* kRestart = "The change takes effect after restarting the game.";
+    ChoiceSetting(text, kSetDlssMfgModel, "NVIDIA DLSS MFG model", panel::kDlssMfgModels, kRestart);
+    ChoiceSetting(text, kSetDlssMfgMultiplier, kMultiplierLabel, panel::kDlssMfgMultipliers, kRestart, {}, kValues);
+    if (dlss_mfg_model.load() == 1) {
+      ToggleSetting(text, kSetXeFGTensorCore, "Tensor Core acceleration (experimental)", kRestart);
+    }
+  } else if (vfg_controls) {
     constexpr uint32_t kVfgMultiplierValues[] = {panel::kMinVfgMultiplier, 3u, 4u, 5u, 6u, 7u, panel::kMaxVfgMultiplier};
     ImGui::TextWrapped("%s", ui::Tr("NVIDIA VFG supports DirectX 12 with SDR, HDR10 or scRGB."));
     const bool dynamic = kSetIndependentVfgDynamic.Get() != 0.f;
@@ -37489,6 +37510,22 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   restart(status.enable_restart, "Independent frame generation");
   restart(status.engine_restart, "FG engine");
   restart(settings.input.NeedsRestart(), "FG input");
+  if (actual.owner == panel::Owner::NEXUS_DLSS_MFG && actual.dlss) {
+    const auto& installed = *actual.dlss;
+    const bool used = actual.first_color_read_submitted && actual.generation_scheduled && actual.consumed_input
+        && (installed.model == 0 || (intel && intel->pacing_owner == temporal_backend::PacingOwner::STREAMLINE));
+    ui::RowLabel("NVIDIA DLSS MFG model");
+    if (used) {
+      ImGui::TextWrapped("%s · %ux · Streamline", panel::kDlssMfgModels.at(installed.model), installed.multiplier);
+    } else {
+      ImGui::TextUnformatted(ui::Tr("Pending confirmation"));
+    }
+    restart(installed.model != dlss_mfg_model.load(), "NVIDIA DLSS MFG model");
+    restart(installed.multiplier != dlss_mfg_multiplier.load(), kMultiplierLabel);
+    if (installed.model == 1 && intel) {
+      restart(intel->tensor_requested != (kSetXeFGTensorCore.Get() != 0.f), "Tensor Core acceleration (experimental)");
+    }
+  }
   if (xefg_controls && intel && actual.installed_engine == panel::Engine::INTEL_XEFG) {
     restart(intel->tensor_requested != (kSetXeFGTensorCore.Get() != 0.f), "Tensor Core acceleration (experimental)");
     restart(intel->streamline_requested != use_streamline_pacing, "Streamline pacing (experimental)");
@@ -37550,7 +37587,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     rate_detail(panel::RateBasis::SDK_ESTIMATE, reported.fps);
   }
   if (actual.owner == panel::Owner::NEXUS_FSR || actual.owner == panel::Owner::NEXUS_XEFG
-      || actual.owner == panel::Owner::NEXUS_VFG) {
+      || actual.owner == panel::Owner::NEXUS_VFG || actual.owner == panel::Owner::NEXUS_DLSS_MFG) {
     rate_detail(panel::RateBasis::SUBMITTED, submitted_fps);
   }
   if (reported.available && reported.source == output_framerate::Source::INDEPENDENT_PHYSICAL) {
@@ -42455,7 +42492,8 @@ inline void LoadConfiguration() {
   fg::xefg::game_input.store(fg::input::route.Selected() == fg::input::Source::XESS_FG
       ? &native_fg_input::xe::kCallbacks : nullptr);
   if (!hook_mode_stored && input_source == fg::input::Source::DLSS_G) streamline_hooks_enabled = true;
-  for (const auto* setting : {&kSetIndependentDxgiBackend, &kSetIndependentVfgMultiplier, &kSetIndependentVfgModel}) {
+  for (const auto* setting : {&kSetIndependentDxgiBackend, &kSetIndependentVfgMultiplier, &kSetIndependentVfgModel,
+                              &kSetDlssMfgModel, &kSetDlssMfgMultiplier}) {
     auto value = static_cast<uint32_t>(setting->fallback);
     if (const auto raw = ReadPresentRestoreRaw(setting->key)) {
       const auto parsed = ParseIndependentFgConfigurationValue(*IndependentFgConfigurationIndex(setting->key), *raw);
@@ -42467,6 +42505,7 @@ inline void LoadConfiguration() {
     }
     setting->u->store(value, std::memory_order_relaxed);
   }
+  dlss_mfg_startup.store({dlss_mfg_model.load(), dlss_mfg_multiplier.load()}, std::memory_order_release);
   for (const auto* setting : {&kSetIndependentVfgDynamic, &kSetIndependentVfgDynamicMaximum, &kSetIndependentFgDynamicTarget,
                               &kSetIndependentXeFGDynamic, &kSetIndependentXeFGDynamicMaximum,
                               &kSetIndependentVfgTargetLimit, &kSetIndependentXeFGTargetLimit}) {
@@ -42682,7 +42721,8 @@ inline void LoadConfiguration() {
     const std::array requested{independent_fg_enabled.load(), independent_dxgi_backend.load(),
                                present_block_hudless.load() ? 1u : 0u,
                                hook_mode_stored ? saved_hook_mode : kAutomaticIndependentFgHookPolicy,
-                               independent_vfg_multiplier.load(), independent_vfg_model.load(), requested_fg_input.load()};
+                               independent_vfg_multiplier.load(), independent_vfg_model.load(), requested_fg_input.load(),
+                               dlss_mfg_model.load(), dlss_mfg_multiplier.load()};
     std::unique_lock lock(independent_fg_saved.mutex);
     const auto fields = IndependentFgConfigurationFields(&independent_fg_saved.values);
     for (size_t i = 0; i < fields.size(); ++i) {

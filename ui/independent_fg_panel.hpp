@@ -45,6 +45,14 @@ constexpr std::optional<int> ResetTarget(Page page) {
   return {};
 }
 
+inline constexpr char kDlssMfgModelKey[] = "NRDLSSMFGModel";
+inline constexpr char kDlssMfgMultiplierKey[] = "NRDLSSMFGMultiplier";
+inline constexpr std::array kDlssMfgModels{"DLSS-G", "XeSS-FG"};
+inline constexpr std::array kDlssMfgMultipliers{"2x", "3x", "4x", "5x", "6x"};
+struct DlssMfgChoice {
+  uint32_t model = 0;
+  uint32_t multiplier = 3;
+};
 inline constexpr char kVfgMultiplierKey[] = "NRIndependentVFGMultiplier";
 inline constexpr char kVfgDynamicKey[] = "NRIndependentVFGDynamic";
 inline constexpr char kVfgDynamicMaximumKey[] = "NRIndependentVFGDynamicMaxMultiplier";
@@ -73,6 +81,7 @@ constexpr bool OwnsSetting(std::string_view key) {
   return key == "NRIndependentFG" || key == "NRIndependentFGBackend" || key == fg::input::kKey || key == "NRPresentFrames"
       || key == "NRPresentFgSource" || key == "NRPresentBlockHudless" || key == kVfgMultiplierKey || key == kVfgModelKey
       || key == kVfgPreferDriverKey || key == kVfgDynamicKey || key == kVfgDynamicMaximumKey || key == kDynamicTargetFpsKey
+      || key == kDlssMfgModelKey || key == kDlssMfgMultiplierKey
       || key == kVfgTargetLimitKey || key == kXeFGTargetLimitKey
       || key == "NRIndependentXeFGFrames" || key == kXeFGDynamicKey || key == kXeFGDynamicMaximumKey
       || key == kXeFGTensorCoreKey || key == kXeFGStreamlineKey
@@ -84,7 +93,7 @@ constexpr bool OwnsSetting(std::string_view key) {
       || key == "NRIndependentFfxHybridSpin" || key == "NRIndependentFfxFenceEvent";
 }
 
-enum class Engine : uint8_t { AMD_FSR = 0, INTEL_XEFG = 1, NVIDIA_VFG = 2 };
+enum class Engine : uint8_t { AMD_FSR = 0, INTEL_XEFG = 1, NVIDIA_VFG = 2, NVIDIA_DLSS_MFG = 3 };
 // Counts are inserted frames. Keep the displayed choices and legacy file range
 // separate from the counts offered for new independent XeFG requests.
 inline constexpr uint32_t kMaxSavedXeFGInterpolations = 5;
@@ -100,7 +109,7 @@ constexpr uint32_t NormalizeSavedXeFGInterpolationCount(uint32_t count) noexcept
   return (count > kMaxSelectableXeFGInterpolations ? kMaxSelectableXeFGInterpolations : count);
 }
 
-enum class Owner : uint8_t { UNKNOWN, NONE, NEXUS_UNKNOWN, NEXUS_FSR, NEXUS_XEFG, OPTI_XEFG, GAME, EXTERNAL_XEFG, NEXUS_VFG };
+enum class Owner : uint8_t { UNKNOWN, NONE, NEXUS_UNKNOWN, NEXUS_FSR, NEXUS_XEFG, OPTI_XEFG, GAME, EXTERNAL_XEFG, NEXUS_VFG, NEXUS_DLSS_MFG };
 constexpr bool IsExternalOwner(Owner owner) {
   return owner == Owner::OPTI_XEFG || owner == Owner::GAME || owner == Owner::EXTERNAL_XEFG;
 }
@@ -146,6 +155,8 @@ struct Settings {
   SettingState vfg_multiplier;
   SettingState vfg_model;
   SettingState input;
+  SettingState dlss_model;
+  SettingState dlss_multiplier;
 };
 
 struct VfgOutputLimitObservation {
@@ -173,6 +184,7 @@ struct Runtime {
   bool generation_scheduled = false;
   bool generated_submitted = false;
   bool generated_displayed = false;
+  std::optional<DlssMfgChoice> dlss;
   std::optional<uint32_t> vfg_loaded_model;
   std::optional<uint32_t> vfg_applied_multiplier;
   std::optional<temporal_backend::VfgDynamicStatusDxgi> vfg_dynamic;
@@ -202,7 +214,7 @@ inline Projection Project(const Settings& settings, const Runtime& runtime, bool
   if (!runtime.current_output) return result;
 
   const bool nexus = runtime.owner == Owner::NEXUS_UNKNOWN || runtime.owner == Owner::NEXUS_FSR
-      || runtime.owner == Owner::NEXUS_XEFG || runtime.owner == Owner::NEXUS_VFG;
+      || runtime.owner == Owner::NEXUS_XEFG || runtime.owner == Owner::NEXUS_VFG || runtime.owner == Owner::NEXUS_DLSS_MFG;
   const bool external = IsExternalOwner(runtime.owner);
   const bool unavailable = (!external && runtime.vfg_failure.has_value()) || runtime.availability == Availability::MISSING_COMPONENTS
       || runtime.availability == Availability::UNSUPPORTED || runtime.availability == Availability::FAILED;
@@ -257,7 +269,8 @@ constexpr const char* InputLabel(fg::input::Source source) {
 
 constexpr bool SupportsInputRoute(fg::input::Source source, bool dx12, Engine engine) {
   return source == fg::input::Source::NEXUS
-      || (dx12 && engine == Engine::INTEL_XEFG && static_cast<uint32_t>(source) <= fg::input::kLastSource);
+      || (dx12 && (engine == Engine::INTEL_XEFG || engine == Engine::NVIDIA_DLSS_MFG)
+          && static_cast<uint32_t>(source) <= fg::input::kLastSource);
 }
 
 constexpr bool SupportsInput(fg::input::Source source, bool dx12, Engine engine, uint32_t available) {
@@ -269,6 +282,7 @@ constexpr const char* EngineLabel(Engine engine) {
   switch (engine) {
     case Engine::AMD_FSR: return "AMD FSR";
     case Engine::INTEL_XEFG: return "Intel XeSS-FG";
+    case Engine::NVIDIA_DLSS_MFG: return "NVIDIA DLSS MFG";
     case Engine::NVIDIA_VFG: return "NVIDIA VFG";
   }
   return "Unconfirmed";
@@ -279,6 +293,7 @@ constexpr const char* OwnerLabel(Owner owner) {
     case Owner::NEXUS_UNKNOWN: return NR_NEXUS_NAME " independent FG";
     case Owner::NEXUS_FSR: return NR_NEXUS_NAME " · AMD FSR";
     case Owner::NEXUS_XEFG: return NR_NEXUS_NAME " · Intel XeSS-FG";
+    case Owner::NEXUS_DLSS_MFG: return NR_NEXUS_NAME " · NVIDIA DLSS MFG";
     case Owner::NEXUS_VFG: return NR_NEXUS_NAME " · NVIDIA VFG";
     case Owner::OPTI_XEFG: return "OptiScaler · XeFG";
     case Owner::GAME: return "Game frame generation";

@@ -115,6 +115,7 @@ struct Options {
   bool tensor_acceleration = false;
   sdk::tensor::NativeInterface native_interface = nullptr;
   bool streamline_presentation = false;
+  bool require_streamline = false;
   std::shared_ptr<sdk::streamline::Session> streamline_session;
 };
 

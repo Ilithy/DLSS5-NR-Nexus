@@ -7,7 +7,7 @@
       "globalIntent": ["NRNativeReflexToXeLL"],
       "commands": [],
       "producer": "The selected game's SDK yields frame generation to the owner of the DX12 output, then supplies the base frame's motion and depth.",
-      "consumer": "Use the same frame's guide pair for Present NR and Intel XeMFG. AMD FSR and NVIDIA VFG accept Nexus FG only. Preserve HUD layers only in a matching color domain. The default-off DX12 game Reflex option transfers only the matched XeMFG window's pre-input wait.",
+      "consumer": "Use the same frame's guide pair for Present NR and Intel XeMFG or DLSS MFG. AMD FSR and NVIDIA VFG accept Nexus FG only. Preserve HUD layers only in a matching color domain. The default-off DX12 game Reflex option transfers only the matched XeMFG window's pre-input wait.",
       "success": "The current frame enters interpolation once, with any base edit applied to its compatible HUD-less layer.",
       "refusal": "An inactive receiver, foreign viewport, failed handover, stale token, or missing native pair cannot start a second interpolation.",
       "fallback": "Leave the original generator active before handover. After handover deliver base frames when guides are missing; never substitute estimated guides for a native input.",
@@ -930,6 +930,36 @@
           "scenarios": ["independent-and-combined-preferences"],
           "expect": {
             "independent-and-combined-preferences": "^PASS XeFG Tensor Core and Streamline startup settings$"
+          }
+        }
+      ]
+    },
+    {
+      "id": "temporal-dlss-mfg",
+      "state": "ready",
+      "intent": ["NRIndependentFGBackend", "NRDLSSMFGModel", "NRDLSSMFGMultiplier"],
+      "commands": [],
+      "producer": "The selected Nexus or game input supplies the edited base and the corresponding camera, depth and motion.",
+      "consumer": "A single Streamline proxy consumes one base with either original NVIDIA inference or matching XeFG phases. Source, inference provider and presentation ownership are separate.",
+      "success": "The proxy reports the requested group and the bound provider records each interpolation phase. Display cadence is checked separately.",
+      "refusal": "No supported proxy, input pair or complete group means no inferred success. Only Nexus FG is admitted on the DX11 bridge.",
+      "fallback": "The game retains its original output on startup failure; a missing frame input leaves the base in place.",
+      "sources": [
+        ["dlssnr.hpp", "inline constexpr Setting kSetDlssMfgModel{"],
+        ["dlssnr.hpp", "dlss_mfg_startup.store("],
+        ["temporal_window.hpp", "inline temporal_backend::WindowResult CreateStandaloneDlssMfg("],
+        ["temporal_window.hpp", "if (!dlss_mfg && created == WindowResult::FAILED"],
+        ["temporal/standalone_dlss_mfg.hpp", "session_->Present(chain_.Get(), sync, flags,"],
+        ["temporal/standalone_dlss_mfg.hpp", "receipt->generation_scheduled = submission.interpolated"],
+        ["temporal/xefg_streamline_output.hpp", "if (provider.NativeInference()) {"]
+      ],
+      "cases": [
+        {
+          "suite": "ui", "name": "monitor-session", "log": "monitor-session", "existingTrace": true,
+          "receipt": "^PASS DLSS MFG engine, model and multiplier load independently$",
+          "scenarios": ["separate-engine-model-and-multiplier"],
+          "expect": {
+            "separate-engine-model-and-multiplier": "^PASS DLSS MFG engine, model and multiplier load independently$"
           }
         }
       ]

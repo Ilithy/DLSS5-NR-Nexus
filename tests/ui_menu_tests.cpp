@@ -490,6 +490,14 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
                 && default_amd.quality == temporal::AmdAnalysisQuality::FINE
                 && default_amd.size == temporal::AmdAnalysisSize::ORIGINAL_SOURCE,
             "explicit AMD uses its Fine and Original defaults when only the estimator was saved");
+      check(runtime::kSetDlssMfgModel.Get() == 0.f && runtime::kSetDlssMfgMultiplier.Get() == 3.f,
+            "DLSS MFG defaults do not change the existing Intel engine");
+      load_theme_case((section + "UiTheme=cyber_neon\nNRIndependentFGBackend=3\nNRDLSSMFGModel=1\nNRDLSSMFGMultiplier=4\n").c_str(),
+                      ui::ThemeId::CYBER_NEON);
+      const auto dlss = runtime::dlss_mfg_startup.load();
+      check(engine.Get() == 3.f && dlss.model == 1 && dlss.multiplier == 4,
+            "DLSS MFG can use the XeFG model with a separate 4x request");
+      std::puts("PASS DLSS MFG engine, model and multiplier load independently");
       const auto old_choices = section + "UiTheme=cyber_neon\nNRIndependentFGBackend=0\nNRMotionEstimator=0\n"
           "NRAmdAnalysisDetail=0\nNRAmdAnalysisSize=0\nNRNvofPreset=1\n";
       load_theme_case(old_choices.c_str(), ui::ThemeId::CYBER_NEON);
@@ -757,11 +765,14 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
                   && panel::SupportsInput(Source::NEXUS, false, panel::Engine::AMD_FSR, 0),
               "AMD FSR remains available with Nexus FG");
         for (const auto source : {Source::DLSS_G, Source::FSR_FG, Source::FSR_30_FG, Source::XESS_FG}) {
-          check(panel::SupportsInput(source, true, panel::Engine::INTEL_XEFG, UINT32_MAX)
+          check(panel::SupportsInput(source, true, panel::Engine::NVIDIA_DLSS_MFG, UINT32_MAX)
+                    && !panel::SupportsInput(source, true, panel::Engine::NVIDIA_DLSS_MFG, 0)
+                    && !panel::SupportsInput(source, false, panel::Engine::NVIDIA_DLSS_MFG, UINT32_MAX)
+                    && panel::SupportsInput(source, true, panel::Engine::INTEL_XEFG, UINT32_MAX)
                     && !panel::SupportsInput(source, false, panel::Engine::INTEL_XEFG, UINT32_MAX)
                     && !panel::SupportsInput(source, true, panel::Engine::AMD_FSR, UINT32_MAX)
                     && !panel::SupportsInput(source, true, panel::Engine::NVIDIA_VFG, UINT32_MAX),
-                "game FG conversion is exclusive to DX12 XeMFG; other renderers accept only Nexus FG");
+                "game FG conversion requires DX12 XeMFG or DLSS MFG; other renderers accept only Nexus FG");
         }
         namespace adapter = runtime::preset_ui;
         constexpr const char* retired = "NRNativeGuideSingleView";

@@ -24419,28 +24419,6 @@ inline void STDMETHODCALLTYPE HookedCmdSetDescriptorHeaps(
     UINT num_descriptor_heaps,
     ID3D12DescriptorHeap* const* descriptor_heaps) {
   NoteCmdHookEntered(kCmdSlotSetDescriptorHeaps);
-  // A game-owned NGX core may allocate ReShade heaps on its original
-  // device even for the private Streamline host's physical recording list.
-  // Translate only that call. A proxy list unwraps its own heaps.
-  ID3D12DescriptorHeap* native_heaps[kMaxDescriptorHeaps]{};
-  if (temporal_backend::standalone_xefg::streamline::Provider::EvaluatingNative(command_list)
-      && num_descriptor_heaps > 0 && num_descriptor_heaps <= kMaxDescriptorHeaps && descriptor_heaps != nullptr) {
-    auto* native_list = command_list;
-    if (!renodx::utils::directx::NativeFromReShadeProxy(&native_list)) {
-      for (UINT i = 0; i < num_descriptor_heaps; ++i) {
-        native_heaps[i] = descriptor_heaps[i];
-        if (renodx::utils::directx::NativeFromReShadeProxy(&native_heaps[i])) {
-#if defined(NR_NEXUS_DEV_CONTROL)
-          static std::atomic_bool noted{false};
-          if (!noted.exchange(true, std::memory_order_relaxed)) {
-            Log(reshade::log::level::info, "DLSS MFG: mapped NGX proxy heap to physical recording list");
-          }
-#endif
-        }
-      }
-      descriptor_heaps = native_heaps;
-    }
-  }
   GuardHook([&] {
     if (!SuppressCommandStateObservation()) {
       RecordShadowHeaps(command_list, num_descriptor_heaps, descriptor_heaps);

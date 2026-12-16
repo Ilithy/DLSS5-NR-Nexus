@@ -3493,8 +3493,20 @@ class NexusStreamlineSession final : public temporal_backend::standalone_xefg::s
       Microsoft::WRL::ComPtr<ID3D12CommandQueue> display;
       Microsoft::WRL::ComPtr<ID3D12Device> device;
       if (queue == nullptr || FAILED(queue->QueryInterface(IID_PPV_ARGS(&display)))
-          || FAILED(display->GetDevice(IID_PPV_ARGS(&device)))
-          || !provider.Initialize(device.Get(), +[](IUnknown* object) noexcept -> const void* {
+          || FAILED(display->GetDevice(IID_PPV_ARGS(&device)))) return DXGI_ERROR_UNSUPPORTED;
+      Microsoft::WRL::ComPtr<ID3D12Device> recording;
+      if (native_inference_ && temporal_backend::sl_game::Lookup(temporal_backend::sl_game::COMMON)) {
+        // ReShade D3D12Device registers the live application view on its
+        // physical device. Confirm the association on this queue, not by GPU LUID.
+        static constexpr GUID proxy_id{0x2523aff4, 0x978b, 0x4939, {0xba, 0x16, 0x8e, 0xe8, 0x76, 0xa4, 0xcb, 0x2a}};
+        ID3D12Device* view = nullptr;
+        UINT bytes = sizeof(view);
+        if (device->GetPrivateData(proxy_id, &bytes, &view) == S_OK && bytes == sizeof(view) && view != nullptr) {
+          auto* actual = view;
+          if (renodx::utils::directx::NativeFromReShadeProxy(&actual) && actual == device.Get()) recording = view;
+        }
+      }
+      if (!provider.Initialize(recording ? recording.Get() : device.Get(), +[](IUnknown* object) noexcept -> const void* {
                return renodx::utils::directx::NativeIdentity(object);
              }, native_inference_)) return DXGI_ERROR_UNSUPPORTED;
       Microsoft::WRL::ComPtr<IDXGISwapChain1> proxy;
@@ -3514,7 +3526,7 @@ class NexusStreamlineSession final : public temporal_backend::standalone_xefg::s
         };
 #endif
         const auto result = host.Create(directory_, factory, queue, window, description, fullscreen, restrict_output, &proxy,
-            report, dlss_mfg);
+            report, dlss_mfg, recording.Get());
         if (FAILED(result)) return result;
       }
       // slSetD3DDevice loads the NGX core. No feature has been enabled yet.

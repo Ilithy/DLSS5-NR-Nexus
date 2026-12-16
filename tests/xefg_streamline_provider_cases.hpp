@@ -256,13 +256,19 @@ void Run(const Check& check, bool hardware, bool debug_layer) {
     ++batch.sequence;
     d3d12_test::Check(provider.Begin(batch) && Provider::OnCreate(list, fg, NVSDK_NGX_Result_Success, handle),
                       "bind the private native inference list");
-    bool inside = false;
+    bool called = false;
+    const auto mismatched = Provider::TryEvaluate(nullptr, handle, &parameters, -1, [&] {
+      called = true;
+      return NVSDK_NGX_Result_Success;
+    });
+    check(!called && mismatched == NVSDK_NGX_Result_FAIL_InvalidParameter,
+          "do not call NGX on an unverified recording device");
     const auto failed = Provider::TryEvaluate(list, handle, &parameters, -1, [&] {
-      inside = Provider::EvaluatingNative(list);
+      called = true;
       return NVSDK_NGX_Result_FAIL_InvalidParameter;
     });
-    check(inside && !Provider::EvaluatingNative(list) && failed == NVSDK_NGX_Result_FAIL_InvalidParameter,
-          "native recording-list scope ends even when NGX rejects the evaluation");
+    check(called && failed == NVSDK_NGX_Result_FAIL_InvalidParameter,
+          "propagate NGX result for matching device");
     provider.End(0);
     check(Provider::OnRelease(handle), "release native DLSS-G after a rejected evaluation");
     provider.Close();

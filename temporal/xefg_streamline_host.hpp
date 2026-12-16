@@ -113,7 +113,8 @@ class Host {
   HRESULT Create(const std::filesystem::path& directory, IDXGIFactory2* factory, IUnknown* queue, HWND window,
                  const DXGI_SWAP_CHAIN_DESC1* description, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fullscreen,
                  IDXGIOutput* restrict_output, IDXGISwapChain1** output,
-                 sl::PFun_LogMessageCallback* logger = nullptr, bool allow_game = false) noexcept {
+                 sl::PFun_LogMessageCallback* logger = nullptr, bool allow_game = false,
+                 ID3D12Device* game_recording_device = nullptr) noexcept {
     if (output == nullptr) return E_POINTER;
     *output = nullptr;
     if (!directory.is_absolute() || factory == nullptr || queue == nullptr || window == nullptr || description == nullptr
@@ -140,6 +141,10 @@ class Host {
       if (FAILED(queue->QueryInterface(IID_PPV_ARGS(&present_queue)))
           || present_queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT
           || FAILED(present_queue->GetDevice(IID_PPV_ARGS(&device_)))) return fail(E_INVALIDARG);
+      // NGX retains the first device's descriptor-heap ABI. A game that
+      // initialized its core on a wrapped D3D12 device needs SL to create
+      // its internal lists on that same face, including the async worker.
+      if (interposer != nullptr && game_recording_device != nullptr) device_ = game_recording_device;
       stage_ = "streamline_runtime";
       // Pin the entry DLL to the signed build in host/xefg-streamline-lock.json.
       // The interposer verifies its own feature plugins, including driver updates.

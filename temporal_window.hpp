@@ -177,10 +177,14 @@ inline bool MatchesStandaloneDx12GuideRead(const PresentGuideSet& capture, const
         || stream.dx12_view.Matches(capture.serial, capture.sr_source, source);
     if (capture.HasOrderedScene(application_buffer, generation, image_association)) return true;
     // A game may draw its final composite directly to the application buffer.
-    // Its frontend owns the buffer generation even without a tracked copy.
-    // Image correspondence never overrides a known conflicting write.
-    if (!image_association || !stream.temporal_fg_owner || !source.complete_scene || !source.application_attempt
-        || !source.buffer_generation || source.buffer_generation != stream.standalone_dx12_buffer_generation
+    // Retain a previously matched SR target only on the continuous single-view
+    // route, with the game's current access to that SR output submitted.
+    // The current queue, target and conflicting-write checks still apply.
+    const bool continuous_scene = capture.dx12_sr_read.recording
+        && stream.dx12_view.Matches(capture.serial, capture.sr_source, source, true);
+    if ((!image_association && !continuous_scene) || !stream.temporal_fg_owner || !source.complete_scene
+        || !source.application_attempt || !source.buffer_generation
+        || source.buffer_generation != stream.standalone_dx12_buffer_generation
         || !capture.SingleViewSameQueueScene(application_buffer)) return false;
     const auto desc = color->GetDesc();
     return desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.DepthOrArraySize == 1

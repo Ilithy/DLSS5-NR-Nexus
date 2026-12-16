@@ -5495,6 +5495,48 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
         Check(samples <= 13 && std::ranges::all_of(covered, [](bool seen) { return seen; }),
               "DX12 sparse samples cover each rotating SR and application buffer pair after warmup");
       }
+      {
+        view::Window bound;
+        const view::Route route{.frontend = 1, .buffers = 2, .epoch = 3};
+        bound.history.route = route;
+        const rate::SourceIdentity first{.handle = 4, .generation = 5, .device = 6, .resource = 7, .resource_generation = 8};
+        auto second = first;
+        second.resource = 9;
+        const auto frame = [&](uint64_t sequence, const rate::SourceIdentity& sr) {
+          const view::Observation sight{.source = sr, .capture = sequence, .sequence = sequence,
+                                        .sr_sequence = sequence, .attempt = sequence, .buffer = 10 + sequence % 3};
+          if (sequence != 1) {
+            Check(bound.history.Continues(route, sight), "DX12 direct scene remains on the same continuous route");
+          }
+          bound.history.current = sight;
+          return renodx::addons::dlss5::temporal_backend::StandaloneSourceFrame{
+              .frontend = route.frontend, .application_color = sight.buffer, .buffer_generation = route.buffers,
+              .application_attempt = sight.attempt, .source_epoch = route.epoch,
+              .source_sequence = sight.sequence, .complete_scene = true};
+        };
+        auto source = frame(1, first);
+        bound.history.Complete(bound.history.current, measured);
+        Check(!bound.Matches(1, first, source, true), "DX12 cannot carry an unconfirmed scene");
+        source = frame(2, second);
+        bound.history.Complete(bound.history.current, measured);
+        Check(bound.Matches(2, second, source), "DX12 establishes both rotating scene textures before blur");
+        for (uint64_t sequence = 3; sequence < 32; ++sequence) {
+          const auto& current = (sequence % 2 == 0 ? second : first);
+          source = frame(sequence, current);
+          bound.history.Complete(bound.history.current, {.global = 78, .local = 67});
+          Check(bound.Matches(sequence, current, source, true) && !bound.Matches(sequence, current, source),
+                "DX12 low correlation preserves an established same-queue scene only");
+        }
+        auto recycled = first;
+        ++recycled.resource_generation;
+        source = frame(32, recycled);
+        Check(!bound.Matches(32, recycled, source, true), "DX12 a reallocated texture must establish correspondence");
+        source = frame(33, first);
+        ++source.application_attempt;
+        Check(!bound.Matches(33, first, source, true), "DX12 no handoff to a different application frame");
+        bound.Reset();
+        Check(bound.history.established_sources.front().resource == 0, "DX12 route reset discards prior associations");
+      }
       const auto saved_estimation = native::temporal_guide_estimation_enabled.exchange(true);
       const auto saved_engine = native::independent_dxgi_backend.exchange(
           static_cast<uint32_t>(renodx::addons::dlss5::ui::independent_fg_panel::Engine::AMD_FSR));

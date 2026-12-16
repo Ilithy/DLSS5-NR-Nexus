@@ -193,6 +193,7 @@ struct History {
   Route route;
   Observation current;
   std::array<Observation, 4> matches{};
+  std::array<output_framerate::SourceIdentity, 4> established_sources{};
   Agreement agreement;
   uint64_t compared = 0;
 
@@ -211,6 +212,18 @@ struct History {
     if (frame.sequence <= matches.front().sequence) return;
     std::move_backward(matches.begin(), matches.end() - 1, matches.end());
     matches.front() = frame;
+    if (!matches[1].capture || frame.sequence - matches[1].sequence > kMaxAge) return;
+    // Scene pixels establish the association for each SR target. Once
+    // established, the same-queue scene path can maintain it from the
+    // continuous route and the current frame's game resource access.
+    for (const auto& match : matches) {
+      if (!match.capture || !match.source.resource_generation || frame.sequence - match.sequence > kMaxAge
+          || std::ranges::find(established_sources, match.source) != established_sources.end()) continue;
+      const auto slot = std::ranges::find(established_sources, output_framerate::SourceIdentity{});
+      if (slot != established_sources.end()) {
+        *slot = match.source;
+      }
+    }
   }
   bool Verified() const {
     // A ping-pong or rotating SR target must earn its own correspondence.
@@ -244,9 +257,11 @@ struct Window {
         && display.fence->GetCompletedValue() >= display.value;
   }
   bool Matches(uint64_t capture, const output_framerate::SourceIdentity& sr,
-               const temporal_backend::StandaloneSourceFrame& source) const {
+               const temporal_backend::StandaloneSourceFrame& source, bool carry_same_queue_scene = false) const {
     const auto& frame = history.current;
-    return capture && capture == frame.capture && sr == frame.source && history.Verified()
+    const bool established = carry_same_queue_scene && sr.resource_generation
+        && std::ranges::find(history.established_sources, sr) != history.established_sources.end();
+    return capture && capture == frame.capture && sr == frame.source && (history.Verified() || established)
         && source.Matches(history.route.frontend, frame.buffer, history.route.buffers, frame.attempt,
                           history.route.epoch, frame.sequence);
   }

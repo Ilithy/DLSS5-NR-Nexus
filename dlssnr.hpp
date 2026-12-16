@@ -36891,12 +36891,20 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
         reinterpret_cast<VkDevice>(runtime->get_device()->get_native()),
         reinterpret_cast<VkImage>(runtime->get_current_back_buffer().handle));
     actual.current_output = observation.registered;
-    actual.owner = (observation.independent_attached ? panel::Owner::NEXUS_FSR : panel::Owner::NONE);
+    actual.owner = observation.mfg ? panel::Owner::NEXUS_DLSS_MFG
+        : observation.independent_attached ? panel::Owner::NEXUS_FSR : panel::Owner::NONE;
     using Startup = temporal_dxgi::StartupOutcome;
     if (observation.independent_attached) {
       actual.availability = panel::Availability::ATTACHED;
-      actual.installed_engine = panel::Engine::AMD_FSR;
+      actual.installed_engine = observation.mfg ? panel::Engine::NVIDIA_DLSS_MFG : panel::Engine::AMD_FSR;
       actual.generated_submitted = observation.generated_submitted;
+      if (observation.mfg) {
+        actual.dlss = dlss_mfg_startup.load(std::memory_order_acquire);
+        if (observation.generated_submitted) {
+          actual.first_color_read_submitted = actual.generation_scheduled = true;
+          actual.consumed_input = fg::input::Source::NEXUS;
+        }
+      }
       if (actual.generated_submitted) actual.enabled = true;
       else if (settings.enabled.requested == 0) actual.enabled = false;
       submitted_fps = observation.submitted_fps;
@@ -36943,8 +36951,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
       }
     }
   }
-  settings.engine.creation_locked = actual.installed_engine.has_value()
-      && runtime != nullptr && runtime->get_device()->get_api() != reshade::api::device_api::vulkan;
+  settings.engine.creation_locked = actual.installed_engine.has_value() && runtime != nullptr;
   if (actual.current_output && actual.attach_requires_restart) {
     settings.enabled.adopted = 0;
     settings.enabled.creation_locked = true;
@@ -36981,7 +36988,16 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   const bool external = panel::IsExternalOwner(actual.owner) && !game_input;
   if (!game_input) DrawTemporalGuideEstimationToggle(text);
   const bool estimation = TemporalGuideEstimationEnabled();
-  if (!vulkan_output && !external) {
+  if (vulkan_output && !external && !game_input) {
+    constexpr const char* kVulkanEngines[] = {
+        panel::EngineLabel(panel::Engine::AMD_FSR), panel::EngineLabel(panel::Engine::NVIDIA_DLSS_MFG)};
+    // Legacy Vulkan profiles stored the DXGI Intel default but always used FSR.
+    const uint32_t values[] = {settings.engine.requested == static_cast<uint32_t>(panel::Engine::INTEL_XEFG)
+            ? settings.engine.requested : static_cast<uint32_t>(panel::Engine::AMD_FSR),
+        kDlssMfgEngine};
+    ChoiceSetting(text, kSetIndependentDxgiBackend, "FG engine", kVulkanEngines,
+        "The change takes effect after restarting the game.", {}, values);
+  } else if (!vulkan_output && !external) {
     constexpr const char* kIndependentFgEngines[] = {
         panel::EngineLabel(panel::Engine::INTEL_XEFG), panel::EngineLabel(panel::Engine::NVIDIA_DLSS_MFG),
         panel::EngineLabel(panel::Engine::NVIDIA_VFG),
@@ -36995,9 +37011,14 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
         "The change takes effect after restarting the game.", {}, std::span(kIndependentFgEngineValues).first(count));
   }
   settings.engine.requested = independent_dxgi_backend.load(std::memory_order_relaxed);
+  if (vulkan_output) {
+    constexpr auto legacy = static_cast<uint32_t>(panel::Engine::INTEL_XEFG);
+    if (settings.engine.requested == legacy) settings.engine.requested = static_cast<uint32_t>(panel::Engine::AMD_FSR);
+    if (settings.engine.confirmed == legacy) settings.engine.confirmed = static_cast<uint32_t>(panel::Engine::AMD_FSR);
+  }
   const auto requested_engine = static_cast<panel::Engine>(settings.engine.requested);
-  const auto settings_engine = (vulkan_output ? panel::Engine::AMD_FSR : requested_engine);
-  const bool vfg_controls = !external && settings_engine == panel::Engine::NVIDIA_VFG;
+  const auto settings_engine = requested_engine;
+  const bool vfg_controls = !external && !vulkan_output && settings_engine == panel::Engine::NVIDIA_VFG;
   const bool xefg_controls = !external && settings_engine == panel::Engine::INTEL_XEFG;
   const bool dlss_controls = !external && settings_engine == panel::Engine::NVIDIA_DLSS_MFG;
   const bool fsr_controls = !external && settings_engine == panel::Engine::AMD_FSR;
@@ -37024,7 +37045,8 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   settings.xefg_single_color.requested = present_block_hudless.load() ? 1u : 0u;
   // Engine changes wait for a new window. Report the installed engine
   // before translating a dormant saved request for the selected switch.
-  const bool native_for_window = !external && !vulkan_output && settings.enabled.requested == panel::kNativeFgRequest;
+  const bool native_for_window = !external && (!vulkan_output || window_engine == panel::Engine::NVIDIA_DLSS_MFG)
+      && settings.enabled.requested == panel::kNativeFgRequest;
   const bool can_generate = settings.input.adopted != 0 ? dx12_output : (estimation || vfg_for_window || native_for_window);
   const auto status = panel::Project(settings, actual, can_generate);
   if (native_only) {
@@ -37502,7 +37524,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     draw_setting_status(ui::Tr(value_text(setting.requested)),
                         ui::Tr(setting.confirmed ? value_text(*setting.confirmed) : "Unconfirmed"), ui::Tr(current));
   };
-  if (dx12_output || game_input) {
+  if (dx12_output || game_input || actual.owner == panel::Owner::NEXUS_DLSS_MFG) {
     const bool used = actual.first_color_read_submitted && actual.generation_scheduled && actual.consumed_input
         && !panel::IsExternalOwner(actual.owner);
     draw_saved("FG input", settings.input, used ? panel::InputLabel(*actual.consumed_input) : "Unconfirmed");
@@ -37527,7 +37549,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   if (actual.owner == panel::Owner::NEXUS_DLSS_MFG && actual.dlss) {
     const auto& installed = *actual.dlss;
     const bool used = actual.first_color_read_submitted && actual.generation_scheduled && actual.consumed_input
-        && (installed.model == 0 || (intel && intel->pacing_owner == temporal_backend::PacingOwner::STREAMLINE));
+        && (installed.model == 0 || vulkan_output || (intel && intel->pacing_owner == temporal_backend::PacingOwner::STREAMLINE));
     ui::RowLabel("NVIDIA DLSS MFG model");
     if (used) {
       ImGui::TextWrapped("%s · %ux · Streamline", panel::kDlssMfgModels.at(installed.model), installed.multiplier);
@@ -40030,7 +40052,7 @@ inline void DrawDiagnostics(const NrVerdict& verdict, reshade::api::effect_runti
   }
   const auto* fg_device = (runtime != nullptr ? runtime->get_device() : nullptr);
   const bool vulkan_fg = fg_device != nullptr && fg_device->get_api() == reshade::api::device_api::vulkan;
-  if (vulkan_fg ? EstimatedIndependentFgEnabled() : EffectiveIndependentFgEnabled()) {
+  if (vulkan_fg ? vk::VulkanFgRequested() : EffectiveIndependentFgEnabled()) {
     std::optional<temporal_backend::WindowResult> status;
     if (vulkan_fg && runtime->get_back_buffer_count() != 0) {
       const auto receipt = vk::ReadPresentOutputReceipt(reinterpret_cast<VkDevice>(fg_device->get_native()),

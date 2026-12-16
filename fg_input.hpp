@@ -5,7 +5,9 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstdint>
+#include <mutex>
 
 namespace renodx::addons::dlss5::fg::input {
 
@@ -13,5 +15,94 @@ namespace renodx::addons::dlss5::fg::input {
 enum class Source : uint32_t { NEXUS = 0, DLSS_G = 1, FSR_FG = 2, FSR_30_FG = 3, XESS_FG = 4 };
 inline constexpr char kKey[] = "NRFrameGenerationInput";
 inline constexpr auto kLastSource = static_cast<uint32_t>(Source::XESS_FG);
+
+// Only a frontend that actually took the application swap chain may ask the
+// corresponding game SDK to yield interpolation. A settings change is a request
+// for the next launch, never a transfer between two live swap chains.
+struct Lease {
+  Source source = Source::NEXUS;
+  uintptr_t frontend = 0;
+  uintptr_t context = 0;  // Zero is a valid Streamline viewport.
+  uint64_t generation = 0;
+  explicit operator bool() const { return generation != 0; }
+  bool operator==(const Lease&) const = default;
+};
+
+class Router {
+ public:
+  void Configure(Source source) {
+    std::lock_guard lock(mutex_);
+    selected_.store(source, std::memory_order_release);
+    Reset(0);
+  }
+
+  Source Selected() const { return selected_.load(std::memory_order_acquire); }
+
+  void Attach(uintptr_t frontend) {
+    if (Selected() == Source::NEXUS) return;
+    std::lock_guard lock(mutex_);
+    if (lease_.frontend == 0) Reset(frontend);
+  }
+
+  void Detach(uintptr_t frontend, bool resize = false) {
+    if (Selected() == Source::NEXUS) return;
+    std::lock_guard lock(mutex_);
+    if (lease_.frontend != frontend) return;
+    if (resize) {
+      lease_.generation = ++generation_;
+    } else {
+      Reset(0);
+    }
+  }
+
+  // SDK calls run unlocked. An old result cannot claim a new swap chain
+  // or revive the previous sequence after a viewport/context change.
+  Lease Begin(Source source, uintptr_t context) {
+    if (Selected() != source || source == Source::NEXUS) return {};
+    std::lock_guard lock(mutex_);
+    if (lease_.frontend == 0 || lease_.source != source || (claimed_ && lease_.context != context)) return {};
+    claimed_ = true;
+    lease_.context = context;
+    return lease_;
+  }
+
+  void Complete(const Lease& ticket, bool enabled, bool yielded) {
+    if (!ticket) return;
+    std::lock_guard lock(mutex_);
+    if (ticket != lease_) return;
+    if (!yielded || !enabled) {
+      Reset(ticket.frontend);
+    } else {
+      active_ = true;
+    }
+  }
+
+  void Forget(Source source, uintptr_t context) {
+    if (Selected() != source) return;
+    std::lock_guard lock(mutex_);
+    if (lease_.source == source && lease_.context == context) Reset(lease_.frontend);
+  }
+
+  Lease Current() const {
+    if (Selected() == Source::NEXUS) return {};
+    std::lock_guard lock(mutex_);
+    return active_ ? lease_ : Lease{};
+  }
+
+ private:
+  void Reset(uintptr_t frontend) {
+    lease_ = {.source = Selected(), .frontend = frontend, .generation = ++generation_};
+    claimed_ = active_ = false;
+  }
+
+  mutable std::mutex mutex_;
+  std::atomic<Source> selected_{Source::NEXUS};
+  Lease lease_;
+  uint64_t generation_ = 0;
+  bool claimed_ = false;
+  bool active_ = false;
+};
+
+inline Router route;
 
 }  // namespace renodx::addons::dlss5::fg::input

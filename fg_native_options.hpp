@@ -14,6 +14,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -26,13 +27,12 @@
 #include "../../utils/directx.hpp"
 #include "detour_guard.hpp"
 #include "fg_frame.hpp"
+#include "fg_input.hpp"
 #include "fg_native_delivery.hpp"
 #include "lastgasp.hpp"
 #include "output_framerate.hpp"
 #include "native_fg_frame.hpp"
 #if defined(NR_NEXUS_DEV_CONTROL) && defined(NR_NEXUS_TEST_FG_OUTPUT_PROBE)
-#include <cstring>
-
 #include "nr_fg_output_probe.hpp"
 #endif
 
@@ -311,7 +311,6 @@ static const detour_guard::Hook CHI_HOOKS[] = {
         reinterpret_cast<void*>(&HookedChiPresent), &chi_delivery.present},
 };
 
-#if defined(NR_NEXUS_DEV_CONTROL) && defined(NR_NEXUS_TEST_FG_OUTPUT_PROBE)
 inline size_t ProbeOptionsBytes(uint64_t version) {
   // sl_dlss_g.h labels the last member added by each version. Copy only
   // through that member, never sizeof(the current type) from an older object.
@@ -326,6 +325,7 @@ inline size_t ProbeOptionsBytes(uint64_t version) {
   }
 }
 
+#if defined(NR_NEXUS_DEV_CONTROL) && defined(NR_NEXUS_TEST_FG_OUTPUT_PROBE)
 inline sl::Result ProbeSetOptions(PFun_slDLSSGSetOptions* real, const sl::ViewportHandle& viewport,
                                   const sl::DLSSGOptions& options, bool stopped) {
   const auto bytes = ProbeOptionsBytes(options.structVersion);
@@ -357,23 +357,35 @@ inline sl::Result ProbeSetOptions(PFun_slDLSSGSetOptions* real, const sl::Viewpo
 
 static sl::Result HookedSetOptions(const sl::ViewportHandle& viewport, const sl::DLSSGOptions& options) {
   if (!stopped.load(std::memory_order_acquire)) PinRuntimeCallback();
-  const auto entered_output = output_framerate::NativeViewportOutput(static_cast<uint32_t>(viewport));
+  const auto view = static_cast<uint32_t>(viewport);
+  const auto entered_output = output_framerate::NativeViewportOutput(view);
+  const auto ticket = stopped.load(std::memory_order_acquire) ? input::Lease{}
+                                                              : input::route.Begin(input::Source::DLSS_G, view);
+  const auto bytes = ticket ? ProbeOptionsBytes(options.structVersion) : 0;
+  sl::DLSSGOptions copy;
+  if (bytes != 0) {
+    std::memcpy(&copy, &options, bytes);
+    copy.mode = sl::DLSSGMode::eOff;
+  }
+  const auto& forwarded = bytes != 0 ? copy : options;
 #if defined(NR_NEXUS_DEV_CONTROL) && defined(NR_NEXUS_TEST_FG_OUTPUT_PROBE)
-  const auto result = ProbeSetOptions(state.real, viewport, options, stopped.load(std::memory_order_acquire));
+  const auto result = ProbeSetOptions(state.real, viewport, forwarded, stopped.load(std::memory_order_acquire));
 #else
-  const auto result = state.real(viewport, options);
+  const auto result = state.real(viewport, forwarded);
 #endif
+  input::route.Complete(ticket, bytes != 0 && options.mode != sl::DLSSGMode::eOff,
+                        bytes != 0 && result == sl::Result::eOk);
   // Enabled modes clear an explicit Off request; actual NGX evaluation
   // remains the evidence required to acquire native processing ownership.
   if (result == sl::Result::eOk && !stopped.load(std::memory_order_acquire)
       && options.structVersion >= sl::kStructVersion1) {
     output_framerate::ObserveNativeOptions(static_cast<uint32_t>(viewport), options.structVersion,
-        static_cast<uint32_t>(options.mode),
+        static_cast<uint32_t>(forwarded.mode),
         options.numFramesToGenerate < UINT32_MAX ? options.numFramesToGenerate + 1 : 0, entered_output);
     if (const auto callback = options_changed.load(std::memory_order_acquire);
         callback != nullptr && output_framerate::NativeViewportOutput(static_cast<uint32_t>(viewport)) == entered_output) {
       const auto previous_output = std::exchange(options_output, entered_output);
-      callback(options.mode != sl::DLSSGMode::eOff);
+      callback(forwarded.mode != sl::DLSSGMode::eOff);
       options_output = previous_output;
     }
   }

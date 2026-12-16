@@ -3981,6 +3981,51 @@ int RunNativeOwnerIdleTest() {
 
 int RunNativeOptionsResumeTest(bool delayed_options) {
   try {
+    {
+      namespace input = renodx::addons::dlss5::fg::input;
+      namespace options = renodx::addons::dlss5::fg::native_options;
+      funnel_accounting_tests::Restore substitutions;
+      substitutions.Value(&options::internal::state.real);
+      substitutions.Atomic(&options::internal::options_changed);
+      options::internal::options_changed.store(nullptr);
+      static sl::DLSSGMode sent;
+      static auto status = sl::Result::eOk;
+      options::internal::state.real = +[](const sl::ViewportHandle&, const sl::DLSSGOptions& request) {
+        sent = request.mode;
+        return status;
+      };
+      sl::DLSSGOptions on;
+      on.mode = sl::DLSSGMode::eOn;
+      const auto call = [&](uint32_t view) {
+        Check(options::internal::HookedSetOptions(sl::ViewportHandle{view}, on) == status, "preserve SDK status");
+      };
+      auto& route = input::route;
+      route.Configure(input::Source::DLSS_G);
+      call(0);
+      Check(sent == on.mode && !route.Current(), "leave game untouched when no receiver was created");
+      route.Attach(41);
+      call(0);
+      const auto first = route.Current();
+      Check(sent == sl::DLSSGMode::eOff && on.mode == sl::DLSSGMode::eOn && first.frontend == 41,
+            "native interpolation yields to the attached frontend; game request unchanged");
+      call(1);
+      Check(sent == on.mode && route.Current() == first, "a different viewport cannot take this lease");
+      call(0);
+      Check(route.Current() == first, "repeated options keep current frame history");
+      route.Detach(41, true);
+      Check(route.Current() && route.Current() != first, "resize expires resources without dropping enabled game mode");
+      status = sl::Result::eErrorInvalidParameter;
+      call(0);
+      Check(!route.Current(), "failed SDK handoff cannot generate");
+      status = sl::Result::eOk;
+      call(0);
+      const auto stale = route.Current();
+      on.mode = sl::DLSSGMode::eOff;
+      call(0);
+      route.Complete(stale, true, true);
+      Check(!route.Current(), "off cannot be undone by a late receipt");
+      route.Configure(input::Source::NEXUS);
+    }
     reshade::internal::get_reshade_module_handle(GetModuleHandleW(nullptr));
     ComPtr<ID3D12Debug> debug;
     if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)))) debug->EnableDebugLayer();

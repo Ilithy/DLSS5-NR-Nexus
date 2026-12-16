@@ -592,6 +592,7 @@ struct Context {
   uintptr_t observed_receiver_identity = 0;
   HWND observed_receiver_window = nullptr;
   HWND game_input_window = nullptr;
+  ComPtr<IDXGISwapChain> application_pin;
   std::shared_ptr<ReceiverLifetime> observed_receiver_lifetime;
   bool receiver_waiting_release = false;
   // A lifecycle change invalidates entered reads. Within one lifecycle only
@@ -1305,13 +1306,14 @@ inline void Initialize(void* handle, ID3D12CommandQueue* queue, const abi::Init*
 #if defined(NR_NEXUS_DEV_CONTROL) && defined(NR_NEXUS_TEST_XEFG_PRESENT_PROBE)
                         , uint64_t present_probe_serial = 0
 #endif
-                        , HWND game_window = nullptr) {
+                        , HWND game_window = nullptr, ComPtr<IDXGISwapChain> application = nullptr) {
   if (handle == nullptr || queue == nullptr || parameters == nullptr) return;
   auto context = std::make_shared<Context>();
   context->queue = queue;
   context->init = *parameters;
   context->init.application_swapchain = nullptr;
   context->game_input_window = game_window;
+  context->application_pin = std::move(application);
   context->application_swapchain_identity = reinterpret_cast<uintptr_t>(
       renodx::utils::directx::NativeIdentity(parameters->application_swapchain));
   context->bridge_init_kind = init_kind;
@@ -1344,6 +1346,7 @@ inline void Initialize(void* handle, ID3D12CommandQueue* queue, const abi::Init*
     if (SUCCEEDED(parameters->application_swapchain->GetDesc(&desc))) context->game_input_window = desc.OutputWindow;
   }
   context->device_identity = renodx::utils::directx::NativeIdentity(context->device.Get());
+  ComPtr<IDXGISwapChain> previous_application;
   std::unique_lock lock(state.mutex);
   context->bridge_context_ready = BridgeDeviceCaptureReady(
       context->bridge_application_observation, context->bridge_application_device11.Get(), true);
@@ -1361,6 +1364,7 @@ inline void Initialize(void* handle, ID3D12CommandQueue* queue, const abi::Init*
 #endif
   if (const auto it = state.contexts.find(handle); it != state.contexts.end()) {
     output_framerate::ReleaseXeFGOutput(it->second->output_identity);
+    previous_application = std::move(it->second->application_pin);
     state.retired_contexts.push_back(it->second);
   }
   state.contexts[handle] = context;
@@ -3163,8 +3167,8 @@ struct SdkHooks {
     if (!stopped.load()) PinRuntimeCallback();
     const auto declaration = InvalidateBridgeOff(handle, "context_initializing", ReceiverOperation::INITIALIZE);
     // InitFromSwapChain may replace/release the caller's chain while creating its proxy.
-    // Keep the original COM interface alive through our post-call observation only.
-    const ComPtr<IDXGISwapChain> application(parameters ? parameters->application_swapchain : nullptr);
+    // The proxy still forwards QueryInterface to that interface after Init.
+    ComPtr<IDXGISwapChain> application(parameters ? parameters->application_swapchain : nullptr);
     const auto status = reinterpret_cast<int32_t (*)(void*, ID3D12CommandQueue*, const abi::Init*)>(modules[Index].real[0])(
         handle, queue, parameters);
     if (status == 0 && modules[Index].complete && !stopped.load()) {
@@ -3176,7 +3180,7 @@ struct SdkHooks {
 #if defined(NR_NEXUS_DEV_CONTROL) && defined(NR_NEXUS_TEST_XEFG_PRESENT_PROBE)
                    , present_probe_init.serial
 #endif
-                   );
+                   , nullptr, std::move(application));
       } catch (...) { PublishResult(Result::FAILED); }
     }
     FinishReceiverChange(handle, declaration);
@@ -3922,6 +3926,7 @@ struct SdkHooks {
     if (status == 0 || receiver_held) {
       input::route.Forget(input::Source::XESS_FG, reinterpret_cast<uintptr_t>(handle));
       std::array<uintptr_t, 2> affected{};
+      ComPtr<IDXGISwapChain> previous_application;
       std::map<uint32_t, std::shared_ptr<Frame>> released_frames;
       std::unique_lock lock(state.mutex);
       if (const auto it = state.contexts.find(handle); it != state.contexts.end()
@@ -3936,6 +3941,7 @@ struct SdkHooks {
         }
         context.receiver_waiting_release = receiver_held && lifetime != nullptr && !lifetime->Released();
         affected = {context.proxy_identity, context.application_swapchain_identity};
+        if (!context.receiver_waiting_release) previous_application = std::move(context.application_pin);
         ReleaseFrames(&context, &released_frames);
         // Keep recordings that can still replay alive; submission owns only
         // tokens, never COM references to their operands.

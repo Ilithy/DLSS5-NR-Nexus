@@ -512,7 +512,7 @@ struct Estimator {
     const auto export_native = [&](const NativeGuidePlane& plane, const NativeGuideTransfer& transfer) {
       VkBufferMemoryBarrier memory[] = {
           {.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
-           .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+           .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
            .buffer = plane.buffer, .size = transfer.staging->bytes},
           {.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,

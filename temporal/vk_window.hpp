@@ -35,6 +35,34 @@ struct PresentTexture {
 
 #include "native_dlaa_window_vulkan.hpp"
 
+struct PresentDepthSampler {
+  reshade::api::device* api = nullptr;
+  reshade::api::pipeline_layout layout{};
+  reshade::api::pipeline program{};
+
+  bool Ensure(reshade::api::device* device) {
+    using namespace reshade::api;
+    if (api) return api == device && program.handle != 0;
+    api = device;
+    const descriptor_range bindings[] = {
+        {0, 0, 0, 1, shader_stage::all_compute, 1, descriptor_type::texture_shader_resource_view},
+        {1, 0, 0, 1, shader_stage::all_compute, 1, descriptor_type::shader_storage_buffer}};
+    pipeline_layout_param params[2];
+    params[0].type = pipeline_layout_param_type::push_descriptors_with_ranges;
+    params[0].descriptor_table = {2, bindings};
+    params[1] = constant_range{0, 0, 0, 5, shader_stage::all_compute};
+    if (!device->create_pipeline_layout(2, params, &layout)) return false;
+    shader_desc shader{std::data(__vk_sr_depth), std::size(__vk_sr_depth), "main"};
+    const pipeline_subobject subobject{pipeline_subobject_type::compute_shader, 1, &shader};
+    return device->create_pipeline(layout, 1, &subobject, &program);
+  }
+
+  ~PresentDepthSampler() {
+    if (program.handle) api->destroy_pipeline(program);
+    if (layout.handle) api->destroy_pipeline_layout(layout);
+  }
+};
+
 struct PresentNativeRecording {
   reshade::api::device* api = nullptr;
   std::shared_ptr<GuideSubmitProof> proof;
@@ -85,6 +113,7 @@ struct PresentWindow {
   vulkan_backend::QueueReceipts work;
   vulkan_backend::PhysicalBinaryWait present_wait;
   std::vector<PresentSlot> images;
+  PresentDepthSampler sr_depth;
   std::shared_mutex native_guides_mutex;
   std::optional<PresentNvofReceipt> nvof_receipt;
   temporal_backend::client::MotionUseReceipt nr_motion, fg_motion;

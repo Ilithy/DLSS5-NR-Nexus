@@ -2654,7 +2654,8 @@ inline bool RequestedIndependentFgEnabled() {
 }
 
 inline bool ExternalIndependentFgGuideFeedEnabled() {
-  return independent_dxgi_backend.load(std::memory_order_relaxed) != kNvidiaVfgEngine
+  return fg::input::route.Selected() == fg::input::Source::NEXUS
+      && independent_dxgi_backend.load(std::memory_order_relaxed) != kNvidiaVfgEngine
       && EstimatedIndependentFgEnabled();
 }
 inline std::atomic_uint32_t independent_vfg_multiplier{ui::independent_fg_panel::kDefaultVfgMultiplier};
@@ -27902,6 +27903,7 @@ inline void ObserveTemporalGuideSources(std::span<const NVSDK_NGX_Handle* const>
 inline MonitorDelivery ReadSelectedMonitorDelivery(const output_framerate::OutputIdentity& output,
     const stage_plan::Group& group, int64_t now);
 inline std::optional<std::string> ReadPresentRestoreRaw(const char* key);
+#include "native_fg_input_dx12.hpp"
 #include "present_path.hpp"
 #include "temporal_window.hpp"
 // The NGX Vulkan detours (second inclusion: the body, v8.1).
@@ -28366,7 +28368,8 @@ inline sl::Result HookedStreamlineSetConstants(
   if (real_streamline_set_constants == nullptr) return sl::Result::eErrorInvalidParameter;
   if (!callback_scope || inside_game_evaluate_wrapper || InsideDirectCall()
       || vulkan_device_seen.load(std::memory_order_relaxed)
-      || standalone_xefg_frontend.load(std::memory_order_acquire) == 0
+      || (standalone_xefg_frontend.load(std::memory_order_acquire) == 0
+          && fg::input::route.Selected() != fg::input::Source::DLSS_G)
       || !EffectiveIndependentFgEnabled()) {
     return real_streamline_set_constants(values, frame, viewport);
   }
@@ -28449,6 +28452,8 @@ inline sl::Result HookedStreamlineSetConstants(
     --state.camera_writes;
     if (overlap || write_revision != state.camera_write_revision
         || configuration != configuration_generation.load(std::memory_order_relaxed)) return;
+    native_fg_input::ObserveConstants(view, index, values, camera,
+        result == sl::Result::eOk && index == static_cast<uint32_t>(frame));
     auto& frames = state.camera_frames;
     if (const auto& newest = frames.back(); newest && newest->frame == index) {
       newest->pending_write = false;
@@ -28683,6 +28688,7 @@ inline sl::Result HookedStreamlineSetTag(
     GuardHook([&] {
       fg::native_options::ObserveBackBufferTags(static_cast<uint32_t>(viewport), tags, num_tags,
           std::nullopt, AdaptiveStreamlineTagGeneration(tags, num_tags));
+      native_fg_input::ObserveTags(static_cast<uint32_t>(viewport), std::nullopt, tags, num_tags, command_buffer);
       native_tag_source::ObserveSuccessfulRetag(std::nullopt, static_cast<uint32_t>(viewport), tags, num_tags, 0);
     });
   }
@@ -28818,6 +28824,8 @@ inline sl::Result HookedStreamlineSetTagForFrame(
     GuardHook([&] {
       fg::native_options::ObserveBackBufferTags(static_cast<uint32_t>(viewport), tags, num_tags,
           static_cast<uint32_t>(frame), AdaptiveStreamlineTagGeneration(tags, num_tags));
+      native_fg_input::ObserveTags(static_cast<uint32_t>(viewport), static_cast<uint32_t>(frame), tags, num_tags,
+                                   command_buffer);
       native_tag_source::ObserveSuccessfulRetag(static_cast<uint32_t>(frame), static_cast<uint32_t>(viewport),
           tags, num_tags, tag_source ? tag_source->epoch : 0);
     });
@@ -32922,6 +32930,14 @@ inline void OnPresent(
       ObserveTemporalApplication(queue, swapchain);
       if (EffectiveIndependentFgEnabled()) {
         RecordStandaloneD3DSource(queue, swapchain, StandaloneSourceTurn::EARLY_GUIDES);
+        if (fg::input::route.Selected() != fg::input::Source::NEXUS) {
+          RuntimeLock lock(runtime_mutex);
+          if (const auto entry = present_streams.find(swapchain); entry != present_streams.end()
+              && entry->second.temporal_registered_frontend == native_fg_input::batch.lease.frontend) {
+            native_fg_input::batch.frames.clear();
+            native_fg_input::batch.present_id.reset();
+          }
+        }
       }
     });
   }
@@ -32966,7 +32982,8 @@ inline void OnPresent(
     // A title can ship Streamline for super resolution alone. Looking up a
     // missing feature logs an SDK error; wait for actual native FG evidence
     // before asking the host about it, independent of any module filename.
-    if (!fg::native_options::HasNativeFeatureCreate() && native_fg_last_submission_ns.load(std::memory_order_relaxed) == 0
+    if (fg::input::route.Selected() != fg::input::Source::DLSS_G
+        && !fg::native_options::HasNativeFeatureCreate() && native_fg_last_submission_ns.load(std::memory_order_relaxed) == 0
         && present_fg_flips.load(std::memory_order_relaxed) == 0) {
       return {};
     }
@@ -42333,6 +42350,9 @@ inline void LoadConfiguration() {
   }
   load_explicit_setting(&kSetIndependentFg);
   load_explicit_setting(&kSetFgInput);
+  const auto input_source = static_cast<fg::input::Source>(requested_fg_input.load(std::memory_order_relaxed));
+  fg::input::route.Configure(hooks_enabled ? input_source : fg::input::Source::NEXUS);
+  if (!hook_mode_stored && input_source == fg::input::Source::DLSS_G) streamline_hooks_enabled = true;
   for (const auto* setting : {&kSetIndependentDxgiBackend, &kSetIndependentVfgMultiplier, &kSetIndependentVfgModel}) {
     auto value = static_cast<uint32_t>(setting->fallback);
     if (const auto raw = ReadPresentRestoreRaw(setting->key)) {
@@ -42864,6 +42884,15 @@ inline void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize) 
     RuntimeLock lock(runtime_mutex);
     InvalidateOrdinaryPresentAttemptsLocked(reinterpret_cast<uintptr_t>(swapchain));
     if (auto stream = present_streams.find(swapchain); stream != present_streams.end()) {
+      const auto frontend = stream->second.temporal_registered_frontend;
+      if (frontend && fg::input::route.Selected() != fg::input::Source::NEXUS) {
+        fg::input::route.Detach(frontend, resize);
+        if (native_fg_input::batch.lease.frontend == frontend) native_fg_input::batch = {};
+        stream->second.native_input = {};
+        for (auto& pool : native_fg_input::pools) {
+          std::erase_if(pool, [](const auto& item) { return item.use_count() == 1 && item->Reusable(); });
+        }
+      }
       if (!resize && stream->second.standalone_depth11 != nullptr) {
         stream->second.standalone_depth11->Retire(depth_section && depth_section->OwnsSection() ? bridge.context_native : nullptr);
       }

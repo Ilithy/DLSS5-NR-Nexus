@@ -568,6 +568,11 @@ inline void ExecuteSceneEditDx12(ID3D12CommandQueue* queue, ID3D12GraphicsComman
 }
 
 struct GuideSubmission {
+  struct NativeStates {
+    D3D12_RESOURCE_STATES motion = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    D3D12_RESOURCE_STATES depth = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+  };
+
   struct ReadPoint {
     Microsoft::WRL::ComPtr<ID3D12Fence> fence;
     uint64_t value = 0;
@@ -802,7 +807,8 @@ struct GuideSubmission {
               AmdAnalysisSettings amd_settings = {}, const Shader* camera_depth_domain = nullptr,
               ReadPoint* read_point = nullptr, bool standalone_estimate = false, bool split_estimated_depth = false,
               std::optional<DepthPolicy> depth_policy = std::nullopt, bool snapshot_for_xefg = false,
-              bool early_camera_completion = false, bool native_only = false) {
+              bool early_camera_completion = false, bool native_only = false,
+              const NativeStates* native_states = nullptr) {
     if (read_point != nullptr) *read_point = {};
     if (owner == nullptr || frame.color == nullptr || delivery == nullptr) return false;
     if (native_only) {
@@ -989,8 +995,28 @@ struct GuideSubmission {
     OutputDx12 output;
     MotionSourceDx12 motion_source = MotionSourceDx12::UNAVAILABLE;
     AmdFlowReceiptDx12 amd_flow;
+    // Tags valid through Present can be read in-place on the game's queue.
+    // Preserve their declared states; shorter-lived tags arrive as private copies.
+    std::array<D3D12_RESOURCE_BARRIER, 2> transitions;
+    UINT count = 0;
+    if (native_only && native_states != nullptr) {
+      constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+      for (const auto& [resource, state] : {std::pair{frame.native_motion, native_states->motion},
+                                           std::pair{frame.native_depth, native_states->depth}}) {
+        if ((state & read) != 0) continue;
+        transitions[count++] = {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                                .Transition = {resource, 0, state, read}};
+      }
+      if (count != 0) frame.commands->ResourceBarrier(count, transitions.data());
+    }
     const auto result = producer->Record(frame, &output, media, &motion_source, settings.refinement, &amd_flow,
                                         prefix.owner != nullptr ? &prefix : nullptr, depth_policy);
+    if (count != 0) {
+      for (UINT i = 0; i < count; ++i) {
+        std::swap(transitions[i].Transition.StateBefore, transitions[i].Transition.StateAfter);
+      }
+      frame.commands->ResourceBarrier(count, transitions.data());
+    }
     const bool valid_record = (result == Result::READY || result == Result::WARMING);
     const auto prefix_close = prefix.commands != nullptr ? prefix.commands->Close() : S_OK;
     if (FAILED(slot.commands->Close()) || FAILED(prefix_close) || !valid_record) {

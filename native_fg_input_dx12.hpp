@@ -1,0 +1,247 @@
+/* Copyright (C) 2026. SPDX-License-Identifier: MIT */
+#pragma once
+
+// Included by dlssnr.hpp inside internal. These records belong to the
+// application's frame, not to the SR feature or to the generated presents.
+// All frame and snapshot access is serialized by runtime_mutex.
+namespace native_fg_input {
+
+using fg::input::Lease;
+using fg::input::Source;
+using temporal_backend::client::GuideSubmission;
+using Microsoft::WRL::ComPtr;
+
+struct Copy {
+  ComPtr<ID3D12Resource> image;
+  std::shared_ptr<submission::RecordingStatus> recording;
+  GuideSubmission::ReadPoint read;
+
+  bool Reusable() const {
+    return (!read || read.fence->GetCompletedValue() >= read.value)
+        && submission::ResourceReleasable(image.Get());
+  }
+
+  bool Order(ID3D12CommandQueue* queue) const {
+    if (!recording || !recording->submitted.load() || !recording->commands_closed.load()) return false;
+    std::vector<std::pair<FenceRef, uint64_t>> tokens;
+    const auto use = submission::UseSubmissionTokens(image.Get(), &tokens, recording.get(), true);
+    if (use == submission::UseSubmission::kRetiredOnce) return true;
+    if (use != submission::UseSubmission::kTokens || tokens.size() != 1) return false;
+    const auto& [fence, value] = tokens.front();
+    if (!value || fence.empty()) return false;
+    const auto completed = fence->GetCompletedValue();
+    return completed != UINT64_MAX && (completed >= value || SUCCEEDED(queue->Wait(fence.fence, value)));
+  }
+};
+
+enum class Role : uint8_t { MOTION, DEPTH, HUDLESS, UI };
+struct Image {
+  ComPtr<ID3D12Resource> texture;
+  D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
+  uintptr_t identity = 0;
+  uint32_t x = 0, y = 0, width = 0, height = 0;
+  std::shared_ptr<Copy> snapshot;
+
+  bool Ready(ID3D12CommandQueue* queue, ID3D12Device* device) const {
+    ComPtr<ID3D12Device> owner;
+    return texture && SUCCEEDED(texture->GetDevice(IID_PPV_ARGS(&owner)))
+        && renodx::utils::directx::SameNativeObject(owner.Get(), device)
+        && (!snapshot || snapshot->Order(queue));
+  }
+
+  void MarkRead(const GuideSubmission::ReadPoint& point) const {
+    if (snapshot) snapshot->read = point;
+  }
+};
+
+// Only short-lived views require a copy. Never retain a swap-chain buffer;
+// the recorded identity is compared against the actual application color.
+inline std::array<std::vector<std::shared_ptr<Copy>>, 4> pools;
+inline Image Capture(Role role, ID3D12Resource* resource, D3D12_RESOURCE_STATES state,
+                     uint32_t x, uint32_t y, uint32_t width, uint32_t height,
+                     bool through_present, ID3D12GraphicsCommandList* commands) {
+  if (!resource || state == UINT32_MAX) return {};
+  renodx::utils::directx::NativeFromReShadeProxy(&resource);
+  auto shape = resource->GetDesc();
+  if (shape.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || shape.DepthOrArraySize != 1
+      || shape.SampleDesc.Count != 1 || shape.Width > UINT32_MAX || x >= shape.Width || y >= shape.Height) return {};
+  if (!width) width = static_cast<uint32_t>(shape.Width) - x;
+  if (!height) height = shape.Height - y;
+  if (width > shape.Width - x || height > shape.Height - y) return {};
+  Image image{.texture = resource, .state = state,
+              .identity = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(resource)),
+              .x = x, .y = y, .width = width, .height = height};
+  if (through_present && !(shape.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)) return image;
+  if (!commands || (commands->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT
+                    && commands->GetType() != D3D12_COMMAND_LIST_TYPE_COMPUTE)) return {};
+  auto& pool = pools[static_cast<size_t>(role)];
+  auto entry = std::ranges::find_if(pool, [](const auto& item) { return item.use_count() == 1 && item->Reusable(); });
+  if (entry == pool.end()) {
+    if (pool.size() >= StreamlineViewportState::kFrames) return {};
+    pool.push_back(std::make_shared<Copy>());
+    entry = pool.end() - 1;
+  }
+  auto& copy = **entry;
+  ComPtr<ID3D12Device> device;
+  if (FAILED(commands->GetDevice(IID_PPV_ARGS(&device)))) return {};
+  if (copy.image) {
+    const auto existing = copy.image->GetDesc();
+    ComPtr<ID3D12Device> owner;
+    if (existing.Width != shape.Width || existing.Height != shape.Height || existing.Format != shape.Format
+        || FAILED(copy.image->GetDevice(IID_PPV_ARGS(&owner))) || device != owner) copy.image.Reset();
+  }
+  constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+  if (!copy.image) {
+    D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
+    shape.Flags = D3D12_RESOURCE_FLAG_NONE;
+    shape.Alignment = 0;
+    shape.MipLevels = 1;
+    shape.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &shape,
+            read, nullptr, IID_PPV_ARGS(&copy.image)))) return {};
+  }
+  copy.read = {};
+  copy.recording = submission::ObserveRecording(commands);
+  if (!copy.recording) return {};
+  submission::TrackUse(commands, copy.image.Get(), submission::UseKind::kIndependentGuide);
+  const InjectedCommandScope injected;
+  Transition(commands, resource, state, D3D12_RESOURCE_STATE_COPY_SOURCE, 0);
+  Transition(commands, copy.image.Get(), read, D3D12_RESOURCE_STATE_COPY_DEST);
+  CopyMip0(commands, copy.image.Get(), resource);
+  Transition(commands, copy.image.Get(), D3D12_RESOURCE_STATE_COPY_DEST, read);
+  Transition(commands, resource, D3D12_RESOURCE_STATE_COPY_SOURCE, state, 0);
+  image.texture = copy.image;
+  image.state = read;
+  image.snapshot = *entry;
+  return image;
+}
+
+struct Parameters {
+  float scale_x = 0.f, scale_y = 0.f;
+  float jitter_x = 0.f, jitter_y = 0.f;
+  bool inverted = false, jittered = false, reset = false;
+  std::optional<StreamlineCameraConstants> camera;
+};
+
+struct Frame {
+  std::optional<uint64_t> token;
+  uintptr_t backbuffer = 0;
+  Image motion, depth, hudless, ui;
+  std::optional<Parameters> parameters;
+  bool prepared = false;
+
+  bool Complete() const { return prepared && motion.texture && depth.texture && parameters; }
+};
+
+struct Receipt {
+  Lease lease;
+  uint64_t epoch = 0, sequence = 0, token = 0;
+  Image hudless, ui;
+
+  bool Matches(uintptr_t frontend, uint64_t generation, uint64_t frame) const {
+    return lease.frontend == frontend && epoch == generation && frame == sequence
+        && lease && lease == fg::input::route.Current();
+  }
+};
+
+// One viewport owns this lane. The application's Present consumes the
+// batch even on a miss. Token-less tags belong only to this interval and
+// only supplement a single frame; they never bridge two SDK tokens.
+struct Batch {
+  Lease lease;
+  std::vector<Frame> frames;
+  std::optional<uint64_t> present_id;
+  std::optional<uint64_t> last;
+
+  Frame& For(const Lease& owner, std::optional<uint64_t> token) {
+    if (lease != owner) {
+      lease = owner;
+      frames.clear();
+      present_id.reset();
+      last.reset();
+    }
+    for (auto& frame : frames) {
+      if (frame.token == token) return frame;
+    }
+    if (frames.size() == StreamlineViewportState::kFrames) frames.erase(frames.begin());
+    return frames.emplace_back(Frame{.token = token});
+  }
+
+  std::optional<Frame> Take(const Lease& owner, uintptr_t color) {
+    if (owner != lease) return std::nullopt;
+    auto recorded = std::exchange(frames, {});
+    const auto target = std::exchange(present_id, {});
+    Frame* match = nullptr;
+    Frame* legacy = nullptr;
+    for (auto& frame : recorded) {
+      if (!frame.token) {
+        legacy = &frame;
+        continue;
+      }
+      if ((target && frame.token != target) || (frame.backbuffer && frame.backbuffer != color)) continue;
+      if (match) return std::nullopt;
+      match = &frame;
+    }
+    if (!match || match->token == last) return std::nullopt;
+    if (legacy && recorded.size() == 2 && (!legacy->backbuffer || legacy->backbuffer == color)) {
+      if (!match->motion.texture) match->motion = std::move(legacy->motion);
+      if (!match->depth.texture) match->depth = std::move(legacy->depth);
+      if (!match->hudless.texture) match->hudless = std::move(legacy->hudless);
+      if (!match->ui.texture) match->ui = std::move(legacy->ui);
+    }
+    if (!match->Complete()) return std::nullopt;
+    last = match->token;
+    return std::move(*match);
+  }
+};
+inline Batch batch;
+
+inline void ObserveConstants(uint32_t view, uint32_t index, const sl::Constants& values,
+                             const std::optional<StreamlineCameraConstants>& camera, bool success) {
+  const auto owner = fg::input::route.Current();
+  if (owner.source != Source::DLSS_G || owner.context != view) return;
+  auto& frame = batch.For(owner, index);
+  frame.parameters.reset();
+  frame.prepared = false;
+  if (!success || values.structType != sl::Constants::s_structType || values.structVersion < sl::kStructVersion1
+      || values.motionVectors3D == sl::eTrue || values.cameraMotionIncluded == sl::eFalse
+      || values.depthInverted == sl::eInvalid || values.motionVectorsJittered == sl::eInvalid) return;
+  frame.parameters = Parameters{.scale_x = values.mvecScale.x, .scale_y = values.mvecScale.y,
+      .jitter_x = values.jitterOffset.x, .jitter_y = values.jitterOffset.y,
+      .inverted = values.depthInverted == sl::eTrue, .jittered = values.motionVectorsJittered == sl::eTrue,
+      .reset = values.reset == sl::eTrue, .camera = camera};
+  frame.prepared = true;
+}
+
+inline void ObserveTags(uint32_t view, std::optional<uint32_t> index, const sl::ResourceTag* tags,
+                        uint32_t count, sl::CommandBuffer* commands) {
+  const auto owner = fg::input::route.Current();
+  if (owner.source != Source::DLSS_G || owner.context != view || tags == nullptr) return;
+  ComPtr<ID3D12GraphicsCommandList> list;
+  list.Attach(NativeStreamlineCommandList(commands));
+  if (list && !InstallPresentSourceHooks(list.Get())) list.Reset();
+  RuntimeLock lock(runtime_mutex);
+  auto& frame = batch.For(owner, index);
+  for (uint32_t i = 0; i < count; ++i) {
+    const auto& tag = tags[i];
+    Role role;
+    Image* dst = nullptr;
+    switch (tag.type) {
+      case sl::kBufferTypeMotionVectors: role = Role::MOTION; dst = &frame.motion; break;
+      case sl::kBufferTypeDepth: role = Role::DEPTH; dst = &frame.depth; break;
+      case sl::kBufferTypeHUDLessColor: role = Role::HUDLESS; dst = &frame.hudless; break;
+      case sl::kBufferTypeUIColorAndAlpha: role = Role::UI; dst = &frame.ui; break;
+      case sl::kBufferTypeBackbuffer: {
+        const auto image = ToStreamlineResourceRef(tag);
+        frame.backbuffer = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(image.resource));
+        continue;
+      }
+      default: continue;
+    }
+    const auto image = ToStreamlineResourceRef(tag);
+    *dst = Capture(role, image.resource, static_cast<D3D12_RESOURCE_STATES>(image.state),
+                   image.extent.left, image.extent.top, image.extent.width, image.extent.height,
+                   tag.lifecycle == sl::ResourceLifecycle::eValidUntilPresent, list.Get());
+  }
+}
+}  // namespace native_fg_input

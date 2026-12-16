@@ -48,6 +48,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       scenarios.push_back({.id = "frame-generation-vfg" + suffix, .page = static_cast<int>(fg_panel::Page::FRAME_GENERATION),
                            .action = "frame-generation-vfg", .language = language,
                            .width = (language == 14 ? 620.f : 760.f), .font = 24.f});
+      scenarios.push_back({.id = "frame-generation-dlss-mfg" + suffix, .page = static_cast<int>(fg_panel::Page::FRAME_GENERATION),
+                           .action = "frame-generation-dlss-mfg", .language = language,
+                           .width = (language == 14 ? 620.f : 760.f), .font = 24.f});
       scenarios.push_back({.id = "frame-generation-f11" + suffix, .page = static_cast<int>(fg_panel::Page::FRAME_GENERATION),
                            .action = "frame-generation-f11", .language = language});
       scenarios.push_back({.id = "motion-estimator" + suffix, .action = "motion-estimator", .language = language,
@@ -394,6 +397,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     const bool edit_reuse_snapshot = scenario.action == "edit-reuse-enabled";
     const bool updates_snapshot = scenario.action.starts_with("updates-");
     const bool fg_panel_snapshot = scenario.action == "frame-generation-restart";
+    const bool fg_dlss_mfg_snapshot = scenario.action == "frame-generation-dlss-mfg";
     const bool fg_vfg_snapshot = scenario.action == "frame-generation-vfg";
     const bool fg_monitor_snapshot = scenario.action == "frame-generation-f11";
     const bool fg_motion_snapshot = scenario.action == "motion-estimator";
@@ -518,24 +522,26 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                                      &runtime::kSetIndependentXeFGDynamic, &runtime::kSetIndependentXeFGDynamicMaximum,
                                      &runtime::kSetIndependentVfgTargetLimit, &runtime::kSetIndependentXeFGTargetLimit,
                                      &runtime::kSetXeFGTensorCore, &runtime::kSetXeFGStreamline,
-                                     &runtime::kSetFgInput, &runtime::kSetNativeReflexToXeLL, &runtime::kSetAmdFlowRefinement};
+                                     &runtime::kSetFgInput, &runtime::kSetNativeReflexToXeLL,
+                                     &runtime::kSetDlssMfgModel, &runtime::kSetDlssMfgMultiplier, &runtime::kSetAmdFlowRefinement};
     const size_t fg_setting_count = fg_settings.size() - (amd_flow_snapshot ? 0 : 1);
     const bool nvof_requested = fg_panel_snapshot && scenario.language == 1;
     const float fixture_engine = (fg_monitor_snapshot ? static_cast<float>(fg_panel::Engine::INTEL_XEFG)
+        : fg_dlss_mfg_snapshot ? static_cast<float>(fg_panel::Engine::NVIDIA_DLSS_MFG)
         : fg_vfg_snapshot ? static_cast<float>(fg_panel::Engine::NVIDIA_VFG) : static_cast<float>(fg_panel::Engine::AMD_FSR));
     const std::array requested_fg_settings{1.f, fixture_engine, (nvof_requested ? 1.f : 0.f), 960.f, 0.f, 50.f,
                                           (fg_panel_snapshot || fg_vfg_snapshot ? 0.f : 1.f),
                                           runtime::kSetIndependentVfgMultiplier.fallback, runtime::kSetIndependentVfgModel.fallback,
                                           0.f, runtime::kSetIndependentVfgDynamicMaximum.fallback, 0.f,
                                           0.f, runtime::kSetIndependentXeFGDynamicMaximum.fallback, 0.f, 0.f,
-                                          0.f, 0.f, 0.f, 0.f, 0.f};
+                                          0.f, 0.f, 0.f, 0.f, 0.f, 3.f, 0.f};
     std::array<float, fg_settings.size()> saved_fg_settings{};
     std::array<std::array<char, 32>, fg_settings.size()> saved_fg_ini{};
     std::optional<std::string> saved_xefg_multiplier_ini;
     std::optional<std::string> saved_xefg_high_multiplier_pacing_ini;
     float saved_xefg_multiplier = 1.f;
     float saved_xefg_high_multiplier_pacing = 0.f;
-    if (fg_panel_snapshot || fg_vfg_snapshot || fg_monitor_snapshot || fg_motion_snapshot || amd_flow_snapshot) {
+    if (fg_panel_snapshot || fg_vfg_snapshot || fg_dlss_mfg_snapshot || fg_monitor_snapshot || fg_motion_snapshot || amd_flow_snapshot) {
       check(wait_for_fg_disk(), "wait for the prior snapshot's settings reader");
       {
         std::shared_lock lock(runtime::independent_fg_saved.mutex);
@@ -572,6 +578,11 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         stream.temporal_fg_ui = {.current_output = true, .owner = fg_panel::Owner::NEXUS_FSR,
                                  .availability = fg_panel::Availability::ATTACHED,
                                  .installed_engine = fg_panel::Engine::AMD_FSR, .enabled = true};
+        if (fg_dlss_mfg_snapshot) {
+          stream.temporal_fg_ui.owner = fg_panel::Owner::NEXUS_DLSS_MFG;
+          stream.temporal_fg_ui.installed_engine = fg_panel::Engine::NVIDIA_DLSS_MFG;
+          stream.temporal_fg_ui.dlss = fg_panel::DlssMfgChoice{0, 3};
+        }
         if (fg_vfg_snapshot) {
           stream.temporal_fg_ui.owner = fg_panel::Owner::NEXUS_VFG;
           stream.temporal_fg_ui.installed_engine = fg_panel::Engine::NVIDIA_VFG;
@@ -1910,6 +1921,16 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       fit_settings_page();
       interaction = "production OnOverlay, ImGui navigation, FG switch, engine and live multiplier, isolated INI readback; "
                     "synthetic AMD-owned DX12 window, no generation or display evidence";
+    } else if (fg_dlss_mfg_snapshot) {
+      fit_settings_page();
+      const auto* window = find("open_fg_diagnostics").window;
+      choose_setting(window, runtime::kSetDlssMfgModel, "XeSS-FG");
+      choose_setting(window, runtime::kSetDlssMfgMultiplier, "4x");
+      check(wait_for_fg_disk(1u, &fg_panel::Settings::dlss_model)
+                && wait_for_fg_disk(4u, &fg_panel::Settings::dlss_multiplier),
+            "the DLSS MFG model and multiplier save independently");
+      settle();
+      interaction = "DLSS MFG: XeSS-FG 4x saved, synthetic DLSS-G 3x window";
     } else if (fg_vfg_snapshot) {
       const auto& shows = shows_temporal_text;
       fit_settings_page();
@@ -3213,6 +3234,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       entry["checks"]["xefg_multiplier_live_clicks_and_ini"] = true;
       entry["frame_generation"] = {{"synthetic", true}, {"saved_engine", "Intel XeSS-FG"},
                                      {"current_engine", "AMD FSR"}, {"xefg_multiplier", 3}, {"observed_display", false}};
+    } else if (fg_dlss_mfg_snapshot) {
+      entry["checks"]["dlss_mfg_model_and_multiplier_live_choices"] = true;
     } else if (fg_vfg_snapshot) {
       entry["checks"]["vfg_live_choices_and_window_receipts"] = true;
       entry["checks"]["engine_settings_follow_selection"] = true;

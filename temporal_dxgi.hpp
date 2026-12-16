@@ -1370,7 +1370,9 @@ class FrontendDx12 final : public IDXGISwapChain4 {
         explicit_base = reinterpret_cast<uintptr_t>(base.Get());
       }
 #endif
-      if (nodes[index] != 1) return DXGI_ERROR_UNSUPPORTED;
+      // On a single-node device both the default mask (0) and explicit
+      // bit 0 (1) target the same node. The queue must still be identical.
+      if (nodes[index] > 1) return DXGI_ERROR_UNSUPPORTED;
       if (queues[index] == nullptr) return DXGI_ERROR_INVALID_CALL;
       ComPtr<IUnknown> present_queue;
       if (FAILED(queues[index]->QueryInterface(IID_PPV_ARGS(&present_queue))) || present_queue != creation_queue) {

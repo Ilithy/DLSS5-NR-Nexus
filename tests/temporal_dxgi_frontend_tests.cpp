@@ -447,6 +447,10 @@ int wmain(int argc, wchar_t** argv) {
       queues[1] = creation_queue.Get();
       ComPtr<IDXGISwapChain3> native;
       d3d12_test::Check(SUCCEEDED(chain.As(&native)), "native ResizeBuffers1 interface");
+      const UINT default_nodes[]{0, 0, 0};
+      d3d12_test::Check(native->ResizeBuffers1(3, 256, 128, description.Format, description.Flags,
+                                             default_nodes, queues) == S_OK,
+                        "native single-node DXGI accepts the default node mask");
       const auto result = native->ResizeBuffers1(3, 256, 128, description.Format, description.Flags, nodes, queues);
       std::cout << "native ResizeBuffers1 HRESULT 0x" << std::hex << static_cast<uint32_t>(result) << std::dec << '\n';
       DXGI_SWAP_CHAIN_DESC1 resized{};
@@ -513,7 +517,14 @@ int wmain(int argc, wchar_t** argv) {
       d3d12_test::Check(sdk_chain->GetDesc1(&resized) == S_OK && resized.BufferCount == 2 && resized.Height == 128,
                         "original SDK buffer count and height");
       constexpr UINT RESIZED_HEIGHT = 120;
-      const auto result = frontend->ResizeBuffers1(3, 256, RESIZED_HEIGHT, DXGI_FORMAT_UNKNOWN, description.Flags, nodes, queues);
+      const UINT other_node[]{0, 2, 0};
+      d3d12_test::Check(frontend->ResizeBuffers1(3, 256, RESIZED_HEIGHT, DXGI_FORMAT_UNKNOWN, description.Flags,
+                                               other_node, queues) == DXGI_ERROR_UNSUPPORTED
+                            && end_resize_calls == before_end_resize,
+                        "a different node fails before resize");
+      const UINT shared_node[]{0, 1, 0};
+      const auto result = frontend->ResizeBuffers1(3, 256, RESIZED_HEIGHT, DXGI_FORMAT_UNKNOWN,
+                                                   description.Flags, shared_node, queues);
       std::cout << "frontend ResizeBuffers1 HRESULT 0x" << std::hex << static_cast<uint32_t>(result) << std::dec << '\n';
       d3d12_test::Check(result == S_OK && end_resize_calls == before_end_resize + 1
                             && sdk_chain->GetDesc1(&resized) == S_OK && resized.BufferCount == 3

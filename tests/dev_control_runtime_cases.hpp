@@ -139,6 +139,17 @@
               && runtime::ConfiguredXeFGDynamic().target_as_limit && set(xe_mode.key, 0u)["ok"]
               && !runtime::ConfiguredXeFGDynamic().enabled && runtime::RequestedStandaloneXeFGSettings().output_fps == 0u,
           "XeFG Auto reloads separately from VFG and neither changes the hard cap nor the saved 2x");
+    const auto& fg_engine = runtime::kSetIndependentDxgiBackend;
+    const auto mfg = runtime::kDlssMfgEngine;
+    check(set(fg_engine.key, mfg)["ok"] && set(fg_engine.key, 4u)["reason"] == "invalid_value",
+          "FG engine uses the same persisted selection and range as the menu");
+    runtime::LoadConfiguration();
+    check(runtime::vulkan_fg_startup_engine.load() == mfg && set(fg_engine.key, 0u)["ok"]
+              && fg_engine.Get() == 0.f && runtime::ReadPresentRestoreRaw(fg_engine.key) == "0"
+              && runtime::vulkan_fg_startup_engine.load() == mfg,
+          "selecting AMD FSR for restart must not replace the current Vulkan DLSS MFG engine");
+    runtime::LoadConfiguration();
+    check(runtime::vulkan_fg_startup_engine.load() == 0u, "a new Vulkan launch adopts the newly saved engine");
     configuration_fixture::use_cache = false;
     configuration_fixture::cache.clear();
     std::puts("PASS VFG development control setting");

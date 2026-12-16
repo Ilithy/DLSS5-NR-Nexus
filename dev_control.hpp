@@ -17,7 +17,7 @@ inline bool IsFoveatedLayoutSetting(std::string_view key) {
 inline bool Allowed(std::string_view key) {
   constexpr std::string_view base[] = {
       "NeuralUplift", "NRDisableRelease", "NRHookPoint", "NRPasses", "NRFollowInputRes", "NRResolutionScale", "NREditReuse", kSetIndependentFg.key,
-      kSetIndependentVfgMultiplier.key, kSetVfgPreferDriver.key, kSetIndependentFgOutputFps.key,
+      kSetIndependentDxgiBackend.key, kSetIndependentVfgMultiplier.key, kSetVfgPreferDriver.key, kSetIndependentFgOutputFps.key,
       kSetIndependentVfgDynamic.key, kSetIndependentVfgDynamicMaximum.key, kSetIndependentFgDynamicTarget.key,
       kSetAmdFlowRefinement.key, kSetXeFGInterpolations.key, kSetXeFGHighMultiplierPacing.key,
       kSetIndependentXeFGDynamic.key, kSetIndependentXeFGDynamicMaximum.key,
@@ -1681,7 +1681,7 @@ inline Json Execute(const Json& request) {
       setting->Commit(value.get<bool>() ? 1.f : 0.f);
     }
     applied = preset_ui::ReadSetting(key) == value;
-  } else if (is_foveated_layout || setting == &kSetXeFGInterpolations || setting == &kSetXeFGHighMultiplierPacing
+  } else if (is_foveated_layout || setting == &kSetIndependentDxgiBackend || setting == &kSetXeFGInterpolations || setting == &kSetXeFGHighMultiplierPacing
              || setting == &kSetIndependentVfgMultiplier || setting == &kSetIndependentFgOutputFps
              || setting == &kSetIndependentVfgDynamic || setting == &kSetIndependentVfgDynamicMaximum
              || setting == &kSetIndependentFgDynamicTarget

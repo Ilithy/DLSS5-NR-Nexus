@@ -28,7 +28,7 @@ Use Windows x64 and check the [GPU and driver requirements](../README.md#en-gpu)
 1. Close the game, back up existing add-ons, ReShade settings and DLLs, and download the [latest stable Windows x64 main ZIP](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest#release-assets). Find the actual game EXE; it may be under `Binaries/Win64`.
 2. For a fresh **DX11 or DX12** setup, put the bundled **`dxgi.dll`** beside that EXE only if ReShade and OptiScaler are not installed and that directory has no `dxgi.dll`. Keep its name. If you already use ReShade or OptiScaler, keep your setup and check full Add-on support compatible with API 18. Avoid loading ReShade twice. For **Vulkan**, keep the compatible setup or select Vulkan in the [official full Add-on installer](https://reshade.me/). Renaming the bundled DLL does not configure the layer.
 3. Copy `renodx-dlss5.addon64` and the entire `nexus-temporal/` folder into the active ReShade Add-on directory. Follow `AddonPath` if set; otherwise use the actual EXE directory. Keep the bundled licenses.
-4. **For Neural Rendering:** If you do not have a compatible NR runtime, download [the separate DLSS NR runtime ZIP from the same release](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest#release-assets). Look for `RTX-20-50-series-DLSSNR-DLL-*.zip`. Extract `nvngx_dlssnr.dll` beside the add-on or game EXE without renaming it. The main ZIP does not include this community runtime for RTX 20–50 series.
+4. **For Neural Rendering:** If you do not have a compatible NR runtime, download [the separate DLSS NR runtime ZIP from the same release](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest#release-assets). Look for `RTX-20-50-series-DLSSNR-DLL-*.zip`. Extract `nvngx_dlssnr.dll` beside the add-on or game EXE without renaming it. The main ZIP does not include this community runtime for RTX 20–50 series. If the new Nexus release lists the same DLL version you already installed, keep yours without downloading it again.
 5. **For DLSS Super Resolution or Nexus optical-flow DLAA:** If there is no compatible `nvngx_dlss.dll` beside the add-on, copy it there from the root of the main ZIP. Do not rename or overwrite a game DLL. Neural Rendering uses the separate `nvngx_dlssnr.dll` in step 4.
 6. Open **Home → Add-ons → NR Nexus**. Turn on **Optical flow estimation** for missing motion, Nexus DLAA or frame generation that needs estimates. **Version & about/Diagnostics** lists the loaded version and runtime. **F11** shows active NR and FG status. [Quick start](#en-start)
 
@@ -143,14 +143,7 @@ If extra frames are missing, check **This window** and **Motion vectors**. Use w
 
 **FG output FPS limit** sets one ceiling for base and generated frames together on independent AMD FSR, Intel XeSS-FG and NVIDIA VFG. At 4×, delivering 104 FPS takes 26 game frames per second. You can leave the game's limiter off. AMD FSR inserts at most one frame per base frame. Slow rendering or late generated frames can lower the displayed rate. Press Enter to save. Saving **0** clears the Nexus limit. Until you save a value, an older XeLL limit applies only to XeSS-FG. **Current output limit** shows which limiter is active when confirmed. The window’s measured FPS is shown separately.
 
-**Experimental XeSS-FG options for NVIDIA RTX.** Both are included in the v1.4.0 add-on, off by default. The main ZIP omits their optional files: [build `xefg_cuda_layers.fatbin` for Tensor Core or stage the NVIDIA Streamline 2.14.16 DLSS-G/Reflex runtime](../README.md#en-build). Standard XeSS-FG needs neither. To try the experimental paths, select **Intel XeSS-FG**, enable independent FG and optical flow estimation, turn on the option you prepared, then restart the game.
-
-- **Tensor Core acceleration (experimental)** runs matching parts of XeSS-FG on Tensor Cores. It keeps the same model, input frames and pacing choice. Check this window’s activity message after interpolation starts. Missing or incompatible kernels leave the original path in use. A frame rate cap can hide a reduction in GPU time.
-- **Streamline pacing (experimental)** asks NVIDIA Streamline to schedule XeSS-FG frames using DLSS-G and Reflex. Nexus can supply estimated motion when the game has no upscaler or built-in FG. Leave other frame generators off. This path needs a compatible NVIDIA GPU, driver and window. An existing Streamline session or an scRGB/FP16 output can prevent it from starting. While connected, use the Nexus FPS limit. The legacy XeLL limit is inactive.
-
-Check **Current pacing** after interpolation starts. If Streamline cannot start, Nexus uses the saved **Fallback pacing** choice. If an interpolation group fails during play and the menu reports base frames only, turn off Streamline pacing and restart to use the previous path.
-
-**Frame pacing** controls who schedules Intel XeSS-FG output when Streamline is off. The NVIDIA Control Panel’s **Max Frame Rate** applies separately through the game’s driver profile. At 2×, Nexus handles the frame queue. The separate experimental 2× timing switch keeps its saved value and applies after restarting the game.
+**Frame pacing** controls who schedules Intel XeSS-FG output. The NVIDIA Control Panel’s **Max Frame Rate** applies separately through the game’s driver profile. At 2×, Nexus handles the frame queue. The separate experimental 2× timing switch keeps its saved value and applies after restarting the game.
 
 At 3× or 4× in a compatible NVIDIA DX11 Bridge or DX12 window, **Prefer NVIDIA driver** tries driver pacing first. The Intel SDK can pace a batch the driver declines. If the SDK cannot resume direct presentation after a multiplier change, Nexus can receive and present its generated frames. Choose **Intel SDK** or **NVIDIA driver** to require that particular pacing path. If it is unavailable, the game continues with base frames. **Current pacing** shows who handled the latest confirmed interpolation on this output. Returning to 2× preserves your higher-multiplier preference.
 
@@ -174,7 +167,7 @@ The Intel engine needs compatible camera and motion inputs for the current game 
 
 **F11** labels its FPS readout by source. With Nexus in control, **Submitted FPS** counts base and generated frames accepted on the current presentation chain. A dash means the first sample is pending. Zero means a valid interval contained no new submissions. For external XeFG, such as OptiScaler, an available Intel report supplies the submitted rate. **Game FPS** uses the game's frame rate. For XeSS-FG display timing, see **Displayed frame intervals** below.
 
-With independent XeSS-FG, **F11** and **Frame generation** show **Displayed frame intervals** when Windows provides enough feedback while the panel is open. P50 and P95 use adjacent display timestamps from base and generated frames. Streamline pacing hides this readout because Windows may only report the base frames. In Auto mode, **Streamline reported FPS** in the frame generation panel counts the frames that Streamline reports for complete groups.
+With independent XeSS-FG, **F11** and **Frame generation** show **Displayed frame intervals** when Windows provides enough feedback while the panel is open. P50 and P95 use adjacent display timestamps from base and generated frames.
 
 If controls feel slow at a high multiplier, try a lower multiplier at the same FPS limit. This gives the game more opportunities to sample input if the GPU can render the extra base frames.
 
@@ -780,7 +773,7 @@ Full reset retains support policies EnableHooks/DX11Source/ForeignNr, exception 
 1. 关闭游戏，备份已有插件、ReShade 配置和 DLL。下载 [最新正式版 Windows x64 主包](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest#release-assets)，找到游戏实际运行的 EXE，可能在 `Binaries/Win64` 等子目录。
 2. **DX11 或 DX12** 首次安装、未安装 ReShade 或 OptiScaler，且 EXE 旁没有 `dxgi.dll` 时，把包内 **`dxgi.dll`** 原名放到实际 EXE 旁。已安装 ReShade 或 OptiScaler 时沿用原装法，核对兼容 API 18 的完整 Add-on 支持和实际路径，避免重复加载。**Vulkan** 沿用兼容安装，或用[官方完整 Add-on 安装程序](https://reshade.me/)选择 Vulkan；不能改名套用包内 DLL。
 3. 将 `renodx-dlss5.addon64` 和整个 `nexus-temporal/` 放到 ReShade 实际加载的 Add-on 目录。已配置 `AddonPath` 时用该路径，否则用实际 EXE 目录。保留随包许可文件。
-4. **用于神经渲染：** 没有兼容 NR runtime 时，另行下载 [同一版本的独立 DLSS NR 运行库 ZIP](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest#release-assets)。在附件里找 `RTX-20-50-series-DLSSNR-DLL-*.zip`。将包内 `nvngx_dlssnr.dll` 保留原名放到插件旁或游戏 EXE 旁。主包不含此面向 RTX 20–50 系列的社区 runtime。
+4. **用于神经渲染：** 没有兼容 NR runtime 时，另行下载 [同一版本的独立 DLSS NR 运行库 ZIP](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest#release-assets)。在附件里找 `RTX-20-50-series-DLSSNR-DLL-*.zip`。将包内 `nvngx_dlssnr.dll` 保留原名放到插件旁或游戏 EXE 旁。主包不含此面向 RTX 20–50 系列的社区运行库。升级 Nexus 时，如果已安装的 DLL 与附件版号相同，直接沿用，无需重下。
 5. **用于 DLSS 超分或 Nexus 光流 DLAA：** 如果插件旁没有兼容的 `nvngx_dlss.dll`，从主包根目录复制该文件到插件旁。不要重命名或覆盖游戏已有 DLL。神经渲染用的是第 4 步另行提供的 `nvngx_dlssnr.dll`。
 6. 按 **Home → Add-ons → NR Nexus** 打开菜单。需要补足运动矢量、使用 Nexus DLAA 或依赖估算的补帧时，开启**光流估算**。到**版本与关于／诊断**核对版本及 Runtime，按 **F11** 查看 NR 和补帧状态。[快速上手](#zh-start)
 
@@ -895,14 +888,7 @@ DX12 下，Nexus 会自动将游戏提供的运动矢量和深度与主画面匹
 
 **补帧输出上限（FPS）**设置基础帧和生成帧的合计上限，适用于独立 AMD FSR、Intel XeSS-FG 和 NVIDIA VFG。选 4× 并填 104 FPS，每秒 26 张游戏基础帧即可供满，游戏自带的限帧可以关闭。AMD FSR 每张基础帧最多补一张。渲染跟不上或插帧晚到时，实际出屏帧率会更低。按 Enter 保存，保存 **0** 可解除 Nexus 限帧。在这里保存数值前，旧 XeLL 上限仍只适用于 XeSS-FG。**本局输出上限**在确认后显示实际限帧方，窗口实测帧率另行显示。
 
-**NVIDIA RTX 的 XeSS-FG 实验选项。** v1.4.0 插件包含这两个开关，默认关闭。主包不含可选组件：[在本地编译 Tensor Core 所需的 `xefg_cuda_layers.fatbin`，或准备 NVIDIA Streamline 2.14.16 的 DLSS-G／Reflex 运行库](../README.md#zh-build)。普通 XeSS-FG 不需要这两项；尝试实验功能时，选择 **Intel XeSS-FG**，开启独立补帧和光流估算，再打开已备齐组件的功能，重启游戏生效。
-
-- **Tensor Core 加速（实验性）**让 Tensor Core 执行 XeSS-FG 中匹配的部分运算，沿用原模型、输入帧和排帧选择。开始补帧后，可查看当前窗口的运算提示。缺少内核或不兼容时沿用原路径。触及帧率上限时，GPU 耗时降低也可能看不到帧率提升。
-- **Streamline 排帧（实验性）**由 NVIDIA Streamline 通过 DLSS-G 和 Reflex 调度 XeSS-FG 生成的帧。即使游戏没有原生上采样或补帧，Nexus 也可提供估算运动。请关闭其他补帧功能。此路径需要兼容的 NVIDIA 显卡、驱动和窗口。已有 Streamline 会话或 scRGB／FP16 输出可能阻止接入。连接期间请使用 Nexus 限帧，旧版 XeLL 限帧停用。
-
-开始补帧后，可在**当前排帧方**查看已确认的结果。若 Streamline 启动失败，Nexus 会使用已保存的**备用排帧方案**。若游玩中插帧交付失败，菜单提示只显示基础帧，请关闭 Streamline 排帧并重启游戏，恢复原有路径。
-
-关闭 Streamline 时，**帧队列方案**用于选择谁为 Intel XeSS-FG 排帧。NVIDIA 控制面板的**最大帧速率**由游戏的驱动配置单独控制。2× 由 Nexus 排帧。独立的 2× 实验性择时开关保留原有设置，修改后重启游戏生效。
+**帧队列方案**用于选择谁为 Intel XeSS-FG 排帧。NVIDIA 控制面板的**最大帧速率**由游戏的驱动配置单独控制。2× 由 Nexus 排帧。独立的 2× 实验性择时开关保留原有设置，修改后重启游戏生效。
 
 在兼容的 NVIDIA DX11 Bridge 或 DX12 窗口下，3× 和 4× 可选择 **NVIDIA 驱动优先**。驱动拒绝某一批时，Intel SDK 可接手排帧。切换倍率后，如果 SDK 无法恢复直接送显，Nexus 可接收并呈现 SDK 生成的帧。单选 **Intel SDK** 或 **NVIDIA 驱动** 会指定该排帧方；所选路径不可用时，游戏继续显示基础帧。下方的**当前排帧方**显示最近一批实际提交插帧的归属。切回 2× 会保留高倍率偏好。
 
@@ -926,7 +912,7 @@ Intel 引擎需要与当前游戏帧匹配的相机和运动输入。仅缺深�
 
 **F11** 按取数来源标注帧率。Nexus 接管时，**提交帧率**统计当前呈现链接纳的基础帧和插帧。首个样本到来前显示横线，有效采样期间未接纳新帧则显示 0。使用 OptiScaler 等外部 XeFG 时，有 Intel 回报就显示它的提交帧率。**游戏帧率**使用游戏自身的帧率。XeSS-FG 的显示时间可看下方的**实显帧间隔**。
 
-使用独立 XeSS-FG 时，打开 **F11** 或**补帧**页并取得足够的 Windows 显示反馈后，可以查看**实显帧间隔**。P50 和 P95 根据基础帧和插帧的相邻出屏时间计算。Streamline 排帧时，Windows 可能只反馈基础帧的时间，因此隐藏这项读数。自动倍率下，补帧页的 **Streamline 报告的帧率**按 Streamline 对完整插帧组回报的帧数计算。
+使用独立 XeSS-FG 时，打开 **F11** 或**补帧**页并取得足够的 Windows 显示反馈后，可以查看**实显帧间隔**。P50 和 P95 根据基础帧和插帧的相邻出屏时间计算。
 
 高倍率下若觉得操作迟缓，可保持输出帧率上限不变，试着调低倍率。只要显卡能渲染更多基础帧，游戏就有更多机会响应输入。
 

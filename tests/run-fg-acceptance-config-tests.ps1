@@ -89,7 +89,7 @@ if ($restored.conflicts.Count -ne 1 -or $restored.conflicts[0] -cne 'XESSQuality
 $srStatements = $ast.EndBlock.Statements | Where-Object { $_.Extent.Text -match '\$taskSrOverrides' -and
     $_.Extent.StartOffset -lt $ast.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst]}, $true).Extent.StartOffset }
 $srParameters = $ast.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -in
-    @('SrProvider','SrOnly','UnifiedSr','SrPreset','SrQuality','AddonAbsentControl','StandaloneXeFg3x',
+    @('SrProvider','SrOnly','UnifiedSr','SrPreset','SrQuality','SrRatioPercent','SrUnifiedRatio','AddonAbsentControl','StandaloneXeFg3x',
       'RestoreInstallation','InstallOnly','NrHookPoint','NrPasses','NvidiaVfgSdkDirectory','StartNrDisabled') }
 $bindSr = [scriptblock]::Create('param(' + ($srParameters.Extent.Text -join ',') + ")`n" +
     ($srStatements.Extent.Text -join "`n") + "`nreturn `$taskSrOverrides")
@@ -97,6 +97,21 @@ if ((& $bindSr -SrOnly).Count -ne 0) { throw 'Default SR test changed Nexus sett
 $overrides = & $bindSr -SrOnly -SrProvider XeSS -UnifiedSr -SrPreset 11 -SrQuality 3
 if ($overrides.Count -ne 3 -or $overrides.NRUnifiedDLSSSR -ne 1 -or $overrides.NRDLSSSRPreset -ne 11 -or
         $overrides.NRDLSSSRQuality -ne 3) { throw 'Nexus SR config mapping failed' }
+$balanced = & $bindSr -SrOnly -UnifiedSr -SrQuality 2 -SrRatioPercent 66.67
+if ($balanced.Count -ne 4 -or $balanced.NRDLSSSRRatioBalanced -ne 6667 -or
+        $balanced.NRDLSSSRUnifiedRatio -ne 0) { throw 'Per-mode SR ratio changed unrelated settings' }
+$unified = & $bindSr -SrOnly -SrUnifiedRatio -SrRatioPercent 50
+if ($unified.Count -ne 2 -or $unified.NRDLSSSRGlobalRatio -ne 5000 -or
+        $unified.NRDLSSSRUnifiedRatio -ne 1) { throw 'Global SR ratio requires explicit opt-in' }
+if ((& $bindSr -SrOnly -SrQuality 7 -SrRatioPercent 0).NRDLSSSRRatioUltraQualityPlus -ne 0) {
+    throw 'XeSS Ultra Quality+ must be reset independently'
+}
+foreach ($invalidRatio in @(@{SrRatioPercent=55},@{SrRatioPercent=33.32;SrQuality=2},
+        @{SrRatioPercent=58.001;SrQuality=2},@{SrRatioPercent=60;SrQuality=2;SrUnifiedRatio=$true})) {
+    $rejected = $false
+    try { & $bindSr -SrOnly @invalidRatio | Out-Null } catch { $rejected = $true }
+    if (-not $rejected) { throw 'Ambiguous or invalid render ratio accepted' }
+}
 $xeFgSession = @{SrOnly=$true; StandaloneXeFg3x=$true; RestoreInstallation=$true; NrHookPoint=2; NrPasses=1}
 $native = & $bindSr @xeFgSession -SrProvider FSR -UnifiedSr
 if ($native.NRUnifiedDLSSSR -ne 1 -or $native.NeuralUplift -ne 1 -or $native.NRPresentGuides -ne 0 -or
@@ -113,7 +128,7 @@ foreach ($override in @(@{NrHookPoint=0},@{NrPasses=2},@{InstallOnly=$true},@{Re
     if (-not $rejected) { throw 'Incompatible native XeFG session accepted' }
 }
 foreach ($invalid in @(@{SrProvider='FSR'}, @{UnifiedSr=$true}, @{SrOnly=$true; SrPreset=9},
-        @{SrOnly=$true; SrQuality=7}, @{SrOnly=$true; UnifiedSr=$true; AddonAbsentControl=$true})) {
+        @{SrOnly=$true; SrQuality=8}, @{SrOnly=$true; UnifiedSr=$true; AddonAbsentControl=$true})) {
     $rejected = $false
     try { & $bindSr @invalid | Out-Null } catch { $rejected = $true }
     if (-not $rejected) { throw 'Invalid SR option combination accepted' }

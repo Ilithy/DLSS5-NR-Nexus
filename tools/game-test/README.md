@@ -308,14 +308,14 @@ SDK成功和标记录制不等于屏幕像素确认，XeFG生成失败还可能�
 `tools/run-tests.ps1 -Suite fg-native -NativeCase nr-fg-output-marker -SoftwareOnly -UiPreview None`，使用当前生成的shader；不运行游戏或模型。
 
 统一 DLSS SR 的 DEV 核验沿用 `tools/dev_control.py` 的 `Client`。用 `set` 可单独提交
-`NRUnifiedDLSSSR`（布尔）、`NRDLSSSRPreset`（0 或 10–13）和 `NRDLSSSRQuality`（0–6），
-在写入回执的 `state.settings` 读回本项。`client.sr_output_marker()` 只读，返回三项保存值 `settings`、`sr` 的来源、创建编号、
+`NRUnifiedDLSSSR`（布尔）、`NRDLSSSRPreset`（0 或 10–13）、`NRDLSSSRQuality`（0–7 的编辑对象）、`NRDLSSSRUnifiedRatio`（布尔）、`NRDLSSSRGlobalRatio` 或各档 `NRDLSSSRRatio…`。比例值为万分数，0 沿用游戏，3333–10000 可指定。
+在写入回执的 `state.settings` 读回本项。`client.sr_output_marker()` 只读，返回上述保存值 `settings`、`sr` 的来源、创建编号、
 创建参数、实际输入／输出尺寸和执行计数，`driver` 的进程级覆盖反馈，以及 `upscaled_nr` 的本阶段累计计数。
 `sr.runtime.available` 为真时读取实际版本号 `major.minor.patch`。`evidence` 为 1、2、3 时分别来自 NGX 同步加载报告、回调所在映像、特性模块，0 缺失、4 冲突。
-`size_queries` 按 DLSS、FSR、XeSS 分列游戏查询尺寸与倍率的次数、最近原值和返回值。游戏可缓存、遍历或忽略建议，须再核对成功执行时的 `sr.render_width/height` 与 `sr.output_width/height`。
+`size_queries` 按 DLSS、FSR、XeSS 分列，逐档原值、返回值、边界和作用范围见[离线工具说明](../offline/README.md)。游戏可缓存、遍历或忽略建议。核实 `sr.render_confirmed`，再比较相同场景中成功调用的 `sr.render_width/height` 与 `sr.output_width/height`。
 `ffx_queries.first` 保存进程内前 16 次有效的外层 FFX 查询。按 `mode`、`seen_create` 和 `calls` 区分初始推荐值与每帧范围查询，`ratio_modes`／`size_modes` 按原档累计。游戏可能在关闭某超分时仍为菜单查询其所有档位。
 `vk_rejections.sites` 按来源、原因和资源保留最先出现的 32 组 Vulkan 转入失败及计数，`last` 是最近一次。重点核对 `reason`、`sdk`、`render`、`output`。资源 0–5 依次是颜色、运动、深度、曝光、遮罩、输出，−1 表示未指向单一资源。实际成功数仍看对应的 Provider 和 SR 增量。
-`sr.requested.quality` 为创建时解码后的 NGX 编号（−1 表示继承），`create_preset` 是送入创建调用的提示。
+`sr.game_mode` 来自游戏在原生 DLSS 创建或 XeSS 初始化时提供的档位，编号与 `by_mode` 对应。−1 表示未知，不能用查询频率推定。`sr.create_quality` 和 `sr.create_preset` 是 DLSS 创建时的档位和模型提示，可能与游戏档位或驱动最终选择不同。
 `sr.ngx_preset` 是同次创建的 NGX Core 回调报告，`ngx_preset_override` 标明该回调是否确认已覆盖。仅在成功执行后使用。游戏管理的回调、缺失或冲突的报告保留 −1。
 驱动值 −1 表示未确认，`ambiguous` 表示与 RR 共用的字段不能单独归属 SR。`reported_preset`、
 `reported_mode` 和 `reported_ratio` 保留驱动原始字段。用 `sr.successes` 的增量核对执行，
@@ -566,10 +566,10 @@ IME 等交互专项可在 `menu` 场景显式传 `-CaptureHoldSeconds 900`，只
 《巫师 3》定向超分测试使用 `tools/run-fg-acceptance.ps1 -RestoreInstallation -SrOnly`，另传候选、目标目录、存档和采集脚本。
 该组合在备份后临时请求关闭游戏的 RR、DLSS FG、XeFG 和 FSR FG，默认保持 HDR、分辨率和游戏原来的超分设置。
 `-SrProvider Game` 为默认值。指定 `FSR`、`XeSS` 或 `DLSS` 时，切换游戏的超分入口并选择该入口的质量档。
-例如 `-SrProvider XeSS -UnifiedSr -SrPreset 11 -SrQuality 3` 请求由 Nexus 用 DLSS SR 接管 XeSS，采用 K 预设和质量模式。
-`-UnifiedSr` 使用候选和安装目录中的 `NR-Nexus/nvngx_dlss.dll`，沿用伴件的备份与恢复流程，保留游戏根目录的同名文件。
+例如 `-SrProvider XeSS -UnifiedSr -SrPreset 11 -SrQuality 3 -SrRatioPercent 66.67` 请求由 Nexus 用 DLSS SR 接管 XeSS，采用 K 预设，只将游戏的质量档改为输出宽高的 2/3。实际查询档位以 SDK 的原始枚举为准。
+`-UnifiedSr` 核验并部署候选的 `NR-Nexus/nvngx_dlss.dll`，沿用伴件的备份与恢复流程，保留游戏根目录的同名文件。实际采用的运行库由 NGX 和驱动选择，核对 `sr.runtime`。
 `-UnifiedSr:$false` 可显式关闭统一入口做对照。预设值 0／10／11／12／13 分别为继承、J、K、L、M。
-`-SrQuality` 的 0–6 分别为继承、性能、平衡、质量、超级性能、超级质量和 DLAA。未传的 Nexus 选项维持原值。
+`-SrQuality` 只选要编辑的游戏档位，0–7 分别为未选择、性能、平衡、质量、超级性能、超级质量、原生抗锯齿／DLAA、超级质量+。指定 1–7 和 `-SrRatioPercent` 时使用按档模式。传 `-SrUnifiedRatio -SrRatioPercent 50` 才把所有有效档位统一为 50%。比例接受 33.33–100，最多两位小数，0 恢复游戏默认。未传选项保留原设置。
 退出后核对 `receipt.json` 的 `sr_test` 请求和游戏配置恢复哈希。实际执行者、设置生效值以及游戏使用的输出需另查运行回执。
 
 在上述任一超分入口追加 `-StandaloneXeFg3x -NrHookPoint 2 -NrPasses 1`，冷启动时开启单 Pass Present NR 和 Nexus 独立 XeFG 固定 3×。

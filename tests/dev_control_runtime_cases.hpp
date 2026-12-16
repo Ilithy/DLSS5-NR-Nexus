@@ -556,26 +556,81 @@
     const auto before = read_sr("sr-before").at("settings");
     const auto requested = set("NRUnifiedDLSSSR", true);
     const auto preset = set("NRDLSSSRPreset", 11u);
-    const auto quality = set("NRDLSSSRQuality", 3u);
+    const auto editor = set("NRDLSSSRQuality", 7u);
+    const auto global = set("NRDLSSSRGlobalRatio", 5000u);
+    const auto separate = set("NRDLSSSRUnifiedRatio", false);
+    constexpr std::array<uint32_t, sr::GAME_MODE_COUNT> RATIOS{5500, 0, 8000, 3333, 7500, 10000, 8000};
+    for (size_t i = 0; i < RATIOS.size(); ++i) {
+      const auto* key = runtime::kSetDlssSrRatios[i].key;
+      const auto receipt = set(key, RATIOS[i]);
+      check(receipt["ok"] && receipt["state"]["settings"][key] == RATIOS[i],
+            "each render ratio is returned in its own setting receipt");
+    }
     const auto settings = read_sr("sr-updated").at("settings");
-    check(requested["ok"] && preset["ok"] && quality["ok"]
+    check(requested["ok"] && preset["ok"] && editor["ok"] && global["ok"] && separate["ok"]
               && requested["state"]["settings"]["NRUnifiedDLSSSR"] == true
               && preset["state"]["settings"]["NRDLSSSRPreset"] == 11u
-              && quality["state"]["settings"]["NRDLSSSRQuality"] == 3u
+              && editor["state"]["settings"]["NRDLSSSRQuality"] == 7u
+              && global["state"]["settings"]["NRDLSSSRGlobalRatio"] == 5000u
+              && separate["state"]["settings"]["NRDLSSSRUnifiedRatio"] == false
               && settings["NRUnifiedDLSSSR"] == true
-              && settings["NRDLSSSRPreset"] == 11u && settings["NRDLSSSRQuality"] == 3u,
+              && settings["NRDLSSSRPreset"] == 11u && settings["NRDLSSSRQuality"] == 7u
+              && settings["NRDLSSSRGlobalRatio"] == 5000u && settings["NRDLSSSRUnifiedRatio"] == false
+              && settings.size() == runtime::kDlssSrSettings.size(),
           "the development channel reads saved compatibility settings in each receipt and the compact SR query");
     check(set("NRUnifiedDLSSSR", 1)["reason"] == "invalid_value"
               && set("NRDLSSSRPreset", 9u)["reason"] == "invalid_value"
-              && set("NRDLSSSRQuality", 8u)["reason"] == "invalid_value",
-          "the development channel rejects a non-Boolean switch, a reserved preset and an unknown quality");
+              && set("NRDLSSSRQuality", 8u)["reason"] == "invalid_value"
+              && set("NRDLSSSRUnifiedRatio", 1)["reason"] == "invalid_value"
+              && set("NRDLSSSRGlobalRatio", 3332u)["reason"] == "invalid_value"
+              && set("NRDLSSSRRatioQuality", 10001u)["reason"] == "invalid_value"
+              && set("NRDLSSSRRatioNativeAA", 5000.5)["reason"] == "invalid_value",
+          "SR setting commands apply the same type, mode and ratio rules as saved settings");
+
+    namespace queries = sr::provider_resolution::internal;
+    float ratio = 1.5f;
+    {
+      const queries::RatioQuery args{.header = {.type = queries::GET_RATIO}, .mode = 1, .ratio = &ratio};
+      const auto selection = sr::ResolveRatio(sr::Source::FFX, args.mode);
+      const sr::provider_resolution::dev::Capture capture(true, nullptr, args, selection.basis_points, 0);
+      ratio = queries::SetRatio(selection, args.mode, ratio);
+    }
+    sr::RenderExtent recommended{1600, 900};
+    queries::SetInput(sr::ResolveRatio(sr::Source::XESS, 105), 105, {1920, 1080}, &recommended, {1280, 720}, {1920, 1080});
+    check(set("NRDLSSSRUnifiedRatio", true)["ok"], "enable the common ratio through the normal setting command");
+    uint32_t width = 1280, height = 720;
+    queries::SetSize(sr::ResolveRatio(sr::Source::FFX, 3), 3, {1920, 1080}, &width, &height);
+    const auto observed = read_sr("sr-mixed-queries");
+    const auto& ffx = observed["size_queries"]["FSR"];
+    const auto& xess = observed["size_queries"]["XeSS"]["by_mode"];
+    check(!observed["ffx_queries"]["first"].empty(), "the first FFX query has a diagnostic receipt");
+    const auto& sample = observed["ffx_queries"]["first"].back();
+    check(observed["settings"]["NRDLSSSRUnifiedRatio"] == true
+              && observed["settings"]["NRDLSSSRRatioPerformance"] == 5500u
+              && observed["settings"]["NRDLSSSRRatioQuality"] == 8000u
+              && observed["settings"]["NRDLSSSRRatioUltraQualityPlus"] == 8000u
+              && ffx["ratio_mode"] == 1 && ffx["size_mode"] == 3
+              && ffx["by_mode"][2]["ratio_basis_points"] == 8000u && ffx["by_mode"][2]["ratio_unified"] == false
+              && ffx["by_mode"][0]["size_basis_points"] == 5000u && ffx["by_mode"][0]["size_unified"] == true
+              && ffx["by_mode"][0]["returned"]["width"] == 960u
+              && sample["mode"] == 1 && sample["basis_points"] == 8000u
+              && sample["original_ratio"] == 1.5f && sample["returned_ratio"] == 1.25f,
+          "mixed FFX queries keep the raw SDK modes and the scope in effect at each call");
+    check(xess.size() == sr::GAME_MODE_COUNT && xess[6]["size_mode"] == 105
+              && xess[6]["minimum"]["width"] == 1280u && xess[6]["maximum"]["height"] == 1080u
+              && xess[6]["original"]["width"] == 1600u && xess[6]["returned"]["width"] == 1536u
+              && xess[4]["size_queries"] == 0 && observed["size_queries"]["DLSS"]["by_mode"].size() == sr::GAME_MODE_COUNT,
+          "XeSS Ultra Quality Plus retains its own recommendation and dynamic bounds");
     sr::Binding binding{.token = 1, .source = sr::Source::XESS, .requested = sr::ReadSettings(),
-                        .create_preset = 11, .create_quality = 2};
+                        .create_preset = 11, .create_quality = 2, .render_width = 1600, .render_height = 900,
+                        .output_width = 1920, .output_height = 1080, .game_mode = sr::GameMode::ULTRA_QUALITY};
     sr::ObserveEvaluation(binding, nullptr, NVSDK_NGX_Result_Success);
     const auto missing = read_sr("sr-no-ngx-report").at("sr");
     check(missing["active"] && missing["create_preset"] == 11 && missing["ngx_preset"] == -1
+              && missing["game_mode"] == 4 && missing["create_quality"] == 2 && !missing["requested"].contains("quality")
+              && missing["render_confirmed"] == false
               && !missing["ngx_preset_override"].get<bool>(),
-          "a creation hint never substitutes for an absent NGX report");
+          "neither a query nor a creation hint confirms an evaluated size or a preset");
     ++binding.token;
     binding.ngx_preset = 13;
     binding.ngx_preset_override = true;
@@ -589,8 +644,8 @@
     check(!failed["active"].get<bool>() && failed["ngx_preset"] == -1 && !failed["ngx_preset_override"].get<bool>(),
           "a failed evaluation cannot expose creation feedback as a live report");
     sr::Forget(binding);
-    for (const auto* key : {"NRDLSSSRQuality", "NRDLSSSRPreset", "NRUnifiedDLSSSR"}) {
-      check(set(key, before.at(key))["ok"], "restore the original SR request");
+    for (const auto* setting : runtime::kDlssSrSettings) {
+      check(set(setting->key, before.at(setting->key))["ok"], "restore the original SR request");
     }
   }
   {
@@ -1122,6 +1177,7 @@
         native_evaluate.dump().size(), maximum.dump().size());
     for (const auto* setting : {&runtime::kSetXeFGInterpolations, &runtime::kSetXeFGHighMultiplierPacing,
              &runtime::kSetUnifiedDlssSr, &runtime::kSetDlssSrPreset, &runtime::kSetDlssSrQuality,
+             &runtime::kSetDlssSrUnifiedRatio, &runtime::kSetDlssSrGlobalRatio, &runtime::kSetDlssSrRatios[6],
              &runtime::kSetFoveatedEnabled, &runtime::kSetLookUpsample}) {
       const auto value = runtime::preset_ui::ReadSetting(setting->key);
       const Json set_request{{"id", std::string("maximum-status-") + setting->key},
@@ -1160,11 +1216,27 @@
             && marker_combined.dump().size() < renodx::addons::dlss5::dev_control_pipe::internal::MAX_FRAME_BYTES
             && marker_combined["state"]["edit_reuse"]["fg_observation"]["events"].size() == serialized_events,
         "maximum marker scalars and the complete existing status trace fit without duplicating or truncating events");
+    namespace provider = renodx::addons::dlss5::sr::provider_resolution;
+    uint32_t width = 2560, height = 1440;
+    const provider::internal::SizeQuery query{.header = {.type = provider::internal::GET_SIZE},
+        .display = {3840, 2160}, .mode = 1, .width = &width, .height = &height};
+    constexpr auto capacity = provider::dev::Trace{}.samples.size();
+    for (size_t i = 0; i < capacity; ++i) {
+      const provider::dev::Capture capture(true, nullptr, query, 0, 0);
+    }
+    // SR status is read-only. Only a mutation is echoed by status(query_id).
+    const Json stop{{"id", "sr-marker-budget-stop"}, {"op", "sr_output_marker"}, {"action", "stop"}};
+    const auto stopped = control::Execute(stop);
     const auto sr_projection = control::Execute({{"id", "sr-marker-budget"}, {"op", "sr_output_marker"}, {"action", "status"}});
-    marker_combined["receipt"] = sr_projection;
+    const auto combined = control::Execute({{"id", "sr-budget-query"}, {"op", "status"}, {"query_id", stop["id"]}});
     check(sr_projection["ffx"].contains("seen_dispatch") && sr_projection["ffx"].contains("last_create_type")
-              && sr_projection["xess"].contains("installed") && marker_combined.dump().size() < frame_limit,
-          "SR status exposes the provider counters and fits alongside a full FG trace");
+              && sr_projection["xess"].contains("installed") && sr_projection["ffx_queries"]["first"].size() == capacity
+              && sr_projection["ffx_queries"]["first"].back()["basis_points"] == 0
+              && sr_projection.dump().size() < frame_limit && stopped["ok"] && stopped.dump().size() < frame_limit
+              && combined["receipt"] == stopped && complete_trace(combined) && combined.dump().size() < frame_limit,
+          "all SR samples, the cached stop receipt and the complete FG trace fit the bounded status protocol");
+    std::printf("SR query bytes=%zu; status plus marker receipt bytes=%zu\n",
+                sr_projection.dump().size(), combined.dump().size());
     runtime::edit_reuse_fg_experiment = false;
     check(!control::Snapshot()["edit_reuse"].contains("native_evaluate"),
         "disabling the experiment removes the additional diagnostics without clearing retained observations");

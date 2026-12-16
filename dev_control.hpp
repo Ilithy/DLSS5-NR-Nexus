@@ -17,7 +17,6 @@ inline bool IsFoveatedLayoutSetting(std::string_view key) {
 inline bool Allowed(std::string_view key) {
   constexpr std::string_view base[] = {
       "NeuralUplift", "NRDisableRelease", "NRHookPoint", "NRPasses", "NRFollowInputRes", "NRResolutionScale", "NREditReuse", kSetIndependentFg.key,
-      kSetUnifiedDlssSr.key, kSetDlssSrPreset.key, kSetDlssSrQuality.key,
       kSetIndependentVfgMultiplier.key, kSetVfgPreferDriver.key, kSetIndependentFgOutputFps.key,
       kSetIndependentVfgDynamic.key, kSetIndependentVfgDynamicMaximum.key, kSetIndependentFgDynamicTarget.key,
       kSetAmdFlowRefinement.key, kSetXeFGInterpolations.key, kSetXeFGHighMultiplierPacing.key,
@@ -31,7 +30,8 @@ inline bool Allowed(std::string_view key) {
       "NRControlMaskMode", "NRControlMaskBlendMode", "NRControlMaskRed", "NRControlMaskGreen",
       "NRControlMaskBlue", "NRControlMaskDepthNear", "NRControlMaskDepthFar",
       "NRControlMaskMotionEnabled", "NRControlMaskMotionStart", "NRControlMaskMotionEnd"};
-  if (std::find(std::begin(base), std::end(base), key) != std::end(base) || IsFoveatedLayoutSetting(key)) return true;
+  if (std::find(std::begin(base), std::end(base), key) != std::end(base)
+      || IsDlssSrSetting(key) || IsFoveatedLayoutSetting(key)) return true;
   if (key.size() < 8 || !key.starts_with("NRPass") || key[6] < '2' || key[6] > '4') return false;
   constexpr std::string_view suffixes[] = {
       "Stage", "ResolutionMode", "ResolutionScale", "ControlMaskFollowPass1", "ControlMaskMode",
@@ -44,7 +44,7 @@ inline bool Allowed(std::string_view key) {
 
 inline bool IsReceiptOnlySetting(std::string_view key) noexcept {
   if (key == kSetAmdFlowRefinement.key
-      || key == kSetUnifiedDlssSr.key || key == kSetDlssSrPreset.key || key == kSetDlssSrQuality.key
+      || IsDlssSrSetting(key)
       || key == kSetXeFGInterpolations.key || key == kSetXeFGHighMultiplierPacing.key
       || key == kSetIndependentXeFGDynamic.key || key == kSetIndependentXeFGDynamicMaximum.key
       || key == kSetIndependentVfgMultiplier.key || key == kSetIndependentVfgDynamic.key
@@ -1129,13 +1129,27 @@ inline Json Execute(const Json& request) {
         const auto extent = [](sr::RenderExtent size) {
           return Json{{"width", size.width}, {"height", size.height}};
         };
-        for (const auto source : {sr::Source::NATIVE, sr::Source::FFX, sr::Source::XESS}) {
-          const auto query = sr::SizeQuerySnapshot(source);
-          response["size_queries"][source_name(source)] = {
+        const auto query_status = [&](const sr::QueryStatus& query) {
+          return Json{
               {"size_queries", query.size_queries}, {"ratio_queries", query.ratio_queries},
               {"size_mode", query.size_mode}, {"ratio_mode", query.ratio_mode},
+              {"size_basis_points", query.size_basis_points}, {"ratio_basis_points", query.ratio_basis_points},
+              {"size_unified", query.size_unified}, {"ratio_unified", query.ratio_unified},
               {"output", extent(query.output)}, {"original", extent(query.original)}, {"returned", extent(query.returned)},
+              {"minimum", extent(query.minimum)}, {"maximum", extent(query.maximum)},
               {"original_ratio", query.original_ratio}, {"returned_ratio", query.returned_ratio}};
+        };
+        for (const auto source : {sr::Source::NATIVE, sr::Source::FFX, sr::Source::XESS}) {
+          std::array<sr::QueryStatus, sr::GAME_MODE_COUNT> by_mode{};
+          auto& summary = response["size_queries"][source_name(source)];
+          summary = query_status(sr::SizeQuerySnapshot(source, &by_mode));
+          // Array positions are shared GameMode values. The *_mode fields
+          // retain the original SDK enums, including distinct XeSS profiles.
+          auto& modes = summary["by_mode"];
+          modes = Json::array();
+          for (const auto& mode : by_mode) {
+            modes.push_back(query_status(mode));
+          }
         }
         const auto trace = sr::provider_resolution::dev::Snapshot();
         auto& discovery = response["ffx_queries"];
@@ -1149,7 +1163,7 @@ inline Json Execute(const Json& request) {
               {"output", extent(query.output)}, {"original", extent(query.original)}, {"returned", extent(query.returned)},
               {"original_ratio", query.original_ratio}, {"returned_ratio", query.returned_ratio}});
         }
-        for (const auto* setting : {&kSetUnifiedDlssSr, &kSetDlssSrPreset, &kSetDlssSrQuality}) {
+        for (const auto* setting : kDlssSrSettings) {
           response["settings"][setting->key] = preset_ui::ReadSetting(setting->key);
         }
         const bool ngx_reported = status.active && status.ngx_preset > 0;
@@ -1159,6 +1173,8 @@ inline Json Execute(const Json& request) {
             {"api", status.token == 0 ? "unknown"
                 : (status.api == sr::Api::DX12 ? "DX12" : (status.api == sr::Api::DX11 ? "DX11" : "Vulkan"))},
             {"requested", {{"enabled", status.requested.enabled}, {"preset", status.requested.preset}}},
+            {"game_mode", status.game_mode == sr::GameMode::UNKNOWN ? -1 : static_cast<int>(status.game_mode)},
+            {"render_confirmed", status.render_confirmed},
             {"create_preset", status.create_preset}, {"create_quality", status.create_quality},
             {"ngx_preset", ngx_reported ? status.ngx_preset : -1},
             {"ngx_preset_override", ngx_reported && status.ngx_preset_override},
@@ -1677,8 +1693,7 @@ inline Json Execute(const Json& request) {
     applied = preset_ui::ReadSetting(key) == value;
   } else {
     applied = preset_ui::Apply({.metadata = Json::object(), .scope = presets::Scope::FULL, .settings = changes},
-        key == "NRDisableRelease" || setting == &kSetIndependentFg || setting == &kSetUnifiedDlssSr
-            || setting == &kSetDlssSrPreset || setting == &kSetDlssSrQuality, false, &error);
+        key == "NRDisableRelease" || setting == &kSetIndependentFg || IsDlssSrSetting(key), false, &error);
   }
   response["ok"] = applied;
   response["status"] = applied ? (unchanged ? "unchanged" : "applied") : "rejected";

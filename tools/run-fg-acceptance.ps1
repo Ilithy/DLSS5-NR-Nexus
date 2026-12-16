@@ -18,7 +18,9 @@ param(
     [ValidateSet('Game','FSR','XeSS','DLSS')][string]$SrProvider = 'Game',
     [switch]$UnifiedSr,
     [ValidateSet(0,10,11,12,13)][int]$SrPreset = -1,
-    [ValidateRange(0,6)][int]$SrQuality = -1,
+    [ValidateRange(0,7)][int]$SrQuality = -1,
+    [ValidateRange(0,100)][double]$SrRatioPercent,
+    [switch]$SrUnifiedRatio,
     [switch]$StandaloneXeFg3x,
     [switch]$DisableOptiScalerFg,
     [switch]$PassThroughOptiScalerFg,
@@ -68,6 +70,24 @@ $taskSrOverrides = [ordered]@{}
 if ($PSBoundParameters.ContainsKey('UnifiedSr')) { $taskSrOverrides.NRUnifiedDLSSSR = [int][bool]$UnifiedSr }
 if ($SrPreset -ge 0) { $taskSrOverrides.NRDLSSSRPreset = $SrPreset }
 if ($SrQuality -ge 0) { $taskSrOverrides.NRDLSSSRQuality = $SrQuality }
+if ($PSBoundParameters.ContainsKey('SrUnifiedRatio') -or $PSBoundParameters.ContainsKey('SrRatioPercent')) {
+    $taskSrOverrides.NRDLSSSRUnifiedRatio = [int][bool]$SrUnifiedRatio
+    if ($PSBoundParameters.ContainsKey('SrRatioPercent')) {
+        if (-not [double]::IsFinite($SrRatioPercent) -or [Math]::Round($SrRatioPercent, 2) -ne $SrRatioPercent -or
+                ($SrRatioPercent -gt 0 -and $SrRatioPercent -lt 33.33)) {
+            throw 'Use 0 for the game default or a percentage from 33.33 to 100 with at most two decimals.'
+        }
+        $points = [int][Math]::Round(100 * $SrRatioPercent)
+        if ($SrUnifiedRatio) {
+            if ($SrQuality -gt 0) { throw 'Choose a game mode or -SrUnifiedRatio for this ratio, not both.' }
+            $taskSrOverrides.NRDLSSSRGlobalRatio = $points
+        } else {
+            if ($SrQuality -lt 1) { throw 'Specify -SrQuality 1..7 to edit a game mode or opt into -SrUnifiedRatio.' }
+            $modes = 'Performance','Balanced','Quality','UltraPerformance','UltraQuality','NativeAA','UltraQualityPlus'
+            $taskSrOverrides['NRDLSSSRRatio' + $modes[$SrQuality - 1]] = $points
+        }
+    }
+}
 if ($StandaloneXeFg3x) {
     if (-not $SrOnly -or -not $RestoreInstallation -or $InstallOnly -or $NrHookPoint -ne 2 -or $NrPasses -ne 1 -or
             $NvidiaVfgSdkDirectory -or $StartNrDisabled) {

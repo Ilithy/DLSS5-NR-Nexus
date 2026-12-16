@@ -36,6 +36,13 @@ HostRoot、ShaderIncludeDirectory、Fxc、EmbedFile 参数可显式指定已有�
 
 用 `./tools/run-tests.ps1 -Suite sr-policy,sr-driver,sr-ffx-dx12,sr-xess-dx12,temporal-opti-ffx -SoftwareOnly -DevControlMode Off` 运行设置、驱动反馈与超分接管合同，再用 `On` 对照 DEV。该组用例采用 CPU、替身和 WARP 资源身份检查。
 
+**DEV 分档比例诊断**。运行 `./tools/run-tests.ps1 -Suite dev-control` 检查设置写入、混合查询和管道回执。对已核对身份的 DEV 进程，用 `tools/dev_control.py --pid <PID> --process-created <FILETIME> sr-output-marker status` 只读查询，先保存 `settings`。以下 `set` 命令沿用相同的进程参数，写入真实设置，按 `state.settings` 核对，结束后恢复原值。
+
+- 启用 `NRUnifiedDLSSSR` 后，`set NRDLSSSRUnifiedRatio false` 和 `set NRDLSSSRRatioQuality 7500` 让画质档按输出宽高的 75% 请求渲染。统一时先设 `NRDLSSSRGlobalRatio`，再将 `NRDLSSSRUnifiedRatio` 设为 `true`。数值为整数万分比，范围为 3333 至 10000，0 沿用 SDK。切换时保留各档值。
+- `size_queries` 按 `DLSS`、`FSR`、`XeSS` 分列。各自的 `by_mode[0..6]` 顺序对应 `NRDLSSSRRatio` 后缀 `Performance`、`Balanced`、`Quality`、`UltraPerformance`、`UltraQuality`、`NativeAA`、`UltraQualityPlus`。`NRDLSSSRQuality` 的 1 至 7 仅选中对应编辑档，0 不指定。
+- `size_mode` 和 `ratio_mode` 保留 SDK 原始枚举。结合各自的 `*_queries`、`*_basis_points` 和 `*_unified` 看查询时的计数、比例与作用域。对照 `original`、`returned`、`minimum`、`maximum` 以及 `original_ratio`、`returned_ratio` 核对返回结果。`ffx_queries.first` 最多保留 16 条 FFX 样本，`basis_points=0` 表示沿用原值。
+- `sr.game_mode` 使用上述 0 至 6 索引，未知为 -1。`sr.create_quality` 是 NGX 创建档。只有 `sr.active` 和 `sr.render_confirmed` 同为真时，才将 `sr.render_width`、`sr.render_height` 作为成功执行的输入尺寸。游戏可能缓存或忽略推荐尺寸。
+
 真实 DX12 与 NGX 用例需要支持 DLSS 的 GPU、已有的 Release 构建输入和项目测试依赖。以下变量指向已有文件或 SDK 库目录。
 
 ~~~powershell

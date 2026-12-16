@@ -48,9 +48,9 @@ Nexus uses game depth when available and a fixed plane otherwise. The **Optical 
 
 | Feature | What you can use it for |
 | --- | --- |
-| **Unified DLSS SR** | In supported DX12 games, leave FSR or XeSS selected and let DLSS upscale the image. This also works with FSR 2 in select DX11 games. Native DLSS shares the same preset and quality controls. Check the latest input and output sizes and reported driver overrides in the menu. [Supported games and settings](docs/USER_GUIDE.md#en-unified-sr) |
+| **Replace FSR or XeSS with DLSS Super Resolution** | New in v1.4.0. Turn on **Unified DLSS SR** in Nexus. Keep the game setting: DLSS replaces **FSR 2, FSR through FidelityFX Upscale, or XeSS-SR on DX12**, and **select FSR 2 paths on DX11**. If the game already uses DLSS, adjust its preset and quality mode from Nexus. [Setup and supported paths](docs/USER_GUIDE.md#en-unified-sr) |
 | **Estimate missing motion** | Turn on **Optical flow estimation** to use NVIDIA Optical Flow or AMD Optical Flow when game motion is unavailable. Present NR, Nexus DLAA and independent FG prefer valid game depth and use a fixed plane when depth is missing. Optical flow estimation is off by default. [Setup and checks](docs/USER_GUIDE.md#en-estimated-guides-and-fg) |
-| **Independent frame generation** | Add frames even with NR off. Compatible DX11 Bridge and DX12 windows default to Intel XeSS-FG. Nexus can use the game’s motion and depth for Intel XeSS-FG or AMD FSR FG with estimation off. On DX12, Nexus matches these inputs to the main view automatically. Enable estimation for missing inputs or for AMD FSR FG on Vulkan. NVIDIA VFG uses two color frames. XeSS-FG and VFG can adjust their multiplier to a target FPS. Local builds offer experimental Tensor Core acceleration and Streamline pacing for XeSS-FG on NVIDIA GPUs. [Setup and status](docs/USER_GUIDE.md#en-frame-generation) |
+| **Independent frame generation** | Add frames even with NR off. Compatible DX11 Bridge and DX12 windows default to Intel XeSS-FG. Nexus can use the game’s motion and depth for Intel XeSS-FG or AMD FSR FG with estimation off. On DX12, Nexus matches these inputs to the main view automatically. Enable estimation for missing inputs or for AMD FSR FG on Vulkan. NVIDIA VFG uses two color frames. XeSS-FG and VFG can adjust their multiplier to a target FPS. v1.4.0 also adds experimental Tensor Core acceleration and Streamline pacing for XeSS-FG on NVIDIA RTX; both are off by default and use separately prepared components. [Setup and status](docs/USER_GUIDE.md#en-frame-generation) |
 | **Foveated NR and optical-flow accumulation** | Prioritize detail in an adjustable area, and use motion to stabilize NR edits across frames. Both work with the other quality controls on compatible paths. [Quality controls](docs/USER_GUIDE.md#en-quality) |
 | **Nexus optical-flow DLAA** | Smooth edges at the game's output resolution without upscaling. Use it on a compatible path with the game's and other add-ons' temporal upscaling and DLAA disabled. [How to enable it](docs/USER_GUIDE.md#en-estimated-guides-and-fg) |
 | **Set a target FPS and adjust NR resolution automatically** | Set a target output FPS including generated frames, a minimum scale and Default or 2–15 levels. Choose Prepare all levels or experimental On-demand preparation. NR lowers its resolution one level at a time while FPS stays below target, holds at the exact target and tries a higher level only with sustained FPS headroom. [Adaptive resolution and supported paths](docs/USER_GUIDE.md#en-adaptive-resolution) |
@@ -81,13 +81,13 @@ The interface offers **15 languages and seven themes**, with automatic ReShade l
 
 Choose the Windows x64 installation ZIP under **Assets** on the release page.
 
-**Requirements.** Use Windows x64. The Windows x64 main ZIP includes `dxgi.dll`, an x64 full Add-on build of ReShade 6.8.0 from upstream source, and `nvngx_dlss.dll` (NVIDIA DLSS SR) for Nexus DLAA. The `nexus-temporal/` folder includes the AMD FidelityFX, Intel XeSS-FG/XeLL and NVIDIA VFG (runtime and model). VFG does not require a separate SDK or manual path.
+**Requirements.** Use Windows x64. The Windows x64 main ZIP includes `dxgi.dll`, an x64 full Add-on build of ReShade 6.8.0 from upstream source, and `nvngx_dlss.dll` (NVIDIA DLSS SR) for DLSS Super Resolution and Nexus DLAA. The `nexus-temporal/` folder includes the AMD FidelityFX, Intel XeSS-FG/XeLL and NVIDIA VFG (runtime and model). VFG does not require a separate SDK or manual path.
 
 1. Close the game and find its actual EXE, which may be in a subfolder such as `Binaries/Win64`. Back up the existing installation and settings.
-2. For a fresh **DX11 or DX12** installation with no conflicting proxy, place the bundled **`dxgi.dll`** beside the actual game EXE. Keep its filename as supplied. If you already use ReShade or OptiScaler, or there is already a `dxgi.dll` there, keep those files and use your existing setup. For **Vulkan**, use the supported ReShade installation for that API. Renaming `dxgi.dll` does not install the Vulkan layer. [ReShade setup and naming](docs/USER_GUIDE.md#en-install)
+2. For **DX11 or DX12**, put the included **`dxgi.dll`** beside the actual game EXE only on a first installation without ReShade, OptiScaler or an existing `dxgi.dll`. If you already use one, keep the current installation. For **Vulkan**, use the supported ReShade installation for that API. Renaming `dxgi.dll` does not install the Vulkan layer. [ReShade setup and naming](docs/USER_GUIDE.md#en-install)
 3. Copy **`renodx-dlss5.addon64`** and the entire **`nexus-temporal/`** folder to the active ReShade Add-on directory. Follow `AddonPath` if configured.
 4. **For Neural Rendering:** If you do not have a compatible NR runtime, download [the separate DLSS NR runtime ZIP from the same release](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest#release-assets). Put `nvngx_dlssnr.dll` beside the add-on or game EXE without renaming it. This community build targets GeForce RTX 20–50 series.
-5. **For Nexus optical-flow DLAA:** Put the bundled `nvngx_dlss.dll` beside the add-on only if there is no compatible SR DLL there. Keep the game's own SR files.
+5. **For DLSS Super Resolution or Nexus optical-flow DLAA:** If a compatible `nvngx_dlss.dll` is not already beside the add-on, copy it from the root of the main ZIP to that directory. Do not rename or overwrite a game DLL.
 6. Start the game and open ReShade, usually with **Home**. Under **Add-ons → NR Nexus**, enable **Optical flow estimation** only for features that need it; NVIDIA VFG works with it off. Press **F11** to check NR and frame-generation status. [Installation troubleshooting](docs/USER_GUIDE.md#en-status)
 
 Use full Add-on ReShade only in single-player environments that permit modifications. Install a single NR add-on for the game and keep the bundled license files.
@@ -195,7 +195,7 @@ On the development branch, use a D-drive checkout for the fixed temporal depende
 [host/temporal-lock.json](host/temporal-lock.json) pins the frame generation and optical flow inputs.
 The output is **`build/Release/renodx-dlss5.addon64`**, with the companion DLL and assets in **`build/Release/nexus-temporal/`**.
 
-For the two experimental XeSS-FG options, prepare the components you want after building. The Tensor script builds the pinned GPU kernels with a local toolchain it downloads. The Streamline script verifies the NVIDIA SDK archive and extracts its production runtime and notices. You can also supply its ZIP with `-Archive <path>`.
+The v1.4.0 main ZIP leaves out the optional components for the two experimental XeSS-FG modes. Standard XeSS-FG uses the bundled Intel runtime and needs neither component. From the v1.4.0 source checkout, run the setup for the mode you want: Tensor builds `xefg_cuda_layers.fatbin` locally from the project's CUDA source; Streamline extracts the **NVIDIA Streamline SDK 2.14.16** runtime (including DLSS-G and Reflex) and preserves its notices. To use an existing official Streamline ZIP, pass `-Archive <path>`.
 
 ```powershell
 pwsh ./tools/setup-xefg-tensor.ps1
@@ -204,7 +204,7 @@ pwsh ./tools/stage-xefg-options.ps1 -Tensor -Streamline
 pwsh ./tools/stage-xefg-options.ps1 -Tensor -Streamline -VerifyOnly
 ```
 
-For just one component, run its setup and pass only its switch to both staging commands. Omitting a switch leaves any previously staged files in place. If setup or staging reports a conflicting file, back it up and move it out of the indicated directory before repeating the steps. Keep the resulting `nexus-temporal/` layout alongside the add-on, including the notices. This prepares a local installation. These options are not included in v1.3.4 or earlier.
+For just one component, run its setup and pass only its switch to both staging commands. Omitting a switch leaves any previously staged files in place. If setup or staging reports a conflicting file, back it up and move it out of the indicated directory before repeating the steps. Copy the prepared `nexus-temporal/xefg_cuda_layers.fatbin` or the entire `nexus-temporal/streamline/` folder (including notices) to the same relative location in your v1.4.0 installation. The staging commands use a local build as their output directory; you can keep the released v1.4.0 add-on.
 
 For the first local Windows x64 package, install x64 CPython **3.12.14** and MSVC **14.44.35207** with the SDK above. With that Python on `PATH`, build and stage the pinned full Add-on ReShade, then create the ZIP.
 
@@ -326,9 +326,9 @@ NR Nexus 通过 [ReShade](https://reshade.me/) 为兼容游戏提供 NVIDIA DLSS
 
 | 能力 | 玩家用途 |
 | --- | --- |
-| **统一 DLSS 超分** | 在兼容的 DX12 游戏里选 FSR 或 XeSS，或在部分 DX11 游戏里选 FSR 2，实际由 DLSS 输出超分画面。游戏原生 DLSS 共用同一套预设和画质档位。菜单显示上次输入和输出尺寸，以及驱动报告的覆盖项。[适用游戏与设置](docs/USER_GUIDE.md#zh-unified-sr) |
+| **将 FSR／XeSS 替换为 DLSS 超分** | v1.4.0 新增。在 Nexus 开启**统一 DLSS 超分**后，游戏内保留原超分选项，兼容时实际由 DLSS 输出：**DX12** 支持 FSR 2、走 FidelityFX Upscale 的 FSR、XeSS 超分；**DX11** 支持部分 FSR 2 路径。游戏已使用原生 DLSS 时，可直接在 Nexus 调整预设和画质档位。[开启方法和支持范围](docs/USER_GUIDE.md#zh-unified-sr) |
 | **补足缺失的运动矢量** | 开启**光流估算**后，缺少游戏运动矢量时可用 NVIDIA 光流或 AMD 光流。Present NR、Nexus DLAA 和独立补帧优先使用有效的游戏深度，缺少深度时使用固定平面。光流估算默认关闭。[开启与确认](docs/USER_GUIDE.md#zh-estimated-guides-and-fg) |
-| **独立补帧** | 关闭 NR 也能补帧。兼容的 DX11 Bridge 和 DX12 窗口默认使用 Intel XeSS-FG。Nexus 允许 Intel XeSS-FG 和 AMD FSR 补帧在关闭估算时使用游戏的运动矢量和深度。DX12 下，Nexus 会自动将这些输入与主画面匹配。希望补足缺失输入，或在 Vulkan 上使用 AMD FSR 补帧时，请开启估算。NVIDIA VFG 使用前后两张颜色图。XeSS-FG 和 VFG 均可按目标帧率自动调节倍率。本地构建还可在 NVIDIA 显卡上试用 XeSS-FG 的 Tensor Core 加速和 Streamline 排帧。[开启与确认](docs/USER_GUIDE.md#zh-frame-generation) |
+| **独立补帧** | 关闭 NR 也能补帧。兼容的 DX11 Bridge 和 DX12 窗口默认使用 Intel XeSS-FG。Nexus 允许 Intel XeSS-FG 和 AMD FSR 补帧在关闭估算时使用游戏的运动矢量和深度。DX12 下，Nexus 会自动将这些输入与主画面匹配。希望补足缺失输入，或在 Vulkan 上使用 AMD FSR 补帧时，请开启估算。NVIDIA VFG 使用前后两张颜色图。XeSS-FG 和 VFG 均可按目标帧率自动调节倍率。v1.4.0 还为 NVIDIA RTX 增加两项实验功能：XeSS-FG Tensor Core 加速和 Streamline 排帧。两项默认关闭，所需组件另行准备。[开启与确认](docs/USER_GUIDE.md#zh-frame-generation) |
 | **中心画质优先与光流累积** | 在可调区域优先保留细节，并利用运动信息稳定连续帧的 NR 编辑。兼容路径下可以与其他画质控件搭配。[画质设置](docs/USER_GUIDE.md#zh-quality) |
 | **Nexus 光流 DLAA** | 在游戏输出分辨率平滑边缘，无需放大画面。适用于兼容路径，使用前关闭游戏及其他插件的时域超分和 DLAA。[开启方法](docs/USER_GUIDE.md#zh-estimated-guides-and-fg) |
 | **设定目标帧率，自动调整 NR 分辨率** | 设置含生成帧的目标输出 FPS、最低比例和默认或 2–15 档，选择全档预备或按需备档（实验）。持续欠帧时逐档降低 NR 分辨率，恰好达标即保持，持续有帧率余量才试升。[自适应分辨率与支持范围](docs/USER_GUIDE.md#zh-adaptive-resolution) |
@@ -359,13 +359,13 @@ NR Nexus 通过 [ReShade](https://reshade.me/) 为兼容游戏提供 NVIDIA DLSS
 
 在版本页面的 **Assets** 列表选择 Windows x64 安装 ZIP。
 
-**运行条件。** 需要 Windows x64。Windows x64 主包的 `dxgi.dll` 是从上游源码构建的 x64 ReShade 6.8.0 完整 Add-on 版。包内的 `nvngx_dlss.dll`（NVIDIA DLSS SR）供 Nexus DLAA 使用。`nexus-temporal/` 内有 AMD FidelityFX、Intel XeSS-FG／XeLL 及 NVIDIA VFG 运行库和模型。VFG 无需另装 SDK 或手填路径。
+**运行条件。** 需要 Windows x64。Windows x64 主包的 `dxgi.dll` 是从上游源码构建的 x64 ReShade 6.8.0 完整 Add-on 版。包内的 `nvngx_dlss.dll`（NVIDIA DLSS SR）供 DLSS 超分与 Nexus 光流 DLAA 使用。`nexus-temporal/` 内有 AMD FidelityFX、Intel XeSS-FG／XeLL 及 NVIDIA VFG 运行库和模型。VFG 无需另装 SDK 或手填路径。
 
 1. 关闭游戏，找到实际游戏 EXE，可能在 `Binaries/Win64` 等子目录。备份已有安装及设置。
-2. **DX11 或 DX12** 首次安装且没有代理 DLL 冲突时，将包内 **`dxgi.dll`** 放在实际游戏 EXE 旁，保留原文件名。已使用 ReShade 或 OptiScaler，或该位置已有同名 DLL 时，请保留原文件及原有装法。**Vulkan** 请沿用适用于该 API 的 ReShade 安装方式，改 `dxgi.dll` 文件名无法安装 Vulkan 层。[ReShade 安装及命名](docs/USER_GUIDE.md#zh-install)
+2. **DX11 或 DX12** 首次安装、未安装 ReShade 或 OptiScaler，且 EXE 旁没有 `dxgi.dll` 时，将包内 **`dxgi.dll`** 放在实际游戏 EXE 旁，保留原文件名。已使用 ReShade 或 OptiScaler，或该位置已有同名 DLL 时，请保留原文件及原有装法。**Vulkan** 请沿用适用于该 API 的 ReShade 安装方式，改 `dxgi.dll` 文件名无法安装 Vulkan 层。[ReShade 安装及命名](docs/USER_GUIDE.md#zh-install)
 3. 将 **`renodx-dlss5.addon64`** 和整个 **`nexus-temporal/`** 放到 ReShade 实际加载的 Add-on 目录；已配置 `AddonPath` 时使用该路径。
 4. **用于神经渲染：** 没有兼容 NR runtime 时，另行下载 [同一版本的独立 DLSS NR 运行库 ZIP](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest#release-assets)。将 `nvngx_dlssnr.dll` 保留原文件名，放到插件旁或游戏 EXE 旁。这个社区版本面向 GeForce RTX 20–50 系列。
-5. **用于 Nexus 光流 DLAA：** 插件旁缺少兼容 SR DLL 时，放入包内的 `nvngx_dlss.dll`。保留游戏自带 SR 文件。
+5. **用于 DLSS 超分或 Nexus 光流 DLAA：** 插件旁没有兼容的 `nvngx_dlss.dll` 时，从主包根目录复制这个 DLL 到插件旁。不要重命名或覆盖游戏已有 DLL。
 6. 启动游戏并打开 ReShade（通常按 **Home**），在 **Add-ons → NR Nexus** 只在功能需要估算运动时开启**光流估算**；NVIDIA VFG 可关闭光流使用。按 **F11** 查看 NR 与补帧状态。[安装排查](docs/USER_GUIDE.md#zh-status)
 
 完整 Add-on ReShade 仅用于允许修改的单机环境。同一游戏只保留一套生效的 NR 插件，并保留随包许可文件。
@@ -468,7 +468,7 @@ pwsh ./tools/build.ps1 -ToolRoot .local/shader-tools -Configuration Release
 开发分支在 D 盘目录准备时域依赖。[host/temporal-lock.json](host/temporal-lock.json) 固定帧生成、估算和深度模型版本。
 产物为 **`build/Release/renodx-dlss5.addon64`**，伴随 DLL 和资源位于同级的 **`build/Release/nexus-temporal/`** 文件夹。
 
-如需 XeSS-FG 的两项实验功能，请在完成构建后按需准备组件。Tensor 脚本会下载指定版本的工具链，在本地编译 GPU 内核。Streamline 脚本会校验 NVIDIA SDK 压缩包并提取正式运行库和许可文件。也可通过 `-Archive <路径>` 指定已下载的 ZIP。
+v1.4.0 主包未附带两项 XeSS-FG 实验功能的可选组件。普通 XeSS-FG 使用随包的 Intel 运行库，两者都不需要。在 v1.4.0 源码目录按所需功能准备：Tensor 脚本从项目 CUDA 源码在本地编译 `xefg_cuda_layers.fatbin`；Streamline 脚本从 **NVIDIA Streamline SDK 2.14.16** 提取运行库（含 DLSS-G 和 Reflex）并保留许可文件。若已有官方 Streamline ZIP，可用 `-Archive <路径>` 指定。
 
 ```powershell
 pwsh ./tools/setup-xefg-tensor.ps1
@@ -477,7 +477,7 @@ pwsh ./tools/stage-xefg-options.ps1 -Tensor -Streamline
 pwsh ./tools/stage-xefg-options.ps1 -Tensor -Streamline -VerifyOnly
 ```
 
-只使用一个组件时，运行对应的准备脚本，并在后两条命令里只保留对应的功能开关。省略开关会保留上次已放入的文件。如准备或部署时提示文件冲突，请先备份并移走报错的旧文件，再重新执行。安装时将整个 `nexus-temporal/` 目录保存在插件旁，保留原目录结构和许可文件。上述步骤供本地构建使用，v1.3.4 及更早版本不含这两项功能。
+只使用一个组件时，运行对应的准备脚本，并在后两条命令里只保留对应的功能开关。省略开关会保留上次已放入的文件。如准备或部署时提示文件冲突，请先备份并移走报错的旧文件，再重新执行。把准备好的 `nexus-temporal/xefg_cuda_layers.fatbin` 或整个 `nexus-temporal/streamline/` 目录（含许可文件）复制到 v1.4.0 安装目录的相同相对位置。上述暂存命令以本地构建目录为输出，你可以继续使用已发布的 v1.4.0 插件。
 
 首次本地打包 Windows x64 安装 ZIP 时，除上述 SDK 外还需 x64 CPython **3.12.14** 和 MSVC **14.44.35207**。将该版本的 Python 加入 `PATH`，先从源码构建并暂存锁定的完整 Add-on ReShade，再打包。
 

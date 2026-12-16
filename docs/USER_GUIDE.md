@@ -21,15 +21,15 @@ Images are reviewed offscreen previews with example states and numbers. See each
 <a id="en-install"></a>
 ### Install, upgrade and uninstall
 
-Use Windows x64 and check the [GPU and driver requirements](../README.md#en-gpu). The Windows x64 main ZIP includes source-built ReShade 6.8.0 with full Add-on support for x64, the Nexus add-on, the `nexus-temporal/` dependencies (including the NVIDIA VFG runtime and model), and the DLSS SR file for Nexus DLAA. The full Add-on build and injection can trigger anti-cheat. Use them only in single-player environments that permit modifications.
+Use Windows x64 and check the [GPU and driver requirements](../README.md#en-gpu). The Windows x64 main ZIP includes source-built ReShade 6.8.0 with full Add-on support for x64, the Nexus add-on, the `nexus-temporal/` dependencies (including the NVIDIA VFG runtime and model), and `nvngx_dlss.dll` for DLSS Super Resolution and Nexus DLAA. The full Add-on build and injection can trigger anti-cheat. Use them only in single-player environments that permit modifications.
 
 #### Install ReShade and NR Nexus
 
 1. Close the game, back up existing add-ons, ReShade settings and DLLs, and download the [latest stable Windows x64 main ZIP](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest#release-assets). Find the actual game EXE; it may be under `Binaries/Win64`.
-2. For a fresh **DX11 or DX12** setup, put the bundled **`dxgi.dll`** beside that EXE if no proxy is present. Keep its name. Retain existing proxy, ReShade or OptiScaler setups and check full Add-on support compatible with API 18. Avoid loading ReShade twice. For **Vulkan**, keep the compatible setup or select Vulkan in the [official full Add-on installer](https://reshade.me/). Renaming the bundled DLL does not configure the layer.
+2. For a fresh **DX11 or DX12** setup, put the bundled **`dxgi.dll`** beside that EXE only if ReShade and OptiScaler are not installed and that directory has no `dxgi.dll`. Keep its name. If you already use ReShade or OptiScaler, keep your setup and check full Add-on support compatible with API 18. Avoid loading ReShade twice. For **Vulkan**, keep the compatible setup or select Vulkan in the [official full Add-on installer](https://reshade.me/). Renaming the bundled DLL does not configure the layer.
 3. Copy `renodx-dlss5.addon64` and the entire `nexus-temporal/` folder into the active ReShade Add-on directory. Follow `AddonPath` if set; otherwise use the actual EXE directory. Keep the bundled licenses.
 4. **For Neural Rendering:** If you do not have a compatible NR runtime, download [the separate DLSS NR runtime ZIP from the same release](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest#release-assets). Keep the name `nvngx_dlssnr.dll` and put it beside the add-on or game EXE. The main ZIP does not include this community runtime for RTX 20–50 series.
-5. **For Nexus optical-flow DLAA:** Keep a compatible `nvngx_dlss.dll` beside the add-on, or put the bundled DLL there if absent. Keep the game's existing SR DLL. This is not `nvngx_dlssnr.dll`.
+5. **For DLSS Super Resolution or Nexus optical-flow DLAA:** If there is no compatible `nvngx_dlss.dll` beside the add-on, copy it there from the root of the main ZIP. Do not rename or overwrite a game DLL. Neural Rendering uses the separate `nvngx_dlssnr.dll` in step 4.
 6. Open **Home → Add-ons → NR Nexus**. Turn on **Optical flow estimation** for missing motion, Nexus DLAA or frame generation that needs estimates. **Version & about/Diagnostics** lists the loaded version and runtime. **F11** shows active NR and FG status. [Quick start](#en-start)
 
 If RHI manages the installation, use its controls for backup or restore and check the actual EXE and `AddonPath`. Remove duplicate NR add-ons from the active directory. [RHI guide](https://github.com/RankFTW/RHI/blob/main/docs/DETAILED_GUIDE.md)
@@ -41,7 +41,7 @@ If RHI manages the installation, use its controls for backup or restore and chec
   1. Open **Version & about** in NR Nexus. In the classic layout, it is at the bottom of the panel. In the modern layout, it is under **Advanced → Development & maintenance**. Check manually and view the current version, latest stable version, publication time (UTC) and a formatted preview of the release notes. You can also view the original Markdown or open the release page.
   2. Automatic checks are on by default at game startup. Startup checks are skipped for 24 hours after a successful check or 1 hour after a failed check. Turning the option off affects future automatic requests. You can still check manually.
   3. When an update is available, download the ZIP and follow its progress. The ZIP keeps its original release filename and goes into the folder the current Add-on is loaded from by default. You can choose another folder. An existing ZIP with the same name and size is reused. You can retry a failed download. If the game is forced to close, you can remove any leftover `.nr-nexus.part` files manually. After the download completes, follow the steps below to install the update manually.
-- **Upgrade.** Exit the game and back up the current add-on, companion files and settings. Update `renodx-dlss5.addon64` and the entire `nexus-temporal/` folder together. Preserve the existing game SR DLL, configuration and licenses. Keep the NVIDIA NR runtime and follow step 5 if Nexus DLAA needs the bundled SR DLL. Check beside the EXE, in custom `AddonPath` locations and in other tools' managed folders to avoid loading two versions. Restart and verify the loaded add-on and runtime versions.
+- **Upgrade.** Exit the game and back up the current add-on, companion files and settings. Update `renodx-dlss5.addon64` and the entire `nexus-temporal/` folder together. Preserve the existing game SR DLL, configuration and licenses. Keep the NVIDIA NR runtime and follow step 5 if Unified DLSS SR or Nexus DLAA needs the bundled SR DLL. Check beside the EXE, in custom `AddonPath` locations and in other tools' managed folders to avoid loading two versions. Restart and verify the loaded add-on and runtime versions.
 - **Uninstall/restore:** Close the game and remove only the NR Nexus Add-on you installed. Back up or retain the independent library and per-game profiles; see [storage locations](#en-profile-details). Remove the runtime only if you added it and no other component needs it. Restore replaced files from backup; use the corresponding restore/uninstall controls for RHI-managed files. For rollback, restore matching Add-on and configuration backups, leaving other mods' files intact.
 
 ![Built-in update checks and downloads](images/ui/updates.webp)
@@ -67,7 +67,7 @@ The modern layout has **Quality**, **Multi-Pass**, **Frame generation**, **Diagn
 | Combine independent looks | Follow the [two-pass example](#en-two-pass-example) for models, looks and results. |
 | Reduce NR cost | Reduce passes, then compare [working resolution](#en-resolution); use [GPU A/B](#en-gpu-ab). |
 | Keep and switch favourites | Create a [custom profile](#en-presets), then export files or copy share text. |
-| Use the same DLSS settings across games | [Set up Unified DLSS SR](#en-unified-sr). |
+| Replace FSR/XeSS with DLSS, or adjust native DLSS | [Set up Unified DLSS SR](#en-unified-sr). |
 | Add FG to a game without active FG | [Turn on independent frame generation](#en-estimated-guides-and-fg). |
 | Smooth edges at the current output resolution | [Use Nexus DLAA](#en-estimated-guides-and-fg). |
 | Use the game's own FG or another FG tool | Keep its settings; check the NR route and FG status in [Diagnostics](#en-diagnostics). |
@@ -76,9 +76,9 @@ The modern layout has **Quality**, **Multi-Pass**, **Frame generation**, **Diagn
 | Start again | [Restore defaults](#en-reset), then enable the effects you want individually. |
 
 <a id="en-unified-sr"></a>
-#### Unified DLSS SR for FSR, XeSS and native DLSS
+#### Replace FSR or XeSS with DLSS, or adjust native DLSS
 
-**Off by default.** In **Quality → Processing & compatibility**, turn on **Unified DLSS SR**. Keep your chosen upscaler selected in the game. On supported paths, DLSS replaces FSR or XeSS and writes the image the game uses next. Native DLSS uses the game's existing call, with no extra upscaling pass. NR can stay off.
+**Off by default.** Install the compatible [`nvngx_dlss.dll` from the main ZIP](#en-install), then open **Quality → Processing & compatibility** and enable **Unified DLSS SR**. Leave FSR or XeSS selected in the game: on supported paths, Nexus runs DLSS instead and returns the upscaled image to the game. If you select native DLSS in the game, Nexus adjusts its preset and quality mode on the existing DLSS call. NR can stay off.
 
 - **DLSS SR preset** chooses a model hint. **Auto** keeps the original choice. Pick **J**, **K**, **L** or **M** to request a specific preset.
 - **DLSS SR mode** sets the quality mode sent to DLSS. **Auto** follows the game or the source upscaler’s scale. Change the game's own quality setting to change render resolution. Choosing **DLAA** here does not force native resolution.
@@ -90,12 +90,13 @@ The modern layout has **Quality**, **Multi-Pass**, **Frame generation**, **Diagn
 | Game setting | Supported paths and in-game checks |
 | --- | --- |
 | FSR 2 on DX11 or DX12 | DLSS took over in **The Bridge Curse: Road to Salvation** on both APIs. In **The Witcher 3** on DX12, FSR 2 stayed active. |
-| FidelityFX Upscale or XeSS on DX12 | DLSS took over for FSR Quality in the **Luto** title scene and for XeSS during gameplay in **The Witcher 3**. |
+| FSR through FidelityFX Upscale on DX12 | DLSS took over for FSR Quality in the **Luto** title scene. |
+| XeSS Super Resolution on DX12 | DLSS took over for XeSS during gameplay in **The Witcher 3**. |
 | Native DLSS | The same controls were tested in **The Witcher 3** and **Sword and Fairy 7** on DX12 and in **Stray** with Luma on DX11. Vulkan settings still need an in-game check. |
 
 **FSR 2 compatibility.** Nexus supports recognized public DX11 and DX12 backends for standalone FSR 2.0, 2.1 and 2.2. On DX11 it also supports one Unreal Engine FSR 2.0 implementation using Shader Model 5 (SM5), HDR, auto exposure, render-resolution motion vectors and a final RCAS sharpening pass. DLSS does not inherit the RCAS sharpening strength.
 
-Unsupported variants and unsuitable inputs keep the original upscaler. Startup frames can also use the original upscaler. Ray Reconstruction and frame generation have separate controls.
+DX11 XeSS and Vulkan upscaler replacement are unavailable. Unsupported variants and unsuitable inputs keep the original upscaler. Startup frames can also use the original upscaler. Ray Reconstruction and frame generation have separate controls.
 
 <a id="en-estimated-guides-and-fg"></a>
 #### Estimate missing inputs or turn on independent frame generation
@@ -138,13 +139,11 @@ On DX12, Nexus automatically matches the game’s motion and depth to the main v
 
 In **The Bridge Curse: Road to Salvation** on DX12, DLSS replaced FSR 2, NR used the game’s motion and depth, and independent Intel XeSS-FG (XeMFG) displayed generated frames using those inputs. Independent XeSS-FG also displayed generated frames using game motion and depth in **Sword and Fairy 7** on DX12 and **Stray** with Luma on DX11.
 
-In **Stray**, both XeSS-FG implementations tested sometimes left trails or gaps around characters in generated frames during fast camera turns. Turn off frame generation if this is distracting. A driver error on exit also occurred when using Luma DLSS without Nexus.
-
 If extra frames are missing, check **This window** and **Motion vectors**. Use windowed or borderless mode for XeSS-FG. In exclusive fullscreen, Nexus keeps the base frames. Even with in-game FG off, a game plug-in may still control presentation. For example, The Witcher 3 can keep its DLSS-G plug-in attached. Leave only one frame generator in control.
 
 **FG output FPS limit** sets one ceiling for base and generated frames together on independent AMD FSR, Intel XeSS-FG and NVIDIA VFG. At 4×, delivering 104 FPS takes 26 game frames per second. You can leave the game's limiter off. AMD FSR inserts at most one frame per base frame. Slow rendering or late generated frames can lower the displayed rate. Press Enter to save. Saving **0** clears the Nexus limit. Until you save a value, an older XeLL limit applies only to XeSS-FG. **Current output limit** shows which limiter is active when confirmed. The window’s measured FPS is shown separately.
 
-**Experimental XeSS-FG options for NVIDIA GPUs.** These two switches are available in [local builds with the optional files](../README.md#en-build). They are off by default and unavailable in v1.3.4 or earlier. Select **Intel XeSS-FG**, enable optical flow estimation and independent FG, then enable either switch or both and restart the game.
+**Experimental XeSS-FG options for NVIDIA RTX.** Both are included in the v1.4.0 add-on, off by default. The main ZIP omits their optional files: [build `xefg_cuda_layers.fatbin` for Tensor Core or stage the NVIDIA Streamline 2.14.16 DLSS-G/Reflex runtime](../README.md#en-build). Standard XeSS-FG needs neither. To try the experimental paths, select **Intel XeSS-FG**, enable independent FG and optical flow estimation, turn on the option you prepared, then restart the game.
 
 - **Tensor Core acceleration (experimental)** runs matching parts of XeSS-FG on Tensor Cores. It keeps the same model, input frames and pacing choice. Check this window’s activity message after interpolation starts. Missing or incompatible kernels leave the original path in use. A frame rate cap can hide a reduction in GPU time.
 - **Streamline pacing (experimental)** asks NVIDIA Streamline to schedule XeSS-FG frames using DLSS-G and Reflex. Nexus can supply estimated motion when the game has no upscaler or built-in FG. Leave other frame generators off. This path needs a compatible NVIDIA GPU, driver and window. An existing Streamline session or an scRGB/FP16 output can prevent it from starting. While connected, use the Nexus FPS limit. The legacy XeLL limit is inactive.
@@ -749,6 +748,8 @@ P0 Present diagnostics reproduces specific defects. Normally retain **SDR restor
 ROI, single HDR, 120 HDR Present and P0 capture produce extra data and can drop frames; use when needed. Coordinates must be nonnegative and sizes positive; HDR needs an active HDR route. Wait for completion; HDR sequences can be cancelled.
 
 <a id="en-reset-details"></a>
+For troubleshooting, close the game and set `EnableHooks=0` under `[RenoDX.DLSS5]` in `ReShade.ini`, then restart in **safe mode**. The Nexus menu remains available, while the game uses its own rendering and upscaler, including FSR 2 on DX11. Normal startup is unchanged.
+
 Full reset retains support policies EnableHooks/DX11Source/ForeignNr, exception NRSdrBlackRestore and unknown keys; check these separately for a specific issue. Review [privacy](#en-diagnostics) before sharing reports.
 
 [English contents](#contents) · [中文目录](#zh-contents) · [Back to README](../README.md)
@@ -772,15 +773,15 @@ Full reset retains support policies EnableHooks/DX11Source/ForeignNr, exception 
 <a id="zh-install"></a>
 ### 安装、升级与卸载
 
-需要 Windows x64。请核对[显卡与驱动要求](../README.md#zh-gpu)。Windows x64 主包包含从源码构建的 x64 ReShade 6.8.0 完整 Add-on 版、Nexus 插件、`nexus-temporal/` 依赖（含 NVIDIA VFG 运行库和模型）及 Nexus DLAA 所用的 DLSS SR DLL。完整 Add-on 和注入可能触发反作弊，仅用于允许修改的单机环境。
+需要 Windows x64。请核对[显卡与驱动要求](../README.md#zh-gpu)。Windows x64 主包包含从源码构建的 x64 ReShade 6.8.0 完整 Add-on 版、Nexus 插件、`nexus-temporal/` 依赖（含 NVIDIA VFG 运行库和模型）及 DLSS 超分和 Nexus DLAA 所需的 `nvngx_dlss.dll`。完整 Add-on 和注入可能触发反作弊，仅用于允许修改的单机环境。
 
 #### 安装 ReShade 和 NR Nexus
 
 1. 关闭游戏，备份已有插件、ReShade 配置和 DLL。下载 [最新正式版 Windows x64 主包](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest#release-assets)，找到游戏实际运行的 EXE，可能在 `Binaries/Win64` 等子目录。
-2. **DX11 或 DX12** 首次安装、且没有图形代理时，将包内 **`dxgi.dll`** 放在实际 EXE 旁，保留文件名。已有代理、ReShade 或 OptiScaler 则保留原装法，核对兼容 API 18 的完整 Add-on 支持和实际路径，避免重复加载。**Vulkan** 沿用兼容安装，或用[官方完整 Add-on 安装程序](https://reshade.me/)选择 Vulkan；不能改名套用包内 DLL。
+2. **DX11 或 DX12** 首次安装、未安装 ReShade 或 OptiScaler，且 EXE 旁没有 `dxgi.dll` 时，把包内 **`dxgi.dll`** 原名放到实际 EXE 旁。已安装 ReShade 或 OptiScaler 时沿用原装法，核对兼容 API 18 的完整 Add-on 支持和实际路径，避免重复加载。**Vulkan** 沿用兼容安装，或用[官方完整 Add-on 安装程序](https://reshade.me/)选择 Vulkan；不能改名套用包内 DLL。
 3. 将 `renodx-dlss5.addon64` 和整个 `nexus-temporal/` 放到 ReShade 实际加载的 Add-on 目录。已配置 `AddonPath` 时用该路径，否则用实际 EXE 目录。保留随包许可文件。
 4. **用于神经渲染：** 没有兼容 NR runtime 时，另行下载 [同一版本的独立 DLSS NR 运行库 ZIP](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest#release-assets)。将 `nvngx_dlssnr.dll` 保留原名放到插件旁或游戏 EXE 旁。主包不含此面向 RTX 20–50 系列的社区 runtime。
-5. **用于 Nexus 光流 DLAA：** 使用插件旁已有兼容的 `nvngx_dlss.dll`；没有时可放入包内文件，保留游戏自带 SR DLL。它不是 `nvngx_dlssnr.dll`。
+5. **用于 DLSS 超分或 Nexus 光流 DLAA：** 如果插件旁没有兼容的 `nvngx_dlss.dll`，从主包根目录复制该文件到插件旁。不要重命名或覆盖游戏已有 DLL。神经渲染用的是第 4 步另行提供的 `nvngx_dlssnr.dll`。
 6. 按 **Home → Add-ons → NR Nexus** 打开菜单。需要补足运动矢量、使用 Nexus DLAA 或依赖估算的补帧时，开启**光流估算**。到**版本与关于／诊断**核对版本及 Runtime，按 **F11** 查看 NR 和补帧状态。[快速上手](#zh-start)
 
 由 RHI 管理安装时，使用其备份或恢复功能，并核对实际游戏 EXE 与 `AddonPath`。将重复的 NR 插件移出生效目录。[RHI 指南](https://github.com/RankFTW/RHI/blob/main/docs/DETAILED_GUIDE.md)
@@ -792,7 +793,7 @@ Full reset retains support policies EnableHooks/DX11Source/ForeignNr, exception 
   1. 在 NR Nexus 打开**版本与关于**，经典布局在面板底部，现代布局在**高级 → 开发与维护**。在这里手动检查新版，查看当前版本、最新正式版、发布时间（UTC）和基础排版的发布说明。也可查看原始 Markdown 或打开发行页。
   2. 默认在游戏启动时自动检查。检查成功后 24 小时内、失败后 1 小时内，再启动时会跳过自动检查。关闭此选项只影响后续自动请求，仍可手动检查。
   3. 有新版时，从这里下载 ZIP 并查看进度。ZIP 保留发行文件名，默认保存到当前插件所在的 Add-on 目录，也可自选文件夹。同名且大小一致的 ZIP 会直接复用，下载失败可重试。强制退出后留下的 `.nr-nexus.part` 文件可手动清理。下载完成后，按下方升级步骤手动安装。
-- **升级。** 退出游戏，备份现有插件、配套文件和设置。一起更换 `renodx-dlss5.addon64` 与整个 `nexus-temporal/`。保留已有游戏 SR DLL、NVIDIA NR Runtime、配置及许可。使用 Nexus DLAA 时按第 5 步核对 SR DLL。检查 EXE 旁、自定义 `AddonPath` 和其他工具管理目录，避免同时加载两个版本。重启后核对实际加载的插件和 Runtime 版本。
+- **升级。** 退出游戏，备份现有插件、配套文件和设置。一起更换 `renodx-dlss5.addon64` 与整个 `nexus-temporal/`。保留已有游戏 SR DLL、NVIDIA NR Runtime、配置及许可。使用统一 DLSS 超分或 Nexus DLAA 时，按第 5 步核对 SR DLL。检查 EXE 旁、自定义 `AddonPath` 和其他工具管理目录，避免同时加载两个版本。重启后核对实际加载的插件和 Runtime 版本。
 - **卸载／恢复：** 关闭游戏，仅移除本次安装的 NR Nexus Add-on；独立的方案库与每游戏方案需自行备份或保留，见[存储位置](#zh-profile-details)。只有本次添加且无其他组件使用时才移除 Runtime；被替换文件用备份恢复，RHI 管理的文件优先通过对应恢复／卸载功能处理。需要回退时同时恢复匹配的插件与配置，不删除其他模组的文件。
 
 ![内置更新检查与下载](images/ui/updates-zh.webp)
@@ -818,7 +819,7 @@ Full reset retains support policies EnableHooks/DX11Source/ForeignNr, exception 
 | 混搭两种独立外观 | 按[两层实例](#zh-two-pass-example)分别设置模型、外观和结果。 |
 | 降低 NR 开销 | 先减少层数，再比较[工作分辨率](#zh-resolution)；使用 [GPU A/B](#zh-gpu-ab)。 |
 | 保留并切换喜欢的设置 | 创建[自定义方案](#zh-presets)，需要分享时导出文件或复制分享文本。 |
-| 让不同游戏共用 DLSS 设置 | [设置统一 DLSS 超分](#zh-unified-sr)。 |
+| 将 FSR／XeSS 换成 DLSS，或调整原生 DLSS | [开启统一 DLSS 超分](#zh-unified-sr)。 |
 | 给没有启用补帧的游戏加补帧 | [开启独立帧生成](#zh-estimated-guides-and-fg)。 |
 | 在当前输出分辨率平滑边缘 | [使用 Nexus DLAA](#zh-estimated-guides-and-fg)。 |
 | 沿用游戏或其他工具的补帧 | 保留原有设置，在[诊断](#zh-diagnostics)查看 NR 路径和补帧状态。 |
@@ -827,9 +828,9 @@ Full reset retains support policies EnableHooks/DX11Source/ForeignNr, exception 
 | 调乱后重新开始 | 使用[恢复默认](#zh-reset)，再逐项启用需要的效果。 |
 
 <a id="zh-unified-sr"></a>
-#### 为 FSR、XeSS 和原生 DLSS 统一设置 DLSS 超分
+#### 用 DLSS 替换 FSR／XeSS，或调整游戏原生 DLSS
 
-**默认关闭。** 在**画质 → 处理与兼容性**开启**统一 DLSS 超分**，保留游戏内选用的超分方式。在支持的游戏中，DLSS 会代替 FSR 或 XeSS，将结果写入游戏后续读取的图像。游戏原生 DLSS 沿用原来的调用，只执行一次超分。关闭 NR 也能使用。
+**默认关闭。** 先按[安装说明](#zh-install)备好主包内的 `nvngx_dlss.dll`，再到**画质 → 处理与兼容性**开启**统一 DLSS 超分**。游戏里仍选 FSR 或 XeSS：在支持的路径上，Nexus 改由 DLSS 超分，并把结果交给游戏后续使用。如果游戏本来就选了原生 DLSS，可以在 Nexus 调整它的预设和画质档位，沿用游戏原来的 DLSS 调用。关闭 NR 也能使用。
 
 - **DLSS 超分预设**用于选择模型。**自动**保留原选项，也可以指定 **J、K、L 或 M**。
 - **DLSS 超分档位**决定传给 DLSS 的画质档位。**自动**沿用游戏选择或根据原超分比例匹配。要改变渲染分辨率，请调游戏自己的画质档位。在这里选 **DLAA** 不会强制游戏按原生分辨率渲染。
@@ -841,12 +842,13 @@ Full reset retains support policies EnableHooks/DX11Source/ForeignNr, exception 
 | 游戏内设置 | 支持范围和实测结果 |
 | --- | --- |
 | DX11 或 DX12 下的 FSR 2 | 《女鬼桥：开魂路》在两种接口下均已由 DLSS 接管。《巫师 3》在 DX12 下选用 FSR 2 时仍由 FSR 执行。 |
-| DX12 下的 FidelityFX Upscale 或 XeSS | DLSS 已在《Luto》标题场景接管 FSR 质量档，在《巫师 3》游戏场景接管 XeSS。 |
+| DX12 下通过 FidelityFX Upscale 调用的 FSR | DLSS 已在《Luto》标题场景接管 FSR 质量档。 |
+| DX12 下的 XeSS 超分 | DLSS 已在《巫师 3》游戏场景接管 XeSS。 |
 | 原生 DLSS | 同一套设置已在 DX12 的《巫师 3》《仙剑奇侠传七》和 DX11 使用 Luma 的《迷失》中实测。Vulkan 设置仍待实机核验。 |
 
 **FSR 2 兼容范围。** Nexus 支持独立版 FSR 2.0、2.1 和 2.2 中已识别的公开 DX11、DX12 后端。DX11 还支持虚幻引擎中一种特定的 FSR 2.0 实现，使用 Shader Model 5（SM5）、HDR、自动曝光和渲染分辨率的运动矢量，最后执行 RCAS 锐化。DLSS 不继承原有的 RCAS 锐化强度。
 
-遇到未适配的变体或不兼容的输入时，游戏继续使用原超分。启动期间也可能暂时使用原超分。光线重建和补帧各有独立设置。
+DX11 XeSS 和 Vulkan 暂不支持替换超分。遇到未适配的变体或不兼容的输入时，游戏继续使用原超分。启动期间也可能暂时使用原超分。光线重建和补帧各有独立设置。
 
 <a id="zh-estimated-guides-and-fg"></a>
 #### 使用估算输入或开启独立帧生成
@@ -889,13 +891,11 @@ DX12 下，Nexus 会自动将游戏提供的运动矢量和深度与主画面匹
 
 《女鬼桥：开魂路》在 DX12 下已由 DLSS 接管 FSR 2，NR 使用了游戏提供的运动矢量和深度，独立 Intel XeSS-FG（XeMFG）也用这两项输入生成并显示了插帧。在 DX12 的《仙剑奇侠传七》和 DX11 使用 Luma 的《迷失》中，独立 XeSS-FG 也已用游戏的运动矢量和深度生成并显示插帧。
 
-在**《迷失》**中快速转动镜头时，两种实测的 XeSS-FG 实现都可能让插帧中的角色边缘出现拖影或缺损。若影响观感，可关闭补帧。使用 Luma DLSS 且未加载 Nexus 时，也曾在退出游戏时出现驱动异常。
-
 如果没有补帧，请查看**当前窗口**和**运动矢量**。使用 XeSS-FG 时请选窗口或无边框模式，独占全屏时 Nexus 保留基础帧。即使关闭了游戏内补帧，游戏插件仍可能负责出画。例如《巫师 3》的 DLSS-G 插件可能继续占用交换链。请只让一个补帧引擎负责出画。
 
 **补帧输出上限（FPS）**设置基础帧和生成帧的合计上限，适用于独立 AMD FSR、Intel XeSS-FG 和 NVIDIA VFG。选 4× 并填 104 FPS，每秒 26 张游戏基础帧即可供满，游戏自带的限帧可以关闭。AMD FSR 每张基础帧最多补一张。渲染跟不上或插帧晚到时，实际出屏帧率会更低。按 Enter 保存，保存 **0** 可解除 Nexus 限帧。在这里保存数值前，旧 XeLL 上限仍只适用于 XeSS-FG。**本局输出上限**在确认后显示实际限帧方，窗口实测帧率另行显示。
 
-**NVIDIA 显卡的 XeSS-FG 实验选项。** 这两项开关在[备齐可选文件的本地构建](../README.md#zh-build)中可用，默认关闭，v1.3.4 及更早版本不含这两项功能。选择 **Intel XeSS-FG**，开启光流估算和独立补帧，再按需开启其中一项或两项，重启游戏生效。
+**NVIDIA RTX 的 XeSS-FG 实验选项。** v1.4.0 插件包含这两个开关，默认关闭。主包不含可选组件：[在本地编译 Tensor Core 所需的 `xefg_cuda_layers.fatbin`，或准备 NVIDIA Streamline 2.14.16 的 DLSS-G／Reflex 运行库](../README.md#zh-build)。普通 XeSS-FG 不需要这两项；尝试实验功能时，选择 **Intel XeSS-FG**，开启独立补帧和光流估算，再打开已备齐组件的功能，重启游戏生效。
 
 - **Tensor Core 加速（实验性）**让 Tensor Core 执行 XeSS-FG 中匹配的部分运算，沿用原模型、输入帧和排帧选择。开始补帧后，可查看当前窗口的运算提示。缺少内核或不兼容时沿用原路径。触及帧率上限时，GPU 耗时降低也可能看不到帧率提升。
 - **Streamline 排帧（实验性）**由 NVIDIA Streamline 通过 DLSS-G 和 Reflex 调度 XeSS-FG 生成的帧。即使游戏没有原生上采样或补帧，Nexus 也可提供估算运动。请关闭其他补帧功能。此路径需要兼容的 NVIDIA 显卡、驱动和窗口。已有 Streamline 会话或 scRGB／FP16 输出可能阻止接入。连接期间请使用 Nexus 限帧，旧版 XeLL 限帧停用。
@@ -1500,6 +1500,8 @@ P0 Present diagnostics 用于复现具体缺陷。日常保留 **SDR 恢复 Off�
 ROI、单次 HDR、120 次 HDR Present 和 P0 捕获生成额外数据，可能掉帧，按需使用。坐标非负、尺寸正，HDR 捕获需活动 HDR 路径；等状态完成，可取消 HDR 序列。
 
 <a id="zh-reset-details"></a>
+排查兼容问题时，先关闭游戏，在 `ReShade.ini` 的 `[RenoDX.DLSS5]` 下设置 `EnableHooks=0`，再启动游戏进入**安全模式**。Nexus 菜单仍可打开，游戏继续使用自己的渲染和超分，DX11 下也保留游戏原有的 FSR 2。正常启动不受影响。
+
 全部恢复保留启动支持策略 EnableHooks／DX11Source／ForeignNr、兼容例外 NRSdrBlackRestore 和未识别键，需按具体故障单独检查。分享报告前按[隐私说明](#zh-diagnostics)复查。
 
 [中文目录](#zh-contents) · [English contents](#contents) · [返回 README](../README.md)

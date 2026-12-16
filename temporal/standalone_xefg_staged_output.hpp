@@ -475,7 +475,7 @@ class StagedOutput {
   // Admission must publish the index before its FIFO hands it to the worker.
   HRESULT BeginSnapshot(IDXGISwapChain4* physical, UINT index, Transfer* transfer,
                         PhysicalOutput* output, const void* writer, HANDLE deadline = nullptr,
-                        const BaseFrame* retained_base = nullptr) noexcept {
+                        const BaseFrame* retained_base = nullptr, bool gpu_ordered = false) noexcept {
     BaseFrame source;
     if (retained_base != nullptr) {
       if (retained_base->image == nullptr || (retained_base->ready_value != 0 && retained_base->ready_fence == nullptr)) {
@@ -493,7 +493,8 @@ class StagedOutput {
       source.ready_value = snapshot.write_retire;
       retained_base = &source;
     }
-    return BeginCopy(physical, index, transfer, output, writer, retained_base, index, snapshot_stopped_, CopyMode::QUEUED, deadline);
+    return BeginCopy(physical, index, transfer, output, writer, retained_base, index, snapshot_stopped_,
+                     gpu_ordered ? CopyMode::FENCE_ORDERED : CopyMode::QUEUED, deadline);
   }
 
   // The sole worker seals a complete presentation batch after Present. Its
@@ -597,7 +598,7 @@ class StagedOutput {
   }
 
  private:
-  enum class CopyMode { QUEUED, RELAY_BLOCKING, RELAY_NONBLOCKING };
+  enum class CopyMode { QUEUED, FENCE_ORDERED, RELAY_BLOCKING, RELAY_NONBLOCKING };
 
   // State lock held. Keep an unsignalled write on the producer drain path.
   HRESULT SignalSnapshotWrite() noexcept {
@@ -615,7 +616,7 @@ class StagedOutput {
     if (transfer == nullptr) return E_POINTER;
     if (output != nullptr && !output->CanPresent(writer)) return S_FALSE;
     const bool snapshot = snapshot_index != UINT_MAX;
-    const bool relay = mode != CopyMode::QUEUED;
+    const bool relay = mode == CopyMode::RELAY_BLOCKING || mode == CopyMode::RELAY_NONBLOCKING;
     const auto end = copies_.begin() + copy_count_;
     auto copy = end;
     for (;;) {
@@ -668,7 +669,7 @@ class StagedOutput {
     auto* image = (base != nullptr ? base->image.Get() : source->image.Get());
     auto* ready_fence = (base != nullptr ? base->ready_fence.Get() : handoff_fence_.Get());
     const auto ready_value = (base != nullptr ? base->ready_value : source->handoff);
-    if (ready_value != 0 && !relay) {
+    if (ready_value != 0 && mode == CopyMode::QUEUED) {
       // Submit to the physical queue once this producer is ready. Waiting here
       // keeps an unresolved handoff out of the display scheduler.
       if (const auto hr = WaitForFence(ready_fence, ready_value, cancelled, deadline); hr != S_OK) return hr;
@@ -716,6 +717,11 @@ class StagedOutput {
 #endif
     if (const auto hr = commands_->Close(); FAILED(hr)) return fail(hr);
 
+    if (mode == CopyMode::FENCE_ORDERED && ready_value != 0) {
+      // For Streamline this is the client Present queue. Its fence orders
+      // the copy of B and SDK access to all earlier Intel snapshots.
+      if (const auto hr = display_->Wait(ready_fence, ready_value); FAILED(hr)) return fail(hr);
+    }
     if (relay && producer_ != nullptr) {
       // The SDK completed submission of its writes before this callback. Keep
       // the dependency on the queues so DO_NOT_WAIT never waits for GPU work.

@@ -2130,6 +2130,10 @@ class SwapChain final : public IDXGISwapChain4 {
       bool can_pace = false;
       ConfirmedOutputPacing::Release high_plan;
       Timing::ReleaseTime plan;
+      // A confirmed Intel group queues its final snapshot signal after
+      // all generated images. Streamline can take the batch now and wait
+      // on that GPU dependency rather than on the output thread.
+      const bool gpu_ordered_snapshot = streamline != nullptr && ingress_base == nullptr && item.snapshot.has_value();
       [[maybe_unused]] int64_t snapshot_wait_begin = 0;
       const auto expired = [&](int64_t when) noexcept {
         return high_plan.discard || (can_pace && (timing_->Cancelled() || (high_plan.expires != 0 && when > high_plan.expires)));
@@ -2159,7 +2163,7 @@ class SwapChain final : public IDXGISwapChain4 {
             }
           }
         }
-        if (result == S_OK && ingress_base == nullptr) {
+        if (result == S_OK && ingress_base == nullptr && !gpu_ordered_snapshot) {
           result = staged_.WaitForSnapshot(*item.snapshot, deadline);
           discard = confirmed_interpolation && result == S_FALSE;
         }
@@ -2186,7 +2190,8 @@ class SwapChain final : public IDXGISwapChain4 {
         // copy can run during the cadence wait, and the physical Present is
         // ordered after the copy on the same DIRECT queue.
         if (item.snapshot.has_value()) {
-          result = staged_.BeginSnapshot(physical_.Get(), *item.snapshot, &transfer, output, this, software_deadline, ingress_base);
+          result = staged_.BeginSnapshot(physical_.Get(), *item.snapshot, &transfer, output, this,
+                                         software_deadline, ingress_base, gpu_ordered_snapshot);
           if (software_release && transfer.allocator_wait_begin) {
             software_->ObserveWait(SoftwareFlipQueue::WaitOwner::DISPLAY_ALLOCATOR, item.sequence, item.epoch,
                                    transfer.allocator_dependency, transfer.allocator_wait_begin, transfer.allocator_wait_end);
@@ -2492,6 +2497,7 @@ class SwapChain final : public IDXGISwapChain4 {
             TraceLoggingInt64(confirmed_batch.source_entry, "SourceEntryQpc"),
             TraceLoggingInt64(confirmed_batch.period, "SourcePeriodQpc"),
             TraceLoggingInt64(snapshot_wait_begin, "SnapshotWaitBeginQpc"),
+            TraceLoggingBool(gpu_ordered_snapshot, "SnapshotGpuOrdered"),
             TraceLoggingBool(pressure, "ReceivePressure"),
             TraceLoggingInt64(high_plan.expires, "ExpiryQpc"),
             TraceLoggingBool(discard, "DiscardedInterpolation"),

@@ -388,6 +388,37 @@ void Run(const Check& check) {
 
   {
     Output output;
+    Microsoft::WRL::ComPtr<ID3D12Fence> held_producer;
+    const auto release = [](ID3D12Fence* gate) { gate->Signal(1); };
+    std::unique_ptr<ID3D12Fence, decltype(release)> release_producer(nullptr, release);
+    if (!require(output.Initialize(fixture.application_queue.Get(), fixture.display_queue.Get(), chain,
+                                   description.BufferCount, count) == S_OK
+                     && SUCCEEDED(fixture.graphics_device->CreateFence(0, D3D12_FENCE_FLAG_NONE,
+                                                                       IID_PPV_ARGS(&held_producer))),
+                 "prepare a real blocked staging producer")) return;
+    release_producer.reset(held_producer.Get());
+    UINT image = 0;
+    Output::Transfer transfer;
+    if (!require(SUCCEEDED(fixture.application_queue->Wait(held_producer.Get(), 1))
+                     && output.AdmitSnapshot(false, &slot, &ready, &image) == S_OK,
+                 "snapshot accepted while Intel's producer queue has not completed")) return;
+    auto enqueued = std::async(std::launch::async, [&] {
+      return output.BeginSnapshot(chain, image, &transfer, nullptr, nullptr, nullptr, nullptr, true);
+    });
+    const bool early = enqueued.wait_for(std::chrono::seconds(1)) == std::future_status::ready;
+    const bool held = early && output.WaitForPresentation(0) == DXGI_ERROR_WAIT_TIMEOUT;
+    release_producer.reset();
+    if (!require(enqueued.get() == S_OK && early && held,
+                 "Streamline client Present can queue its copy without reading the unfinished snapshot")) return;
+    if (!require(output.SealPresentation(&transfer, nullptr, 0, {}) == S_OK,
+                 "seal the GPU-ordered Streamline batch")) return;
+    output.ReleaseSnapshot(image, transfer.fence_value);
+    if (!require(Await([&] { return output.DisplayIdle(); }) && output.SnapshotWritable(count),
+                 "a successful producer release retires the copy and reopens all slots")) return;
+  }
+
+  {
+    Output output;
     const auto release = [](Fixture* owner) { owner->block_old->Signal(6); };
     std::unique_ptr<Fixture, decltype(release)> gate(&fixture, release);
     UINT image = 0;

@@ -3540,7 +3540,14 @@ class NexusStreamlineSession final : public temporal_backend::standalone_xefg::s
 #endif
         const auto result = host.Create(directory_, factory, queue, window, description, fullscreen, restrict_output, &proxy,
             report, dlss_mfg, recording.Get());
-        if (FAILED(result)) return result;
+        if (FAILED(result)) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+          Log(reshade::log::level::warning, std::string("Streamline output creation failed at ")
+              + host.LastStage() + " sl=" + std::to_string(static_cast<int>(host.LastResult()))
+              + " hr=" + std::to_string(static_cast<int>(result)));
+#endif
+          return result;
+        }
       }
       // slSetD3DDevice loads the NGX core. No feature has been enabled yet.
       // Publish the chain only if the existing NGX interception can route
@@ -3575,10 +3582,16 @@ class NexusStreamlineSession final : public temporal_backend::standalone_xefg::s
     }
   }
 
-  // runtime_mutex protects the handoff. A shared NGX feature must outlive
-  // its command lists but be released *before* the SL host calls slShutdown.
+  // runtime_mutex protects this lease. Private slShutdown tears down the
+  // process NGX core, including DLSS handles still held by the game's SL.
+  static bool NeedsGameCoreLocked() noexcept {
+    const auto game = temporal_backend::sl_game::game.load(std::memory_order_acquire);
+    return game && game->images[temporal_backend::sl_game::COMMON]
+        && (game_dlss_releases_in_flight || !create_contracts.empty());
+  }
+
   static std::shared_ptr<Session> TakeRetiring() noexcept {
-    if (!retiring_) return {};
+    if (!retiring_ || NeedsGameCoreLocked()) return {};
     return std::move(std::exchange(retiring_, nullptr)->keep_alive_);
   }
 
@@ -3594,17 +3607,19 @@ class NexusStreamlineSession final : public temporal_backend::standalone_xefg::s
       LogRecordedWorkBlockers("Streamline close", blockers);
     });
 #endif
-    if (teardown_pending.load(std::memory_order_acquire) || teardown_owned.load(std::memory_order_acquire)) {
-      const auto result = Disable();
-      if (FAILED(result)) return result;
+    const auto result = Disable();
+    if (FAILED(result)) return result;
+    {
       RuntimeLock lock(runtime_mutex);
-      if (parameter_runtime_via_core.load() || std::ranges::any_of(retired_nr_features,
-              [](const RetiredNrFeature& feature) { return feature.via_core; })) {
+      const bool nr_drain = teardown_pending.load(std::memory_order_acquire) || teardown_owned.load(std::memory_order_acquire);
+      const bool nr_lease = nr_drain && (parameter_runtime_via_core.load() || std::ranges::any_of(retired_nr_features,
+          [](const RetiredNrFeature& feature) { return feature.via_core; }));
+      if (nr_lease || NeedsGameCoreLocked()) {
         // Host::Create already enforces a single live private SL instance.
         keep_alive_ = weak_from_this().lock();
         if (!keep_alive_) return E_UNEXPECTED;
         retiring_ = this;
-        Log(reshade::log::level::info, "Streamline output disabled; retaining NGX until NR releases its core features");
+        Log(reshade::log::level::info, "Streamline output disabled; retaining NGX until NR and game DLSS release their core features");
         return S_OK;
       }
     }
@@ -3628,6 +3643,22 @@ class NexusStreamlineSession final : public temporal_backend::standalone_xefg::s
   const std::filesystem::path directory_;
   const bool native_inference_;
 };
+
+inline void FinishStreamlineGameRelease(bool released) noexcept {
+  std::shared_ptr<temporal_backend::standalone_xefg::streamline::Session> retiring;
+  {
+    RuntimeLock lock(runtime_mutex);
+    --game_dlss_releases_in_flight;
+    if (!released || teardown_pending.load(std::memory_order_acquire)
+        || shutting_down.load(std::memory_order_acquire)) return;
+    retiring = NexusStreamlineSession::TakeRetiring();
+  }
+  if (retiring) {
+    const auto result = retiring->Session::Close();
+    Log(SUCCEEDED(result) ? reshade::log::level::info : reshade::log::level::error,
+        SUCCEEDED(result) ? "Streamline output closed after game DLSS" : "Streamline shutdown failed after game DLSS");
+  }
+}
 
 inline temporal_backend::WindowResult CreateStandaloneDlssMfg(
     const temporal_backend::CreateWindowDx12* info, void** owner, IDXGISwapChain4** output) noexcept {

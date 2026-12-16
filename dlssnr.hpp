@@ -27324,6 +27324,11 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureCSlot(
   return result;
 }
 
+// Under runtime_mutex. The source record is removed before calling NGX;
+// slShutdown must also wait for that original ReleaseFeature to return.
+inline uint32_t game_dlss_releases_in_flight = 0;
+inline void FinishStreamlineGameRelease(bool released) noexcept;
+
 template <int Slot>
 inline NVSDK_NGX_Result NVSDK_CONV HookedReleaseFeatureSlot(NVSDK_NGX_Handle* handle) {
   ngx_entry_release[Slot].fetch_add(1, std::memory_order_relaxed);
@@ -27331,6 +27336,7 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedReleaseFeatureSlot(NVSDK_NGX_Handle* ha
       reinterpret_cast<decltype(&NVSDK_NGX_D3D12_ReleaseFeature)>(ngx_slot_real[Slot].release));
   if (temporal_backend::standalone_xefg::streamline::Provider::OnRelease(handle, Slot)) return real(handle);
   bool foreign_last_feature = false;
+  bool game_dlss_release = false;
   // Spans real(): a plugin copy's release forwarding into the core copy is
   // recorded once, by the outermost entry (NgxNesting).
   const NgxNesting nesting(&ngx12_call_depth);
@@ -27348,10 +27354,18 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedReleaseFeatureSlot(NVSDK_NGX_Handle* ha
         native_fg_result.store(fg::Result::NOT_SERVED, std::memory_order_release);
         native_fg_marker.store(nullptr, std::memory_order_release);
       }
+      if (create_contracts.contains(handle)) {
+        const auto game = temporal_backend::sl_game::game.load(std::memory_order_acquire);
+        if (game && game->images[temporal_backend::sl_game::COMMON]) {
+          ++game_dlss_releases_in_flight;
+          game_dlss_release = true;
+        }
+      }
       foreign_last_feature = ForgetSourceHandleLocked(handle);
     }
   }
   const NVSDK_NGX_Result release_result = real(handle);
+  if (game_dlss_release) FinishStreamlineGameRelease(NVSDK_NGX_SUCCEED(release_result));
   // P4 A2 (row 25 gap 2, PLAN_DX11_V68.md 4.5): in a FOREIGN session
   // (D3D11-presenting; no D3D12 swapchain will ever exist to trigger
   // OnDestroySwapchain's D3D12 gate) the last DLSS feature release on the

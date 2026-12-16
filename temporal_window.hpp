@@ -3480,8 +3480,8 @@ class NexusStreamlineSession final : public temporal_backend::standalone_xefg::s
                                      public std::enable_shared_from_this<NexusStreamlineSession> {
  public:
   NexusStreamlineSession(std::filesystem::path directory, bool native_inference, bool device_scoped, bool allow_game)
-      : directory_(std::move(directory)), native_inference_(native_inference), device_scoped_(device_scoped),
-        allow_game_(allow_game) {}
+      : Session(allow_game && !native_inference), directory_(std::move(directory)), native_inference_(native_inference),
+        device_scoped_(device_scoped), allow_game_(allow_game) {}
 
   static std::shared_ptr<NexusStreamlineSession> Acquire(const std::filesystem::path& directory,
       ID3D12CommandQueue* queue, bool native_inference, bool device_scoped, bool allow_game) {
@@ -3767,7 +3767,8 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
     const temporal_backend::CreateWindowDx12* window, void** owner, IDXGISwapChain4** output,
     StandaloneXeFGHandoff handoff, bool dlss_mfg,
     temporal_backend::standalone_xefg_output::BridgeCopyOrder* dx11_copy_order = nullptr,
-    temporal_backend::standalone_xefg_present::ResolveInputs resolve = &ResolveStandaloneXeFGInputs) noexcept {
+    temporal_backend::standalone_xefg_present::ResolveInputs resolve = &ResolveStandaloneXeFGInputs,
+    bool native_render_queue = false) noexcept {
   using namespace temporal_backend;
   const bool managed_handoff = handoff == StandaloneXeFGHandoff::DX11 || handoff == StandaloneXeFGHandoff::DX12;
   const bool dx11 = handoff == StandaloneXeFGHandoff::DX11 || handoff == StandaloneXeFGHandoff::DX11_LEGACY;
@@ -3921,8 +3922,7 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
           .streamline_presentation = dlss_mfg || (fg::input::route.Selected() != fg::input::Source::DLSS_G
               && standalone_xefg_streamline.load(std::memory_order_relaxed)),
           .require_streamline = dlss_mfg,
-          .queue_after_game_render = dlss_mfg && handoff == StandaloneXeFGHandoff::DX12
-              && resolve == &ResolveStandaloneXeFGInputs};
+          .queue_after_game_render = dlss_mfg && native_render_queue};
     if (dlss_mfg) {
       if (!managed_handoff || !bind_application_latency) return WindowResult::INVALID_INPUT;
       options.read_output_fps = nullptr;
@@ -4022,7 +4022,8 @@ inline temporal_backend::WindowResult CreateStandaloneXeFGForOutput(
   constexpr bool dx11 = Handoff == StandaloneXeFGHandoff::DX11 || Handoff == StandaloneXeFGHandoff::DX11_LEGACY;
   auto* const copy_order = (dx11 && standalone_xefg_dx11_copy_order.load(std::memory_order_relaxed)
                                 ? &bridge.xefg_copy_order : nullptr);
-  return CreateStandaloneXeFG(window, owner, output, Handoff, DlssMfg, copy_order);
+  return CreateStandaloneXeFG(window, owner, output, Handoff, DlssMfg, copy_order, &ResolveStandaloneXeFGInputs,
+                             Handoff == StandaloneXeFGHandoff::DX12);
 }
 
 inline constexpr temporal_backend::WindowFunctionsDx12 kStandaloneXeFGWindowFunctions{

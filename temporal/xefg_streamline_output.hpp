@@ -83,6 +83,8 @@ struct Submission {
 // before handing the HWND to a base-only receiver or resizing the chain.
 class Session : public standalone_xefg_output::PresentationProxy {
  public:
+  explicit Session(bool ordered_snapshot_queue = false) noexcept : ordered_snapshot_queue_(ordered_snapshot_queue) {}
+  bool UsesOrderedSnapshotQueue() const noexcept { return ordered_snapshot_queue_; }
   bool Unavailable() const noexcept { return unavailable_.load(std::memory_order_acquire); }
 
   HRESULT BeginFrame(uint64_t epoch, uint64_t sequence, bool before_input = true) noexcept {
@@ -175,6 +177,7 @@ class Session : public standalone_xefg_output::PresentationProxy {
   }
 
  private:
+  const bool ordered_snapshot_queue_;
   std::atomic_bool unavailable_{false};
 };
 

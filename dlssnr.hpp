@@ -36988,27 +36988,42 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   const bool external = panel::IsExternalOwner(actual.owner) && !game_input;
   if (!game_input) DrawTemporalGuideEstimationToggle(text);
   const bool estimation = TemporalGuideEstimationEnabled();
-  if (vulkan_output && !external && !game_input) {
-    constexpr const char* kVulkanEngines[] = {
-        panel::EngineLabel(panel::Engine::AMD_FSR), panel::EngineLabel(panel::Engine::NVIDIA_DLSS_MFG)};
-    // Legacy Vulkan profiles stored the DXGI Intel default but always used FSR.
-    const uint32_t values[] = {settings.engine.requested == static_cast<uint32_t>(panel::Engine::INTEL_XEFG)
-            ? settings.engine.requested : static_cast<uint32_t>(panel::Engine::AMD_FSR),
-        kDlssMfgEngine};
-    ChoiceSetting(text, kSetIndependentDxgiBackend, "FG engine", kVulkanEngines,
-        "The change takes effect after restarting the game.", {}, values);
-  } else if (!vulkan_output && !external) {
-    constexpr const char* kIndependentFgEngines[] = {
-        panel::EngineLabel(panel::Engine::INTEL_XEFG), panel::EngineLabel(panel::Engine::NVIDIA_DLSS_MFG),
-        panel::EngineLabel(panel::Engine::NVIDIA_VFG),
-        panel::EngineLabel(panel::Engine::AMD_FSR)};
-    constexpr uint32_t kIndependentFgEngineValues[] = {
-        static_cast<uint32_t>(panel::Engine::INTEL_XEFG), static_cast<uint32_t>(panel::Engine::NVIDIA_DLSS_MFG),
-        static_cast<uint32_t>(panel::Engine::NVIDIA_VFG),
-        static_cast<uint32_t>(panel::Engine::AMD_FSR)};
-    const size_t count = game_input ? 2u : std::size(kIndependentFgEngines);
-    ChoiceSetting(text, kSetIndependentDxgiBackend, "FG engine", std::span(kIndependentFgEngines).first(count),
-        "The change takes effect after restarting the game.", {}, std::span(kIndependentFgEngineValues).first(count));
+  // Before the first Streamline query, leave the choice to the player.
+  // A device with a known limit only offers multipliers it can present.
+  size_t mfg_modes = panel::kDlssMfgMultipliers.size();
+  if (display_device) {
+    uint32_t vendor = 0;
+    LUID luid{};
+    if (display_device->get_property(reshade::api::device_properties::vendor_id, &vendor) && vendor && vendor != 0x10DE) {
+      mfg_modes = 0;
+    } else if (display_device->get_property(reshade::api::device_properties::adapter_luid, &luid)) {
+      if (const auto limit = temporal_backend::standalone_xefg::streamline::Host::KnownMaximum(luid)) {
+        mfg_modes = std::min<size_t>(mfg_modes, *limit);
+      }
+    }
+  }
+  if (!external && (!vulkan_output || !game_input)) {
+    std::array<const char*, 4> names{};
+    std::array<uint32_t, 4> ids{};
+    size_t count = 0;
+    const auto add = [&](panel::Engine engine) {
+      names[count] = panel::EngineLabel(engine);
+      ids[count++] = static_cast<uint32_t>(engine);
+    };
+    if (vulkan_output) {
+      add(panel::Engine::AMD_FSR);
+      // Legacy Vulkan profiles stored the DXGI Intel default but always used FSR.
+      if (settings.engine.requested == static_cast<uint32_t>(panel::Engine::INTEL_XEFG)) ids[0] = settings.engine.requested;
+    } else {
+      add(panel::Engine::INTEL_XEFG);
+    }
+    if (mfg_modes) add(panel::Engine::NVIDIA_DLSS_MFG);
+    if (!vulkan_output && !game_input) {
+      add(panel::Engine::NVIDIA_VFG);
+      add(panel::Engine::AMD_FSR);
+    }
+    ChoiceSetting(text, kSetIndependentDxgiBackend, "FG engine", std::span(names).first(count),
+        "The change takes effect after restarting the game.", {}, std::span(ids).first(count));
   }
   settings.engine.requested = independent_dxgi_backend.load(std::memory_order_relaxed);
   if (vulkan_output) {
@@ -37029,7 +37044,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   const bool fg_toggle_available = game_input
       ? panel::SupportsInputRoute(static_cast<Input>(settings.input.requested), dx12_output, settings_engine)
       : (estimation || vfg_controls || vfg_for_window || native_only);
-  ImGui::BeginDisabled(!fg_toggle_available);
+  ImGui::BeginDisabled(!fg_toggle_available || (dlss_controls && !mfg_modes && !settings.enabled.requested));
   ToggleSetting(text, kSetIndependentFg, game_input ? "Frame generation"
       : external ? "Provide inputs to external FG" : "Independent frame generation",
       vfg_controls ? "NVIDIA VFG uses consecutive color frames. Restart the game after enabling it for the first time."
@@ -37150,11 +37165,12 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   };
   constexpr char kMultiplierLabel[] = "FG multiplier";
   constexpr const char* kMultipliers[] = {"2x", "3x", "4x", "5x", "6x", "7x", "8x"};
-  if (dlss_controls) {
+  if (dlss_controls && mfg_modes) {
     constexpr uint32_t kValues[]{2, 3, 4, 5, 6};
     constexpr const char* kRestart = "The change takes effect after restarting the game.";
     ChoiceSetting(text, kSetDlssMfgModel, "NVIDIA DLSS MFG model", panel::kDlssMfgModels, kRestart);
-    ChoiceSetting(text, kSetDlssMfgMultiplier, kMultiplierLabel, panel::kDlssMfgMultipliers, kRestart, {}, kValues);
+    ChoiceSetting(text, kSetDlssMfgMultiplier, kMultiplierLabel, std::span(panel::kDlssMfgMultipliers).first(mfg_modes),
+        kRestart, {}, std::span(kValues).first(mfg_modes));
     if (dlss_mfg_model.load() == 1) {
       ToggleSetting(text, kSetXeFGTensorCore, "Tensor Core acceleration (experimental)", kRestart);
     }

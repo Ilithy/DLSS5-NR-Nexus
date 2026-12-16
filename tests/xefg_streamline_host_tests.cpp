@@ -98,6 +98,9 @@ int Run(const std::filesystem::path& directory, bool visible, bool debug_layer) 
       source.LastStage(), static_cast<int>(source.LastResult()), source.MaximumInterpolations(), GetCurrentThreadId());
   std::printf("ngx_loaded before_create=%d after_create=%d\n", ngx_loaded, GetModuleHandleW(L"_nvngx.dll") != nullptr);
   if (FAILED(created) || !host::Host::Owned() || source.MaximumInterpolations() < 3) return 3;
+  const auto luid = device->GetAdapterLuid();
+  if (host::Host::KnownMaximum(luid) != source.MaximumInterpolations()
+      || host::Host::KnownMaximum({luid.LowPart ^ 1u, luid.HighPart})) return 24;
   constexpr auto sdr = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
   auto unsupported = desc;
   unsupported.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;

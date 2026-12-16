@@ -100,6 +100,16 @@ class Host {
   sl::Result LastResult() const noexcept { return result_; }
   uint32_t MaximumInterpolations() const noexcept { return maximum_; }
 
+  // The menu can choose a supported multiplier even when the initial
+  // request was too high and the output has already been torn down.
+  static std::optional<uint32_t> KnownMaximum(LUID adapter) noexcept {
+    const auto limit = queried_limit_.load(std::memory_order_acquire);
+    if (!limit.known || limit.adapter.LowPart != adapter.LowPart || limit.adapter.HighPart != adapter.HighPart) {
+      return std::nullopt;
+    }
+    return limit.interpolations;
+  }
+
   bool Supports(const DXGI_SWAP_CHAIN_DESC1& description, DXGI_COLOR_SPACE_TYPE color_space,
                 uint32_t interpolations) const noexcept {
     if (!initialized_ || interpolations == 0 || interpolations > maximum_
@@ -224,6 +234,7 @@ class Host {
       sl::DLSSGState state{};
       if (!Check("slDLSSGGetState", get_state_(viewport_, state, nullptr))) return fail(DXGI_ERROR_UNSUPPORTED);
       maximum_ = state.numFramesToGenerateMax;
+      queried_limit_.store({device_->GetAdapterLuid(), maximum_, true}, std::memory_order_release);
       minimum_size_ = state.minWidthOrHeight;
       if (!Check("slReflexSetOptions", SetReflex(true))) return fail(DXGI_ERROR_UNSUPPORTED);
 
@@ -751,6 +762,12 @@ class Host {
     return result == sl::Result::eOk;
   }
 
+  struct AdapterLimit {
+    LUID adapter;
+    uint32_t interpolations;
+    bool known;
+  };
+  static inline std::atomic<AdapterLimit> queried_limit_{};
   static inline std::atomic_bool owned_{false};
   static inline std::atomic_bool game_interposer_{false};
   bool game_reflex_ = false, boost_ = false;

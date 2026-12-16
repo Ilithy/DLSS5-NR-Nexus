@@ -81,7 +81,7 @@ The interface offers **15 languages and seven themes**, with automatic ReShade l
 
 Choose the Windows x64 installation ZIP under **Assets** on the release page.
 
-**Requirements.** Use Windows x64. The Windows x64 main ZIP includes `dxgi.dll`, an x64 full Add-on build of ReShade 6.8.0 from upstream source, and `nvngx_dlss.dll` (NVIDIA DLSS SR) for DLSS Super Resolution and Nexus DLAA. The `nexus-temporal/` folder includes the AMD FidelityFX, Intel XeSS-FG/XeLL and NVIDIA VFG (runtime and model). VFG does not require a separate SDK or manual path.
+**Requirements.** Use Windows x64. The Windows x64 main ZIP includes `dxgi.dll`, an x64 full Add-on build of ReShade 6.8.0 from upstream source, and `nvngx_dlss.dll` (NVIDIA DLSS SR) for DLSS Super Resolution and Nexus DLAA. The `nexus-temporal/` folder includes the AMD FidelityFX, Intel XeSS-FG/XeLL and NVIDIA VFG (runtime and model). VFG does not require a separate SDK or manual path. The experimental XeSS-FG options for NVIDIA RTX also ship with their required files and are off by default.
 
 1. Close the game and find its actual EXE, which may be in a subfolder such as `Binaries/Win64`. Back up the existing installation and settings.
 2. For **DX11 or DX12**, put the included **`dxgi.dll`** beside the actual game EXE only on a first installation without ReShade, OptiScaler or an existing `dxgi.dll`. If you already use one, keep the current installation. For **Vulkan**, use the supported ReShade installation for that API. Renaming `dxgi.dll` does not install the Vulkan layer. [ReShade setup and naming](docs/USER_GUIDE.md#en-install)
@@ -195,7 +195,7 @@ On the development branch, use a D-drive checkout for the fixed temporal depende
 [host/temporal-lock.json](host/temporal-lock.json) pins the frame generation and optical flow inputs.
 The output is **`build/Release/renodx-dlss5.addon64`**, with the companion DLL and assets in **`build/Release/nexus-temporal/`**.
 
-For developer testing on NVIDIA RTX, two experimental XeSS-FG options are off by default: Tensor Core acceleration and Streamline pacing. Their components are not in the v1.4.0 main ZIP. Standard XeSS-FG uses the bundled Intel runtime and needs neither component. From the v1.4.0 source checkout, run the setup for the mode you want: Tensor builds `xefg_cuda_layers.fatbin` locally from the project's CUDA source; Streamline extracts the **NVIDIA Streamline SDK 2.14.16** runtime (including DLSS-G and Reflex) and preserves its notices. To use an existing official Streamline ZIP, pass `-Archive <path>`.
+For developer testing on NVIDIA RTX, two experimental XeSS-FG options are off by default: Tensor Core acceleration and Streamline pacing. The current Windows release ZIP already includes both; these steps are for preparing a local build. Standard XeSS-FG uses the bundled Intel runtime and needs neither component. From a source checkout, run the setup for the mode you want: Tensor builds `xefg_cuda_layers.fatbin` locally from the project's CUDA source; Streamline extracts the **NVIDIA Streamline SDK 2.14.16** runtime (including DLSS-G and Reflex) and preserves its notices. To use an existing official Streamline ZIP, pass `-Archive <path>`.
 
 ```powershell
 pwsh ./tools/setup-xefg-tensor.ps1
@@ -204,7 +204,7 @@ pwsh ./tools/stage-xefg-options.ps1 -Tensor -Streamline
 pwsh ./tools/stage-xefg-options.ps1 -Tensor -Streamline -VerifyOnly
 ```
 
-For just one component, run its setup and pass only its switch to both staging commands. Omitting a switch leaves any previously staged files in place. If setup or staging reports a conflicting file, back it up and move it out of the indicated directory before repeating the steps. Copy the prepared `nexus-temporal/xefg_cuda_layers.fatbin` or the entire `nexus-temporal/streamline/` folder (including notices) to the same relative location in your v1.4.0 installation. The staging commands use a local build as their output directory; you can keep the released v1.4.0 add-on.
+For just one component, run its setup and pass only its switch to both staging commands. Omitting a switch leaves any previously staged files in place. If setup or staging reports a conflicting file, back it up and move it out of the indicated directory before repeating the steps. The staged files go in your local build’s `nexus-temporal/` folder.
 
 For the first local Windows x64 package, install x64 CPython **3.12.14** and MSVC **14.44.35207** with the SDK above. With that Python on `PATH`, build and stage the pinned full Add-on ReShade, then create the ZIP.
 
@@ -359,7 +359,7 @@ NR Nexus 通过 [ReShade](https://reshade.me/) 为兼容游戏提供 NVIDIA DLSS
 
 在版本页面的 **Assets** 列表选择 Windows x64 安装 ZIP。
 
-**运行条件。** 需要 Windows x64。Windows x64 主包的 `dxgi.dll` 是从上游源码构建的 x64 ReShade 6.8.0 完整 Add-on 版。包内的 `nvngx_dlss.dll`（NVIDIA DLSS SR）供 DLSS 超分与 Nexus 光流 DLAA 使用。`nexus-temporal/` 内有 AMD FidelityFX、Intel XeSS-FG／XeLL 及 NVIDIA VFG 运行库和模型。VFG 无需另装 SDK 或手填路径。
+**运行条件。** 需要 Windows x64。Windows x64 主包的 `dxgi.dll` 是从上游源码构建的 x64 ReShade 6.8.0 完整 Add-on 版。包内的 `nvngx_dlss.dll`（NVIDIA DLSS SR）供 DLSS 超分与 Nexus 光流 DLAA 使用。`nexus-temporal/` 内有 AMD FidelityFX、Intel XeSS-FG／XeLL 及 NVIDIA VFG 运行库和模型。VFG 无需另装 SDK 或手填路径。NVIDIA RTX 上的 XeSS-FG 实验选项所需组件也随包提供，两项默认关闭。
 
 1. 关闭游戏，找到实际游戏 EXE，可能在 `Binaries/Win64` 等子目录。备份已有安装及设置。
 2. **DX11 或 DX12** 首次安装、未安装 ReShade 或 OptiScaler，且 EXE 旁没有 `dxgi.dll` 时，将包内 **`dxgi.dll`** 放在实际游戏 EXE 旁，保留原文件名。已使用 ReShade 或 OptiScaler，或该位置已有同名 DLL 时，请保留原文件及原有装法。**Vulkan** 请沿用适用于该 API 的 ReShade 安装方式，改 `dxgi.dll` 文件名无法安装 Vulkan 层。[ReShade 安装及命名](docs/USER_GUIDE.md#zh-install)
@@ -468,7 +468,7 @@ pwsh ./tools/build.ps1 -ToolRoot .local/shader-tools -Configuration Release
 开发分支在 D 盘目录准备时域依赖。[host/temporal-lock.json](host/temporal-lock.json) 固定帧生成、估算和深度模型版本。
 产物为 **`build/Release/renodx-dlss5.addon64`**，伴随 DLL 和资源位于同级的 **`build/Release/nexus-temporal/`** 文件夹。
 
-供开发者在 NVIDIA RTX 上测试的两项 XeSS-FG 功能：Tensor Core 加速和 Streamline 排帧。两项默认关闭，所需组件不在 v1.4.0 主包内。普通 XeSS-FG 使用随包的 Intel 运行库，两者都不需要。在 v1.4.0 源码目录按所需功能准备：Tensor 脚本从项目 CUDA 源码在本地编译 `xefg_cuda_layers.fatbin`；Streamline 脚本从 **NVIDIA Streamline SDK 2.14.16** 提取运行库（含 DLSS-G 和 Reflex）并保留许可文件。若已有官方 Streamline ZIP，可用 `-Archive <路径>` 指定。
+供开发者在 NVIDIA RTX 上测试的两项 XeSS-FG 功能：Tensor Core 加速和 Streamline 排帧。两项默认关闭，当前 Windows 主包已经配齐。下列步骤用于开发者准备本地构建。普通 XeSS-FG 使用随包的 Intel 运行库，两者都不需要。在源码目录按所需功能准备：Tensor 脚本从项目 CUDA 源码在本地编译 `xefg_cuda_layers.fatbin`；Streamline 脚本从 **NVIDIA Streamline SDK 2.14.16** 提取运行库（含 DLSS-G 和 Reflex）并保留许可文件。若已有官方 Streamline ZIP，可用 `-Archive <路径>` 指定。
 
 ```powershell
 pwsh ./tools/setup-xefg-tensor.ps1
@@ -477,7 +477,7 @@ pwsh ./tools/stage-xefg-options.ps1 -Tensor -Streamline
 pwsh ./tools/stage-xefg-options.ps1 -Tensor -Streamline -VerifyOnly
 ```
 
-只使用一个组件时，运行对应的准备脚本，并在后两条命令里只保留对应的功能开关。省略开关会保留上次已放入的文件。如准备或部署时提示文件冲突，请先备份并移走报错的旧文件，再重新执行。把准备好的 `nexus-temporal/xefg_cuda_layers.fatbin` 或整个 `nexus-temporal/streamline/` 目录（含许可文件）复制到 v1.4.0 安装目录的相同相对位置。上述暂存命令以本地构建目录为输出，你可以继续使用已发布的 v1.4.0 插件。
+只使用一个组件时，运行对应的准备脚本，并在后两条命令里只保留对应的功能开关。省略开关会保留上次已放入的文件。如准备或部署时提示文件冲突，请先备份并移走报错的旧文件，再重新执行。准备好的文件会放入本地构建的 `nexus-temporal/` 目录。
 
 首次本地打包 Windows x64 安装 ZIP 时，除上述 SDK 外还需 x64 CPython **3.12.14** 和 MSVC **14.44.35207**。将该版本的 Python 加入 `PATH`，先从源码构建并暂存锁定的完整 Add-on ReShade，再打包。
 

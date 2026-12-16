@@ -317,6 +317,8 @@ SDK成功和标记录制不等于屏幕像素确认，XeFG生成失败还可能�
 `sr.runtime.available` 为真时读取实际版本号 `major.minor.patch`。`evidence` 为 1、2、3 时分别来自 NGX 同步加载报告、回调所在映像、特性模块，0 缺失、4 冲突。
 `size_queries` 按 DLSS、FSR、XeSS 分列，逐档原值、返回值、边界和作用范围见[离线工具说明](../offline/README.md)。游戏可缓存、遍历或忽略建议。核实 `sr.render_confirmed`，再比较相同场景中成功调用的 `sr.render_width/height` 与 `sr.output_width/height`。
 `ffx_queries.first` 保存进程内前 16 次有效的外层 FFX 查询。按 `mode`、`seen_create` 和 `calls` 区分初始推荐值与每帧范围查询，`ratio_modes`／`size_modes` 按原档累计。游戏可能在关闭某超分时仍为菜单查询其所有档位。
+DEV 的 ReShade 日志中，`NexusVkDepthRoot` 按设备与 SR 输出尺寸统计同尺寸 DLSS MFG 窗口（`mfg_windows`）及已取得、尚未送显的图像（`acquired`）；`sr/motion/depth` 分别记录尺寸、Vulkan 格式、ReShade 用途掩码和本次录制内观察到的布局（-1 表示未知）。用于定位原生 M/D 缺失，实际消费以送显回执为准。
+
 `vk_rejections.sites` 按来源、原因和资源保留最先出现的 32 组 Vulkan 转入失败及计数，`last` 是最近一次。重点核对 `reason`、`sdk`、`render`、`output`。资源 0–5 依次是颜色、运动、深度、曝光、遮罩、输出，−1 表示未指向单一资源。实际成功数仍看对应的 Provider 和 SR 增量。
 `sr.game_mode` 来自游戏在原生 DLSS 创建或 XeSS 初始化时提供的档位，编号与 `by_mode` 对应。−1 表示未知，不能用查询频率推定。`sr.create_quality` 和 `sr.create_preset` 是 DLSS 创建时的档位和模型提示，可能与游戏档位或驱动最终选择不同。
 `sr.ngx_preset` 是同次创建的 NGX Core 回调报告，`ngx_preset_override` 标明该回调是否确认已覆盖。仅在成功执行后使用。游戏管理的回调、缺失或冲突的报告保留 −1。

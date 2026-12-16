@@ -41,7 +41,7 @@ inline uint32_t RecordNativePresentGuides(
 #if defined(NR_NEXUS_DEV_CONTROL)
   const auto diagnose_depth = [&](bool has_owner) {
     const auto* input = get_resource(NVSDK_NGX_Parameter_Depth);
-    if (!input || input->Format != VK_FORMAT_D24_UNORM_S8_UINT) return;
+    if (!input || (input->Format != VK_FORMAT_D24_UNORM_S8_UINT && !fg)) return;
     const auto& events = shadow->depth_pass_diagnostics;
     const auto tracked = shadow->image_states.find(reinterpret_cast<uint64_t>(input->Image));
     const bool exact_end = shadow->native_depth_pass.ended.image == input->Image;
@@ -53,6 +53,27 @@ inline uint32_t RecordNativePresentGuides(
     auto earliest = next.load(std::memory_order_relaxed);
     if (now < earliest || !next.compare_exchange_strong(earliest, now + 2'000'000'000, std::memory_order_relaxed)) return;
     try {
+      size_t windows = 0, acquired = 0;
+      {
+        std::shared_lock lock(present_windows.mutex);
+        for (const auto& [identity, window] : present_windows.windows) {
+          if (window->device.device != native || !window->mfg || window->extent.width != output->Width
+              || window->extent.height != output->Height) continue;
+          ++windows;
+          std::shared_lock slots(window->native_guides_mutex);
+          for (const auto& item : window->images) {
+            if (item.acquire_id != 0 && item.acquire_id != item.presented_acquire) ++acquired;
+          }
+        }
+      }
+      const auto describe = [&](const NVSDK_NGX_ImageViewInfo_VK* view) -> std::string {
+        if (!view) return "missing";
+        const resource image{reinterpret_cast<uint64_t>(view->Image)};
+        const auto state = shadow->image_states.find(image.handle);
+        return std::to_string(view->Width) + "x" + std::to_string(view->Height)
+            + "/" + std::to_string(view->Format) + "/" + std::to_string(static_cast<uint32_t>(api->get_resource_desc(image).usage))
+            + "/" + std::to_string(state == shadow->image_states.end() ? -1 : static_cast<int32_t>(state->second.layout));
+      };
       Log(reshade::log::level::info, std::string("NexusVkDepthRoot owner=")
           + (has_owner ? "window" : "offscreen_or_unavailable")
           + " begins=" + std::to_string(events.native_begins)
@@ -60,7 +81,12 @@ inline uint32_t RecordNativePresentGuides(
           + " public_preserved=" + std::to_string(events.preserved_public_begins)
           + " ends=" + std::to_string(events.native_ends)
           + " exact_end=" + std::to_string(exact_end)
-          + " explicit=" + std::to_string(explicit_layout));
+          + " explicit=" + std::to_string(explicit_layout)
+          + " mfg_windows=" + std::to_string(windows)
+          + " acquired=" + std::to_string(acquired)
+          + " sr=" + describe(output)
+          + " motion=" + describe(get_resource(NVSDK_NGX_Parameter_MotionVectors))
+          + " depth=" + describe(input));
     } catch (...) {}
   };
 #endif

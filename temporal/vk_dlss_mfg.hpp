@@ -180,7 +180,7 @@ class VulkanMfg {
       create.functions.create = &CreateStandaloneDlssMfg<false, Resolve>;
     } else {
       create.functions.create = +[](const CreateWindowDx12* window, void** owner, IDXGISwapChain4** chain) noexcept {
-        return CreateStandaloneXeFG(window, owner, chain, StandaloneXeFGHandoff::DX12, nullptr, Resolve);
+        return CreateStandaloneXeFG(window, owner, chain, StandaloneXeFGHandoff::DX12, true, nullptr, Resolve);
       };
     }
     void* owner = nullptr;

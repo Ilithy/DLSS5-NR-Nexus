@@ -3479,23 +3479,24 @@ enum class StandaloneXeFGHandoff { NONE, DX12, DX11, DX11_LEGACY };
 class NexusStreamlineSession final : public temporal_backend::standalone_xefg::streamline::Session,
                                      public std::enable_shared_from_this<NexusStreamlineSession> {
  public:
-  NexusStreamlineSession(std::filesystem::path directory, bool native_inference, bool device_scoped)
-      : directory_(std::move(directory)), native_inference_(native_inference), device_scoped_(device_scoped) {}
+  NexusStreamlineSession(std::filesystem::path directory, bool native_inference, bool device_scoped, bool allow_game)
+      : directory_(std::move(directory)), native_inference_(native_inference), device_scoped_(device_scoped),
+        allow_game_(allow_game) {}
 
   static std::shared_ptr<NexusStreamlineSession> Acquire(const std::filesystem::path& directory,
-      ID3D12CommandQueue* queue, bool native_inference, bool device_scoped) {
+      ID3D12CommandQueue* queue, bool native_inference, bool device_scoped, bool allow_game) {
     if (device_scoped && queue && !HoldingRuntimeLock()) {
       renodx::utils::directx::NativeFromReShadeProxy(&queue);
       Microsoft::WRL::ComPtr<ID3D12Device> device;
       if (queue && SUCCEEDED(queue->GetDevice(IID_PPV_ARGS(&device)))) {
         RuntimeLock lock(runtime_mutex);
         if (idle_ && idle_->host.UsesNgxDevice(device.Get()) && native_inference == idle_->native_inference_
-            && directory == idle_->directory_) {
+            && directory == idle_->directory_ && allow_game == idle_->allow_game_) {
           return std::static_pointer_cast<NexusStreamlineSession>(std::move(std::exchange(idle_, nullptr)->keep_alive_));
         }
       }
     }
-    return std::make_shared<NexusStreamlineSession>(directory, native_inference, device_scoped);
+    return std::make_shared<NexusStreamlineSession>(directory, native_inference, device_scoped, allow_game);
   }
 
   static void EndDevice(ID3D12Device* device) noexcept {
@@ -3554,7 +3555,6 @@ class NexusStreamlineSession final : public temporal_backend::standalone_xefg::s
 #endif
           return value;
         } : nullptr);
-        const bool dlss_mfg = independent_dxgi_backend.load(std::memory_order_relaxed) == kDlssMfgEngine;
         sl::PFun_LogMessageCallback* report = nullptr;
 #if defined(NR_NEXUS_DEV_CONTROL)
         report = +[](sl::LogType level, const char* message) {
@@ -3569,7 +3569,7 @@ class NexusStreamlineSession final : public temporal_backend::standalone_xefg::s
         const auto result = host.Initialized()
             ? host.Recreate(factory, queue, window, description, fullscreen, restrict_output, &proxy)
             : host.Create(directory_, factory, queue, window, description, fullscreen, restrict_output, &proxy,
-                  report, dlss_mfg, recording.Get(), dlss_mfg ? &fg::native_options::PrepareOutputReflex : nullptr);
+                  report, allow_game_, recording.Get(), allow_game_ ? &fg::native_options::PrepareOutputReflex : nullptr);
         if (FAILED(result)) {
 #if defined(NR_NEXUS_DEV_CONTROL)
           Log(reshade::log::level::warning, std::string("Streamline output creation failed at ")
@@ -3690,6 +3690,7 @@ class NexusStreamlineSession final : public temporal_backend::standalone_xefg::s
   const std::filesystem::path directory_;
   const bool native_inference_;
   const bool device_scoped_;
+  const bool allow_game_;
   bool attached_ = false;
 };
 
@@ -3720,7 +3721,7 @@ inline temporal_backend::WindowResult CreateStandaloneDlssMfg(
   *output = nullptr;
   try {
     if (!fg::PinRuntimeCallback()) return WindowResult::FAILED;
-    auto session = NexusStreamlineSession::Acquire(info->library_path, info->queue, true, DeviceScoped);
+    auto session = NexusStreamlineSession::Acquire(info->library_path, info->queue, true, DeviceScoped, true);
     auto window = std::make_unique<dlss_mfg::Window>(session, Resolve,
         dlss_mfg_startup.load(std::memory_order_acquire).multiplier - 1);
     auto native = *info;
@@ -3764,7 +3765,7 @@ inline temporal_backend::WindowResult PrepareStandaloneXeFGWindow(
 
 inline temporal_backend::WindowResult CreateStandaloneXeFG(
     const temporal_backend::CreateWindowDx12* window, void** owner, IDXGISwapChain4** output,
-    StandaloneXeFGHandoff handoff,
+    StandaloneXeFGHandoff handoff, bool dlss_mfg,
     temporal_backend::standalone_xefg_output::BridgeCopyOrder* dx11_copy_order = nullptr,
     temporal_backend::standalone_xefg_present::ResolveInputs resolve = &ResolveStandaloneXeFGInputs) noexcept {
   using namespace temporal_backend;
@@ -3787,7 +3788,6 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
     };
     temporal_dxgi::BindXeFGApplicationLatencyFn bind_application_latency = nullptr;
     const bool pace_output = standalone_xefg_present_pacing.load(std::memory_order_relaxed);
-    const bool dlss_mfg = independent_dxgi_backend.load(std::memory_order_relaxed) == kDlssMfgEngine;
     const auto settings = dlss_mfg
         ? standalone_xefg::Settings{.interpolations = dlss_mfg_startup.load(std::memory_order_acquire).multiplier - 1,
                                     .pacing_mode = standalone_xefg::PacingMode::STREAMLINE}
@@ -3927,7 +3927,7 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
     }
     if (options.streamline_presentation && managed_handoff && bind_application_latency != nullptr) {
       options.streamline_session = NexusStreamlineSession::Acquire(frame_generation_path.parent_path() / L"streamline",
-          window->queue, false, dlss_mfg && !dx11);
+          window->queue, false, dlss_mfg && !dx11, dlss_mfg);
     }
     // Window vtables live in the companion; these concrete calls are owned
     // by this add-on and must remain valid while the application has a window.
@@ -4014,10 +4014,17 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
   }
 }
 
+template <StandaloneXeFGHandoff Handoff, bool DlssMfg>
+inline temporal_backend::WindowResult CreateStandaloneXeFGForOutput(
+    const temporal_backend::CreateWindowDx12* window, void** owner, IDXGISwapChain4** output) noexcept {
+  constexpr bool dx11 = Handoff == StandaloneXeFGHandoff::DX11 || Handoff == StandaloneXeFGHandoff::DX11_LEGACY;
+  auto* const copy_order = (dx11 && standalone_xefg_dx11_copy_order.load(std::memory_order_relaxed)
+                                ? &bridge.xefg_copy_order : nullptr);
+  return CreateStandaloneXeFG(window, owner, output, Handoff, DlssMfg, copy_order);
+}
+
 inline constexpr temporal_backend::WindowFunctionsDx12 kStandaloneXeFGWindowFunctions{
-    .create = +[](const temporal_backend::CreateWindowDx12* window, void** owner, IDXGISwapChain4** output) noexcept {
-      return CreateStandaloneXeFG(window, owner, output, StandaloneXeFGHandoff::NONE);
-    },
+    .create = &CreateStandaloneXeFGForOutput<StandaloneXeFGHandoff::NONE, false>,
     .prepare = +[](void* context, const temporal_backend::WindowFrameDx12* frame, temporal_backend::WindowReceiptDx12* receipt) noexcept {
       return PrepareStandaloneXeFGWindow(context, frame, receipt, {});
     },
@@ -4299,10 +4306,13 @@ inline HRESULT CreateIndependentDxgi(
         frontend_functions.create = +[](const CreateWindowDx12* info, void** configured, IDXGISwapChain4** chain) noexcept {
           return CreateStandaloneVfg(info, configured, chain, true);
         };
-      } else if (use_xefg && GetProcAddress(module->image, temporal_dxgi::SUPPORTS_XEFG_HANDOFF) != nullptr) {
-        frontend_functions.create = +[](const CreateWindowDx12* window, void** configured, IDXGISwapChain4** chain) noexcept {
-          return CreateStandaloneXeFG(window, configured, chain, StandaloneXeFGHandoff::DX12);
-        };
+      } else if (use_xefg) {
+        if (GetProcAddress(module->image, temporal_dxgi::SUPPORTS_XEFG_HANDOFF) != nullptr) {
+          frontend_functions.create = dlss_mfg ? &CreateStandaloneXeFGForOutput<StandaloneXeFGHandoff::DX12, true>
+                                               : &CreateStandaloneXeFGForOutput<StandaloneXeFGHandoff::DX12, false>;
+        } else if (dlss_mfg) {
+          return decline(Startup::MISSING_COMPONENTS);
+        }
       }
       const temporal_dxgi::CreateFrontendDx12 create{.window = window, .functions = frontend_functions,
           .callbacks = {.prepare = +[](const temporal_dxgi::Dx12SourceFrame* source, WindowFrameDx12* frame, void*) noexcept {
@@ -4341,17 +4351,11 @@ inline HRESULT CreateIndependentDxgi(
       auto dx11_functions = functions;
       if (native_dlss) dx11_functions.create = &CreateStandaloneDlssMfg<false>;
       if (use_xefg && GetProcAddress(module->image, SUPPORTS_XEFG_HANDOFF_DX11) != nullptr) {
-        dx11_functions.create = +[](const CreateWindowDx12* window, void** configured, IDXGISwapChain4** chain) noexcept {
-          auto* const copy_order = (standalone_xefg_dx11_copy_order.load(std::memory_order_relaxed)
-                                       ? &bridge.xefg_copy_order : nullptr);
-          return CreateStandaloneXeFG(window, configured, chain, StandaloneXeFGHandoff::DX11, copy_order);
-        };
+        dx11_functions.create = dlss_mfg ? &CreateStandaloneXeFGForOutput<StandaloneXeFGHandoff::DX11, true>
+                                         : &CreateStandaloneXeFGForOutput<StandaloneXeFGHandoff::DX11, false>;
       } else if (use_xefg) {
-        dx11_functions.create = +[](const CreateWindowDx12* window, void** configured, IDXGISwapChain4** chain) noexcept {
-          auto* const copy_order = (standalone_xefg_dx11_copy_order.load(std::memory_order_relaxed)
-                                       ? &bridge.xefg_copy_order : nullptr);
-          return CreateStandaloneXeFG(window, configured, chain, StandaloneXeFGHandoff::DX11_LEGACY, copy_order);
-        };
+        if (dlss_mfg) return decline(Startup::MISSING_COMPONENTS);
+        dx11_functions.create = &CreateStandaloneXeFGForOutput<StandaloneXeFGHandoff::DX11_LEGACY, false>;
       }
       if (use_vfg) {
         const auto prepare_metadata = +[](const Dx11SourceFrame* source, WindowFrameDx12* frame,

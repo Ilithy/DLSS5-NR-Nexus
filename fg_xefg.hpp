@@ -746,8 +746,41 @@ struct BridgeSourceSwapchain {
     return true;
   }
 };
+inline void LogDiagnostic(const char* message) noexcept;
+
+// XeSS-FG retains a borrowed XeLL context until its own destruction. Some
+// clients release the two in reverse order. Only defer a real, bound
+// dependency, and call back into the SDK after dropping the state lock.
+struct GameLatency {
+  using Destroy = int32_t (*)(void*);
+  void* handle = nullptr;
+  Destroy destroy = nullptr;
+
+  void Finish() const {
+    if (destroy == nullptr) return;
+    const auto result = destroy(handle);
+    if (result != 0) {
+      char reason[120];
+      std::snprintf(reason, sizeof(reason), "XeFG: deferred XeLL destruction failed (%d)", result);
+      LogDiagnostic(reason);
+    }
+#if defined(NR_NEXUS_DEV_CONTROL)
+    else {
+      LogDiagnostic("XeFG: released deferred XeLL context after its last frame generator");
+    }
+#endif
+  }
+};
+
+struct LatencyBinding {
+  void* generator = nullptr;
+  GameLatency latency;
+  std::shared_ptr<ReceiverLifetime> receiver;
+};
+
 struct State {
   std::shared_mutex mutex;
+  std::vector<LatencyBinding> latency_bindings;
   std::map<void*, std::shared_ptr<Context>> contexts;
   std::vector<std::shared_ptr<Context>> retired_contexts;
   std::map<uintptr_t, std::weak_ptr<ReceiverLifetime>> receiver_lifetimes;
@@ -3153,7 +3186,9 @@ inline constexpr std::array EXPORTS{
 #if defined(NR_NEXUS_DEV_CONTROL) && defined(NR_NEXUS_TEST_XEFG_PRESENT_PROBE)
     , "xefgSwapChainEnableDebugFeature"
 #endif
+    , "xefgSwapChainSetLatencyReduction"
 };
+inline constexpr size_t LATENCY_BIND = EXPORTS.size() - 1;
 struct SdkSlot {
   HMODULE module = nullptr;
   std::array<void*, EXPORTS.size()> real{};
@@ -3163,8 +3198,119 @@ struct SdkSlot {
 };
 inline std::array<SdkSlot, 2> modules;
 
+// All accesses to the list are serialized by state.mutex. Multiple FG
+// contexts can share one latency provider; only the last may release it.
+inline GameLatency UnbindLatencyLocked(size_t index) {
+  auto& bindings = state.latency_bindings;
+  const auto old = bindings[index].latency;
+  if (index + 1 < bindings.size()) bindings[index] = std::move(bindings.back());
+  bindings.pop_back();
+  if (old.destroy != nullptr) {
+    for (auto& active : bindings) {
+      if (active.latency.handle != old.handle) continue;
+      active.latency.destroy = old.destroy;
+      return {};
+    }
+  }
+  return old;
+}
+
+inline GameLatency BindLatencyLocked(void* generator, void* latency, std::shared_ptr<ReceiverLifetime> wait = {}) {
+  auto& bindings = state.latency_bindings;
+  GameLatency retired;
+  for (size_t i = 0; i < bindings.size(); ++i) {
+    auto& current = bindings[i];
+    if (current.generator != generator) continue;
+    if (wait != nullptr) {
+      current.generator = nullptr;
+      current.receiver = std::move(wait);
+      return {};
+    }
+    if (current.latency.handle == latency) return {};
+    retired = UnbindLatencyLocked(i);
+    break;
+  }
+  if (latency != nullptr) bindings.push_back({generator, {latency}});
+  return retired;
+}
+
+struct LatencySlot {
+  HMODULE module = nullptr;
+  void* destroy = nullptr;
+  detour_guard::Record record{};
+};
+inline std::array<LatencySlot, 2> latency_modules{};
+
+template <size_t Index>
+inline int32_t DestroyGameLatency(void* handle) {
+  const auto destroy = reinterpret_cast<GameLatency::Destroy>(latency_modules[Index].destroy);
+  if (handle != nullptr) {
+    std::unique_lock lock(state.mutex);
+    GameLatency* dependent = nullptr;
+    for (auto& binding : state.latency_bindings) {
+      if (binding.latency.handle != handle) continue;
+      if (binding.latency.destroy != nullptr) return -8;  // XELL_RESULT_ERROR_INVALID_CONTEXT
+      dependent = &binding.latency;
+    }
+    if (dependent != nullptr) {
+      dependent->destroy = destroy;
+      return 0;
+    }
+  }
+  return destroy(handle);
+}
+
+inline void* LatencyDetour(size_t index) {
+  return index == 0 ? reinterpret_cast<void*>(&DestroyGameLatency<0>) : reinterpret_cast<void*>(&DestroyGameLatency<1>);
+}
+
+// Install only against an already loaded public XeLL peer of the game SDK.
+// The private XeMFG runtime has its own owner and teardown order.
+inline void ObserveGameLatency(HMODULE sdk) {
+  wchar_t path[32768]{};
+  const auto length = GetModuleFileNameW(sdk, path, static_cast<DWORD>(std::size(path)));
+  if (length == 0 || length >= std::size(path)) return;
+  const auto* slash = std::wcsrchr(path, L'\\');
+  if (slash == nullptr) return;
+  const auto peer = std::wstring(path, slash - path + 1) + L"libxell.dll";
+  HMODULE module = nullptr;
+  if (!GetModuleHandleExW(0, peer.c_str(), &module)) return;
+  const std::unique_ptr<std::remove_pointer_t<HMODULE>, decltype(&FreeLibrary)> reference(module, FreeLibrary);
+  const auto destroy = GetProcAddress(module, "xellDestroyContext");
+  if (destroy == nullptr || GetProcAddress(module, "xellGetVersion") == nullptr) return;
+  std::unique_lock install(install_mutex);
+  if (stopped.load() || module == standalone_images.latency_image
+      || _wcsicmp(standalone_images.latency.c_str(), peer.c_str()) == 0) return;
+  for (size_t i = 0; i < latency_modules.size(); ++i) {
+    auto& slot = latency_modules[i];
+    if (slot.module == module) return;
+    if (slot.module != nullptr) continue;
+    HMODULE pinned = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+            reinterpret_cast<LPCWSTR>(module), &pinned)) return;
+    slot.destroy = reinterpret_cast<void*>(destroy);
+    const std::array hooks{detour_guard::Hook{.name = "xellDestroyContext", .real = &slot.destroy,
+        .detour = LatencyDetour(i), .record = &slot.record}};
+    size_t failed = 0;
+    if (detour_guard::AttachAll(hooks, &failed) == 1) slot.module = module;
+    return;
+  }
+}
+
 template <size_t Index>
 struct SdkHooks {
+  static int32_t BindLatency(void* handle, void* latency) {
+    auto& slot = modules[Index];
+    const auto result = reinterpret_cast<int32_t (*)(void*, void*)>(slot.real[LATENCY_BIND])(handle, latency);
+    if (result != 0 || handle == nullptr || slot.real[8] == nullptr || stopped.load() || !PinRuntimeCallback()) return result;
+    if (latency != nullptr && slot.module != nullptr) ObserveGameLatency(slot.module);
+    std::unique_lock lock(state.mutex);
+    const auto retired = BindLatencyLocked(handle, latency);
+    lock.unlock();
+    retired.Finish();
+    return result;
+  }
+
   static int32_t Init(void* handle, ID3D12CommandQueue* queue, const abi::Init* parameters) {
 #if defined(NR_NEXUS_DEV_CONTROL) && defined(NR_NEXUS_TEST_XEFG_PRESENT_PROBE)
     const std::lock_guard present_probe_lifecycle(xefg_present_probe::lifecycle_mutex);
@@ -3995,6 +4141,7 @@ struct SdkHooks {
     const bool receiver_held = status == pointer_still_in_use;
     if (status == 0 || receiver_held) {
       input::route.Forget(input::Source::XESS_FG, reinterpret_cast<uintptr_t>(handle));
+      std::shared_ptr<ReceiverLifetime> wait;
       std::array<uintptr_t, 2> affected{};
       std::map<uint32_t, std::shared_ptr<Frame>> released_frames;
       std::unique_lock lock(state.mutex);
@@ -4009,6 +4156,7 @@ struct SdkHooks {
           return status;
         }
         context.receiver_waiting_release = receiver_held && lifetime != nullptr && !lifetime->Released();
+        if (context.receiver_waiting_release) wait = lifetime;
         affected = {context.proxy_identity, context.application_swapchain_identity};
         ReleaseFrames(&context, &released_frames);
         // Keep recordings that can still replay alive; submission owns only
@@ -4019,7 +4167,9 @@ struct SdkHooks {
         state.retired_contexts.push_back(it->second);
         state.contexts.erase(it);
       }
+      const auto retired = BindLatencyLocked(handle, nullptr, std::move(wait));
       lock.unlock();
+      retired.Finish();
       released_frames.clear();
       if (const auto invalidate = invalidate_ordinary_present.load(std::memory_order_acquire); invalidate != nullptr) {
         for (const auto output : affected) {
@@ -4145,6 +4295,7 @@ inline std::array<void*, EXPORTS.size()> SdkDetours() {
 #if defined(NR_NEXUS_DEV_CONTROL) && defined(NR_NEXUS_TEST_XEFG_PRESENT_PROBE)
       , reinterpret_cast<void*>(&SdkHooks<Index>::Debug)
 #endif
+      , reinterpret_cast<void*>(&SdkHooks<Index>::BindLatency)
   };
 }
 }  // namespace internal
@@ -5189,6 +5340,10 @@ inline void Stop() noexcept {
       if (slot.real[i] != nullptr) detour_guard::Neutralize(&slot.real[i], detours[i], slot.records[i]);
     }
   }
+  for (size_t index = 0; index < internal::latency_modules.size(); ++index) {
+    const auto& slot = internal::latency_modules[index];
+    if (slot.module != nullptr) detour_guard::Neutralize(&slot.destroy, internal::LatencyDetour(index), slot.record);
+  }
   for (size_t index = 0; index < internal::source_present_slots.size(); ++index) {
     const auto& slot = internal::source_present_slots[index];
     if (!slot.installed) continue;
@@ -5293,8 +5448,15 @@ inline void Poll(bool force_discovery = true, bool reap_retired = true) {
     // A Context may release ReShade device/queue wrappers. Never take the
     // host's adapter lock while holding the SDK state lock.
     std::vector<std::shared_ptr<internal::Context>> expired;
+    std::vector<internal::GameLatency> releases;
     {
       std::unique_lock lock(internal::state.mutex);
+      auto& bindings = internal::state.latency_bindings;
+      for (size_t i = bindings.size(); i-- != 0;) {
+        if (bindings[i].receiver != nullptr && bindings[i].receiver->Released()) {
+          releases.push_back(internal::UnbindLatencyLocked(i));
+        }
+      }
       std::erase_if(internal::state.retired_contexts, [&](const auto& context) {
         if (context->receiver_waiting_release && !context->observed_receiver_lifetime->Released()) return false;
         if (!context->present_colors.empty()) return false;
@@ -5310,6 +5472,7 @@ inline void Poll(bool force_discovery = true, bool reap_retired = true) {
       });
       std::erase_if(internal::state.receiver_lifetimes, [](const auto& entry) { return entry.second.expired(); });
     }
+    for (const auto& release : releases) release.Finish();
   }
   HMODULE first = nullptr;
   DWORD needed = 0;
@@ -5359,7 +5522,7 @@ inline void Poll(bool force_discovery = true, bool reap_retired = true) {
         available += exports[i] != nullptr;
         // Older public runtimes always interpolate UI and have no dynamic
         // composition setter. Absence keeps the documented disabled default.
-        if (i != 7 && i != 9
+        if (i != 7 && i != 9 && i != internal::LATENCY_BIND
 #if defined(NR_NEXUS_DEV_CONTROL) && defined(NR_NEXUS_TEST_XEFG_PRESENT_PROBE)
             && i != 10
 #endif

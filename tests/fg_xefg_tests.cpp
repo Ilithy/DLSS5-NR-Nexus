@@ -634,12 +634,46 @@ void TestRouteDiagnostics(Gpu* gpu) {
 }
 }  // namespace
 #include "output_framerate_sdk_cases.hpp"
+void TestGameLatencyOrder() {
+  const auto saved_real = adapter::modules[0].real;
+  auto& latency_slot = adapter::latency_modules[0];
+  const auto saved_destroy = latency_slot.destroy;
+  adapter::modules[0].real[adapter::LATENCY_BIND] =
+      reinterpret_cast<void*>(+[](void*, void*) -> int32_t { return receipt_sdk_status; });
+  adapter::modules[0].real[8] = reinterpret_cast<void*>(&FakeReceiptDestroy);
+  latency_slot.destroy = reinterpret_cast<void*>(+[](void* context) -> int32_t {
+    Check(adapter::state.mutex.try_lock(), "XeLL release must run outside the adapter lock");
+    adapter::state.mutex.unlock();
+    ++*static_cast<int*>(context);
+    return 0;
+  });
+  int generator1 = 0, generator2 = 0, shared = 0, other = 0;
+  Check(Hooks::BindLatency(&generator1, &shared) == 0 && Hooks::BindLatency(&generator1, &shared) == 0
+            && Hooks::BindLatency(&generator2, &shared) == 0 && adapter::state.latency_bindings.size() == 2,
+      "repeated and shared latency binding");
+  receipt_sdk_status = -4;
+  Check(Hooks::BindLatency(&generator1, &other) == -4 && adapter::DestroyGameLatency<0>(&other) == 0 && other == 1,
+      "rejected XeLL binding must not acquire lifetime");
+  Check(adapter::DestroyGameLatency<0>(&shared) == 0 && shared == 0 && Hooks::Destroy(&generator1) == -4 && shared == 0,
+      "early XeLL release waits through failed generator destruction");
+  receipt_sdk_status = 0;
+  Check(Hooks::Destroy(&generator1) == 0 && shared == 0 && Hooks::Destroy(&generator2) == 0 && shared == 1,
+      "XeLL released exactly once after the last generator");
+  Check(Hooks::BindLatency(&generator1, &other) == 0 && Hooks::Destroy(&generator1) == 0 && other == 1
+            && adapter::DestroyGameLatency<0>(&other) == 0 && other == 2 && adapter::state.latency_bindings.empty(),
+      "SDK-order cleanup remains direct");
+  adapter::modules[0].real = saved_real;
+  latency_slot.destroy = saved_destroy;
+  std::cout << "PASS XeSS-FG and XeLL lifetime: early, shared, rejected, failed, and ordered release\n";
+}
+
 int main(int argc, char** argv) {
   try {
     const bool bridge_off_cpu = argc == 2 && std::strcmp(argv[1], "--bridge-off-cpu") == 0;
     reshade::internal::get_reshade_module_handle(GetModuleHandleW(nullptr));
     output_framerate_sdk_cases::Run();
     TestDiagnosticBudgets();
+    TestGameLatencyOrder();
     std::cout << "PASS bounded XeFG contract diagnostics\n";
     fg::native_options::internal::state.real = &FakeOptions;
     fg::native_options::Configure(&OptionsChanged);

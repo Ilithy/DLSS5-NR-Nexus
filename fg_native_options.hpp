@@ -31,6 +31,7 @@
 #include "fg_input.hpp"
 #include "fg_native_delivery.hpp"
 #include "fg_native_reflex.hpp"
+#include "temporal/streamline_game.hpp"
 #if defined(NR_NEXUS_DEV_CONTROL)
 #include "temporal/dev_xefg_stage_timing.hpp"
 #endif
@@ -856,7 +857,7 @@ inline void PollReflexTranslation() {
   reflex_sleep.next_probe_ns = now + 1'000'000'000;
   if (reflex_sleep.options == nullptr && reflex_sleep.sleep == nullptr) {
     HMODULE module = nullptr;
-    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN, L"sl.reflex.dll", &module)) {
+    if (temporal_backend::sl_game::Reference(temporal_backend::sl_game::REFLEX, GET_MODULE_HANDLE_EX_FLAG_PIN, &module)) {
       const auto options = FindLatencyEntry(module, "slReflexSetOptions");
       const auto sleep = FindLatencyEntry(module, "slReflexSleep");
       if (options != nullptr && sleep != nullptr) {
@@ -869,7 +870,7 @@ inline void PollReflexTranslation() {
   }
   if (!pcl_marker.installed) {
     HMODULE module = nullptr;
-    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN, L"sl.pcl.dll", &module)) {
+    if (temporal_backend::sl_game::Reference(temporal_backend::sl_game::PCL, GET_MODULE_HANDLE_EX_FLAG_PIN, &module)) {
       if (auto* entry = FindLatencyEntry(module, "slPCLSetMarker")) {
         pcl_marker.real = reinterpret_cast<frame_source::SetMarker>(entry);
         size_t failed = 0;
@@ -1038,9 +1039,9 @@ inline void Poll(ActiveOptions (*active_options_lookup)() noexcept = nullptr) {
   const HMODULE plugin = active_image.module.get();
   if (!internal::reflex_marker.installed
       && (internal::state.installed || plugin != nullptr
-          || (active_options_lookup == nullptr && GetModuleHandleW(L"sl.dlss_g.dll") != nullptr))) {
+          || (active_options_lookup == nullptr && temporal_backend::sl_game::Lookup(temporal_backend::sl_game::GENERATION) != nullptr))) {
     HMODULE reflex = nullptr;
-    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN, L"sl.reflex.dll", &reflex)) {
+    if (temporal_backend::sl_game::Reference(temporal_backend::sl_game::REFLEX, GET_MODULE_HANDLE_EX_FLAG_PIN, &reflex)) {
       const auto reflex_size = detour_guard::ImageIdentity(reflex) & 0xFFFFFFFFu;
       const auto reflex_gateway = reinterpret_cast<internal::PluginGateway>(GetProcAddress(reflex, "slGetPluginFunction"));
       if (internal::InPluginImage(reflex, reflex_size, reinterpret_cast<const void*>(reflex_gateway))) {

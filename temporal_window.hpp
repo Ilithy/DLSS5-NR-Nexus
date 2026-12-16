@@ -3499,7 +3499,8 @@ class NexusStreamlineSession final : public temporal_backend::standalone_xefg::s
       Microsoft::WRL::ComPtr<IDXGISwapChain1> proxy;
       {
         temporal_dxgi::InternalCreationScope creation(restrict_output);
-        const auto result = host.Create(directory_, factory, queue, window, description, fullscreen, restrict_output, &proxy);
+        const auto result = host.Create(directory_, factory, queue, window, description, fullscreen, restrict_output, &proxy,
+            nullptr, independent_dxgi_backend.load(std::memory_order_relaxed) == kDlssMfgEngine);
         if (FAILED(result)) return result;
       }
       // slSetD3DDevice loads the NGX core. No feature has been enabled yet.

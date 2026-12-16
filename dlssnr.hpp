@@ -28998,7 +28998,7 @@ inline NgxHookRetry streamline_retry;
 inline uint64_t streamline_unhookable_image = 0;
 
 inline void InstallStreamlineHooks(bool allow_active_plugin_lookup = false) {
-  if (temporal_backend::standalone_xefg::streamline::Host::Owned()) return;
+  if (temporal_backend::standalone_xefg::streamline::Host::PrivateOnly()) return;
   // A Vulkan process: the Streamline layer's tags are Vulkan handles, which
   // the fallback cannot read; NR on Vulkan reaches Streamline's DLSS through
   // the NGX Vulkan exports (vulkan_path.hpp).  Hooks installed before the
@@ -29014,8 +29014,8 @@ inline void InstallStreamlineHooks(bool allow_active_plugin_lookup = false) {
   // lookups returning static function addresses.  The attach runs under the
   // mutex so it serializes against Shutdown's unhook.
   NoteLoaderCall("InstallStreamlineHooks/GetModuleHandleW");
-  HMODULE common = GetModuleHandleW(L"sl.common.dll");
-  const HMODULE interposer = GetModuleHandleW(L"sl.interposer.dll");
+  HMODULE common = temporal_backend::sl_game::Lookup(temporal_backend::sl_game::COMMON);
+  const HMODULE interposer = temporal_backend::sl_game::Lookup(temporal_backend::sl_game::INTERPOSER);
   const bool frame_tokens = interposer != nullptr
       && GetProcAddress(interposer, "slGetNewFrameToken") != nullptr;
   PFun_slGetFeatureFunction* lookup = nullptr;
@@ -29466,7 +29466,7 @@ inline void OnInitDevice(reshade::api::device* device) {
     }
   }
   fg::native_options::Configure(OnNativeFgOptions, OnNativePresentObserved);
-  if (!temporal_backend::standalone_xefg::streamline::Host::Owned()) fg::native_options::Poll();
+  if (!temporal_backend::standalone_xefg::streamline::Host::PrivateOnly()) fg::native_options::Poll();
   // The Direct3D 11 bridge's own private device (ReShade wraps it like any
   // other): not a D3D12 game, so none of the D3D12 half below applies.
   if (bridge_creating_device) return;
@@ -29537,7 +29537,7 @@ inline void OnInitDevice(reshade::api::device* device) {
 inline void OnInitSwapchain(reshade::api::swapchain* swapchain, bool /*resize*/) {
   ConfigureOrdinaryPresentOwner();
   fg::native_options::Configure(OnNativeFgOptions, OnNativePresentObserved);
-  if (!temporal_backend::standalone_xefg::streamline::Host::Owned()) fg::native_options::Poll();
+  if (!temporal_backend::standalone_xefg::streamline::Host::PrivateOnly()) fg::native_options::Poll();
   fg::xefg::Configure(fg_service::Service, fg_service::PrepareCapture, fg_service::Retire,
       fg_service::Requested, present_block_hudless.load(std::memory_order_relaxed),
       xefg_sdk_detours_enabled.load(std::memory_order_relaxed), fg_service::PrepareRuntime);
@@ -33043,7 +33043,7 @@ inline void OnPresent(
       return {};
     }
     HMODULE module = nullptr;
-    if (!GetModuleHandleExW(0, L"sl.interposer.dll", &module)) return {};
+    if (!temporal_backend::sl_game::Reference(temporal_backend::sl_game::INTERPOSER, 0, &module)) return {};
     const std::unique_ptr<std::remove_pointer_t<HMODULE>, decltype(&FreeLibrary)> interposer(module, FreeLibrary);
     const auto lookup = reinterpret_cast<PFun_slGetFeatureFunction*>(
         GetProcAddress(interposer.get(), "slGetFeatureFunction"));
@@ -33054,7 +33054,7 @@ inline void OnPresent(
         .state = StreamlineFeatureLookupSeh(lookup, sl::kFeatureDLSS_G, "slDLSSGGetState"),
         .common = StreamlineFeatureLookupSeh(lookup, sl::kFeatureCommon, "slEvaluateFeature")};
   };
-  if (!temporal_backend::standalone_xefg::streamline::Host::Owned()) fg::native_options::Poll(lookup_native_options);
+  if (!temporal_backend::standalone_xefg::streamline::Host::PrivateOnly()) fg::native_options::Poll(lookup_native_options);
   // The foreign-session discriminator (P4 A1): the presenting queue's device
   // API.  Two relaxed loads and two stores on the present thread; the sticky
   // flags are what keep every foreign-path install out of D3D12 sessions.
@@ -33238,7 +33238,7 @@ inline void OnPresent(
   // on a slow cadence so the present path stays cheap; GetModuleHandleW
   // needs the loader lock, which is why it runs here, outside runtime_mutex.
   static std::atomic<uint32_t> escalation_poll{0};
-  if (!temporal_backend::standalone_xefg::streamline::Host::Owned()
+  if (!temporal_backend::standalone_xefg::streamline::Host::PrivateOnly()
       && !streamline_hooks_enabled.load(std::memory_order_relaxed)
       && !streamline_auto_escalated.load(std::memory_order_relaxed)
       && streamline_escalation_allowed.load(std::memory_order_relaxed)
@@ -33399,7 +33399,7 @@ inline void OnPresent(
   if (enabled.load(std::memory_order_relaxed)
       && hooks_enabled.load(std::memory_order_relaxed)
       && !streamline_hooks_enabled.load(std::memory_order_relaxed)
-      && !temporal_backend::standalone_xefg::streamline::Host::Owned()
+      && !temporal_backend::standalone_xefg::streamline::Host::PrivateOnly()
       && ngx_any_hooked.load(std::memory_order_relaxed)
       && successful_evaluations.load() == 0
       && successful_pre_sr_evaluations.load() == 0

@@ -30,6 +30,7 @@
 
 #include "../version.h"
 #include "standalone_camera_geometry.hpp"
+#include "streamline_game.hpp"
 #include "standalone_xefg_compatibility.hpp"
 
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -76,7 +77,7 @@ struct Receipt {
 #endif
 };
 
-// SL initialization and DLSS-G settings are process-wide. The window owner
+// Reserve a single Nexus-owned Streamline instance. The window owner
 // serializes Present, resize and teardown, and releases the proxy before Close.
 class Host {
  public:
@@ -86,6 +87,9 @@ class Host {
   ~Host() { Close(); }
 
   static bool Owned() noexcept { return owned_.load(std::memory_order_acquire); }
+  static bool PrivateOnly() noexcept {
+    return Owned() && !game_interposer_.load(std::memory_order_acquire);
+  }
   // slSetD3DDevice initializes NGX on this exact D3D12 interface. Only
   // compare pointers here: the session, not a caller, owns this reference.
   static bool UsesNgxDevice(ID3D12Device* device) noexcept {
@@ -109,15 +113,12 @@ class Host {
   HRESULT Create(const std::filesystem::path& directory, IDXGIFactory2* factory, IUnknown* queue, HWND window,
                  const DXGI_SWAP_CHAIN_DESC1* description, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fullscreen,
                  IDXGIOutput* restrict_output, IDXGISwapChain1** output,
-                 sl::PFun_LogMessageCallback* logger = nullptr) noexcept {
+                 sl::PFun_LogMessageCallback* logger = nullptr, bool allow_game = false) noexcept {
     if (output == nullptr) return E_POINTER;
     *output = nullptr;
     if (!directory.is_absolute() || factory == nullptr || queue == nullptr || window == nullptr || description == nullptr
         || module_ != nullptr) return E_INVALIDARG;
     stage_ = "existing_streamline";
-    for (const auto name : {L"sl.interposer.dll", L"sl.common.dll", L"sl.dlss_g.dll", L"sl.reflex.dll", L"sl.pcl.dll"}) {
-      if (GetModuleHandleW(name) != nullptr) return DXGI_ERROR_NOT_CURRENTLY_AVAILABLE;
-    }
     bool available = false;
     if (!owned_.compare_exchange_strong(available, true, std::memory_order_acq_rel)) return DXGI_ERROR_NOT_CURRENTLY_AVAILABLE;
     const auto fail = [this](HRESULT error) {
@@ -126,6 +127,14 @@ class Host {
     };
     reserved_ = true;
     try {
+      const auto game = std::make_shared<sl_game::Bindings>();
+      const auto interposer = game->images[sl_game::INTERPOSER];
+      if (std::ranges::any_of(game->images, [](HMODULE module) { return module != nullptr; })
+          && (!allow_game || interposer == nullptr || game->images[sl_game::COMMON] == nullptr
+              || !GetProcAddress(interposer, "slGetFeatureFunction"))) return fail(DXGI_ERROR_NOT_CURRENTLY_AVAILABLE);
+      sl_game::game.store(game, std::memory_order_release);
+      game_reflex_ = game->images[sl_game::REFLEX] != nullptr;
+      game_interposer_.store(interposer != nullptr, std::memory_order_release);
       stage_ = "queue_device";
       ComPtr<ID3D12CommandQueue> present_queue;
       if (FAILED(queue->QueryInterface(IID_PPV_ARGS(&present_queue)))
@@ -146,6 +155,7 @@ class Host {
       }
       module_ = LoadLibraryExW(path.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
       if (module_ == nullptr) return fail(HRESULT_FROM_WIN32(GetLastError()));
+      if (module_ == interposer) return fail(DXGI_ERROR_NOT_CURRENTLY_AVAILABLE);
       PFun_slInit* init = nullptr;
       PFun_slSetD3DDevice* set_device = nullptr;
       PFun_slUpgradeInterface* upgrade = nullptr;
@@ -183,9 +193,15 @@ class Host {
         bool active = false;
         if (!Check("slIsFeatureLoaded", loaded(feature, active)) || !active) return fail(DXGI_ERROR_UNSUPPORTED);
       }
-      const auto feature = [this, lookup]<class T>(sl::Feature id, T** function, const char* name) {
+      const auto feature = [this, lookup, &game]<class T>(sl::Feature id, T** function, const char* name) {
         void* entry = nullptr;
         if (!Check(name, lookup(id, name, entry)) || entry == nullptr) return false;
+        HMODULE image = nullptr;
+        if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                reinterpret_cast<LPCWSTR>(entry), &image) || std::ranges::find(game->images, image) != game->images.end()) {
+          stage_ = "shared_feature_plugin";
+          return false;
+        }
         *function = reinterpret_cast<T*>(entry);
         return true;
       };
@@ -240,7 +256,7 @@ class Host {
       if (intervals_[next_slot_].busy) return S_FALSE;
       if (SetReflex(true) != sl::Result::eOk) return E_FAIL;
       if (ReserveInterval(epoch, sequence, &interval) != sl::Result::eOk) return E_FAIL;
-      interval->before_input = before_input;
+      interval->before_input = before_input && !game_reflex_;
     }
     const auto result = StartInterval(interval);
     std::lock_guard lock(intervals_mutex_);
@@ -578,6 +594,8 @@ class Host {
     intervals_ = {};
     presented_epoch_ = presented_sequence_ = 0;
     reserved_ = false;
+    game_interposer_.store(false, std::memory_order_release);
+    sl_game::game.store(nullptr, std::memory_order_release);
     owned_.store(false, std::memory_order_release);
     return hr;
   }
@@ -585,6 +603,12 @@ class Host {
  private:
   sl::Result SetReflex(bool enabled) noexcept {
     if (reflex_enabled_ == enabled) return sl::Result::eOk;
+    // Keep the game's Reflex policy and its existing input wait (including
+    // Reflex-to-XeLL). The output host still needs its own frame tokens.
+    if (game_reflex_) {
+      reflex_enabled_ = enabled;
+      return sl::Result::eOk;
+    }
     sl::ReflexOptions options{};
     options.mode = (enabled ? sl::ReflexMode::eLowLatency : sl::ReflexMode::eOff);
     const auto result = reflex_options_(options);
@@ -657,6 +681,10 @@ class Host {
 
   sl::Result StartInterval(Interval* interval) const noexcept {
     if (interval->simulation_start.has_value()) return *interval->simulation_start;
+    if (game_reflex_) {
+      interval->simulation_start = marker_(sl::PCLMarker::eSimulationStart, *interval->token);
+      return *interval->simulation_start;
+    }
 #if defined(NR_NEXUS_DEV_CONTROL)
     interval->sleep_begin_qpc = static_cast<int64_t>(xefg_stage_timing::Qpc());
 #endif
@@ -692,6 +720,8 @@ class Host {
   }
 
   static inline std::atomic_bool owned_{false};
+  static inline std::atomic_bool game_interposer_{false};
+  bool game_reflex_ = false;
   static inline std::atomic<ID3D12Device*> ngx_device_{nullptr};
   HMODULE module_ = nullptr;
   ComPtr<ID3D12Device> device_;

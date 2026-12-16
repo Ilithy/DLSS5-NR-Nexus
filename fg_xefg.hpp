@@ -775,7 +775,6 @@ struct GameLatency {
 struct LatencyBinding {
   void* generator = nullptr;
   GameLatency latency;
-  std::shared_ptr<ReceiverLifetime> receiver;
 };
 
 struct State {
@@ -3215,17 +3214,12 @@ inline GameLatency UnbindLatencyLocked(size_t index) {
   return old;
 }
 
-inline GameLatency BindLatencyLocked(void* generator, void* latency, std::shared_ptr<ReceiverLifetime> wait = {}) {
+inline GameLatency BindLatencyLocked(void* generator, void* latency) {
   auto& bindings = state.latency_bindings;
   GameLatency retired;
   for (size_t i = 0; i < bindings.size(); ++i) {
-    auto& current = bindings[i];
+    const auto& current = bindings[i];
     if (current.generator != generator) continue;
-    if (wait != nullptr) {
-      current.generator = nullptr;
-      current.receiver = std::move(wait);
-      return {};
-    }
     if (current.latency.handle == latency) return {};
     retired = UnbindLatencyLocked(i);
     break;
@@ -4141,7 +4135,6 @@ struct SdkHooks {
     const bool receiver_held = status == pointer_still_in_use;
     if (status == 0 || receiver_held) {
       input::route.Forget(input::Source::XESS_FG, reinterpret_cast<uintptr_t>(handle));
-      std::shared_ptr<ReceiverLifetime> wait;
       std::array<uintptr_t, 2> affected{};
       std::map<uint32_t, std::shared_ptr<Frame>> released_frames;
       std::unique_lock lock(state.mutex);
@@ -4156,7 +4149,6 @@ struct SdkHooks {
           return status;
         }
         context.receiver_waiting_release = receiver_held && lifetime != nullptr && !lifetime->Released();
-        if (context.receiver_waiting_release) wait = lifetime;
         affected = {context.proxy_identity, context.application_swapchain_identity};
         ReleaseFrames(&context, &released_frames);
         // Keep recordings that can still replay alive; submission owns only
@@ -4167,7 +4159,9 @@ struct SdkHooks {
         state.retired_contexts.push_back(it->second);
         state.contexts.erase(it);
       }
-      const auto retired = BindLatencyLocked(handle, nullptr, std::move(wait));
+      // A COM release can retire the receiver after POINTER_STILL_IN_USE,
+      // but only a successful SDK Destroy ends the generator's XeLL dependency.
+      const auto retired = status == 0 ? BindLatencyLocked(handle, nullptr) : GameLatency{};
       lock.unlock();
       retired.Finish();
       released_frames.clear();
@@ -5448,15 +5442,8 @@ inline void Poll(bool force_discovery = true, bool reap_retired = true) {
     // A Context may release ReShade device/queue wrappers. Never take the
     // host's adapter lock while holding the SDK state lock.
     std::vector<std::shared_ptr<internal::Context>> expired;
-    std::vector<internal::GameLatency> releases;
     {
       std::unique_lock lock(internal::state.mutex);
-      auto& bindings = internal::state.latency_bindings;
-      for (size_t i = bindings.size(); i-- != 0;) {
-        if (bindings[i].receiver != nullptr && bindings[i].receiver->Released()) {
-          releases.push_back(internal::UnbindLatencyLocked(i));
-        }
-      }
       std::erase_if(internal::state.retired_contexts, [&](const auto& context) {
         if (context->receiver_waiting_release && !context->observed_receiver_lifetime->Released()) return false;
         if (!context->present_colors.empty()) return false;
@@ -5472,7 +5459,6 @@ inline void Poll(bool force_discovery = true, bool reap_retired = true) {
       });
       std::erase_if(internal::state.receiver_lifetimes, [](const auto& entry) { return entry.second.expired(); });
     }
-    for (const auto& release : releases) release.Finish();
   }
   HMODULE first = nullptr;
   DWORD needed = 0;

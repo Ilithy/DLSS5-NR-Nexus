@@ -662,9 +662,34 @@ void TestGameLatencyOrder() {
   Check(Hooks::BindLatency(&generator1, &other) == 0 && Hooks::Destroy(&generator1) == 0 && other == 1
             && adapter::DestroyGameLatency<0>(&other) == 0 && other == 2 && adapter::state.latency_bindings.empty(),
       "SDK-order cleanup remains direct");
+  for (const bool tracked : {false, true}) {
+    int pending = 0;
+    auto lifetime = std::make_shared<adapter::ReceiverLifetime>();
+    lifetime->notice = adapter::ReceiverLifetime::Notice::ATTACHED;
+    if (tracked) {
+      auto context = std::make_shared<adapter::Context>();
+      context->observed_receiver_identity = 1;
+      context->observed_receiver_lifetime = lifetime;
+      adapter::state.contexts[&generator1] = std::move(context);
+    }
+    Check(Hooks::BindLatency(&generator1, &pending) == 0 && adapter::DestroyGameLatency<0>(&pending) == 0,
+        "an early release belongs to the bound FG handle");
+    receipt_sdk_status = -19;
+    Check(Hooks::Destroy(&generator1) == -19 && pending == 0,
+        "POINTER_STILL_IN_USE is a failed SDK Destroy, even without a receiver tracker");
+    if (tracked) {
+      (new adapter::ReceiverLifetimeNotice(lifetime))->Release();
+      xefg::Poll(false);
+      Check(lifetime->Released() && adapter::state.retired_contexts.empty() && pending == 0,
+          "COM release retires the receiver but not the generator's XeLL dependency");
+    }
+    receipt_sdk_status = 0;
+    Check(Hooks::Destroy(&generator1) == 0 && pending == 1 && adapter::state.latency_bindings.empty(),
+        "the caller's successful Destroy retry releases XeLL exactly once");
+  }
   adapter::modules[0].real = saved_real;
   latency_slot.destroy = saved_destroy;
-  std::cout << "PASS XeSS-FG and XeLL lifetime: early, shared, rejected, failed, and ordered release\n";
+  std::cout << "PASS XeSS-FG and XeLL lifetime: early, shared, rejected, failed, outstanding proxy, and ordered release\n";
 }
 
 int main(int argc, char** argv) {

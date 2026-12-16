@@ -506,16 +506,33 @@ struct Estimator {
           {.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
            .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL,
            .dstQueueFamilyIndex = queue_family, .buffer = transfer.staging->buffer, .size = transfer.staging->bytes}};
-      barrier(slot.source_commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
-          0, nullptr, 2, memory, 0, nullptr);
-      const VkBufferCopy region{.size = transfer.staging->bytes};
-      copy_buffer(slot.source_commands, plane.buffer, transfer.staging->buffer, 1, &region);
+      // Present waits cover the game's writes. Restore its exact layout after
+      // the copy; the external queue gets only the per-slot staging buffer.
+      VkImageMemoryBarrier image{.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+          .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+          .oldLayout = plane.layout, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+          .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+          .image = plane.image, .subresourceRange = plane.range};
+      if (plane.image != VK_NULL_HANDLE) {
+        barrier(slot.source_commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+            0, nullptr, 1, &memory[1], 1, &image);
+        image_to_buffer(slot.source_commands, plane.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            transfer.staging->buffer, 1, &plane.region);
+        std::swap(image.oldLayout, image.newLayout);
+        image.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        image.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+      } else {
+        barrier(slot.source_commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+            0, nullptr, 2, memory, 0, nullptr);
+        const VkBufferCopy region{.size = transfer.staging->bytes};
+        copy_buffer(slot.source_commands, plane.buffer, transfer.staging->buffer, 1, &region);
+      }
       auto release = memory[1];
       release.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
       release.dstAccessMask = 0;
       std::swap(release.srcQueueFamilyIndex, release.dstQueueFamilyIndex);
       barrier(slot.source_commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0,
-          0, nullptr, 1, &release, 0, nullptr);
+          0, nullptr, 1, &release, plane.image ? 1u : 0u, plane.image ? &image : nullptr);
     };
     if (native_motion) {
       export_native(native->motion, slot.native_motion);

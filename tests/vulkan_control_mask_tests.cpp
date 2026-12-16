@@ -1323,6 +1323,56 @@ void RunPresentGuideReturnFailure(const wchar_t* module_path) {
             << " D3D12 ready, Vulkan fence unsignaled, no Look candidate, " << color_bytes / 4
             << " bit-identical current NR RGBA pixels; positive history=1\n";
   queue.wait_idle();
+  // SL Vulkan can supply present-valid images rather than an NGX buffer
+  // snapshot. Run both through the real production import, with estimation off.
+  Texture game_motion(&device, extent, format::r16g16_float, true);
+  Texture game_depth(&device, extent, format::r32_float, true);
+  constexpr float vectors[4]{.125f, -.0625f, 0.f, 0.f};
+  constexpr float depth[4]{.25f, 0.f, 0.f, 0.f};
+  begin();
+  const auto init = resource_usage::undefined;
+  for (auto* plane : {&game_motion, &game_depth}) {
+    list.barrier(1, &plane->image, &init, &clear);
+    list.clear_unordered_access_view_float(plane->view, plane == &game_motion ? vectors : depth, 0, nullptr);
+    list.barrier(1, &plane->image, &clear, &sampled);
+  }
+  SubmitAndWait(context);
+  const auto describe = [&](const Texture& field, VkFormat format, bool motion) {
+    return vk::DescribeNativeGuide(device.NativeImage(field.image), format, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}, VK_IMAGE_ASPECT_COLOR_BIT, motion, 0, 0, extent.width, extent.height);
+  };
+  const vk::NativeGuides game{.motion = describe(game_motion, VK_FORMAT_R16G16_SFLOAT, true),
+      .depth = describe(game_depth, VK_FORMAT_R32_SFLOAT, false), .motion_to_uv_x = 1.f, .motion_to_uv_y = 1.f};
+  for (unsigned i = 0; i < 2; ++i) {
+    const vk::Source source{.queue = context.queue, .color = mock.game_output,
+        .layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, .extent = extent, .format = window.format,
+        .source_epoch = 1, .source_sequence = ++frame_id};
+    const VkPresentInfoKHR present{.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+    const auto receipt = window.estimator->Record(source, window.targets, present, true, &game,
+        nullptr, nullptr, {}, nullptr, backend::AmdFlowRefinement::STANDARD, std::nullopt, true, false);
+    Check(receipt.guides_submitted && receipt.native_motion && receipt.native_depth
+              && receipt.guides.motion_ready && receipt.guides.depth_ready,
+          "native image pair submitted without estimation, including repeated layout restoration");
+    window.targets = receipt.guides;
+    queue.wait_idle();
+  }
+  begin();
+  list.barrier(1, &imported_motion.image, &sampled, &copy);
+  const VkBufferImageCopy region{.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+      .imageExtent = {extent.width, extent.height, 1}};
+  context.DeviceProc<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer")(context.command_buffer,
+      window.targets.motion, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, output.buffer, 1, &region);
+  list.barrier(1, &imported_motion.image, &copy, &sampled);
+  const VkMemoryBarrier host{.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+      .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT};
+  context.DeviceProc<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(context.command_buffer,
+      VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &host, 0, nullptr, 0, nullptr);
+  SubmitAndWait(context);
+  const auto* values = static_cast<const uint16_t*>(output_bytes_cpu);
+  const auto center = (extent.height / 2 * extent.width + extent.width / 2) * 2;
+  std::cout << "Vulkan native M/D half x=" << values[center] << " y=" << values[center + 1] << '\n';
+  Check(values[center] == 0x3000 && values[center + 1] == 0xac00, "native vector signs and scales survive Vulkan interop");
+  std::cout << "PASS Vulkan direct M/D evidence=NATIVE_GPU: 2 live image pairs, no estimation, motion (+0.125,-0.0625)\n";
   context.DeviceProc<PFN_vkUnmapMemory>("vkUnmapMemory")(context.device, output.memory);
   context.DeviceProc<PFN_vkUnmapMemory>("vkUnmapMemory")(context.device, field.memory);
   DestroyBuffer(context, &output);

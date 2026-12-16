@@ -36876,8 +36876,32 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     settings.xefg_single_color.adopted = *external->single_color_preference ? 1u : 0u;
     settings.xefg_single_color.creation_locked = true;
   }
-  const bool external = panel::IsExternalOwner(actual.owner);
-  DrawTemporalGuideEstimationToggle(text);
+  using Input = fg::input::Source;
+  const bool dx12_output = display_device && display_device->get_api() == reshade::api::device_api::d3d12;
+  settings.input.creation_locked = true;
+  settings.input.adopted = static_cast<uint32_t>(fg::input::route.Selected());
+  const auto available = fg::input::available.load(std::memory_order_acquire);
+  if (dx12_output || requested_fg_input.load() != 0) {
+    std::array<const char*, fg::input::kLastSource + 1> names{};
+    std::array<uint32_t, fg::input::kLastSource + 1> ids{};
+    size_t count = 0;
+    for (uint32_t i = 0; i <= fg::input::kLastSource; ++i) {
+      const auto source = static_cast<Input>(i);
+      if (!panel::SupportsInput(source, dx12_output, static_cast<panel::Engine>(settings.engine.requested), available)) {
+        continue;
+      }
+      names[count] = panel::InputLabel(source);
+      ids[count++] = i;
+    }
+    ChoiceSetting(text, kSetFgInput, "FG input", std::span(names).first(count),
+        "Nexus FG uses game or estimated motion and depth. For a native input, enable the matching FG in the game and restart.",
+        {}, std::span(ids).first(count));
+  }
+  settings.input.requested = requested_fg_input.load(std::memory_order_relaxed);
+  const bool game_input = settings.input.requested != 0;
+  const bool game_sl = settings.input.requested == static_cast<uint32_t>(Input::DLSS_G);
+  const bool external = panel::IsExternalOwner(actual.owner) && !game_input;
+  if (!game_input) DrawTemporalGuideEstimationToggle(text);
   const bool estimation = TemporalGuideEstimationEnabled();
   if (!vulkan_output && !external) {
     constexpr const char* kIndependentFgEngines[] = {
@@ -36886,8 +36910,17 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     constexpr uint32_t kIndependentFgEngineValues[] = {
         static_cast<uint32_t>(panel::Engine::INTEL_XEFG), static_cast<uint32_t>(panel::Engine::NVIDIA_VFG),
         static_cast<uint32_t>(panel::Engine::AMD_FSR)};
-    ChoiceSetting(text, kSetIndependentDxgiBackend, "Independent FG engine", kIndependentFgEngines,
-        "The change takes effect after restarting the game.", {}, kIndependentFgEngineValues);
+    if (game_input) {
+      constexpr const char* kConvertedEngines[] = {panel::EngineLabel(panel::Engine::INTEL_XEFG),
+                                                  panel::EngineLabel(panel::Engine::AMD_FSR)};
+      constexpr uint32_t kConvertedValues[] = {static_cast<uint32_t>(panel::Engine::INTEL_XEFG),
+                                               static_cast<uint32_t>(panel::Engine::AMD_FSR)};
+      ChoiceSetting(text, kSetIndependentDxgiBackend, "FG engine", kConvertedEngines,
+          "The change takes effect after restarting the game.", {}, kConvertedValues);
+    } else {
+      ChoiceSetting(text, kSetIndependentDxgiBackend, "FG engine", kIndependentFgEngines,
+          "The change takes effect after restarting the game.", {}, kIndependentFgEngineValues);
+    }
   }
   settings.engine.requested = independent_dxgi_backend.load(std::memory_order_relaxed);
   const auto requested_engine = static_cast<panel::Engine>(settings.engine.requested);
@@ -36901,8 +36934,8 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   const bool native_only = !estimation && (xefg_controls || (fsr_controls && !vulkan_output));
   const bool fg_toggle_available = estimation || vfg_controls || vfg_for_window || native_only;
   ImGui::BeginDisabled(!fg_toggle_available);
-  ToggleSetting(text, kSetIndependentFg, external
-      ? "Provide inputs to external FG" : "Independent frame generation",
+  ToggleSetting(text, kSetIndependentFg, game_input ? "Frame generation"
+      : external ? "Provide inputs to external FG" : "Independent frame generation",
       vfg_controls ? "NVIDIA VFG uses consecutive color frames. Restart the game after enabling it for the first time."
                    : "Use game motion and depth when available. Restart the game after enabling frame generation for the first time.",
       false, native_only ? panel::kNativeFgRequest : 1u);
@@ -36937,7 +36970,8 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
                            : independent_vfg_multiplier.load(std::memory_order_relaxed)) > panel::kMinVfgMultiplier;
   const bool xefg_window = intel && actual.owner == panel::Owner::NEXUS_XEFG;
   const bool streamline_hosted = xefg_window && intel->streamline_hosted;
-  if (xefg_controls && !streamline_hosted && kSetXeFGStreamline.Get() == 0.f) {
+  const bool use_streamline_pacing = !game_sl && kSetXeFGStreamline.Get() != 0.f;
+  if (xefg_controls && !streamline_hosted && !use_streamline_pacing) {
     ImGui::TextWrapped("%s", text.Tr(
         "For the best experience, set the frame rate limit in your graphics driver or RTSS to 3–4 FPS below your display refresh rate and enable VSync."));
   } else if (vfg_controls) {
@@ -37251,13 +37285,15 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
       ImGui::TextWrapped("%s", ui::Tr(intel->tensor_active
           ? "Tensor Cores used in this window." : "No Tensor Core activity detected in this window."));
     }
-    ToggleSetting(text, kSetXeFGStreamline, "Streamline pacing (experimental)",
-        "Use NVIDIA Streamline and Reflex to present XeSS-FG frames. Requires the Streamline runtime. Restart the game to apply.", true);
+    if (!game_sl) {
+      ToggleSetting(text, kSetXeFGStreamline, "Streamline pacing (experimental)",
+          "Use NVIDIA Streamline and Reflex to present XeSS-FG frames. Requires the Streamline runtime. Restart the game to apply.", true);
+    }
     if (xefg_window && intel->streamline_requested) {
       ImGui::TextWrapped("%s", ui::Tr(streamline_hosted && !intel->settings.pacing_unavailable
           ? "Streamline connected. The XeLL frame limit is off." : "Streamline is unavailable in this window."));
     }
-    const char* pacing_label = (streamline_hosted || kSetXeFGStreamline.Get() != 0.f ? "Fallback pacing" : "Frame pacing");
+    const char* pacing_label = (streamline_hosted || use_streamline_pacing ? "Fallback pacing" : "Frame pacing");
     constexpr const char* kPacingModes[] = {"Prefer NVIDIA driver", "Intel SDK", "NVIDIA driver", "Nexus pacing"};
     constexpr uint32_t kPacingModeValues[] = {
         static_cast<uint32_t>(PacingMode::DRIVER_PREFERRED),
@@ -37371,12 +37407,18 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   const auto draw_saved = [&](const char* label, const panel::SettingState& setting, const char* current) {
     ui::RowLabel(label);
     const auto value_text = [&](uint32_t value) {
+      if (std::string_view(label) == "FG input") return panel::InputLabel(static_cast<Input>(value));
       return (std::string_view(label) == "FG engine"
           ? panel::EngineLabel(static_cast<panel::Engine>(value)) : (value != 0 ? "On" : "Off"));
     };
     draw_setting_status(ui::Tr(value_text(setting.requested)),
                         ui::Tr(setting.confirmed ? value_text(*setting.confirmed) : "Unconfirmed"), ui::Tr(current));
   };
+  if (dx12_output || game_input) {
+    const bool used = actual.first_color_read_submitted && actual.generation_scheduled && actual.consumed_input
+        && !panel::IsExternalOwner(actual.owner);
+    draw_saved("FG input", settings.input, used ? panel::InputLabel(*actual.consumed_input) : "Unconfirmed");
+  }
   if (external) {
     draw_saved("Provide inputs to external FG", settings.enabled,
         settings.enabled.requested == 0 ? "Off"
@@ -37392,10 +37434,11 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
         ui::Tr("Restart required"), ui::Tr(item));
   };
   restart(status.enable_restart, "Independent frame generation");
-  restart(status.engine_restart, "Independent FG engine");
+  restart(status.engine_restart, "FG engine");
+  restart(settings.input.NeedsRestart(), "FG input");
   if (xefg_controls && intel && actual.installed_engine == panel::Engine::INTEL_XEFG) {
     restart(intel->tensor_requested != (kSetXeFGTensorCore.Get() != 0.f), "Tensor Core acceleration (experimental)");
-    restart(intel->streamline_requested != (kSetXeFGStreamline.Get() != 0.f), "Streamline pacing (experimental)");
+    restart(intel->streamline_requested != use_streamline_pacing, "Streamline pacing (experimental)");
   }
   restart(status.single_color_restart, "XeFG single-color processing");
   restart(status.hook_restart, "Hook policy");
@@ -37419,9 +37462,11 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     ImGui::TextWrapped("%s", ui::Tr(panel::RecoveryLabel(actual.availability)));
   }
   DrawTemporalParameterSaveStatus(std::span(independent_fg_saved.parameters).subspan<kMotionPersistenceCount>(),
-      settings.enabled.awaiting_disk || settings.engine.awaiting_disk || settings.xefg_single_color.awaiting_disk
+      settings.enabled.awaiting_disk || settings.engine.awaiting_disk || settings.input.awaiting_disk
+          || settings.xefg_single_color.awaiting_disk
           || settings.hook_policy.awaiting_disk || settings.vfg_multiplier.awaiting_disk || settings.vfg_model.awaiting_disk,
-      settings.enabled.save_failed || settings.engine.save_failed || settings.xefg_single_color.save_failed
+      settings.enabled.save_failed || settings.engine.save_failed || settings.input.save_failed
+          || settings.xefg_single_color.save_failed
           || settings.hook_policy.save_failed || settings.vfg_multiplier.save_failed || settings.vfg_model.save_failed);
   const auto reported = output_framerate::Read(output, now);
   double application_fps = (reported.available && reported.source == output_framerate::Source::PRESENT ? reported.fps : 0.);

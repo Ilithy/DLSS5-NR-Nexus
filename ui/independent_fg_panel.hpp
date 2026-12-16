@@ -163,6 +163,7 @@ struct Runtime {
   Owner owner = Owner::UNKNOWN;
   Availability availability = Availability::UNKNOWN;
   std::optional<Engine> installed_engine;
+  std::optional<fg::input::Source> consumed_input;
   std::optional<bool> enabled;
   bool external_input_registered = false;
   bool external_input_submitted = false;
@@ -240,6 +241,25 @@ inline Projection Project(const Settings& settings, const Runtime& runtime, bool
     result.progress = Progress::PREPARING;
   }
   return result;
+}
+
+constexpr const char* InputLabel(fg::input::Source source) {
+  using fg::input::Source;
+  switch (source) {
+    case Source::NEXUS: return "Nexus FG";
+    case Source::DLSS_G: return "DLSS-G";
+    case Source::FSR_FG: return "FSR FG";
+    case Source::FSR_30_FG: return "FSR 3.0 FG";
+    case Source::XESS_FG: return "XeSS-FG";
+  }
+  return "Unconfirmed";
+}
+
+constexpr bool SupportsInput(fg::input::Source source, bool dx12, Engine engine, uint32_t available) {
+  if (source == fg::input::Source::NEXUS) return true;
+  const auto id = static_cast<uint32_t>(source);
+  return dx12 && id <= fg::input::kLastSource && (available & (1u << id)) != 0
+      && (engine == Engine::INTEL_XEFG || engine == Engine::AMD_FSR);
 }
 
 constexpr const char* EngineLabel(Engine engine) {

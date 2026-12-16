@@ -16,6 +16,14 @@ enum class Source : uint32_t { NEXUS = 0, DLSS_G = 1, FSR_FG = 2, FSR_30_FG = 3,
 inline constexpr char kKey[] = "NRFrameGenerationInput";
 inline constexpr auto kLastSource = static_cast<uint32_t>(Source::XESS_FG);
 
+// Published only by live SDK adapters, not by the mere presence of a DLL.
+inline std::atomic_uint32_t available = 1;
+inline void Expose(Source source, bool ready = true) {
+  const auto bit = 1u << static_cast<uint32_t>(source);
+  if (ready) available.fetch_or(bit, std::memory_order_release);
+  else available.fetch_and(~bit, std::memory_order_release);
+}
+
 // Only a frontend that actually took the application swap chain may ask the
 // corresponding game SDK to yield interpolation. A settings change is a request
 // for the next launch, never a transfer between two live swap chains.

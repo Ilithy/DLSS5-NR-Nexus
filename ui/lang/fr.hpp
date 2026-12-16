@@ -2675,6 +2675,8 @@ inline constexpr Translation kFr[] = {
     {"Current owner", "Présentateur actuel"},
     {"Current window", "Fenêtre actuelle"},
     {"FG switch", "Activation FG"},
+    {"FG input", "Entrée FG"},
+    {"Nexus FG uses game or estimated motion and depth. For a native input, enable the matching FG in the game and restart.", "Nexus FG utilise le mouvement et la profondeur du jeu ou des estimations. Pour une entrée native, activez la génération d’images correspondante dans le jeu et redémarrez-le."},
     {"FG engine", "Moteur FG"},
     {"Requested", "Demandé"},
     {"This window", "Dans cette fenêtre"},

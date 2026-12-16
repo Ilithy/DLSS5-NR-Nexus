@@ -746,6 +746,13 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
       {
         namespace presets = renodx::addons::dlss5::presets;
         namespace panel = ui::independent_fg_panel;
+        using Source = renodx::addons::dlss5::fg::input::Source;
+        check(panel::SupportsInput(Source::NEXUS, false, panel::Engine::NVIDIA_VFG, 0)
+              && panel::SupportsInput(Source::DLSS_G, true, panel::Engine::INTEL_XEFG, 2)
+              && !panel::SupportsInput(Source::DLSS_G, true, panel::Engine::INTEL_XEFG, 1)
+              && !panel::SupportsInput(Source::DLSS_G, false, panel::Engine::INTEL_XEFG, 2)
+              && !panel::SupportsInput(Source::DLSS_G, true, panel::Engine::NVIDIA_VFG, 2),
+              "native inputs require a live compatible SDK, renderer and output engine");
         namespace adapter = runtime::preset_ui;
         constexpr const char* retired = "NRNativeGuideSingleView";
         const auto* rule = presets::FindRule(retired);

@@ -2675,6 +2675,8 @@ inline constexpr Translation kKo[] = {
     {"Current owner", "현재 표시 담당"},
     {"Current window", "현재 창"},
     {"FG switch", "FG 스위치"},
+    {"FG input", "FG 입력"},
+    {"Nexus FG uses game or estimated motion and depth. For a native input, enable the matching FG in the game and restart.", "Nexus FG는 게임이 제공하거나 추정한 모션 벡터와 깊이를 사용합니다. 기본 입력을 사용하려면 게임에서 해당 프레임 생성을 켜고 게임을 다시 시작하세요."},
     {"FG engine", "FG 엔진"},
     {"Requested", "요청값"},
     {"This window", "현재 세션"},

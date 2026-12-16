@@ -610,6 +610,7 @@ inline void Stop() noexcept {
   fg_output_probe::StopNative();
 #endif
   internal::stopped.store(true, std::memory_order_release);
+  input::Expose(input::Source::DLSS_G, false);
   output_framerate::ReleaseNative();
   frame_source::Stop();
   internal::options_changed.store(nullptr, std::memory_order_release);
@@ -892,6 +893,7 @@ inline void Poll(ActiveOptions (*active_options_lookup)() noexcept = nullptr) {
   internal::state.installed = detour_guard::AttachAll(hooks, &failed) == 1;
   if (internal::state.installed) {
     internal::NoteFrameHookFacts(internal::OPTIONS_ATTACHED);
+    input::Expose(input::Source::DLSS_G);
   }
   if (has_decisions) {
     const auto attached = detour_guard::AttachAll(internal::PRESENT_HOOKS, &failed);

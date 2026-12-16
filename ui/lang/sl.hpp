@@ -2675,6 +2675,8 @@ inline constexpr Translation kSl[] = {
     {"Current owner", "Trenutni predstavitveni modul"},
     {"Current window", "Trenutno okno"},
     {"FG switch", "Stikalo FG"},
+    {"FG input", "Vhod FG"},
+    {"Nexus FG uses game or estimated motion and depth. For a native input, enable the matching FG in the game and restart.", "Nexus FG uporabi gibanje in globino iz igre ali oceni obe vrednosti. Za izvorni vhod v igri vključite ustrezno ustvarjanje sličic in znova zaženite igro."},
     {"FG engine", "Pogon FG"},
     {"Requested", "Zahtevano"},
     {"This window", "V tej seji"},

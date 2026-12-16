@@ -2805,6 +2805,14 @@ inline void PublishIndependentWindowFrame(uintptr_t frontend, uint64_t buffer_ge
     actual.first_color_read_submitted = result == S_OK && same_source && receipt.first_color_read_submitted;
     actual.generation_scheduled = result == S_OK && same_source && receipt.generation_scheduled;
     auto& native = entry->second.native_input;
+    actual.consumed_input.reset();
+    if (actual.first_color_read_submitted && actual.generation_scheduled) {
+      if (fg::input::route.Selected() == fg::input::Source::NEXUS) {
+        actual.consumed_input = fg::input::Source::NEXUS;
+      } else if (native.Matches(entry->second.temporal_frontend, receipt.source_epoch, receipt.source_sequence)) {
+        actual.consumed_input = native.lease.source;
+      }
+    }
     if (same_source && native.lease && receipt.first_read_fence && receipt.first_read_value) {
       const temporal_backend::client::GuideSubmission::ReadPoint read{receipt.first_read_fence, receipt.first_read_value};
       native.hudless.MarkRead(read);

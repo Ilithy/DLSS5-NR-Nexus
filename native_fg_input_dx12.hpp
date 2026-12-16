@@ -206,6 +206,18 @@ inline void TracePending(uintptr_t frontend, uint64_t epoch, uint64_t sequence, 
   if (!trace::Enabled()) return;
   const auto& options = fg::native_options::internal::sl_options;
   const auto current = fg::input::route.Current();
+  if (fg::input::route.Selected() == Source::XESS_FG) {
+    const auto& xe = fg::xefg::input_trace;
+    TraceLoggingWrite(trace::Provider(), "NativeFgXeState", TraceLoggingLevel(5),
+        TraceLoggingUInt64(sequence, "Sequence"), TraceLoggingUInt64(xe.enables.load(), "Enables"),
+        TraceLoggingUInt64(xe.context.load(), "Context"), TraceLoggingUInt64(xe.frontend.load(), "Frontend"),
+        TraceLoggingUInt64(xe.generation.load(), "Generation"), TraceLoggingUInt32(xe.requested.load(), "Requested"),
+        TraceLoggingUInt32(xe.forwarded.load(), "Forwarded"), TraceLoggingUInt32(xe.ordered.load(), "Ordered"),
+        TraceLoggingInt32(xe.enable_result.load(), "Result"), TraceLoggingUInt64(xe.tags.load(), "Tags"),
+        TraceLoggingInt32(xe.resource_result.load(), "ResourceResult"), TraceLoggingUInt64(xe.constants.load(), "Constants"),
+        TraceLoggingInt32(xe.constants_result.load(), "ConstantResult"), TraceLoggingUInt64(xe.presents.load(), "Presents"),
+        TraceLoggingInt32(xe.present_result.load(), "PresentResult"), TraceLoggingUInt32(xe.present_id.load(), "PresentId"));
+  }
   TraceLoggingWrite(trace::Provider(), "NativeFgGuideInput", TraceLoggingLevel(5),
       TraceLoggingUInt32(static_cast<uint32_t>(fg::input::route.Selected()), "Selected"),
       TraceLoggingUInt64(frontend, "Frontend"), TraceLoggingUInt64(epoch, "Epoch"),

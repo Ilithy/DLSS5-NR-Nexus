@@ -385,6 +385,15 @@ struct GameInput {
 };
 inline std::atomic<const GameInput*> game_input = nullptr;
 
+#if defined(NR_NEXUS_DEV_CONTROL)
+struct GameInputTrace {
+  std::atomic_uint64_t enables{}, frontend{}, context{}, generation{}, tags{}, constants{}, presents{};
+  std::atomic_uint32_t requested{}, forwarded{}, ordered{}, present_id{};
+  std::atomic_int32_t enable_result{}, resource_result{}, constants_result{}, present_result{};
+};
+inline GameInputTrace input_trace;
+#endif
+
 namespace internal {
 inline std::atomic<Retire> retire{nullptr};
 inline std::atomic<PrepareRuntime> prepare_runtime{nullptr};
@@ -3364,11 +3373,17 @@ struct SdkHooks {
   static int32_t Resource(void* handle, ID3D12CommandList* list, uint32_t id, const abi::Resource* data) {
     if (!stopped.load()) PinRuntimeCallback();
     if (const auto* input = game_input.load(); input && data) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+      ++input_trace.tags;
+#endif
       if (const auto flags = InputFlags(handle)) {
         // The game's SDK proxy remains responsible for application status.
         // Our native batch owns the only copies; skip the legacy NR service.
         const auto status = reinterpret_cast<int32_t (*)(void*, ID3D12CommandList*, uint32_t, const abi::Resource*)>(
             modules[Index].real[3])(handle, list, id, data);
+#if defined(NR_NEXUS_DEV_CONTROL)
+        input_trace.resource_result = status;
+#endif
         if (status == 0) {
           try { input->tag(handle, list, id, *data, *flags); } catch (...) { PublishResult(Result::FAILED); }
         }
@@ -3620,6 +3635,12 @@ struct SdkHooks {
 #endif
     const auto status = reinterpret_cast<int32_t (*)(void*, uint32_t, const abi::Constants*)>(modules[Index].real[4])(
         handle, id, data);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (game_input.load()) {
+      ++input_trace.constants;
+      input_trace.constants_result = status;
+    }
+#endif
     if (const auto* input = game_input.load(); input && data && status == 0) {
       if (const auto flags = InputFlags(handle)) {
         try { input->constants(handle, id, *data, *flags); } catch (...) { PublishResult(Result::FAILED); }
@@ -3653,6 +3674,13 @@ struct SdkHooks {
   static int32_t PresentId(void* handle, uint32_t id) {
     if (!stopped.load()) PinRuntimeCallback();
     const auto status = reinterpret_cast<int32_t (*)(void*, uint32_t)>(modules[Index].real[5])(handle, id);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (game_input.load()) {
+      ++input_trace.presents;
+      input_trace.present_result = status;
+      input_trace.present_id = id;
+    }
+#endif
     if (const auto* input = game_input.load(); input && status == 0) {
       try { input->present(handle, id); } catch (...) { PublishResult(Result::FAILED); }
     }
@@ -3775,6 +3803,18 @@ struct SdkHooks {
       const bool same_contract = same_context && attempt->epoch == epoch && attempt->proxy_identity == proxy;
       const bool ordered = same_contract && attempt->bridge_declaration == declaration
           && attempt->bridge_enable_inflight == 0 && !overlapping_enable;
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (game_input.load()) {
+        ++input_trace.enables;
+        input_trace.requested = intended;
+        input_trace.forwarded = enabled;
+        input_trace.enable_result = status;
+        input_trace.frontend = ticket.frontend;
+        input_trace.generation = ticket.generation;
+        input_trace.context = reinterpret_cast<uintptr_t>(handle);
+        input_trace.ordered = ordered;
+      }
+#endif
       if (ticket) {
         input::route.Complete(ticket, intended, ordered && status == 0);
       } else if (status == 0 && enabled) {

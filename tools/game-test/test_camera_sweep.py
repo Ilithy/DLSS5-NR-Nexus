@@ -13,6 +13,16 @@ class CameraSweepTests(unittest.TestCase):
     def setUp(self):
         self.identity = {"hwnd": 21, "pid": 14, "created": 111, "path": r"F:\Game\Game.exe"}
 
+    def test_bridge_continue_checks_actual_api_and_checkpoint(self):
+        for name, api in (("bridge-curse-dx11", "d3d11"), ("bridge-curse-dx12", "d3d12")):
+            target = {"game": name, "steam_scene": "continue"}
+            scene = {"identity": self.identity, "api": api, "evidence": "known_checkpoint"}
+            with patch.object(sweep, "read", side_effect=[target, scene]):
+                sweep.verify_scene(Path("."), self.identity)
+            for other in (scene | {"api": "unknown"}, scene | {"evidence": "main-menu"}):
+                with patch.object(sweep, "read", side_effect=[target, other]), self.assertRaises(RuntimeError):
+                    sweep.verify_scene(Path("."), self.identity)
+
     def test_capture_requires_the_same_verified_gameplay_scene(self):
         target = {"game": "stray", "steam_scene": "dead-city"}
         scene = {"scene": "dead-city", "identity": self.identity}

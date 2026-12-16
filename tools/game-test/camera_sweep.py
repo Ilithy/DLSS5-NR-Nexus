@@ -24,7 +24,8 @@ def verify_scene(out, owner):
     if any(owner.get(key) != identity.get(key) for key in ("pid", "hwnd", "created", "path")):
         raise RuntimeError("Camera scene does not belong to this capture window")
     if steam_scene == "continue":
-        if target.get("game") == "bridge-curse-dx12" and scene.get("evidence") == "known_checkpoint":
+        api = {"bridge-curse-dx11": "d3d11", "bridge-curse-dx12": "d3d12"}.get(target.get("game"))
+        if api and scene.get("api") == api and scene.get("evidence") == "known_checkpoint":
             return
     elif steam_scene == SLOT2_SCENE:
         if (target.get("game") == "stray" and scene.get("scene") == SLOT2_SCENE and scene.get("slot") == 2

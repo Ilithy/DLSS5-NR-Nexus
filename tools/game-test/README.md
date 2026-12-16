@@ -93,7 +93,7 @@
 
 ## 通用大转镜采集
 
-已进入自带验收脚本核准的世界场景时，可直接用 `-CaptureScript tools/game-test/camera_sweep.py`。例如：
+《女鬼桥》DX11 和 DX12 的 `continue` 均须在同一窗口确认实际 API 与存档检查点。已进入自带验收脚本核准的世界场景时，可直接用 `-CaptureScript tools/game-test/camera_sweep.py`。例如：
 
 ```powershell
 ./tools/game-test/run-steam-game.ps1 -Game stray -Scene dead-city -CaptureScript tools/game-test/camera_sweep.py -CaptureSeconds 15

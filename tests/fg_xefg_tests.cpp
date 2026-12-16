@@ -1492,9 +1492,6 @@ int main(int argc, char** argv) {
         };
         Check(Hooks::Enable(context_handle, 1) == 0, "D3D12 Enable succeeds at the real hook");
         receipt_during_sdk = nullptr;
-        const auto unknown_owner = xefg::ReadStatus({}, true);
-        Check(unknown_owner && !unknown_owner->owned && !unknown_owner->outcome,
-            "an ambiguous live external XeFG owner still waits for its own result");
         Check(!xefg::QueryBridgeOff(receipt_source).available && xefg::BlocksHostWrite(before_enable)
                   && context->output_identity && xefg::BlocksHostWrite(context->output_identity),
             "D3D12 Enable revokes Off and keeps the current output claimed before another Present");
@@ -1960,6 +1957,11 @@ int main(int argc, char** argv) {
         nested.context->enabled = mode != 0;
         policy = mode != 1;
         adapter::RefreshOwnership();
+        if (mode == 2) {
+          const auto unknown_owner = xefg::ReadStatus({}, true);
+          Check(unknown_owner && !unknown_owner->owned && !unknown_owner->outcome,
+              "an ambiguous live external XeFG owner still waits for its own result");
+        }
         nested.Guides(mode, depth.Get(), motion.Get());
         gpu.Submit();
         Check(Hooks::PresentId(nested.handle, mode) == 0, "nested SDK present id");

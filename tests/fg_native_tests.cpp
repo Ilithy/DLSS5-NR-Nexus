@@ -4013,6 +4013,19 @@ int RunNativeOptionsResumeTest(bool delayed_options) {
       call(0);
       Check(sent == on.mode && !route.Current(), "leave game untouched when no receiver was created");
       route.Attach(41, 91);
+    namespace rate = renodx::addons::dlss5::output_framerate;
+    constexpr uintptr_t foreign_images[] = {0x201, 0x202};
+    constexpr uintptr_t local_images[] = {0x101, 0x102};
+    rate::RegisterPresentOutput(302, 301, 42, foreign_images);
+    rate::RegisterPresentOutput(303, 301, 41, local_images);
+    Check(rate::BindNativeOutputFromSource(2, {.handle = 22, .generation = 1, .device = 301,
+                                               .resource = foreign_images[0], .resource_generation = 1}),
+          "bind a second registered swap chain before any viewport claims the frontend");
+    call(2);
+    Check(sent == on.mode && !route.Current(), "a known foreign viewport stays on when it arrives first");
+    Check(rate::BindNativeOutputFromSource(0, {.handle = 23, .generation = 1, .device = 301,
+                                               .resource = local_images[0], .resource_generation = 1}),
+          "the matching registered swap chain retains the handover");
       Check(!route.Begin(input::Source::DLSS_G, 2, 92), "a foreign swap chain cannot suppress game interpolation");
       call(0);
       const auto first = route.Current();
@@ -4034,6 +4047,8 @@ int RunNativeOptionsResumeTest(bool delayed_options) {
       call(0);
       route.Complete(stale, true, true);
       Check(!route.Current(), "off cannot be undone by a late receipt");
+    rate::DestroyPresentOutput(302);
+    rate::DestroyPresentOutput(303);
       std::cout << "NR_RELEASE_PARITY native-fg-input handover owner=single unrelated=unchanged"
                    " resize=new-generation failed=inactive stale=ignored\n";
       route.Configure(input::Source::NEXUS);

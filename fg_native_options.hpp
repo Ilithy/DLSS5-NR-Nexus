@@ -366,9 +366,14 @@ static OptionObservation sl_options;
 static sl::Result HookedSetOptions(const sl::ViewportHandle& viewport, const sl::DLSSGOptions& options) {
   if (!stopped.load(std::memory_order_acquire)) PinRuntimeCallback();
   const auto view = static_cast<uint32_t>(viewport);
-  const auto entered_output = output_framerate::NativeViewportOutput(view);
-  const auto ticket = stopped.load(std::memory_order_acquire) ? input::Lease{}
-                                                              : input::route.Begin(input::Source::DLSS_G, view);
+  uintptr_t native_output = 0;
+  const auto entered_output = output_framerate::NativeViewportOutput(view, &native_output);
+  // A known viewport is associated with the registered native swap chain,
+  // not its ReShade handle, viewport index or HWND. An unresolved binding
+  // must not take another window's first handover.
+  const auto ticket = stopped.load(std::memory_order_acquire) || (entered_output && !native_output)
+                          ? input::Lease{}
+                          : input::route.Begin(input::Source::DLSS_G, view, 0, native_output);
   const auto bytes = ticket ? ProbeOptionsBytes(options.structVersion) : 0;
   sl::DLSSGOptions copy;
   if (bytes != 0) {

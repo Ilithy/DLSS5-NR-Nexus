@@ -1401,10 +1401,15 @@ inline void ReleaseNative() {
   internal::state.native_options.clear();
 }
 
-inline OutputIdentity NativeViewportOutput(uint32_t viewport) {
+inline OutputIdentity NativeViewportOutput(uint32_t viewport, uintptr_t* native_swapchain = nullptr) {
   std::shared_lock lock(internal::state.mutex);
   const auto it = internal::state.native_options.find(viewport);
-  return (it == internal::state.native_options.end() ? OutputIdentity{} : it->second.output);
+  const auto binding = it == internal::state.native_options.end() ? OutputIdentity{} : it->second.output;
+  if (native_swapchain != nullptr) {
+    const auto* present = binding ? internal::FindOutput(binding) : nullptr;
+    *native_swapchain = present != nullptr ? present->native_swapchain : 0;
+  }
+  return binding;
 }
 
 inline uint64_t NativeBindingGeneration(const OutputIdentity& identity) {

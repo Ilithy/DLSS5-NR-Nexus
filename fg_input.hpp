@@ -68,11 +68,11 @@ class Router {
 
   // SDK calls run unlocked. An old result cannot claim a new swap chain
   // or revive the previous sequence after a viewport/context change.
-  Lease Begin(Source source, uintptr_t context, uintptr_t window = 0) {
+  Lease Begin(Source source, uintptr_t context, uintptr_t window = 0, uintptr_t native_output = 0) {
     if (Selected() != source || source == Source::NEXUS) return {};
     std::lock_guard lock(mutex_);
     if (lease_.frontend == 0 || lease_.source != source || (claimed_ && lease_.context != context)
-        || (window && window != window_)) return {};
+        || (window && window != window_) || (native_output && native_output != lease_.frontend)) return {};
     claimed_ = true;
     lease_.context = context;
     return lease_;

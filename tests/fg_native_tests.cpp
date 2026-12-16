@@ -4000,7 +4000,16 @@ int RunNativeOptionsResumeTest(bool delayed_options) {
         Check(options::internal::HookedSetOptions(sl::ViewportHandle{view}, on) == status, "preserve SDK status");
       };
       auto& route = input::route;
+      substitutions.Atomic(&native::independent_fg_enabled);
+      substitutions.Atomic(&native::temporal_guide_estimation_enabled);
+      native::independent_fg_enabled.store(1);
+      native::temporal_guide_estimation_enabled.store(false);
+      route.Configure(input::Source::NEXUS);
+      Check(!native::EffectiveIndependentFgEnabled(), "preserve dormant legacy FG without an explicit input");
       route.Configure(input::Source::DLSS_G);
+      Check(native::EffectiveIndependentFgEnabled(), "a selected game protocol needs no estimation");
+      native::temporal_guide_estimation_enabled.store(true);
+      Check(!native::EstimatedIndependentFgEnabled(), "a native input never starts a second estimated Vulkan provider");
       call(0);
       Check(sent == on.mode && !route.Current(), "leave game untouched when no receiver was created");
       route.Attach(41, 91);

@@ -2638,14 +2638,17 @@ inline bool TemporalGuideEstimationEnabled() {
 }
 
 inline bool EstimatedIndependentFgEnabled() {
-  return TemporalGuideEstimationEnabled() && independent_fg_enabled.load(std::memory_order_relaxed) != 0;
+  return fg::input::route.Selected() == fg::input::Source::NEXUS
+      && TemporalGuideEstimationEnabled() && independent_fg_enabled.load(std::memory_order_relaxed) != 0;
 }
 
 inline bool EffectiveIndependentFgEnabled() {
   const auto request = independent_fg_enabled.load(std::memory_order_relaxed);
-  // Only a new, explicit DXGI request may use native guides with the
-  // estimator off. Preserve the old, dormant preference on upgrade.
-  return request == ui::independent_fg_panel::kNativeFgRequest || (request != 0 && TemporalGuideEstimationEnabled());
+  // Selecting a game protocol explicitly opts into native guides, even
+  // when the switch was saved with estimation on. Preserve dormant old
+  // profiles with no input selection on upgrade.
+  return request == ui::independent_fg_panel::kNativeFgRequest
+      || (request != 0 && (TemporalGuideEstimationEnabled() || fg::input::route.Selected() != fg::input::Source::NEXUS));
 }
 
 inline bool EffectiveNativeDlaaEnabled() {
@@ -2664,9 +2667,7 @@ inline bool RequestedIndependentFgEnabled() {
 }
 
 inline bool ExternalIndependentFgGuideFeedEnabled() {
-  return fg::input::route.Selected() == fg::input::Source::NEXUS
-      && independent_dxgi_backend.load(std::memory_order_relaxed) != kNvidiaVfgEngine
-      && EstimatedIndependentFgEnabled();
+  return independent_dxgi_backend.load(std::memory_order_relaxed) != kNvidiaVfgEngine && EstimatedIndependentFgEnabled();
 }
 inline std::atomic_uint32_t independent_vfg_multiplier{ui::independent_fg_panel::kDefaultVfgMultiplier};
 inline std::atomic_uint32_t independent_vfg_model{ui::independent_fg_panel::kDefaultVfgModel};
@@ -36959,8 +36960,8 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   const auto window_engine = actual.installed_engine.value_or(
       actual.vfg_failure ? panel::Engine::NVIDIA_VFG : requested_engine);
   const bool vfg_for_window = !external && !vulkan_output && window_engine == panel::Engine::NVIDIA_VFG;
-  const bool native_only = !estimation && (xefg_controls || (fsr_controls && !vulkan_output));
-  const bool fg_toggle_available = estimation || vfg_controls || vfg_for_window || native_only;
+  const bool native_only = !game_input && !estimation && (xefg_controls || (fsr_controls && !vulkan_output));
+  const bool fg_toggle_available = game_input ? dx12_output : (estimation || vfg_controls || vfg_for_window || native_only);
   ImGui::BeginDisabled(!fg_toggle_available);
   ToggleSetting(text, kSetIndependentFg, game_input ? "Frame generation"
       : external ? "Provide inputs to external FG" : "Independent frame generation",
@@ -36968,7 +36969,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
                    : "Use game motion and depth when available. Restart the game after enabling frame generation for the first time.",
       false, native_only ? panel::kNativeFgRequest : 1u);
   ImGui::EndDisabled();
-  if (!fg_toggle_available) {
+  if (!fg_toggle_available && !game_input) {
     ImGui::TextWrapped("%s", text.Tr("Enable optical flow estimation to use independent frame generation."));
   } else if (native_only) {
     ImGui::TextWrapped("%s", text.Tr("With estimation off, only frames with game motion and depth can generate extra frames."));
@@ -36978,7 +36979,8 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   // Engine changes wait for a new window. Report the installed engine
   // before translating a dormant saved request for the selected switch.
   const bool native_for_window = !external && !vulkan_output && settings.enabled.requested == panel::kNativeFgRequest;
-  const auto status = panel::Project(settings, actual, estimation || vfg_for_window || native_for_window);
+  const bool can_generate = settings.input.adopted != 0 ? dx12_output : (estimation || vfg_for_window || native_for_window);
+  const auto status = panel::Project(settings, actual, can_generate);
   if (native_only) {
     if (settings.enabled.requested == 1) {
       settings.enabled.requested = 0;

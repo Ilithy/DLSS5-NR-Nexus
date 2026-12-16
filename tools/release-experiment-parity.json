@@ -3,11 +3,11 @@
     {
       "id": "native-fg-input",
       "state": "ready",
-      "intent": ["NRFrameGenerationInput"],
+      "intent": ["NRFrameGenerationInput", "NRNativeReflexToXeLL"],
       "globalIntent": [],
       "commands": [],
       "producer": "The selected game's SDK yields frame generation to the owner of the DX12 output, then supplies the base frame's motion and depth.",
-      "consumer": "Use the same frame's guide pair for Present NR and Intel XeMFG. AMD FSR and NVIDIA VFG accept Nexus FG only. Preserve HUD layers only in a matching color domain.",
+      "consumer": "Use the same frame's guide pair for Present NR and Intel XeMFG. AMD FSR and NVIDIA VFG accept Nexus FG only. Preserve HUD layers only in a matching color domain. The default-off DX12 game Reflex option transfers only the matched XeMFG window's pre-input wait."
       "success": "The current frame enters interpolation once, with any base edit applied to its compatible HUD-less layer.",
       "refusal": "An inactive receiver, foreign viewport, failed handover, stale token, or missing native pair cannot start a second interpolation.",
       "fallback": "Leave the original generator active before handover. After handover deliver base frames when guides are missing; never substitute estimated guides for a native input.",

@@ -156,7 +156,7 @@ Compatible DX11 Bridge and DX12 windows default to **Intel XeSS-FG**. Vulkan use
 
 All four game inputs have been tested with Intel XeSS-FG at 3× on DX12. DX11 and Vulkan accept only **Nexus FG** as input. AMD FSR and NVIDIA VFG engines also require **Nexus FG**.
 
-For **DLSS-G → Intel XeSS-FG**, turn on NVIDIA Reflex in the game to let XeLL handle low-latency pacing. The game's PC latency reporting still works. XeLL doesn't use Reflex Boost; if the game itself sets a Reflex FPS cap, Reflex retains control of the wait.
+For **DLSS-G → Intel XeSS-FG**, **Use XeLL instead of Reflex (experimental)** is off by default. To try it, enable the option and NVIDIA Reflex in the game, then restart. PC latency reporting still works. XeLL doesn't use Reflex Boost, and games that set their own Reflex FPS cap keep the original Reflex wait.
 
 **The Witcher 3.** If enabling the game's XeSS-FG leaves you with the original image and no extra frames, choose **XeSS-FG** as the input and **Intel XeSS-FG** as the engine in Nexus. Enable frame generation in Nexus and restart the game.
 
@@ -930,7 +930,7 @@ Nexus 适配了 DX11 下特定的 FSR 3.1.2 和 3.1.4 SDK 接口。Vulkan 下的
 
 DX12 下，四种游戏原生输入均已实测 Intel XeSS-FG 3×。DX11 和 Vulkan 仅支持 **Nexus FG** 输入；使用 AMD FSR 或 NVIDIA VFG 引擎时，输入也只能是 **Nexus FG**。
 
-使用 **DLSS-G → Intel XeSS-FG** 时，在游戏里打开 NVIDIA Reflex 即可由 XeLL 负责低延迟等待，游戏的 PC 延迟统计照常。XeLL 不使用 Reflex Boost；如果游戏通过 Reflex 自己限帧，则仍由 Reflex 等待。
+使用 **DLSS-G → Intel XeSS-FG** 时，**用 XeLL 替代 Reflex（实验性）**默认关闭。要体验此选项，请打开它，同时在游戏里开启 NVIDIA Reflex，然后重启游戏。PC 延迟统计照常。XeLL 不使用 Reflex Boost；游戏通过 Reflex 自行限帧时，仍由 Reflex 等待。
 
 **《巫师3》**：如果打开游戏自带的 XeSS-FG 后只剩原画、没有插帧，请在 Nexus 中将补帧输入选为 **XeSS-FG**，引擎选为 **Intel XeSS-FG**，开启补帧并重启游戏。
 

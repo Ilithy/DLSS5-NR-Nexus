@@ -34168,6 +34168,9 @@ inline constexpr Setting kSetIndependentXeFGDynamicMaximum{
 inline constexpr Setting kSetXeFGTensorCore{
     ui::independent_fg_panel::kXeFGTensorCoreKey, &standalone_xefg_tensor_core, defaults::kStandaloneXeFGTensorCore,
     SettingEffect::kNone};
+inline std::atomic_bool native_reflex_to_xell{false};
+inline constexpr Setting kSetNativeReflexToXeLL{
+    "NRNativeReflexToXeLL", &native_reflex_to_xell, false, SettingEffect::kNone};
 inline constexpr Setting kSetXeFGStreamline{
     ui::independent_fg_panel::kXeFGStreamlineKey, &standalone_xefg_streamline, defaults::kStandaloneXeFGStreamline,
     SettingEffect::kNone};
@@ -34800,7 +34803,7 @@ inline constexpr const Setting* kFrameGenerationSettings[] = {
     &kSetIndependentVfgMultiplier, &kSetIndependentVfgModel, &kSetVfgPreferDriver,
     &kSetIndependentVfgDynamic, &kSetIndependentVfgDynamicMaximum, &kSetIndependentFgDynamicTarget,
     &kSetIndependentXeFGDynamic, &kSetIndependentXeFGDynamicMaximum,
-    &kSetXeFGTensorCore, &kSetXeFGStreamline,
+    &kSetXeFGTensorCore, &kSetXeFGStreamline, &kSetNativeReflexToXeLL,
     &kSetIndependentVfgTargetLimit, &kSetIndependentXeFGTargetLimit,
     &kSetXeFGInterpolations, &kSetXeFGPresentPacing, &kSetXeFGDx11CopyOrder, &kSetXeFGDisplayQueuePriority, &kSetXeLLOutputFps,
     &kSetXeFGHighMultiplierPacing, &kSetIndependentFgOutputFps,
@@ -37324,7 +37327,9 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
       ImGui::TextWrapped("%s", ui::Tr(intel->tensor_active
           ? "Tensor Cores used in this window." : "No Tensor Core activity detected in this window."));
     }
-    if (!game_sl) {
+    if (game_sl) {
+      ToggleSetting(text, kSetNativeReflexToXeLL, "Use XeLL instead of Reflex (experimental)", "Restart required", true);
+    } else {
       ToggleSetting(text, kSetXeFGStreamline, "Streamline pacing (experimental)",
           "Use NVIDIA Streamline and Reflex to present XeSS-FG frames. Requires the Streamline runtime. Restart the game to apply.", true);
     }
@@ -42434,8 +42439,10 @@ inline void LoadConfiguration() {
   }
   load_explicit_setting(&kSetIndependentFg);
   load_explicit_setting(&kSetFgInput);
+  load_explicit_setting(&kSetNativeReflexToXeLL);
   const auto input_source = static_cast<fg::input::Source>(requested_fg_input.load(std::memory_order_relaxed));
   fg::input::route.Configure(hooks_enabled ? input_source : fg::input::Source::NEXUS);
+  fg::native_reflex::active.store(hooks_enabled && native_reflex_to_xell.load(), std::memory_order_release);
   fg::xefg::game_input.store(fg::input::route.Selected() == fg::input::Source::XESS_FG
       ? &native_fg_input::xe::kCallbacks : nullptr);
   if (!hook_mode_stored && input_source == fg::input::Source::DLSS_G) streamline_hooks_enabled = true;

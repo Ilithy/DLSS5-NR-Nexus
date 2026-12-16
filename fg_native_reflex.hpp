@@ -6,6 +6,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -16,6 +17,8 @@
 #include "fg_input.hpp"
 
 namespace renodx::addons::dlss5::fg::native_reflex {
+
+inline std::atomic_bool active{false};  // Saved experimental request, applied at game startup.
 
 // One observer for the live DLSS-G frontend, kept alive until its window owner
 // unregisters. Stats and the native SDK's callable entry points stay with SL.

@@ -2675,6 +2675,7 @@ inline constexpr Translation kIt[] = {
     {"Current owner", "Presentatore attuale"},
     {"Current window", "Finestra attuale"},
     {"FG switch", "Interruttore FG"},
+    {"Use XeLL instead of Reflex (experimental)", "Usa XeLL al posto di Reflex (sperimentale)"},
     {"FG input", "Ingresso FG"},
     {"Nexus FG uses game or estimated motion and depth. For a native input, enable the matching FG in the game and restart.", "Nexus FG usa il movimento e la profondità del gioco o valori stimati. Per un ingresso nativo, attiva la generazione dei fotogrammi corrispondente nel gioco e riavvialo."},
     {"FG engine", "Motore FG"},

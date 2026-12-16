@@ -2675,6 +2675,7 @@ inline constexpr Translation kDe[] = {
     {"Current owner", "Aktueller Präsentierer"},
     {"Current window", "Aktuelles Fenster"},
     {"FG switch", "FG-Schalter"},
+    {"Use XeLL instead of Reflex (experimental)", "XeLL statt Reflex verwenden (experimentell)"},
     {"FG input", "FG-Eingabe"},
     {"Nexus FG uses game or estimated motion and depth. For a native input, enable the matching FG in the game and restart.", "Nexus FG nutzt Bewegungsvektoren und Tiefe aus dem Spiel oder Schätzwerte. Für native Eingaben die entsprechende Framegenerierung im Spiel aktivieren und neu starten."},
     {"FG engine", "FG-Verfahren"},

@@ -518,7 +518,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                                      &runtime::kSetIndependentXeFGDynamic, &runtime::kSetIndependentXeFGDynamicMaximum,
                                      &runtime::kSetIndependentVfgTargetLimit, &runtime::kSetIndependentXeFGTargetLimit,
                                      &runtime::kSetXeFGTensorCore, &runtime::kSetXeFGStreamline,
-                                     &runtime::kSetFgInput, &runtime::kSetAmdFlowRefinement};
+                                     &runtime::kSetFgInput, &runtime::kSetNativeReflexToXeLL, &runtime::kSetAmdFlowRefinement};
     const size_t fg_setting_count = fg_settings.size() - (amd_flow_snapshot ? 0 : 1);
     const bool nvof_requested = fg_panel_snapshot && scenario.language == 1;
     const float fixture_engine = (fg_monitor_snapshot ? static_cast<float>(fg_panel::Engine::INTEL_XEFG)
@@ -528,7 +528,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                                           runtime::kSetIndependentVfgMultiplier.fallback, runtime::kSetIndependentVfgModel.fallback,
                                           0.f, runtime::kSetIndependentVfgDynamicMaximum.fallback, 0.f,
                                           0.f, runtime::kSetIndependentXeFGDynamicMaximum.fallback, 0.f, 0.f,
-                                          0.f, 0.f, 0.f, 0.f};
+                                          0.f, 0.f, 0.f, 0.f, 0.f};
     std::array<float, fg_settings.size()> saved_fg_settings{};
     std::array<std::array<char, 32>, fg_settings.size()> saved_fg_ini{};
     std::optional<std::string> saved_xefg_multiplier_ini;
@@ -1482,14 +1482,26 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                   && shows(std::string(ui::Tr("Restart required")) + ": " + ui::Tr("FG input"))
                   && input::route.Selected() == input::Source::NEXUS,
               "a native request is separate from the engine and does not transfer the live swap chain");
+        const auto reflex_toggle = toggle_id(runtime::kSetNativeReflexToXeLL);
+        check(runtime::kSetNativeReflexToXeLL.fallback == 0.f && runtime::kSetNativeReflexToXeLL.Get() == 0.f
+                  && items.contains(reflex_toggle) && shows(ui::Tr("Use XeLL instead of Reflex (experimental)")),
+              "DLSS-G conversion offers the default-off experimental XeLL option");
+        click(items.at(reflex_toggle));
+        settle();
+        check(runtime::kSetNativeReflexToXeLL.Get() == 1.f
+                  && !renodx::addons::dlss5::fg::native_reflex::active.load(),
+              "the menu saves the new choice without changing the live input wait");
+        click(items.at(reflex_toggle));
+        settle();
+        check(runtime::kSetNativeReflexToXeLL.Get() == 0.f, "the XeLL choice is reversible");
         choose_setting(fg_window, runtime::kSetFgInput, "Nexus FG");
         input::available.store(prior);
         runtime::streamline_escalation_allowed = automatic;
         runtime::streamline_hooks_enabled = sl;
         runtime::hooks_enabled = hooks;
         settle();
-        check(runtime::kSetFgInput.Get() == 0.f && shows(ui::Tr("Optical flow estimation")),
-              "switching back to Nexus FG restores the existing independent control");
+        check(runtime::kSetFgInput.Get() == 0.f && shows(ui::Tr("Optical flow estimation")) && !items.contains(reflex_toggle),
+              "switching back to Nexus FG restores independent controls and hides native Reflex translation");
         choose_engine(fg_panel::Engine::AMD_FSR);
       }
       const auto match_id = ImHashStr("##value", 0, ImHashStr("NRNativeGuideSingleView", 0, fg_window->ID));

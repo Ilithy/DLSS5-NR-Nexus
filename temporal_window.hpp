@@ -3372,7 +3372,7 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
     inputs->motion_scale_x = static_cast<float>(color.Width);
     inputs->motion_scale_y = static_cast<float>(color.Height);
     if (converted && input.lease.source == fg::input::Source::DLSS_G
-        && input.lease == fg::input::route.Current()) {
+        && fg::native_reflex::active.load(std::memory_order_acquire) && input.lease == fg::input::route.Current()) {
       inputs->reflex_input = input.lease;
       inputs->reflex_token = static_cast<uint32_t>(input.token);
     }

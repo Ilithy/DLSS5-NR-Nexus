@@ -2675,6 +2675,7 @@ inline constexpr Translation kJa[] = {
     {"Current owner", "現在の表示担当"},
     {"Current window", "現在のウィンドウ"},
     {"FG switch", "FG スイッチ"},
+    {"Use XeLL instead of Reflex (experimental)", "Reflex の代わりに XeLL を使用する（実験的）"},
     {"FG input", "FG 入力"},
     {"Nexus FG uses game or estimated motion and depth. For a native input, enable the matching FG in the game and restart.", "Nexus FG はゲームのモーションベクトルと深度、または推定値を使用します。ネイティブ入力を使うには、ゲーム側で対応するフレーム生成を有効にして再起動してください。"},
     {"FG engine", "FG エンジン"},

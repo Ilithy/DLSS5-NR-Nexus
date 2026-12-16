@@ -2675,6 +2675,7 @@ inline constexpr Translation kTh[] = {
     {"Current owner", "ผู้ส่งภาพปัจจุบัน"},
     {"Current window", "หน้าต่างปัจจุบัน"},
     {"FG switch", "สวิตช์ FG"},
+    {"Use XeLL instead of Reflex (experimental)", "ใช้ XeLL แทน Reflex (ทดลอง)"},
     {"FG input", "อินพุต FG"},
     {"Nexus FG uses game or estimated motion and depth. For a native input, enable the matching FG in the game and restart.", "Nexus FG ใช้ข้อมูลการเคลื่อนไหวและความลึกจากเกมหรือค่าประมาณ หากใช้อินพุตดั้งเดิม ให้เปิดการสร้างเฟรมที่ตรงกันในเกมแล้วเริ่มเกมใหม่"},
     {"FG engine", "เอนจิน FG"},

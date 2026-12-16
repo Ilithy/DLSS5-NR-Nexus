@@ -2675,6 +2675,7 @@ inline constexpr Translation kTr[] = {
     {"Current owner", "Geçerli sunum sahibi"},
     {"Current window", "Geçerli pencere"},
     {"FG switch", "FG anahtarı"},
+    {"Use XeLL instead of Reflex (experimental)", "Reflex yerine XeLL kullan (deneysel)"},
     {"FG input", "FG girişi"},
     {"Nexus FG uses game or estimated motion and depth. For a native input, enable the matching FG in the game and restart.", "Nexus FG, oyunun hareket ve derinlik verilerini veya tahminleri kullanır. Yerel giriş için oyunda ilgili kare oluşturmayı etkinleştirin ve oyunu yeniden başlatın."},
     {"FG engine", "FG motoru"},

@@ -2675,6 +2675,7 @@ inline constexpr Translation kPtBr[] = {
     {"Current owner", "Apresentador atual"},
     {"Current window", "Janela atual"},
     {"FG switch", "Chave de FG"},
+    {"Use XeLL instead of Reflex (experimental)", "Usar XeLL em vez do Reflex (experimental)"},
     {"FG input", "Entrada de FG"},
     {"Nexus FG uses game or estimated motion and depth. For a native input, enable the matching FG in the game and restart.", "O Nexus FG usa movimento e profundidade do jogo ou estimativas. Para uma entrada nativa, ative a geração de quadros correspondente no jogo e reinicie-o."},
     {"FG engine", "Mecanismo de FG"},

@@ -2676,6 +2676,7 @@ inline constexpr Translation kZhHant[] = {
     {"Current owner", "目前呈現者"},
     {"Current window", "目前視窗"},
     {"FG switch", "補幀開關"},
+    {"Use XeLL instead of Reflex (experimental)", "用 XeLL 取代 Reflex（實驗性）"},
     {"FG input", "補幀輸入"},
     {"Nexus FG uses game or estimated motion and depth. For a native input, enable the matching FG in the game and restart.", "Nexus FG 使用遊戲提供或估算的運動向量與深度。選用遊戲原生輸入時，請在遊戲中開啟對應的補幀功能並重新啟動遊戲。"},
     {"FG engine", "補幀引擎"},

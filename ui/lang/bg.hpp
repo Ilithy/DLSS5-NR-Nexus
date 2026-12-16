@@ -2675,6 +2675,7 @@ inline constexpr Translation kBg[] = {
     {"Current owner", "Текущ представящ компонент"},
     {"Current window", "Текущ прозорец"},
     {"FG switch", "Превключвател на FG"},
+    {"Use XeLL instead of Reflex (experimental)", "Използване на XeLL вместо Reflex (експериментално)"},
     {"FG input", "Вход за FG"},
     {"Nexus FG uses game or estimated motion and depth. For a native input, enable the matching FG in the game and restart.", "Nexus FG използва движението и дълбочината от играта или ги оценява. За вграден вход включете съответното генериране на кадри в играта и я рестартирайте."},
     {"FG engine", "Механизъм за FG"},

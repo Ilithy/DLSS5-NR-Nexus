@@ -848,7 +848,8 @@ inline void* FindLatencyEntry(HMODULE plugin, const char* name) {
 }
 
 inline void PollReflexTranslation() {
-  if (input::route.Selected() != input::Source::DLSS_G || stopped.load(std::memory_order_acquire)) return;
+  if (!native_reflex::active.load(std::memory_order_acquire) || input::route.Selected() != input::Source::DLSS_G
+      || stopped.load(std::memory_order_acquire)) return;
   if (reflex_sleep.options != nullptr && reflex_sleep.sleep != nullptr && pcl_marker.installed) return;
   const auto now = NowNs();
   if (now < reflex_sleep.next_probe_ns) return;

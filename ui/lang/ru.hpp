@@ -2675,6 +2675,7 @@ inline constexpr Translation kRu[] = {
     {"Current owner", "Текущий компонент показа"},
     {"Current window", "Текущее окно"},
     {"FG switch", "Переключатель FG"},
+    {"Use XeLL instead of Reflex (experimental)", "Использовать XeLL вместо Reflex (экспериментально)"},
     {"FG input", "Источник FG"},
     {"Nexus FG uses game or estimated motion and depth. For a native input, enable the matching FG in the game and restart.", "Nexus FG использует данные движения и глубины из игры или их оценку. Для встроенного источника включите соответствующую генерацию кадров в игре и перезапустите её."},
     {"FG engine", "Движок FG"},

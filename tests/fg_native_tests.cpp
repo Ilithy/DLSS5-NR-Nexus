@@ -27,7 +27,7 @@
 #undef main
 
 // CIE 1931 P3/D65 with different mastering and content luminance.
-static constexpr auto kVulkanHdr10 = renodx::addons::dlss5::vk::VulkanMfg::EncodeHdr10({
+static constexpr auto kVulkanHdr10 = renodx::addons::dlss5::internal::vk::VulkanMfg::EncodeHdr10({
     .sType = VK_STRUCTURE_TYPE_HDR_METADATA_EXT,
     .displayPrimaryRed = {0.680f, 0.320f}, .displayPrimaryGreen = {0.265f, 0.690f},
     .displayPrimaryBlue = {0.150f, 0.060f}, .whitePoint = {0.3127f, 0.3290f},

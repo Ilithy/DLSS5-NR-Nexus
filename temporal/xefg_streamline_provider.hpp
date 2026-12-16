@@ -54,6 +54,10 @@ class Provider {
     if (slot >= 0 && core_slot_ < 0) core_slot_ = slot;
   }
 
+  static bool EvaluatingNative(ID3D12GraphicsCommandList* list) noexcept {
+    return list != nullptr && list == native_list_;
+  }
+
   static bool Recording(int slot, ID3D12GraphicsCommandList* list) noexcept {
     return recording_ != nullptr && recording_->core_slot_ == slot && recording_->SameDevice(list);
   }
@@ -195,7 +199,9 @@ class Provider {
     if (provider.native_inference_) {
       const auto sequence = provider.batch_.sequence;
       lock.unlock();
+      auto* previous = std::exchange(native_list_, list);
       native = evaluate();
+      native_list_ = previous;
       lock.lock();
       if (binding_.handle != handle || binding_.owner != &provider || sequence == 0
           || provider.batch_.sequence != sequence) return native;
@@ -372,6 +378,7 @@ class Provider {
   };
   static inline Binding binding_{};
   static inline thread_local Provider* recording_ = nullptr;
+  static inline thread_local ID3D12GraphicsCommandList* native_list_ = nullptr;
 
   Microsoft::WRL::ComPtr<ID3D12Device> device_;
   Microsoft::WRL::ComPtr<ID3D12Resource> disable_flags_;

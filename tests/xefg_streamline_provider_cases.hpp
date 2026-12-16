@@ -252,6 +252,20 @@ void Run(const Check& check, bool hardware, bool debug_layer) {
               && Provider::OnRelease(handle, CORE_SLOT),
           "the selected module can evaluate asynchronously and release after Present");
     provider.Close();
+    d3d12_test::Check(provider.Initialize(gpu.device.Get(), nullptr, true), "create native DLSS-G provider");
+    ++batch.sequence;
+    d3d12_test::Check(provider.Begin(batch) && Provider::OnCreate(list, fg, NVSDK_NGX_Result_Success, handle),
+                      "bind the private native inference list");
+    bool inside = false;
+    const auto failed = Provider::TryEvaluate(list, handle, &parameters, -1, [&] {
+      inside = Provider::EvaluatingNative(list);
+      return NVSDK_NGX_Result_FAIL_InvalidParameter;
+    });
+    check(inside && !Provider::EvaluatingNative(list) && failed == NVSDK_NGX_Result_FAIL_InvalidParameter,
+          "native recording-list scope ends even when NGX rejects the evaluation");
+    provider.End(0);
+    check(Provider::OnRelease(handle), "release native DLSS-G after a rejected evaluation");
+    provider.Close();
     if (info) {
       const auto messages = info->GetNumStoredMessages();
       for (UINT64 i = 0; i < messages; ++i) {

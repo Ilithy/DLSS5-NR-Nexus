@@ -1283,6 +1283,41 @@ inline bool SelectBase(void* context, const sdk::Settings& settings, UINT flags 
   return true;
 }
 
+inline sdk::Frame BuildGuidedFrame(const WindowFrameDx12* frame, const FrameInputs& inputs,
+                                   ApplicationFrameIdentityDxgi application, uint32_t present_id,
+                                   const WindowStatusDx12& previous, bool configuration_matches) {
+  sdk::Frame native{.base = inputs.complete_base, .motion = inputs.motion, .depth = inputs.depth,
+      .hudless = inputs.hudless, .ui = inputs.ui, .producer_fence = frame->producer_fence,
+      .producer_value = frame->producer_value, .source_epoch = frame->source_epoch, .source_sequence = frame->source_sequence,
+      .color_version = frame->color_version, .application = application, .present_id = present_id,
+      .camera_valid = inputs.camera.available, .camera_domain = inputs.camera.domain,
+      .enabled = frame->enabled && inputs.complete_base_known && configuration_matches,
+      .device_depth = {.scale = inputs.depth_map.scale, .bias = inputs.depth_map.bias},
+      .nr_edited = frame->nr_edited, .do_not_wait = frame->do_not_wait,
+      .guides_fence = inputs.guides_fence, .guides_value = inputs.guides_value,
+      .shared_depth_policy = inputs.shared_depth_policy,
+      .relative_depth_device_scale = inputs.relative_depth_device_scale,
+      .early_guides = inputs.early_guides};
+#if defined(NR_NEXUS_DEV_CONTROL)
+  native.estimate_reference_sequence = inputs.estimate_reference_sequence;
+#endif
+  std::copy(std::begin(inputs.camera.view), std::end(inputs.camera.view), native.constants.viewMatrix);
+  std::copy(std::begin(inputs.camera.projection), std::end(inputs.camera.projection), native.constants.projectionMatrix);
+  const auto jitter = inputs.camera.jitter_pixels.value_or(std::array{frame->jitter_x, frame->jitter_y});
+  native.constants.jitterOffsetX = jitter[0];
+  native.constants.jitterOffsetY = jitter[1];
+  native.constants.motionVectorScaleX = (inputs.motion_scale_x > 0.f ? inputs.motion_scale_x : frame->motion_scale_x);
+  native.constants.motionVectorScaleY = (inputs.motion_scale_y > 0.f ? inputs.motion_scale_y : frame->motion_scale_y);
+  if (std::isfinite(frame->frame_time_ms) && frame->frame_time_ms > 0.f) {
+    native.constants.frameRenderTime = frame->frame_time_ms;
+  }
+  const bool reference_mismatch = inputs.estimate_reference_sequence != 0
+      && (previous.last_source_epoch != frame->source_epoch
+          || previous.last_source_sequence != inputs.estimate_reference_sequence);
+  native.constants.resetHistory = (frame->discontinuity || inputs.camera.reset_history || reference_mismatch ? 1u : 0u);
+  return native;
+}
+
 inline WindowResult Prepare(void* context, const WindowFrameDx12* frame, WindowReceiptDx12* receipt,
                             bool* replaced_pending = nullptr, ApplicationFrameIdentityDxgi application = {},
                             bool* bind_reflex = nullptr) noexcept {
@@ -1368,35 +1403,7 @@ inline WindowResult Prepare(void* context, const WindowFrameDx12* frame, WindowR
       *receipt = {};
       return WindowResult::FAILED;
     }
-    sdk::Frame native{.base = inputs.complete_base, .motion = inputs.motion, .depth = inputs.depth,
-        .hudless = inputs.hudless, .ui = inputs.ui, .producer_fence = frame->producer_fence,
-        .producer_value = frame->producer_value, .source_epoch = frame->source_epoch, .source_sequence = frame->source_sequence,
-        .color_version = frame->color_version, .application = application, .present_id = owner.next_present_id,
-        .camera_valid = inputs.camera.available, .camera_domain = inputs.camera.domain,
-        .enabled = frame->enabled && inputs.complete_base_known && configuration_matches,
-        .device_depth = {.scale = inputs.depth_map.scale, .bias = inputs.depth_map.bias},
-        .nr_edited = frame->nr_edited, .do_not_wait = frame->do_not_wait,
-        .guides_fence = inputs.guides_fence, .guides_value = inputs.guides_value,
-        .shared_depth_policy = inputs.shared_depth_policy,
-        .relative_depth_device_scale = inputs.relative_depth_device_scale,
-        .early_guides = std::move(inputs.early_guides)};
-#if defined(NR_NEXUS_DEV_CONTROL)
-    native.estimate_reference_sequence = inputs.estimate_reference_sequence;
-#endif
-    std::copy(std::begin(inputs.camera.view), std::end(inputs.camera.view), native.constants.viewMatrix);
-    std::copy(std::begin(inputs.camera.projection), std::end(inputs.camera.projection), native.constants.projectionMatrix);
-    const auto jitter = inputs.camera.jitter_pixels.value_or(std::array{frame->jitter_x, frame->jitter_y});
-    native.constants.jitterOffsetX = jitter[0];
-    native.constants.jitterOffsetY = jitter[1];
-    native.constants.motionVectorScaleX = (inputs.motion_scale_x > 0.f ? inputs.motion_scale_x : frame->motion_scale_x);
-    native.constants.motionVectorScaleY = (inputs.motion_scale_y > 0.f ? inputs.motion_scale_y : frame->motion_scale_y);
-    if (std::isfinite(frame->frame_time_ms) && frame->frame_time_ms > 0.f) {
-      native.constants.frameRenderTime = frame->frame_time_ms;
-    }
-    const bool reference_mismatch = inputs.estimate_reference_sequence != 0
-        && (owner.status.last_source_epoch != frame->source_epoch
-            || owner.status.last_source_sequence != inputs.estimate_reference_sequence);
-    native.constants.resetHistory = (frame->discontinuity || inputs.camera.reset_history || reference_mismatch ? 1u : 0u);
+    auto native = BuildGuidedFrame(frame, inputs, application, owner.next_present_id, owner.status, configuration_matches);
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (xefg_stage_timing::Enabled()) {
       TraceLoggingWrite(xefg_stage_timing::Provider(), "StandaloneXeFGCameraDecision", TraceLoggingLevel(5),

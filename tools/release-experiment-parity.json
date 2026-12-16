@@ -1075,7 +1075,7 @@
         ["temporal/backend.cpp", "NexusTemporalStageNvofWithAnalysisDx12("],
         ["temporal/backend.cpp", "NexusTemporalReadCameraWithDeviceDepthDx12("],
         ["temporal/dx12.hpp", ".relative_inverse_depth = estimated"],
-        ["temporal/standalone_xefg_dx12.hpp", "depth_rebase_.RecordDeviceDepth("],
+        ["temporal/standalone_xefg_dx12.hpp", "processor->RecordDeviceDepth("],
         ["host_gui_dx11.hpp", "attempt.module->observe_host_gui11(attempt.frontend, &actual)"],
         ["temporal_window.hpp", "(*output)->SetPrivateData(HOST_GUI_COMPLETE_BASE_DXGI"],
         ["temporal/dx11_frontend.hpp", "host_gui_needs_clean_scene = FAILED(physical->GetPrivateData(HOST_GUI_COMPLETE_BASE_DXGI"],

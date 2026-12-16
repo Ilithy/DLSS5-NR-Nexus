@@ -675,23 +675,26 @@ class SettingsControl {
   }
 };
 
-struct Slot {
-  std::shared_ptr<streamline::Inputs> streamline_inputs;
+struct GuideSlot {
   ComPtr<ID3D12CommandAllocator> allocator;
   ComPtr<ID3D12GraphicsCommandList> commands;
-  ComPtr<ID3D12GraphicsCommandList> base_commands;
-  ComPtr<ID3D12CommandAllocator> ingress_allocator;
-  ComPtr<ID3D12GraphicsCommandList> ingress_commands;
-  std::array<ComPtr<ID3D12Resource>, 5> ingress_images;
-  uint64_t ingress_value = 0;
   std::vector<ComPtr<ID3D12Resource>> inputs;
-  std::vector<std::pair<ComPtr<ID3D12Fence>, uint64_t>> producer_fences;
-  std::shared_ptr<const EarlyGuides> early_guides;
   ComPtr<ID3D12Resource> calibrated_depth;
   camera::D3D12DeviceDepth::Slot depth_descriptors;
   camera::D3D12DeviceDepth::Slot motion_descriptors;
   D3D12_RESOURCE_STATES depth_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
   uint64_t fence_value = 0;
+};
+
+struct Slot : GuideSlot {
+  std::shared_ptr<streamline::Inputs> streamline_inputs;
+  ComPtr<ID3D12GraphicsCommandList> base_commands;
+  ComPtr<ID3D12CommandAllocator> ingress_allocator;
+  ComPtr<ID3D12GraphicsCommandList> ingress_commands;
+  std::array<ComPtr<ID3D12Resource>, 5> ingress_images;
+  uint64_t ingress_value = 0;
+  std::vector<std::pair<ComPtr<ID3D12Fence>, uint64_t>> producer_fences;
+  std::shared_ptr<const EarlyGuides> early_guides;
 #if defined(NR_NEXUS_DEV_CONTROL)
   xefg_stage_timing::Sample timing;
   xefg_stage_timing::GuideSample guide_sample;
@@ -724,6 +727,67 @@ inline void Transition(ID3D12GraphicsCommandList* commands, ID3D12Resource* reso
   barrier.Transition = {.pResource = resource, .Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                         .StateBefore = before, .StateAfter = after};
   commands->ResourceBarrier(1, &barrier);
+}
+
+// Both Intel and DLSS-G consume device-space depth paired with the same
+// foreground motion. The caller publishes the new depth state only after
+// submitting this slot's list.
+inline bool RecordGuideDepth(ID3D12Device* device, camera::D3D12DeviceDepth* processor, GuideSlot* slot,
+                             const Frame& frame, bool inverted_depth, D3D12_RESOURCE_STATES* state, Resource* depth) {
+  const auto depth_extent = Extent(frame.depth);
+  const bool relative_depth = frame.shared_depth_policy.has_value();
+  const auto source_depth = frame.depth.texture->GetDesc();
+  bool depth_adapted = false;
+  if (source_depth.Format == DXGI_FORMAT_R16_FLOAT
+      && (!relative_depth || inverted_depth)) {
+    const auto allocation = (slot->calibrated_depth != nullptr ? slot->calibrated_depth->GetDesc() : D3D12_RESOURCE_DESC{});
+    if (source_depth.Width != allocation.Width || source_depth.Height != allocation.Height) {
+      slot->calibrated_depth.Reset();
+      *state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+      const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
+      auto desc = source_depth;
+      desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+      device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, *state,
+                                       nullptr, IID_PPV_ARGS(&slot->calibrated_depth));
+    }
+    if (slot->calibrated_depth != nullptr) {
+      slot->inputs.emplace_back(frame.depth.texture);
+      auto* const commands = slot->commands.Get();
+      Transition(commands, frame.depth.texture, frame.depth.state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+      Transition(commands, slot->calibrated_depth.Get(), *state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+      depth_adapted = processor->RecordDeviceDepth(
+          commands, {.resource = frame.depth.texture, .format = source_depth.Format},
+          {.x = frame.depth.offset.x, .y = frame.depth.offset.y, .width = depth_extent.x, .height = depth_extent.y},
+          frame.device_depth, relative_depth, frame.relative_depth_device_scale,
+          slot->calibrated_depth.Get(), &slot->depth_descriptors);
+      Transition(commands, frame.depth.texture, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, frame.depth.state);
+      *state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+      if (depth_adapted) {
+        *state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        Transition(commands, slot->calibrated_depth.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, *state);
+        depth->texture = slot->calibrated_depth.Get();
+        depth->state = *state;
+      }
+    }
+  }
+  return depth_adapted;
+}
+
+inline ID3D12Resource* RecordGuideMotion(camera::D3D12DeviceDepth* processor, GuideSlot* slot, const Frame& frame,
+                                       const Resource& depth, bool inverted_depth) {
+  auto* const commands = slot->commands.Get();
+  const auto motion_extent = Extent(frame.motion);
+  Transition(commands, frame.motion.texture, frame.motion.state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+  Transition(commands, depth.texture, depth.state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+  auto* dilated = frame.motion.offset.x == depth.offset.x
+      && frame.motion.offset.y == depth.offset.y ? processor->RecordDilate(commands,
+      {.resource = frame.motion.texture, .format = frame.motion.texture->GetDesc().Format},
+      {.resource = depth.texture, .format = depth.texture->GetDesc().Format},
+      {.x = frame.motion.offset.x, .y = frame.motion.offset.y, .width = motion_extent.x, .height = motion_extent.y},
+      &slot->motion_descriptors, inverted_depth) : nullptr;
+  Transition(commands, frame.motion.texture, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, frame.motion.state);
+  Transition(commands, depth.texture, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, depth.state);
+  return dilated;
 }
 
 class ProxyLifetime final : public IUnknown {
@@ -1657,40 +1721,8 @@ class Window {
 #endif
     const bool relative_depth = frame.shared_depth_policy.has_value();
     if (interpolate && (relative_depth || frame.device_depth.Needed())) {
-      const auto source_depth = frame.depth.texture->GetDesc();
-      bool depth_adapted = false;
-      if (depth_rebase_available_ && source_depth.Format == DXGI_FORMAT_R16_FLOAT
-          && (!relative_depth || inverted_depth_)) {
-        const auto allocation = (slot.calibrated_depth != nullptr ? slot.calibrated_depth->GetDesc() : D3D12_RESOURCE_DESC{});
-        if (source_depth.Width != allocation.Width || source_depth.Height != allocation.Height) {
-          slot.calibrated_depth.Reset();
-          depth_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-          const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
-          auto desc = source_depth;
-          desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-          device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, depth_state,
-                                           nullptr, IID_PPV_ARGS(&slot.calibrated_depth));
-        }
-        if (slot.calibrated_depth != nullptr) {
-          slot.inputs.emplace_back(frame.depth.texture);
-          auto* const commands = slot.commands.Get();
-          Transition(commands, frame.depth.texture, frame.depth.state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-          Transition(commands, slot.calibrated_depth.Get(), depth_state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-          depth_adapted = depth_rebase_.RecordDeviceDepth(
-              commands, {.resource = frame.depth.texture, .format = source_depth.Format},
-              {.x = frame.depth.offset.x, .y = frame.depth.offset.y, .width = depth_extent.x, .height = depth_extent.y},
-              frame.device_depth, relative_depth, frame.relative_depth_device_scale,
-              slot.calibrated_depth.Get(), &slot.depth_descriptors);
-          Transition(commands, frame.depth.texture, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, frame.depth.state);
-          depth_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-          if (depth_adapted) {
-            depth_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-            Transition(commands, slot.calibrated_depth.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, depth_state);
-            sdk_depth.texture = slot.calibrated_depth.Get();
-            sdk_depth.state = depth_state;
-          }
-        }
-      }
+      const bool depth_adapted = depth_rebase_available_ && RecordGuideDepth(device_.Get(), &depth_rebase_,
+          &slot, frame, inverted_depth_, &depth_state, &sdk_depth);
       prepared.depth_pair_available = depth_adapted;
       interpolate = depth_adapted;
     }
@@ -1709,16 +1741,7 @@ class Window {
       timing_this_list = slot.timing.Active();
       slot.timing.Mark(commands, 0);
 #endif
-      Transition(commands, frame.motion.texture, frame.motion.state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-      Transition(commands, sdk_depth.texture, sdk_depth.state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-      auto* dilated = depth_rebase_available_ && frame.motion.offset.x == sdk_depth.offset.x
-          && frame.motion.offset.y == sdk_depth.offset.y ? depth_rebase_.RecordDilate(commands,
-          {.resource = frame.motion.texture, .format = frame.motion.texture->GetDesc().Format},
-          {.resource = sdk_depth.texture, .format = sdk_depth.texture->GetDesc().Format},
-          {.x = frame.motion.offset.x, .y = frame.motion.offset.y, .width = motion_extent.x, .height = motion_extent.y},
-          &slot.motion_descriptors, inverted_depth_) : nullptr;
-      Transition(commands, frame.motion.texture, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, frame.motion.state);
-      Transition(commands, sdk_depth.texture, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, sdk_depth.state);
+      auto* dilated = depth_rebase_available_ ? RecordGuideMotion(&depth_rebase_, &slot, frame, sdk_depth, inverted_depth_) : nullptr;
 #if defined(NR_NEXUS_DEV_CONTROL)
       slot.timing.Mark(commands, 1);
 #endif

@@ -1,6 +1,53 @@
 {
   "rows": [
     {
+      "id": "native-fg-input",
+      "state": "ready",
+      "intent": ["NRFrameGenerationInput"],
+      "globalIntent": [],
+      "commands": [],
+      "producer": "The selected game's SDK yields frame generation to the owner of the DX12 output, then supplies the base frame's motion and depth.",
+      "consumer": "Use the same frame's guide pair for Present NR and the selected compatible standalone engine. Preserve HUD layers only in a matching color domain.",
+      "success": "The current frame enters interpolation once, with any base edit applied to its compatible HUD-less layer.",
+      "refusal": "An inactive receiver, foreign viewport, failed handover, stale token, or missing native pair cannot start a second interpolation.",
+      "fallback": "Leave the original generator active before handover. After handover deliver base frames when guides are missing; never substitute estimated guides for a native input.",
+      "sources": [
+        ["fg_input.hpp", "Lease Begin(Source source,"],
+        ["fg_native_options.hpp", "input::route.Begin(input::Source::DLSS_G, view)"],
+        ["native_fg_ffx.hpp", "inline uint32_t Configure(HMODULE module"],
+        ["native_fg_fsr30.hpp", "int32_t Configure(void* context, const Configuration* descriptor)"],
+        ["native_fg_input_dx12.hpp", "inline constexpr fg::xefg::GameInput kCallbacks"],
+        ["ui/independent_fg_panel.hpp", "constexpr bool SupportsInput("],
+        ["temporal_window.hpp", "inline void SubmitGameFgGuides("],
+        ["temporal_window.hpp", "use(frame->nr_edited ? input.edited_hudless : input.hudless"],
+        ["present_path.hpp", "inline void native_fg_input::TransferEdit("],
+        ["shaders/native_fg_color.cs_5_1.hlsl", "if (HudlessOnly != 0)"]
+      ],
+      "cases": [
+        {
+          "suite": "fg-native",
+          "name": "native-options-delayed",
+          "log": "native-options-delayed",
+          "receipt": "^PASS case=native-options-delayed evidence=WARP\\+MOCK dev={dev}$",
+          "scenarios": ["handover"],
+          "expect": {
+            "handover": "^owner=single unrelated=unchanged resize=new-generation failed=inactive stale=ignored$"
+          }
+        },
+        {
+          "suite": "fg-native",
+          "name": "present-guide-models",
+          "log": "present-guide-models",
+          "receipt": "^PASS present-guide-models evidence=WARP\\+MOCK real_neutral=warm slots=3 model_recording=actual_warp real_Service_submission=actual_warp original_provider=mock$",
+          "scenarios": ["guide-pair", "hudless"],
+          "expect": {
+            "guide-pair": "^warmup=once duplicate=ignored gap=reset foreign-layer=omitted disable=revoked$",
+            "hudless": "^base=64 edit=80 original=96 enhanced=112 alpha=96$"
+          }
+        }
+      ]
+    },
+    {
       "id": "unified-dlss-sr",
       "state": "ready",
       "intent": ["NRUnifiedDLSSSR", "NRDLSSSRPreset", "NRDLSSSRQuality", "NRDLSSSRUnifiedRatio", "NRDLSSSRGlobalRatio",

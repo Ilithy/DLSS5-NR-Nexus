@@ -441,6 +441,7 @@ function Get-ReleaseParityRegistration([string]$SourceRoot, [switch]$AllowPendin
         ForEach-Object { Get-Content -LiteralPath $_.Path -Raw })
     $lookAccumulation = Get-Content -LiteralPath (Join-Path $SourceRoot 'look_accumulation_config.hpp') -Raw
     $fgPanel = Get-Content -LiteralPath (Join-Path $SourceRoot 'ui/independent_fg_panel.hpp') -Raw
+    $fgPanel += "`n" + (Get-Content -LiteralPath (Join-Path $SourceRoot 'fg_input.hpp') -Raw)
     $catalog = Get-ReleaseParitySettingCatalog $config $presets $presetRuntime $iniSources $lookAccumulation $fgPanel
     foreach ($directory in $catalog.Keys) {
         $keys = $catalog[$directory]

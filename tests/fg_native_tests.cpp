@@ -4025,6 +4025,8 @@ int RunNativeOptionsResumeTest(bool delayed_options) {
       call(0);
       route.Complete(stale, true, true);
       Check(!route.Current(), "off cannot be undone by a late receipt");
+      std::cout << "NR_RELEASE_PARITY native-fg-input handover owner=single unrelated=unchanged"
+                   " resize=new-generation failed=inactive stale=ignored\n";
       route.Configure(input::Source::NEXUS);
     }
     reshade::internal::get_reshade_module_handle(GetModuleHandleW(nullptr));
@@ -6217,6 +6219,8 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
           Check(!layer.FitsLayer(motion->GetDesc()), "a partial auxiliary texture cannot cover the full base");
           input::route.Complete(lease, false, true);
           Check(!converted.native_input.Matches(frontend, 7, 5), "an SDK off edge revokes the ready pair immediately");
+          std::cout << "NR_RELEASE_PARITY native-fg-input guide-pair warmup=once duplicate=ignored"
+                       " gap=reset foreign-layer=omitted disable=revoked\n";
           input::route.Configure(original_input);
           game::batch = {};
           backend::client::modules.current = previous_module;
@@ -6242,6 +6246,8 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
           for (size_t i = 0; i < pixels.size(); ++i) {
             Check(pixels[i] == (i % 4 == 3 ? 96 : 112), "preserve B-H and alpha after a +16 base edit");
           }
+          std::cout << "NR_RELEASE_PARITY native-fg-input hudless base=64 edit=80 original=96 enhanced="
+                    << unsigned(pixels[0]) << " alpha=" << unsigned(pixels[3]) << '\n';
         }
         native::independent_fg_enabled.store(previous_request);
         native::temporal_guide_estimation_enabled.store(previous_estimation);

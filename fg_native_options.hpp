@@ -23,12 +23,17 @@
 #include <utility>
 
 #include <sl_dlss_g.h>
+#include <sl_reflex.h>
 
 #include "../../utils/directx.hpp"
 #include "detour_guard.hpp"
 #include "fg_frame.hpp"
 #include "fg_input.hpp"
 #include "fg_native_delivery.hpp"
+#include "fg_native_reflex.hpp"
+#if defined(NR_NEXUS_DEV_CONTROL)
+#include "temporal/dev_xefg_stage_timing.hpp"
+#endif
 #include "lastgasp.hpp"
 #include "output_framerate.hpp"
 #include "native_fg_frame.hpp"
@@ -121,6 +126,8 @@ struct ReflexMarkerHook {
   bool installed = false;
 };
 static ReflexMarkerHook reflex_marker;
+static ReflexMarkerHook pcl_marker;
+static thread_local bool forwarding_marker = false;
 
 struct NativeCreateOrigin {
   struct Image {
@@ -133,15 +140,128 @@ struct NativeCreateOrigin {
 static std::mutex native_create_mutex;
 static NativeCreateOrigin native_create_origin;
 
-static sl::Result HookedReflexMarker(sl::PCLMarker marker, const sl::FrameToken& frame) {
-  if (stopped.load(std::memory_order_acquire)) return reflex_marker.real(marker, frame);
+static sl::Result ObserveGameMarker(frame_source::SetMarker real, sl::PCLMarker marker, const sl::FrameToken& frame) {
+  if (stopped.load(std::memory_order_acquire) || forwarding_marker) return real(marker, frame);
   PinRuntimeCallback();
-  return frame_source::ObserveMarker(reflex_marker.real, marker, frame, NowNs);
+  struct Forwarding {
+    Forwarding() { forwarding_marker = true; }
+    ~Forwarding() { forwarding_marker = false; }
+  } forwarding;
+  const auto result = frame_source::ObserveMarker(real, marker, frame, NowNs);
+  if (result == sl::Result::eOk && input::route.Selected() == input::Source::DLSS_G
+      && static_cast<uint32_t>(marker) <= static_cast<uint32_t>(sl::PCLMarker::eRenderSubmitEnd)) {
+    native_reflex::target.Mark(static_cast<uint32_t>(frame), static_cast<uint8_t>(marker));
+  }
+  return result;
+}
+
+static sl::Result HookedReflexMarker(sl::PCLMarker marker, const sl::FrameToken& frame) {
+  return ObserveGameMarker(reflex_marker.real, marker, frame);
+}
+
+static sl::Result HookedPCLMarker(sl::PCLMarker marker, const sl::FrameToken& frame) {
+  return ObserveGameMarker(pcl_marker.real, marker, frame);
 }
 
 static const detour_guard::Hook REFLEX_MARKER_HOOK[] = {{
     .name = "slReflexSetMarker", .real = reinterpret_cast<void**>(&reflex_marker.real),
     .detour = reinterpret_cast<void*>(&HookedReflexMarker), .record = &reflex_marker.record,
+}};
+
+struct ReflexSleepHook {
+  std::mutex mutex;
+  PFun_slReflexSetOptions* options = nullptr;
+  PFun_slReflexSleep* sleep = nullptr;
+  detour_guard::Record options_record, sleep_record;
+  std::optional<sl::ReflexOptions> requested;
+  bool yielded = false;
+  int64_t next_probe_ns = 0;
+};
+static ReflexSleepHook reflex_sleep;
+
+inline bool CanTranslateReflex(const sl::ReflexOptions& options) noexcept {
+  // A game's explicit Reflex limiter is a separate player choice. Keep it
+  // with Reflex rather than introducing a second wait or dropping the cap.
+  return options.structVersion == sl::kStructVersion1 && options.next == nullptr && options.frameLimitUs == 0
+      && (options.mode == sl::ReflexMode::eLowLatency || options.mode == sl::ReflexMode::eLowLatencyWithBoost);
+}
+
+inline bool YieldReflexSleep() noexcept {
+  if (reflex_sleep.yielded) return true;
+  auto statistics_only = *reflex_sleep.requested;
+  statistics_only.mode = sl::ReflexMode::eOff;
+  reflex_sleep.yielded = reflex_sleep.options(statistics_only) == sl::Result::eOk;
+  return reflex_sleep.yielded;
+}
+
+inline void RestoreReflexSleep() noexcept {
+  if (reflex_sleep.yielded && reflex_sleep.requested
+      && reflex_sleep.options(*reflex_sleep.requested) == sl::Result::eOk) reflex_sleep.yielded = false;
+}
+
+static sl::Result HookedGameReflexOptions(const sl::ReflexOptions& options) {
+  std::lock_guard lock(reflex_sleep.mutex);
+  const bool transferable = !stopped.load(std::memory_order_acquire) && CanTranslateReflex(options);
+  sl::Result result;
+  if (transferable && reflex_sleep.yielded) {
+    auto statistics_only = options;
+    statistics_only.mode = sl::ReflexMode::eOff;
+    result = reflex_sleep.options(statistics_only);
+  } else {
+    result = reflex_sleep.options(options);
+  }
+  if (result == sl::Result::eOk) {
+    if (transferable) {
+      reflex_sleep.requested = options;
+    } else {
+      reflex_sleep.requested.reset();
+      reflex_sleep.yielded = false;
+    }
+  }
+#if defined(NR_NEXUS_DEV_CONTROL)
+  namespace trace = temporal_backend::xefg_stage_timing;
+  if (trace::Enabled()) {
+    TraceLoggingWrite(trace::Provider(), "NativeFgReflexGameOptions", TraceLoggingLevel(5),
+        TraceLoggingUInt32(static_cast<uint32_t>(options.mode), "Mode"), TraceLoggingUInt32(options.frameLimitUs, "CapUs"),
+        TraceLoggingBool(transferable, "Transferable"), TraceLoggingInt32(static_cast<int32_t>(result), "Result"));
+  }
+#endif
+  return result;
+}
+
+static sl::Result HookedGameReflexSleep(const sl::FrameToken& frame) {
+  using native_reflex::WaitResult;
+  std::lock_guard lock(reflex_sleep.mutex);
+  const auto token = static_cast<uint32_t>(frame);
+  const auto wait = !stopped.load(std::memory_order_acquire) && reflex_sleep.options != nullptr && reflex_sleep.requested
+                      ? native_reflex::target.Sleep(token, &YieldReflexSleep) : WaitResult::ORIGINAL;
+  if (wait == WaitResult::ORIGINAL) RestoreReflexSleep();
+  // SL still receives Sleep and the original PCL markers for statistics.
+  // If Intel was called, never perform a second wait for this token.
+  const auto result = reflex_sleep.sleep(frame);
+  if (wait == WaitResult::FAILED_AFTER_TRANSFER) RestoreReflexSleep();
+#if defined(NR_NEXUS_DEV_CONTROL)
+  namespace trace = temporal_backend::xefg_stage_timing;
+  if (trace::Enabled()) {
+    TraceLoggingWrite(trace::Provider(), "NativeFgReflexGameSleep", TraceLoggingLevel(5),
+        TraceLoggingUInt32(token, "FrameToken"), TraceLoggingBool(reflex_sleep.requested.has_value(), "OptionsKnown"),
+        TraceLoggingBool(reflex_sleep.yielded, "NativeYielded"), TraceLoggingUInt8(static_cast<uint8_t>(wait), "Owner"),
+        TraceLoggingInt32(static_cast<int32_t>(result), "ReflexResult"));
+  }
+#endif
+  return result;
+}
+
+static const detour_guard::Hook REFLEX_SLEEP_HOOKS[] = {
+    {.name = "slReflexSetOptions", .real = reinterpret_cast<void**>(&reflex_sleep.options),
+     .detour = reinterpret_cast<void*>(&HookedGameReflexOptions), .record = &reflex_sleep.options_record},
+    {.name = "slReflexSleep", .real = reinterpret_cast<void**>(&reflex_sleep.sleep),
+     .detour = reinterpret_cast<void*>(&HookedGameReflexSleep), .record = &reflex_sleep.sleep_record},
+};
+
+static const detour_guard::Hook PCL_MARKER_HOOK[] = {{
+    .name = "slPCLSetMarker", .real = reinterpret_cast<void**>(&pcl_marker.real),
+    .detour = reinterpret_cast<void*>(&HookedPCLMarker), .record = &pcl_marker.record,
 }};
 
 inline uintptr_t CurrentNativeBackbuffer(IUnknown* chain) {
@@ -662,6 +782,17 @@ inline void Stop() noexcept {
           reinterpret_cast<void*>(&internal::HookedPresent1), internal::state.present1_record);
     }
   }
+  {
+    std::lock_guard lock(internal::reflex_sleep.mutex);
+    internal::RestoreReflexSleep();
+  }
+  for (const auto& hook : internal::REFLEX_SLEEP_HOOKS) {
+    if (hook.record->target != nullptr) detour_guard::Neutralize(hook.real, hook.detour, *hook.record);
+  }
+  if (internal::pcl_marker.installed) {
+    const auto& hook = internal::PCL_MARKER_HOOK[0];
+    detour_guard::Neutralize(hook.real, hook.detour, *hook.record);
+  }
   if (internal::reflex_marker.installed) {
     detour_guard::Neutralize(reinterpret_cast<void* const*>(&internal::reflex_marker.real),
         reinterpret_cast<void*>(&internal::HookedReflexMarker), internal::reflex_marker.record);
@@ -704,6 +835,47 @@ inline void* ResolvePluginFunction(PluginGateway gateway, const char* name) {
     }
   } __finally {
     --lastgasp::expected_fault_depth;
+  }
+}
+
+inline void* FindLatencyEntry(HMODULE plugin, const char* name) {
+  if (plugin == nullptr) return nullptr;
+  const auto size = detour_guard::ImageIdentity(plugin) & 0xFFFFFFFFu;
+  const auto gateway = reinterpret_cast<PluginGateway>(GetProcAddress(plugin, "slGetPluginFunction"));
+  if (!InPluginImage(plugin, size, reinterpret_cast<const void*>(gateway))) return nullptr;
+  auto* entry = ResolvePluginFunction(gateway, name);
+  return InPluginImage(plugin, size, entry) ? entry : nullptr;
+}
+
+inline void PollReflexTranslation() {
+  if (input::route.Selected() != input::Source::DLSS_G || stopped.load(std::memory_order_acquire)) return;
+  if (reflex_sleep.options != nullptr && reflex_sleep.sleep != nullptr && pcl_marker.installed) return;
+  const auto now = NowNs();
+  if (now < reflex_sleep.next_probe_ns) return;
+  reflex_sleep.next_probe_ns = now + 1'000'000'000;
+  if (reflex_sleep.options == nullptr && reflex_sleep.sleep == nullptr) {
+    HMODULE module = nullptr;
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN, L"sl.reflex.dll", &module)) {
+      const auto options = FindLatencyEntry(module, "slReflexSetOptions");
+      const auto sleep = FindLatencyEntry(module, "slReflexSleep");
+      if (options != nullptr && sleep != nullptr) {
+        reflex_sleep.options = reinterpret_cast<PFun_slReflexSetOptions*>(options);
+        reflex_sleep.sleep = reinterpret_cast<PFun_slReflexSleep*>(sleep);
+        size_t failed = 0;
+        detour_guard::AttachAll(REFLEX_SLEEP_HOOKS, &failed);
+      }
+    }
+  }
+  if (!pcl_marker.installed) {
+    HMODULE module = nullptr;
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN, L"sl.pcl.dll", &module)) {
+      if (auto* entry = FindLatencyEntry(module, "slPCLSetMarker")) {
+        pcl_marker.real = reinterpret_cast<frame_source::SetMarker>(entry);
+        size_t failed = 0;
+        pcl_marker.installed = detour_guard::AttachAll(PCL_MARKER_HOOK, &failed) == 1;
+        if (pcl_marker.installed) frame_source::Activate();
+      }
+    }
   }
 }
 
@@ -815,8 +987,9 @@ inline void Poll(ActiveOptions (*active_options_lookup)() noexcept = nullptr) {
   chi::Entrypoints common_entrypoints;
   ActiveOptions sdk;
   std::unique_lock lock(internal::state.mutex, std::try_to_lock);
-  if (!lock.owns_lock() || (internal::state.installed && internal::reflex_marker.installed)
-      || internal::stopped.load(std::memory_order_acquire)) return;
+  if (!lock.owns_lock() || internal::stopped.load(std::memory_order_acquire)) return;
+  internal::PollReflexTranslation();
+  if (internal::state.installed && internal::reflex_marker.installed) return;
 
   if (!internal::state.installed && active_options_lookup != nullptr) {
     // The packaged image can coexist with a driver-selected OTA module. The

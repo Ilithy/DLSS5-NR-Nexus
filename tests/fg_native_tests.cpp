@@ -3981,6 +3981,88 @@ int RunNativeOwnerIdleTest() {
 
 int RunNativeOptionsResumeTest(bool delayed_options) {
   try {
+    if (delayed_options) {
+      namespace input = renodx::addons::dlss5::fg::input;
+      namespace reflex = renodx::addons::dlss5::fg::native_reflex;
+      namespace hooks = renodx::addons::dlss5::fg::native_options::internal;
+      struct FakeFrameToken : sl::FrameToken {
+        explicit FakeFrameToken(uint32_t value) : token(value) {}
+        operator uint32_t() const override { return token; }
+        uint32_t token;
+      };
+      using sl::ReflexMode;
+      static ReflexMode native_mode;
+      static unsigned waits, statistics, marks;
+      static reflex::FrameIds ids;
+      funnel_accounting_tests::Restore substitutions;
+      substitutions.Value(&hooks::reflex_sleep.options);
+      substitutions.Value(&hooks::reflex_sleep.sleep);
+      substitutions.Value(&hooks::reflex_sleep.requested);
+      substitutions.Value(&hooks::reflex_sleep.yielded);
+      substitutions.Value(&hooks::pcl_marker.real);
+      hooks::reflex_sleep.options = +[](const sl::ReflexOptions& value) {
+        native_mode = value.mode;
+        return sl::Result::eOk;
+      };
+      hooks::reflex_sleep.sleep = +[](const sl::FrameToken&) {
+        if (native_mode != ReflexMode::eOff) ++waits;
+        ++statistics;
+        return sl::Result::eOk;
+      };
+      hooks::pcl_marker.real = +[](sl::PCLMarker, const sl::FrameToken&) {
+        ++statistics;
+        return sl::Result::eOk;
+      };
+      auto& route = input::route;
+      route.Configure(input::Source::DLSS_G);
+      route.Attach(3);
+      route.Complete(route.Begin(input::Source::DLSS_G, 0), true, true);
+      sl::ReflexOptions request;
+      request.mode = ReflexMode::eLowLatencyWithBoost;
+      Check(hooks::HookedGameReflexOptions(request) == sl::Result::eOk, "game requested Reflex");
+      Check(hooks::HookedGameReflexSleep(FakeFrameToken{0}) == sl::Result::eOk && waits == 1 && statistics == 1,
+            "without a matched XeMFG owner preserve original Sleep");
+      reflex::target.Bind(&ids, +[](void*, const input::Lease&, uint32_t token, reflex::Yield yield) noexcept {
+        if (!yield()) return reflex::WaitResult::ORIGINAL;
+        auto* slot = ids.Reserve(token, 7);
+        if (slot == nullptr) return reflex::WaitResult::ORIGINAL;
+        if (!slot->attempted) {
+          slot->attempted = true;
+          slot->slept = token != 2;
+          ++waits;
+        }
+        return slot->slept ? reflex::WaitResult::TRANSFERRED : reflex::WaitResult::FAILED_AFTER_TRANSFER;
+      }, +[](void*, const input::Lease&, uint32_t token, uint8_t phase) noexcept {
+        if (ids.Find(token) && phase == 0) ++marks;
+      });
+      hooks::HookedGameReflexSleep(FakeFrameToken{1});
+      hooks::HookedGameReflexSleep(FakeFrameToken{1});
+      hooks::HookedPCLMarker(sl::PCLMarker::eSimulationStart, FakeFrameToken{1});
+      hooks::HookedPCLMarker(sl::PCLMarker::ePresentStart, FakeFrameToken{1});
+      Check(native_mode == ReflexMode::eOff && waits == 2 && statistics == 5 && marks == 1
+                && ids.Present(1, 7) == 7 && ids.Present(9, 7) == 8,
+            "one wait with unchanged PCL and an exact token, no duplicate SDK Present marker");
+      hooks::HookedGameReflexSleep(FakeFrameToken{2});
+      Check(native_mode == request.mode && waits == 3 && statistics == 6 && ids.Present(2, 7) == 9,
+            "a failed Intel attempt does not also wait in Reflex for that token");
+      request.frameLimitUs = 16000;
+      hooks::HookedGameReflexOptions(request);
+      hooks::HookedGameReflexSleep(FakeFrameToken{3});
+      Check(native_mode == request.mode && waits == 4 && ids.Find(3) == nullptr, "keep an explicit native cap");
+      request.frameLimitUs = 0;
+      hooks::HookedGameReflexOptions(request);
+      hooks::HookedGameReflexSleep(FakeFrameToken{4});
+      route.Detach(3);
+      hooks::HookedGameReflexSleep(FakeFrameToken{5});
+      Check(native_mode == request.mode && waits == 6 && ids.Find(5) == nullptr, "restore Reflex after losing the exact output");
+      request.mode = ReflexMode::eOff;
+      hooks::HookedGameReflexOptions(request);
+      hooks::HookedGameReflexSleep(FakeFrameToken{6});
+      Check(native_mode == ReflexMode::eOff && waits == 6, "honor the game's Reflex Off");
+      reflex::target.Unbind(&ids);
+      route.Configure(input::Source::NEXUS);
+      std::cout << "NR_RELEASE_PARITY native-fg-input reflex wait=single token=matched stats=retained native=restored\n";
+    }
     {
       namespace input = renodx::addons::dlss5::fg::input;
       namespace options = renodx::addons::dlss5::fg::native_options;

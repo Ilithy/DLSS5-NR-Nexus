@@ -3371,6 +3371,11 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
     inputs->depth.state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     inputs->motion_scale_x = static_cast<float>(color.Width);
     inputs->motion_scale_y = static_cast<float>(color.Height);
+    if (converted && input.lease.source == fg::input::Source::DLSS_G
+        && input.lease == fg::input::route.Current()) {
+      inputs->reflex_input = input.lease;
+      inputs->reflex_token = static_cast<uint32_t>(input.token);
+    }
     if (explicit_camera) {
       static std::atomic_bool logged_streamline_camera = false;
       if (!logged_streamline_camera.exchange(true)) {
@@ -3529,9 +3534,11 @@ inline temporal_backend::WindowResult PrepareStandaloneXeFGWindow(
     temporal_backend::ApplicationFrameIdentityDxgi application) noexcept {
   using temporal_backend::WindowResult;
   using temporal_backend::standalone_xefg::SettingState;
-  const auto settings = temporal_backend::standalone_xefg_present::ApplySettings(context, RequestedStandaloneXeFGSettings());
-  bool replaced_pending;
-  const auto result = temporal_backend::standalone_xefg_present::Prepare(context, frame, receipt, &replaced_pending, application);
+  namespace adapter = temporal_backend::standalone_xefg_present;
+  const auto settings = adapter::ApplySettings(context, RequestedStandaloneXeFGSettings());
+  bool replaced_pending, bind_reflex;
+  const auto result = adapter::Prepare(context, frame, receipt, &replaced_pending, application, &bind_reflex);
+  if (bind_reflex) fg::native_reflex::target.Bind(context, &adapter::TransferReflexSleep, &adapter::TransferReflexMarker);
   // Keep the first Prepare after count invalidation visible. A steady
   // frame replaces the mirror once, with its own SDK status after Present.
   if (result != WindowResult::READY || replaced_pending || !settings.last_sdk_count_valid
@@ -3805,6 +3812,7 @@ inline constexpr temporal_backend::WindowFunctionsDx12 kStandaloneXeFGWindowFunc
     .end_resize = &temporal_backend::standalone_xefg_present::EndResize,
     .query = &temporal_backend::standalone_xefg_present::Query,
     .destroy = +[](void* context) noexcept {
+      fg::native_reflex::target.Unbind(context);
       fg::input::route.Detach(standalone_xefg_frontend.exchange(0, std::memory_order_acq_rel));
       // Failed retirement leaves the known SDK owner and its exact images
       // alive, without attempting to re-use that image for an external context.

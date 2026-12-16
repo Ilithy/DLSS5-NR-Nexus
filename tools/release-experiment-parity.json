@@ -14,6 +14,8 @@
       "sources": [
         ["fg_input.hpp", "Lease Begin(Source source,"],
         ["fg_native_options.hpp", "input::route.Begin(input::Source::DLSS_G, view, 0, native_output)"],
+        ["fg_native_options.hpp", "static sl::Result HookedGameReflexSleep("],
+        ["temporal/standalone_xefg_present_adapter.hpp", "inline fg::native_reflex::WaitResult TransferReflexSleep("],
         ["native_fg_ffx.hpp", "inline uint32_t Configure(HMODULE module"],
         ["native_fg_fsr30.hpp", "int32_t Configure(void* context, const Configuration* descriptor)"],
         ["native_fg_input_dx12.hpp", "inline constexpr fg::xefg::GameInput kCallbacks"],
@@ -29,8 +31,9 @@
           "name": "native-options-delayed",
           "log": "native-options-delayed",
           "receipt": "^PASS case=native-options-delayed evidence=WARP\\+MOCK dev={dev}$",
-          "scenarios": ["handover"],
+          "scenarios": ["handover", "reflex"],
           "expect": {
+            "reflex": "^wait=single token=matched stats=retained native=restored$",
             "handover": "^owner=single unrelated=unchanged resize=new-generation failed=inactive stale=ignored$"
           }
         },

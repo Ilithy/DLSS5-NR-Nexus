@@ -19,6 +19,7 @@
 #include "fg_source_wait.hpp"
 #include "standalone_xefg_dx12.hpp"
 #include "standalone_xefg_dynamic_environment.hpp"
+#include "../fg_native_reflex.hpp"
 #include "../temporal_backend_api.hpp"
 #include "../temporal_depth_policy.hpp"
 #include "../temporal_fg_api.hpp"
@@ -68,6 +69,8 @@ struct FrameInputs {
   std::optional<DepthPolicy> shared_depth_policy;
   std::optional<float> relative_depth_device_scale;
   std::shared_ptr<const sdk::EarlyGuides> early_guides;
+  fg::input::Lease reflex_input;
+  uint32_t reflex_token = 0;
 };
 using ResolveInputs = void (*)(const WindowFrameDx12*, IDXGISwapChain4*, FrameInputs*, void*) noexcept;
 using RetirementFailure = void (*)(void*, xefg_swapchain_result_t, void*) noexcept;
@@ -216,6 +219,8 @@ struct Owner {
   void* observer_context = nullptr;
   Diagnostics diagnostics;
   uint32_t next_present_id = 1;
+  fg::input::Lease reflex_input;
+  fg::native_reflex::FrameIds reflex_ids;
   uint64_t next_sequence = 1;
   bool pending = false;
   std::optional<DeferredFrame> deferred;
@@ -1244,6 +1249,8 @@ inline bool SelectBase(void* context, const sdk::Settings& settings, UINT flags 
           if (!replacement->TakeOutputFrom(base.Get(), accepted_bases)) return true;
         }
         owner.window = std::move(handoff.replacement);
+        owner.reflex_input = {};
+        owner.reflex_ids = {};
         owner.diagnostics.settings = selection;
         owner.next_present_id = 1;
         handoff.base_active = false;
@@ -1277,7 +1284,9 @@ inline bool SelectBase(void* context, const sdk::Settings& settings, UINT flags 
 }
 
 inline WindowResult Prepare(void* context, const WindowFrameDx12* frame, WindowReceiptDx12* receipt,
-                            bool* replaced_pending = nullptr, ApplicationFrameIdentityDxgi application = {}) noexcept {
+                            bool* replaced_pending = nullptr, ApplicationFrameIdentityDxgi application = {},
+                            bool* bind_reflex = nullptr) noexcept {
+  if (bind_reflex != nullptr) *bind_reflex = false;
   if (replaced_pending != nullptr) {
     *replaced_pending = false;
   }
@@ -1350,6 +1359,15 @@ inline WindowResult Prepare(void* context, const WindowFrameDx12* frame, WindowR
         : !inputs.camera.available ? InputState::CAMERA_UNAVAILABLE
         : inputs.motion.texture == nullptr || inputs.depth.texture == nullptr ? InputState::GUIDES_UNAVAILABLE
         : InputState::TAGGED;
+    const bool have_reflex_input = frame->enabled && inputs.reflex_input && inputs.camera.available
+        && inputs.complete_base_known && configuration_matches;
+    if (have_reflex_input && inputs.reflex_input != owner.reflex_input) owner.reflex_ids = {};
+    const auto reflex_token = (have_reflex_input ? std::optional(inputs.reflex_token) : std::nullopt);
+    owner.next_present_id = owner.reflex_ids.Present(reflex_token, owner.next_present_id);
+    if (owner.next_present_id == 0) {
+      *receipt = {};
+      return WindowResult::FAILED;
+    }
     sdk::Frame native{.base = inputs.complete_base, .motion = inputs.motion, .depth = inputs.depth,
         .hudless = inputs.hudless, .ui = inputs.ui, .producer_fence = frame->producer_fence,
         .producer_value = frame->producer_value, .source_epoch = frame->source_epoch, .source_sequence = frame->source_sequence,
@@ -1392,6 +1410,19 @@ inline WindowResult Prepare(void* context, const WindowFrameDx12* frame, WindowR
     }
 #endif
     PrepareResolved(&owner, native);
+    if (bind_reflex != nullptr && have_reflex_input && owner.receipt.result == WindowResult::READY
+        && inputs.reflex_input != owner.reflex_input) {
+      owner.reflex_input = inputs.reflex_input;
+      *bind_reflex = true;
+    }
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (have_reflex_input && xefg_stage_timing::Enabled()) {
+      TraceLoggingWrite(xefg_stage_timing::Provider(), "NativeFgReflexPresent", TraceLoggingLevel(5),
+          TraceLoggingUInt32(inputs.reflex_token, "FrameToken"), TraceLoggingUInt32(native.present_id, "PresentId"),
+          TraceLoggingUInt64(native.source_sequence, "Sequence"),
+          TraceLoggingUInt32(static_cast<uint32_t>(owner.receipt.result), "Result"));
+    }
+#endif
     *receipt = owner.receipt;
     return owner.receipt.result;
   } catch (...) {
@@ -1929,6 +1960,60 @@ inline xell_result_t Mark(void* context, uint32_t id, xell_latency_marker_type_t
   std::shared_lock lock(owner.mutex, std::try_to_lock);
   return (lock.owns_lock() && owner.window != nullptr ? owner.window->Mark(id, marker) : XELL_RESULT_ERROR_INVALID_ARGUMENT);
 }
+inline fg::native_reflex::WaitResult TransferReflexSleep(void* context, const fg::input::Lease& lease,
+                                                          uint32_t token, fg::native_reflex::Yield yield) noexcept {
+  using fg::native_reflex::WaitResult;
+  auto& owner = *static_cast<Owner*>(context);
+  std::unique_lock lock(owner.mutex, std::try_to_lock);
+  if (!lock.owns_lock() || owner.reflex_input != lease || owner.window == nullptr || owner.pending
+      || owner.deferred.has_value() || owner.prepare_failure.has_value()
+      || (owner.handoff != nullptr && owner.handoff->base_active)
+      || !owner.diagnostics.settings.xell_low_latency_configured) return WaitResult::ORIGINAL;
+  auto* slot = owner.reflex_ids.Reserve(token, owner.next_present_id);
+  if (slot == nullptr || !yield()) return WaitResult::ORIGINAL;
+  if (slot->attempted) return slot->slept ? WaitResult::TRANSFERRED : WaitResult::FAILED_AFTER_TRANSFER;
+  slot->attempted = true;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  const bool trace = xefg_stage_timing::Enabled();
+  const auto started = trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+#endif
+  const auto result = owner.window->SleepBeforeInput(slot->id);
+  slot->slept = result == XELL_RESULT_SUCCESS;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (trace) {
+    const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started);
+    TraceLoggingWrite(xefg_stage_timing::Provider(), "NativeFgReflexXeLLSleep", TraceLoggingLevel(5),
+        TraceLoggingUInt32(token, "FrameToken"), TraceLoggingUInt32(slot->id, "PresentId"),
+        TraceLoggingInt32(result, "XeLLResult"), TraceLoggingInt64(elapsed.count(), "ElapsedNs"));
+  }
+#endif
+  return slot->slept ? WaitResult::TRANSFERRED : WaitResult::FAILED_AFTER_TRANSFER;
+}
+
+inline void TransferReflexMarker(void* context, const fg::input::Lease& lease, uint32_t token, uint8_t phase) noexcept {
+  // SDK Present brackets its own real presentation. Translating the
+  // application's separate Present markers would mark that phase twice.
+  static constexpr std::array stages{
+      XELL_SIMULATION_START, XELL_SIMULATION_END, XELL_RENDERSUBMIT_START, XELL_RENDERSUBMIT_END};
+  if (phase >= stages.size()) return;
+  auto& owner = *static_cast<Owner*>(context);
+  std::unique_lock lock(owner.mutex, std::try_to_lock);
+  if (!lock.owns_lock() || owner.reflex_input != lease || owner.window == nullptr
+      || (owner.handoff != nullptr && owner.handoff->base_active)) return;
+  auto* slot = owner.reflex_ids.Find(token);
+  const auto bit = static_cast<uint8_t>(1u << phase);
+  if (slot == nullptr || !slot->slept || slot->id < owner.next_present_id || (slot->marks & bit) != 0) return;
+  const auto result = owner.window->Mark(slot->id, stages[phase]);
+  if (result == XELL_RESULT_SUCCESS) slot->marks |= bit;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (xefg_stage_timing::Enabled()) {
+    TraceLoggingWrite(xefg_stage_timing::Provider(), "NativeFgReflexXeLLMarker", TraceLoggingLevel(5),
+        TraceLoggingUInt32(token, "FrameToken"), TraceLoggingUInt32(slot->id, "PresentId"),
+        TraceLoggingUInt8(phase, "Phase"), TraceLoggingInt32(result, "XeLLResult"));
+  }
+#endif
+}
+
 inline void Destroy(void* context) noexcept {
   // On a real SDK destruction failure the coordinator retains this exact owner
   // via retirement_failure and retries TryDestroy after returning its references.

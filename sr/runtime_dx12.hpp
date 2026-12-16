@@ -306,8 +306,17 @@ inline DispatchResult DispatchDx12(const FrameDx12& input) noexcept {
         if (core == nullptr) core = GetModuleHandleW(L"nvngx.dll");
         // A loaded Core can be used only if its real SR capability query
         // succeeds. CreateFeature must still accept this exact device/list.
+        // A Nexus Streamline output opens the Core on the physical queue's
+        // device. ReShade lists expect translated heaps, whereas that Core
+        // binds native GPU handles. Use its matching list and resources below.
+        auto* recording_device = device.Get();
+        auto* underlying = recording_device;
+        if (core != nullptr && NativeFromReShadeProxy(&underlying)
+            && temporal_backend::standalone_xefg::streamline::Host::UsesNgxDevice(underlying)) {
+          recording_device = underlying;
+        }
         stream->session->Start({
-            .device = device.Get(), .game_core = core, .owns_device_startup = core == nullptr,
+            .device = recording_device, .game_core = core, .owns_device_startup = core == nullptr,
             .application_data = nexus::AddonDirectory(),
             .identify_device = +[](IUnknown* object) noexcept -> const void* { return NativeIdentity(object); },
             .may_initialize = +[] {
@@ -323,8 +332,8 @@ inline DispatchResult DispatchDx12(const FrameDx12& input) noexcept {
       return stream->Report(status.reason, status.sdk);
     }
     if (runtime->device_identity != identity) return stream->Report("wrong_device");
-    // Estimated DLAA can have started the Core on the underlying device
-    // first. Only in that case use the very same list's native interface,
+    // Estimated DLAA or Streamline can start NGX on the underlying
+    // device first. In that case use the same list's native interface,
     // after checking it against the SDK's actual recording device.
     const bool native_recording = runtime->device.Get() != device.Get();
     if (native_recording && (!NativeFromReShadeProxy(&commands) || !runtime->CanRecord(commands))) {

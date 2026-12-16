@@ -86,6 +86,11 @@ class Host {
   ~Host() { Close(); }
 
   static bool Owned() noexcept { return owned_.load(std::memory_order_acquire); }
+  // slSetD3DDevice initializes NGX on this exact D3D12 interface. Only
+  // compare pointers here: the session, not a caller, owns this reference.
+  static bool UsesNgxDevice(ID3D12Device* device) noexcept {
+    return device != nullptr && ngx_device_.load(std::memory_order_acquire) == device;
+  }
   const char* LastStage() const noexcept { return stage_; }
   sl::Result LastResult() const noexcept { return result_; }
   uint32_t MaximumInterpolations() const noexcept { return maximum_; }
@@ -173,6 +178,7 @@ class Host {
       if (!Check("slInit", init(preferences, sl::kSDKVersion))) return fail(E_FAIL);
       initialized_ = true;
       if (!Check("slSetD3DDevice", set_device(device_.Get()))) return fail(E_FAIL);
+      ngx_device_.store(device_.Get(), std::memory_order_release);
       for (const auto feature : features) {
         bool active = false;
         if (!Check("slIsFeatureLoaded", loaded(feature, active)) || !active) return fail(DXGI_ERROR_UNSUPPORTED);
@@ -563,6 +569,7 @@ class Host {
       }
       initialized_ = false;
     }
+    ngx_device_.store(nullptr, std::memory_order_release);
     device_.Reset();
     if (module_ != nullptr) FreeLibrary(std::exchange(module_, nullptr));
     active_ = maximum_ = minimum_size_ = 0;
@@ -685,6 +692,7 @@ class Host {
   }
 
   static inline std::atomic_bool owned_{false};
+  static inline std::atomic<ID3D12Device*> ngx_device_{nullptr};
   HMODULE module_ = nullptr;
   ComPtr<ID3D12Device> device_;
   ComPtr<IDXGIFactory2> factory_;

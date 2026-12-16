@@ -6165,6 +6165,50 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
                     && adapted.depth_binding == backend::client::DepthBindingDx12::NATIVE && adapted.HasGuides(7, 4),
                 "the native-only companion records and submits without any estimation entry");
           wait_present_fence(adapted.fence.Get(), adapted.value);
+
+          // The real native adapter only has a motion pair *after* its
+          // first submission. A perpetually reset producer never reaches FG.
+          namespace input = renodx::addons::dlss5::fg::input;
+          namespace game = native::native_fg_input;
+          companion->record_native_guides = +[](void*, const backend::FrameDx12* frame, backend::OutputDx12* result,
+              backend::MotionSourceDx12* origin) noexcept {
+            *result = {.result = frame->reset ? backend::Result::WARMING : backend::Result::READY,
+                       .motion = frame->native_motion, .depth = frame->native_depth,
+                       .source_generation = frame->source_generation, .source_sequence = frame->source_sequence,
+                       .motion_ready = !frame->reset, .depth_ready = true};
+            if (!frame->reset) *origin = backend::MotionSourceDx12::NATIVE;
+            return result->result;
+          };
+          native::PresentStream converted;
+          converted.temporal_frontend = frontend;
+          converted.temporal_fg_owner = true;
+          converted.standalone_source.complete_scene = true;
+          const auto original_input = input::route.Selected();
+          input::route.Configure(input::Source::DLSS_G);
+          input::route.Attach(frontend);
+          const auto lease = input::route.Begin(input::Source::DLSS_G, 0);
+          input::route.Complete(lease, true, true);
+          const auto submit = [&](uint64_t sequence, uint64_t token) {
+            auto& packet = game::batch.For(lease, token);
+            packet.motion = game::Capture(game::Role::MOTION, motion.Get(),
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, 0, 0, width, height, true, nullptr);
+            packet.depth = game::Capture(game::Role::DEPTH, depth.Get(),
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, 0, 0, width, height, true, nullptr);
+            packet.parameters = game::Parameters{.scale_x = 1.f, .scale_y = 1.f, .jittered = true};
+            packet.prepared = true;
+            source.source_sequence = sequence;
+            native::SubmitGameFgGuides(converted, gpu.queue.Get(), source);
+            auto& output = converted.standalone_guides;
+            if (output.HasGuides(7, sequence)) wait_present_fence(output.fence.Get(), output.value);
+            return converted.native_input.Matches(frontend, 7, sequence) && output.HasNativePair(7, sequence);
+          };
+          Check(!submit(1, 0) && converted.standalone_guides.HasGuides(7, 1)
+                    && submit(2, 1) && !submit(3, 1) && !submit(4, 2) && submit(5, 3),
+                "native FG warms once, consumes each SDK token once and warms again after a gap");
+          input::route.Complete(lease, false, true);
+          Check(!converted.native_input.Matches(frontend, 7, 5), "an SDK off edge revokes the ready pair immediately");
+          input::route.Configure(original_input);
+          game::batch = {};
           backend::client::modules.current = previous_module;
         }
         native::independent_fg_enabled.store(previous_request);

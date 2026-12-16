@@ -3535,6 +3535,16 @@ class NexusStreamlineSession final : public temporal_backend::standalone_xefg::s
     }
   }
 
+  HRESULT Present(IDXGISwapChain4* chain, UINT interval, UINT flags,
+                  const temporal_backend::standalone_xefg::streamline::Inputs* inputs,
+                  std::span<ID3D12Resource* const> images,
+                  temporal_backend::standalone_xefg::streamline::Submission* submission) noexcept override {
+    // Streamline records internal copies to its swap-chain buffers. They
+    // consume the game frame; they are not new game-side color producers.
+    const InjectedCommandScope injected;
+    return Session::Present(chain, interval, flags, inputs, images, submission);
+  }
+
  private:
   const std::filesystem::path directory_;
   const bool native_inference_;

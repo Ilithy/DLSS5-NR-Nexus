@@ -6395,6 +6395,16 @@ inline void ObservePresentSourceCopy(ID3D12GraphicsCommandList* list, ID3D12Reso
     lock.emplace(runtime_mutex);
   }
   if (output_owner) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+    namespace trace = temporal_backend::xefg_stage_timing;
+    if (trace::Enabled()) {
+      const auto identity = submission::RecordingIdentity(list);
+      TraceLoggingWrite(trace::Provider(), "PresentColorCopySource", TraceLoggingLevel(5),
+          TraceLoggingUInt64(identity.first, "List"), TraceLoggingUInt64(identity.second, "Recording"),
+          TraceLoggingPointer(input, "Source"), TraceLoggingPointer(output, "Backbuffer"),
+          TraceLoggingPointer(list, "Commands"), TraceLoggingBool(full, "Whole"));
+    }
+#endif
     ObserveOrdinaryPresentProducerLocked(output, list);
   }
   if (!watched) return;

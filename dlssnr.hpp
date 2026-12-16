@@ -27905,6 +27905,7 @@ inline MonitorDelivery ReadSelectedMonitorDelivery(const output_framerate::Outpu
 inline std::optional<std::string> ReadPresentRestoreRaw(const char* key);
 #include "native_fg_input_dx12.hpp"
 #include "native_fg_ffx.hpp"
+#include "native_fg_fsr30.hpp"
 #include "present_path.hpp"
 #include "temporal_window.hpp"
 // The NGX Vulkan detours (second inclusion: the body, v8.1).
@@ -27953,6 +27954,9 @@ inline void InstallUpscalerHooks(HMODULE module, bool dx11, bool dx12, bool vulk
                       vulkan ? sr::DispatchVk : nullptr, sr::RetireVk,
                       nullptr, UnifiedSrDx11Requested, dx12 ? UnifiedSrDx12Requested : nullptr);
   }
+  if (dx12 && (exports("ffxGetInterfaceDX12") || exports("ffxFsr3ConfigureFrameGeneration"))) {
+    native_fg_input::fsr30::Install(module);
+  }
   if (dx11 && (exports("ffxGetInterfaceDX11") || exports("ffxFsr3ContextDispatchUpscale")
                || exports("ffxFsr3UpscalerContextDispatch"))) {
     sr::fsr3::dx11::Install(module, sr::DispatchDx11, sr::RetireDx11, UnifiedSrDx11Requested);
@@ -27992,11 +27996,13 @@ inline void InstallHooks(bool initializing_dx12 = false, bool initializing_dx11 
   // inspect already mapped SDK entry points. The normal device-time scan
   // covers late loads and renamed libraries without a snapshot in DllMain.
   if (InsideDllMain() && (sr::enabled.load(std::memory_order_relaxed)
-                          || fg::input::route.Selected() == fg::input::Source::FSR_FG)) {
+                          || fg::input::route.Selected() == fg::input::Source::FSR_FG
+                          || fg::input::route.Selected() == fg::input::Source::FSR_30_FG)) {
     static constexpr const wchar_t* upscalers[]{
         nullptr, L"amd_fidelityfx_dx12.dll", L"amd_fidelityfx_vk.dll",
         L"amd_fidelityfx_loader_dx12.dll", L"amd_fidelityfx_loader_vk.dll",
         L"amd_fidelityfx_upscaler_dx12.dll", L"amd_fidelityfx_upscaler_vk.dll",
+        L"ffx_backend_dx12_x64.dll", L"ffx_fsr3_x64.dll",
         L"ffx_fsr2_api_x64.dll", L"ffx_fsr2_api_dx12_x64.dll", L"ffx_fsr2_api_vk_x64.dll"};
     for (const auto name : upscalers) {
       if (const auto module = GetModuleHandleW(name); module && module != addon_module) {
@@ -28180,6 +28186,7 @@ inline void InstallHooks(bool initializing_dx12 = false, bool initializing_dx11 
   if (do_full_scan) {
     sr::ffx::Sweep();
     if (fg::input::route.Selected() == fg::input::Source::FSR_FG) native_fg_input::ffx::Sweep();
+    native_fg_input::fsr30::Sweep();
     sr::fsr2::Sweep();
     sr::fsr3::dx11::Sweep();
     sr::provider_resolution::Sweep();
@@ -43142,6 +43149,7 @@ inline void DetachLite(bool terminating) {
     sr::provider_resolution::Uninstall();
     sr::ffx::internal::frame_callbacks.store(nullptr);
     fg::xefg::game_input.store(nullptr);
+    native_fg_input::fsr30::Uninstall();
     native_fg_input::ffx::configuration.Uninstall();
     sr::ffx::Uninstall();
     sr::fsr2::Uninstall();

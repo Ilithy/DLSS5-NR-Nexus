@@ -1310,6 +1310,7 @@ inline void Initialize(void* handle, ID3D12CommandQueue* queue, const abi::Init*
   auto context = std::make_shared<Context>();
   context->queue = queue;
   context->init = *parameters;
+  context->init.application_swapchain = nullptr;
   context->game_input_window = game_window;
   context->application_swapchain_identity = reinterpret_cast<uintptr_t>(
       renodx::utils::directx::NativeIdentity(parameters->application_swapchain));
@@ -3161,6 +3162,9 @@ struct SdkHooks {
 #endif
     if (!stopped.load()) PinRuntimeCallback();
     const auto declaration = InvalidateBridgeOff(handle, "context_initializing", ReceiverOperation::INITIALIZE);
+    // InitFromSwapChain may replace/release the caller's chain while creating its proxy.
+    // Keep the original COM interface alive through our post-call observation only.
+    const ComPtr<IDXGISwapChain> application(parameters ? parameters->application_swapchain : nullptr);
     const auto status = reinterpret_cast<int32_t (*)(void*, ID3D12CommandQueue*, const abi::Init*)>(modules[Index].real[0])(
         handle, queue, parameters);
     if (status == 0 && modules[Index].complete && !stopped.load()) {

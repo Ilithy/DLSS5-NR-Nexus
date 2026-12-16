@@ -74,7 +74,13 @@ class ProviderHooks {
   template <typename Callback>
   static NVSDK_NGX_Result NVSDK_CONV Evaluate(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Handle* handle,
                                             const NVSDK_NGX_Parameter* params, Callback callback) {
-    const auto result = Provider::TryEvaluate(list, handle, params);
+    const auto result = Provider::TryEvaluate(list, handle, params, -1, [&] {
+      if constexpr (std::is_same_v<Callback, PFN_NVSDK_NGX_ProgressCallback>) {
+        return evaluate_(list, handle, params, callback);
+      } else {
+        return evaluate_c_(list, handle, params, callback);
+      }
+    });
     const uint32_t call = calls_.fetch_add(1);
     if (params && call < 8) {
       const auto number = [params](const char* key) {

@@ -26534,10 +26534,13 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureSlot(
 #endif
   debug::TouchNgxEval();
   ngx_entry_evaluate[Slot].fetch_add(1, std::memory_order_relaxed);
-  if (const auto result = temporal_backend::standalone_xefg::streamline::Provider::TryEvaluate(
-          command_list, handle, parameters, Slot)) return *result;
   const auto real = ngx_serial::Serialized(
       reinterpret_cast<decltype(&NVSDK_NGX_D3D12_EvaluateFeature)>(ngx_slot_real[Slot].evaluate));
+  if (const auto result = temporal_backend::standalone_xefg::streamline::Provider::TryEvaluate(
+          command_list, handle, parameters, Slot, [&] {
+            const NgxRuntimeCommandScope runtime_scope;
+            return real(command_list, handle, parameters, callback);
+          })) return *result;
   CallbackScope callback_scope;
   if (!callback_scope) {
     ResumeTeardownFromDrain(command_list);
@@ -26969,11 +26972,14 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureCSlot(
     PFN_NVSDK_NGX_ProgressCallback_C callback) {
   debug::TouchNgxEval();
   ngx_entry_evaluate_c[Slot].fetch_add(1, std::memory_order_relaxed);
-  if (const auto result = temporal_backend::standalone_xefg::streamline::Provider::TryEvaluate(
-          command_list, handle, parameters, Slot)) return *result;
   const auto real = ngx_serial::Serialized(
       reinterpret_cast<decltype(&NVSDK_NGX_D3D12_EvaluateFeature_C)>(
           ngx_slot_real[Slot].evaluate_c));
+  if (const auto result = temporal_backend::standalone_xefg::streamline::Provider::TryEvaluate(
+          command_list, handle, parameters, Slot, [&] {
+            const NgxRuntimeCommandScope runtime_scope;
+            return real(command_list, handle, parameters, callback);
+          })) return *result;
   if (control_mask_use_core_context.load() && inside_game_evaluate_wrapper) {
     const NgxRuntimeCommandScope runtime_scope;
     return real(command_list, handle, parameters, callback);

@@ -106,7 +106,9 @@ class Session : public standalone_xefg_output::PresentationProxy {
     Frame frame = (inputs != nullptr && !Unavailable() ? inputs->frame : Frame{});
     ProviderBatch batch{.sequence = frame.source_sequence, .interpolations = frame.interpolations,
                         .state = D3D12_RESOURCE_STATE_COMMON, .reset = frame.constants.resetHistory != 0};
-    if (images.size() != batch.interpolations || images.size() > batch.images.size()) {
+    if (provider.NativeInference()) {
+      if (!images.empty()) frame.enabled = false;
+    } else if (images.size() != batch.interpolations || images.size() > batch.images.size()) {
       frame.enabled = false;
     } else {
       std::ranges::copy(images, batch.images.begin());
@@ -119,7 +121,9 @@ class Session : public standalone_xefg_output::PresentationProxy {
     const auto result = host.Present(chain, interval, flags, frame, &receipt);
     if (bound) submission->provider = provider.End(!receipt.enabled ? 1 : receipt.state_valid ? receipt.presented : 0);
     const auto& recorded = submission->provider;
-    CompleteProvider(requested, bound, recorded, receipt);
+    // The native model has no staged Intel images to protect from a late
+    // callback. A missing phase invalidates this report, not future inference.
+    if (!provider.NativeInference()) CompleteProvider(requested, bound, recorded, receipt);
     submission->interpolated = result == S_OK && receipt.enabled && receipt.status == 0
         && receipt.result == sl::Result::eOk && receipt.state_valid && receipt.presented == batch.interpolations + 1
         && recorded.feature_bound && !recorded.incomplete
@@ -140,6 +144,7 @@ class Session : public standalone_xefg_output::PresentationProxy {
           TraceLoggingInt64(receipt.present_end_qpc, "ProxyPresentEndQpc"),
           TraceLoggingBool(receipt.reset, "Reset"), TraceLoggingUInt32(receipt.presented, "Reported"),
           TraceLoggingInt32(static_cast<int32_t>(receipt.result), "SlResult"), TraceLoggingString(receipt.stage, "Stage"),
+          TraceLoggingBool(provider.NativeInference(), "NativeDLSSG"),
           TraceLoggingBool(recorded.feature_bound, "FeatureBound"), TraceLoggingUInt64(recorded.backbuffer_frame_id, "FrameId"),
           TraceLoggingBool(recorded.incomplete, "Incomplete"), TraceLoggingBool(submission->interpolated, "Confirmed"),
           TraceLoggingUInt32(recorded.evaluations, "Evaluations"), TraceLoggingUInt32(recorded.recorded_mask, "RecordedMask"),

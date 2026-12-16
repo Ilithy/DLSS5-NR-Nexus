@@ -58,8 +58,15 @@ class Provider {
     return recording_ != nullptr && recording_->core_slot_ == slot && recording_->SameDevice(list);
   }
 
-  bool Initialize(ID3D12Device* device, const void* (*identify)(IUnknown*) noexcept = nullptr) {
+  bool Initialize(ID3D12Device* device, const void* (*identify)(IUnknown*) noexcept = nullptr,
+                  bool native_inference = false) {
     if (device == nullptr || device_ != nullptr) return false;
+    native_inference_ = native_inference;
+    if (native_inference_) {
+      device_ = device;
+      identify_ = identify;
+      return true;
+    }
     // A default-heap OutputDisableInterpolation is written on the supplied
     // list. Keep both possible values immutable even with several frames in flight.
     constexpr std::array<uint32_t, 2> flags{0, 1};
@@ -86,12 +93,14 @@ class Provider {
     return true;
   }
 
+  bool NativeInference() const noexcept { return native_inference_; }
+
   // Only the Nexus host's Present thread can acquire a feature. Streamline
   // can record the corresponding Evaluate on its own DLSS-G worker thread.
   bool Begin(const ProviderBatch& batch) noexcept {
     if (device_ == nullptr || recording_ != nullptr || batch.sequence == 0
         || batch.interpolations > batch.images.size()) return false;
-    if (!batch.reset) {
+    if (!batch.reset && !native_inference_) {
       for (uint32_t i = 0; i < batch.interpolations; ++i) {
         if (!SameDevice(batch.images[i])) return false;
       }
@@ -125,7 +134,7 @@ class Provider {
     // BackbufferFrameID is optional and absent on some SL versions. On
     // timeout only a real Release can rule out a stale callback arriving
     // in the middle of the next Present for this handle.
-    if (binding_.owner == this) binding_.incomplete = receipt_.incomplete;
+    if (binding_.owner == this) binding_.incomplete = !native_inference_ && receipt_.incomplete;
     recording_ = nullptr;
     batch_ = {};
     receipt_.feature_bound = (binding_.owner == this);
@@ -172,21 +181,40 @@ class Provider {
     return true;
   }
 
+  template <typename Evaluate>
   static std::optional<NVSDK_NGX_Result> TryEvaluate(ID3D12GraphicsCommandList* list,
-      const NVSDK_NGX_Handle* handle, const NVSDK_NGX_Parameter* parameters, int slot = -1) noexcept {
+      const NVSDK_NGX_Handle* handle, const NVSDK_NGX_Parameter* parameters, int slot, Evaluate evaluate) noexcept {
     if (handle == nullptr || handle != binding_.handle.load(std::memory_order_acquire)) return std::nullopt;
     std::unique_lock lock(binding_.mutex);
     if (binding_.handle != handle || binding_.owner->core_slot_ != slot) return std::nullopt;
     auto& provider = *binding_.owner;
+    // A native model never substitutes images or edits the game's parameters.
+    // Do not hold the binding lock while entering NGX: Release and Present can
+    // execute on other threads. A late result belongs only to its original batch.
+    std::optional<NVSDK_NGX_Result> native;
+    if (provider.native_inference_) {
+      const auto sequence = provider.batch_.sequence;
+      lock.unlock();
+      native = evaluate();
+      lock.lock();
+      if (binding_.handle != handle || binding_.owner != &provider || sequence == 0
+          || provider.batch_.sequence != sequence) return native;
+    }
     if (provider.batch_.sequence == 0) return NVSDK_NGX_Result_FAIL_InvalidParameter;
-    const auto result = provider.Record(list, parameters);
+    const auto result = provider.Record(list, parameters, native);
     lock.unlock();
     binding_.changed.notify_one();
-    return result;
+    return native.value_or(result);
+  }
+
+  static std::optional<NVSDK_NGX_Result> TryEvaluate(ID3D12GraphicsCommandList* list,
+      const NVSDK_NGX_Handle* handle, const NVSDK_NGX_Parameter* parameters, int slot = -1) noexcept {
+    return TryEvaluate(list, handle, parameters, slot, [] { return NVSDK_NGX_Result_FAIL_InvalidParameter; });
   }
 
  private:
-  NVSDK_NGX_Result Record(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Parameter* parameters) noexcept {
+  NVSDK_NGX_Result Record(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Parameter* parameters,
+                          std::optional<NVSDK_NGX_Result> native) noexcept {
     auto& receipt = receipt_;
     ++receipt.evaluations;
     const auto reject = [&] {
@@ -224,6 +252,15 @@ class Provider {
                           || number(NVSDK_NGX_DLSSG_Parameter_NotRenderingGameFrames) != 0
                           || number("DLSSG.EnableInterp", 1) == 0;
     if (!disabled && count != batch.interpolations) return reject();
+    if (native) {
+      if (NVSDK_NGX_FAILED(*native)) return reject();
+      if (disabled) {
+        ++receipt.disabled;
+      } else {
+        receipt.recorded_mask |= 1u << (index - 1);
+      }
+      return *native;
+    }
     auto* const base = resource(NVSDK_NGX_DLSSG_Parameter_Backbuffer);
     auto* const output = resource(NVSDK_NGX_DLSSG_Parameter_OutputInterpolated);
     auto* const real = resource(NVSDK_NGX_DLSSG_Parameter_OutputReal);
@@ -339,6 +376,7 @@ class Provider {
   Microsoft::WRL::ComPtr<ID3D12Device> device_;
   Microsoft::WRL::ComPtr<ID3D12Resource> disable_flags_;
   const void* (*identify_)(IUnknown*) noexcept = nullptr;
+  bool native_inference_ = false;
   int core_slot_ = -1;
   ProviderBatch batch_;
   ProviderReceipt receipt_;

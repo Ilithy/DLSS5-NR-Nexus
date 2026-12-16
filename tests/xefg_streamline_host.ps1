@@ -4,6 +4,7 @@
 param(
     [switch]$Foreground,
     [switch]$NativeBaseline,
+    [switch]$NativeInference,
     [switch]$DebugLayer,
     [switch]$BuildOnly,
     [string]$HostRoot = (Join-Path $PSScriptRoot '../.local/renodx'),
@@ -37,6 +38,10 @@ try {
     $arguments = @('/nologo','/std:c++20','/EHsc','/W4','/O2','/MT','/utf-8','/DNOMINMAX','/DWIN32_LEAN_AND_MEAN',
         "/I$root", "/I$HostRoot/external/Streamline/include", "/I$root/.local/temporal/$intel/inc",
         $source, "/Fo$obj", "/Fe$exe", '/sourceDependencies', $deps)
+    if ($NativeInference) {
+        if ($NativeBaseline) { throw 'NativeBaseline runs without provider observation.' }
+        $arguments += '/DNEXUS_STREAMLINE_TEST_NATIVE_INFERENCE=1'
+    }
     if (-not $NativeBaseline) {
         $detours = Join-Path $HostRoot 'external/Detours/lib.X64/detours.lib'
         $arguments += @('/DXEFG_STREAMLINE_TEST_PROVIDER=1', "/I$HostRoot/external/DLSS/include",

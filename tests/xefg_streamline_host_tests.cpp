@@ -104,7 +104,12 @@ int Run(const std::filesystem::path& directory, bool visible, bool debug_layer) 
 #if defined(XEFG_STREAMLINE_TEST_PROVIDER)
   host::ProviderHooks hooks;
   host::Provider provider;
-  if (!hooks.Attach() || !provider.Initialize(device.Get())) return 4;
+#if defined(NEXUS_STREAMLINE_TEST_NATIVE_INFERENCE)
+  constexpr bool native_inference = true;
+#else
+  constexpr bool native_inference = false;
+#endif
+  if (!hooks.Attach() || !provider.Initialize(device.Get(), nullptr, native_inference)) return 4;
 #endif
 
   ComPtr<ID3D12CommandAllocator> allocator;

@@ -3499,8 +3499,19 @@ class NexusStreamlineSession final : public temporal_backend::standalone_xefg::s
       Microsoft::WRL::ComPtr<IDXGISwapChain1> proxy;
       {
         temporal_dxgi::InternalCreationScope creation(restrict_output);
+        sl::PFun_LogMessageCallback* report = nullptr;
+#if defined(NR_NEXUS_DEV_CONTROL)
+        report = +[](sl::LogType level, const char* message) {
+          if (message == nullptr) return;
+          static std::atomic_uint32_t info{0}, problems{0};
+          const bool detail = level == sl::LogType::eInfo;
+          if ((detail ? info : problems).fetch_add(1, std::memory_order_relaxed) >= 128) return;
+          Log(detail ? reshade::log::level::info : reshade::log::level::warning,
+              std::string("Streamline output: ") + message);
+        };
+#endif
         const auto result = host.Create(directory_, factory, queue, window, description, fullscreen, restrict_output, &proxy,
-            nullptr, independent_dxgi_backend.load(std::memory_order_relaxed) == kDlssMfgEngine);
+            report, independent_dxgi_backend.load(std::memory_order_relaxed) == kDlssMfgEngine);
         if (FAILED(result)) return result;
       }
       // slSetD3DDevice loads the NGX core. No feature has been enabled yet.

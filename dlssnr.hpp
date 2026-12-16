@@ -33776,6 +33776,14 @@ inline void ObserveIndependentFgConfigurationFile(int64_t now) {
   independent_fg_saved.next_disk_check_ns.store(now + 1'000'000'000, std::memory_order_release);
 }
 
+// The legacy mode key only chooses which stored ratio the user edits. It
+// never identifies the executing view and cannot opt into a global override.
+inline std::atomic_uint32_t dlss_sr_edit_mode{0};
+
+inline constexpr bool IsDlssSrRatioValue(std::string_view key) noexcept {
+  return key == "NRDLSSSRGlobalRatio" || key.starts_with("NRDLSSSRRatio");
+}
+
 struct Setting {
   constexpr Setting(const char* name, std::atomic<float>* value, float stock,
                     SettingEffect change)
@@ -33950,7 +33958,11 @@ struct Setting {
       return value >= 0.f && value <= static_cast<float>(temporal_backend::standalone_xefg::PacingMode::NEXUS_SOFTWARE)
              && std::floor(value) == value;
     }
-    if (u == &sr::preset || u == &sr::quality_mode || b == &sr::enabled
+    if (IsDlssSrRatioValue(key)) {
+      return value >= 0.f && value <= 10000.f && std::floor(value) == value
+          && sr::ValidRenderRatio(static_cast<uint32_t>(value));
+    }
+    if (u == &sr::preset || u == &dlss_sr_edit_mode || b == &sr::enabled || b == &sr::unified_ratio
         || u == &independent_fg_enabled || u == &independent_dxgi_backend || u == &independent_vfg_multiplier || u == &independent_vfg_model
         || u == &independent_fg_output_fps || u == &independent_xefg_dynamic || u == &independent_xefg_dynamic_maximum
         || u == &independent_vfg_dynamic_target_limit || u == &independent_xefg_dynamic_target_limit) {
@@ -34046,7 +34058,27 @@ inline constexpr Setting kSetTemporalGuideEstimation{
     "NRTemporalGuideEstimation", &temporal_guide_estimation_enabled, false, SettingEffect::kNone};
 inline constexpr Setting kSetUnifiedDlssSr{"NRUnifiedDLSSSR", &sr::enabled, false, SettingEffect::kNone};
 inline constexpr Setting kSetDlssSrPreset{"NRDLSSSRPreset", &sr::preset, 0u, SettingEffect::kNone};
-inline constexpr Setting kSetDlssSrQuality{"NRDLSSSRQuality", &sr::quality_mode, 0u, SettingEffect::kNone};
+inline constexpr Setting kSetDlssSrQuality{"NRDLSSSRQuality", &dlss_sr_edit_mode, 0u, SettingEffect::kNone};
+inline constexpr Setting kSetDlssSrUnifiedRatio{"NRDLSSSRUnifiedRatio", &sr::unified_ratio, false, SettingEffect::kNone};
+inline constexpr Setting kSetDlssSrGlobalRatio{"NRDLSSSRGlobalRatio", &sr::global_ratio, 0u, SettingEffect::kNone};
+inline constexpr Setting kSetDlssSrRatios[] = {
+    {"NRDLSSSRRatioPerformance", &sr::game_ratios[0], 0u, SettingEffect::kNone},
+    {"NRDLSSSRRatioBalanced", &sr::game_ratios[1], 0u, SettingEffect::kNone},
+    {"NRDLSSSRRatioQuality", &sr::game_ratios[2], 0u, SettingEffect::kNone},
+    {"NRDLSSSRRatioUltraPerformance", &sr::game_ratios[3], 0u, SettingEffect::kNone},
+    {"NRDLSSSRRatioUltraQuality", &sr::game_ratios[4], 0u, SettingEffect::kNone},
+    {"NRDLSSSRRatioNativeAA", &sr::game_ratios[5], 0u, SettingEffect::kNone},
+    {"NRDLSSSRRatioUltraQualityPlus", &sr::game_ratios[6], 0u, SettingEffect::kNone},
+};
+static_assert(std::size(kSetDlssSrRatios) == sr::GAME_MODE_COUNT);
+inline constexpr std::array kDlssSrSettings{
+    &kSetDlssSrPreset, &kSetDlssSrQuality, &kSetDlssSrGlobalRatio,
+    &kSetDlssSrRatios[0], &kSetDlssSrRatios[1], &kSetDlssSrRatios[2], &kSetDlssSrRatios[3],
+    &kSetDlssSrRatios[4], &kSetDlssSrRatios[5], &kSetDlssSrRatios[6], &kSetDlssSrUnifiedRatio, &kSetUnifiedDlssSr};
+
+inline constexpr bool IsDlssSrSetting(std::string_view key) noexcept {
+  return std::ranges::any_of(kDlssSrSettings, [key](const Setting* setting) { return key == setting->key; });
+}
 inline constexpr Setting kSetNativeDlaa{"NRNativeDlaa", &native_dlaa_enabled, 0u, SettingEffect::kNone};
 inline constexpr Setting kSetMotionEstimator{
     "NRMotionEstimator", &motion_estimator, defaults::kMotionEstimator, SettingEffect::kNone};
@@ -34693,7 +34725,6 @@ inline constexpr const Setting* kLookResultSettings[] = {
 // the link reset a control drawn outside it.
 inline constexpr const Setting* kHookPointSettings[] = {
     &kSetHookPoint, &kSetPresentGuides, &kSetPresentEncoding,
-    &kSetUnifiedDlssSr, &kSetDlssSrPreset, &kSetDlssSrQuality,
     &kSetTemporalGuideEstimation, &kSetNativeDlaa, &kSetMotionEstimator,
     &kSetAmdAnalysisDetail, &kSetAmdAnalysisSize,
     &kSetAmdAnalysisWidth, &kSetAmdAnalysisPercent, &kSetAmdFlowRefinement, &kSetNvofPreset,
@@ -34769,7 +34800,7 @@ inline constexpr const Setting* kFixesSettings[] = {
     &kSetChainedHistory};
 inline constexpr SettingGroup kSettingSections[] = {
     kCoreSettings,        kStrengthSettings, kLookSettings,
-    kLookResultSettings, kPassLookResultSettings, kHookPointSettings,   kPerformanceSettings, kStackingSettings,
+    kLookResultSettings, kPassLookResultSettings, kHookPointSettings, kDlssSrSettings, kPerformanceSettings, kStackingSettings,
     kHotkeySettings,      kMonitorSettings, kDiagnosticsSettings, kFixesSettings, kFrameGenerationSettings};
 
 // The same planner and size policy serve controls, profiles and import preview.
@@ -36363,6 +36394,17 @@ inline void DrawAmdMotionAnalysis(const temporal_backend::AmdAnalysisUse& amd, b
   ImGui::EndGroup();
 }
 
+inline constexpr const char* kDlssSrGameModes[] = {
+    "Select a mode", "Performance", "Balanced", "Quality", "Ultra Performance",
+    "Ultra Quality", "Native AA / DLAA", "Ultra Quality+"};
+static_assert(std::size(kDlssSrGameModes) == sr::GAME_MODE_COUNT + 1);
+
+inline std::string FormatDlssSrPercent(uint32_t value) {
+  char buffer[32];
+  std::snprintf(buffer, sizeof(buffer), "%u.%02u%%", value / 100, value % 100);
+  return buffer;
+}
+
 inline void DrawUnifiedDlssSr(const ui::PanelText& text) {
   ToggleSetting(text, kSetUnifiedDlssSr, "Unified DLSS SR",
       "DLSS SR replaces compatible FSR or XeSS upscaling. Native DLSS SR shares these settings.",
@@ -36391,8 +36433,56 @@ inline void DrawUnifiedDlssSr(const ui::PanelText& text) {
     constexpr uint32_t hints[] = {0, 10, 11, 12, 13};
     ChoiceSetting(text, kSetDlssSrPreset, "DLSS SR preset", presets,
         "Request a DLSS model preset. Auto keeps the original choice.", {}, hints, true);
-    ChoiceSetting(text, kSetDlssSrQuality, "DLSS SR mode", modes,
-        "Supported games use this mode when querying the render size. You may need to reselect the upscaler or restart the game.", {}, {}, true);
+    ToggleSetting(text, kSetDlssSrUnifiedRatio, "Unified ratio",
+        "Use one ratio for all game modes. Turn this off to use the saved ratio for each mode.", true);
+    const Setting* ratio = nullptr;
+    if (sr::unified_ratio.load()) {
+      ratio = &kSetDlssSrGlobalRatio;
+    } else {
+      ChoiceSetting(text, kSetDlssSrQuality, "Game mode to edit", kDlssSrGameModes,
+          "Select the game mode to adjust. This does not change the mode selected in the game.", {}, {}, true);
+      if (const auto edit = dlss_sr_edit_mode.load(); edit > 0 && edit < std::size(kDlssSrGameModes)) {
+        ratio = &kSetDlssSrRatios[edit - 1];
+      }
+    }
+    if (ratio) {
+      const auto* label = presets::FindRule(ratio->key)->label;
+      constexpr auto* tip = "Percentage of output width and height. The game may need to query the size again after you reselect upscaling or restart.";
+      ImGui::PushID(ratio->key);
+      if (text.modern) {
+        ui::RowLabel(label, tip, true);
+      } else {
+        ui::ControlLabel(text.Tr(label));
+        ui::ItemTooltip("%s", text.Tr(tip));
+      }
+      const auto stored = static_cast<uint32_t>(ratio->Get());
+      const auto preview = (stored ? FormatDlssSrPercent(stored) : std::string(text.Tr("Game default")));
+      if (ImGui::BeginCombo("##value", preview.c_str(), ImGuiComboFlags_HeightLarge)) {
+        if (ImGui::Selectable(text.Tr("Game default"), stored == 0)) {
+          ratio->Commit(0.f);
+        }
+        for (uint32_t choice : {3333u, 5000u, 5800u, 6667u, 7692u, 10000u}) {
+          if (ImGui::Selectable(FormatDlssSrPercent(choice).c_str(), choice == stored)) {
+            ratio->Commit(static_cast<float>(choice));
+          }
+        }
+        ImGui::Separator();
+        ImGui::TextWrapped("%s", text.Tr("Custom ratio"));
+        ImGui::SetNextItemWidth(-1.f);
+        float value = (stored ? static_cast<float>(stored) / 100.f : 66.67f);
+        if (ImGui::SliderFloat("##percent", &value, 33.33f, 100.f, "%.2f%%", ImGuiSliderFlags_AlwaysClamp)) {
+          if (slider_pending != ratio) SettleSlider(true);
+          ratio->Store(std::round(value * 100.f));
+          slider_pending = ratio;
+        }
+        SettleSlider(false);
+        ImGui::EndCombo();
+      }
+      if (text.modern && ratio->Modified() && ui::ResetButton("reset", "Game default")) {
+        ratio->Commit(0.f);
+      }
+      ImGui::PopID();
+    }
   }
   if (status.pending) {
     ImGui::TextWrapped("%s", text.Tr("Changes apply when DLSS restarts. Toggle upscaling in the game or restart the game."));
@@ -36413,22 +36503,39 @@ inline void DrawUnifiedDlssSr(const ui::PanelText& text) {
   const auto* source = (status.source == sr::Source::FFX ? "FSR -> DLSS SR"
       : status.source == sr::Source::XESS ? "XeSS -> DLSS SR" : "DLSS SR");
   const auto* api = (status.api == sr::Api::DX12 ? "DX12" : status.api == sr::Api::DX11 ? "DX11" : "Vulkan");
+  if (status.game_mode < sr::GameMode::COUNT) {
+    ui::RowLabel("Game mode in use", nullptr, true);
+    ImGui::TextWrapped("%s", text.Tr(kDlssSrGameModes[static_cast<size_t>(status.game_mode) + 1]));
+  }
   ui::RowLabel("Last DLSS SR call", nullptr, true);
-  if (status.render_width != 0 && status.render_height != 0 && status.output_width != 0 && status.output_height != 0) {
+  if (status.render_confirmed) {
     ImGui::TextWrapped("%s · %s · %ux%u -> %ux%u", api, source, status.render_width, status.render_height,
                        status.output_width, status.output_height);
-    const auto quality = sr::RequestedQuality();
-    if (quality >= 0) {
-      const auto target = sr::TargetRenderSize(quality, {status.output_width, status.output_height});
+    // FFX does not identify its selected mode in a dispatch. Its latest
+    // query can be a limit, a menu preview, or a different context.
+    const bool unified = sr::unified_ratio.load();
+    const auto value = (unified ? sr::global_ratio.load() : sr::ResolveRatio(status.game_mode).basis_points);
+    if (requested && value) {
+      const auto target = sr::TargetRenderSize(value, {status.output_width, status.output_height});
       if (target.width && target.height && !sr::MatchesRenderSize({status.render_width, status.render_height}, target)) {
         ui::StyleScope notice;
         notice.Color(ImGuiCol_Text, ui::CurrentTheme().warn);
         ui::RowLabel("Target render size", nullptr, true);
         ImGui::TextWrapped("%ux%u · %s", target.width, target.height, text.Tr("Actual size differs"));
+        if (status.game_mode < sr::GameMode::COUNT) {
+          const auto query = sr::SizeQuerySnapshot(status.source, status.game_mode);
+          if (query.size_queries && query.size_unified == unified && query.size_basis_points == value
+              && query.output == sr::RenderExtent{status.output_width, status.output_height}
+              && query.original.width && query.original.height && query.returned.width && query.returned.height) {
+            ui::RowLabel("Last size query", nullptr, true);
+            ImGui::TextWrapped("%ux%u -> %ux%u", query.original.width, query.original.height,
+                               query.returned.width, query.returned.height);
+          }
+        }
       }
     }
   } else {
-    ImGui::TextWrapped("%s · %s", api, source);
+    ImGui::TextWrapped("%s · %s · %s", api, source, text.Tr("Render size not reported"));
   }
   draw_version();
   const auto driver = sr::DriverSnapshot();
@@ -42201,7 +42308,7 @@ inline void LoadConfiguration() {
   temporal_guide_estimation_enabled.store(saved_guide_estimation);
   // Both the new SR switch and the native-only FG request must be explicit.
   // A partial numeric parse could otherwise turn a malformed INI into an opt-in.
-  for (const auto* setting : {&kSetDlssSrPreset, &kSetDlssSrQuality, &kSetUnifiedDlssSr, &kSetIndependentFg}) {
+  const auto load_explicit_setting = [](const Setting* setting) {
     auto value = static_cast<uint32_t>(setting->fallback);
     if (const auto raw = ReadPresentRestoreRaw(setting->key)) {
       const auto* end = raw->data() + raw->size();
@@ -42216,7 +42323,11 @@ inline void LoadConfiguration() {
     } else {
       setting->u->store(value);
     }
+  };
+  for (const auto* setting : kDlssSrSettings) {
+    load_explicit_setting(setting);
   }
+  load_explicit_setting(&kSetIndependentFg);
   for (const auto* setting : {&kSetIndependentDxgiBackend, &kSetIndependentVfgMultiplier, &kSetIndependentVfgModel}) {
     auto value = static_cast<uint32_t>(setting->fallback);
     if (const auto raw = ReadPresentRestoreRaw(setting->key)) {

@@ -173,7 +173,7 @@ int32_t Execute(void* context, ID3D12GraphicsCommandList* commands, const Execut
       .mv_scale_x = scales.motion_x,
       .mv_scale_y = scales.motion_y,
       .exposure_scale = scales.Exposure(config.flags, input->exposure_scale),
-      .quality = previous.quality,
+      .game_mode = previous.game_mode,
       .hdr = (config.flags & LDR_COLOR) == 0,
       .auto_exposure = automatic,
       .motion_low_res = low_res,

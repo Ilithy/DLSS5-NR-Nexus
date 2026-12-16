@@ -149,7 +149,7 @@
       Check(full_defaults.settings.contains(key) && full_defaults.settings[key] == value,
             "Page defaults are a subset of registered full defaults.");
       const auto* rule = presets::FindRule(key);
-      const bool sr = key == "NRUnifiedDLSSSR" || key == "NRDLSSSRPreset" || key == "NRDLSSSRQuality";
+      const bool sr = runtime::IsDlssSrSetting(key);
       Check(rule != nullptr && (target == 0 ? (rule->category == presets::FieldRule::QUALITY || key == "NeuralUplift" || sr)
                                   : target == 1 ? rule->category == presets::FieldRule::MULTIPASS
                                                 : !sr && rule->category != presets::FieldRule::QUALITY
@@ -174,6 +174,66 @@
         "The Quality NR master switch is not owned by Advanced despite the legacy General category.");
 
   seed();
+  {
+    const presets::Document legacy{.scope = presets::Scope::FULL, .settings = {{"NRDLSSSRQuality", 3u}}};
+    Check(adapter::Apply(legacy, true, false, &error) && adapter::ReadSetting("NRDLSSSRQuality") == 3u
+              && adapter::ReadSetting("NRDLSSSRUnifiedRatio") == false && adapter::ReadSetting("NRDLSSSRGlobalRatio") == 0u,
+          "A legacy mode selects the editor without enabling a global ratio.");
+    const presets::Document ratios{
+        .scope = presets::Scope::FULL,
+        .settings = {{"NRUnifiedDLSSSR", true}, {"NRDLSSSRPreset", 11u}, {"NRDLSSSRQuality", 7u},
+                     {"NRDLSSSRUnifiedRatio", true}, {"NRDLSSSRGlobalRatio", 6000u},
+                     {"NRDLSSSRRatioPerformance", 5000u}, {"NRDLSSSRRatioBalanced", 0u},
+                     {"NRDLSSSRRatioQuality", 6667u}, {"NRDLSSSRRatioUltraPerformance", 3333u},
+                     {"NRDLSSSRRatioUltraQuality", 7700u}, {"NRDLSSSRRatioNativeAA", 10000u},
+                     {"NRDLSSSRRatioUltraQualityPlus", 8500u}}};
+    Check(adapter::Apply(ratios, false, false, &error) && adapter::ReadSetting("NRDLSSSRQuality") == 3u
+              && adapter::ReadSetting("NRDLSSSRUnifiedRatio") == false,
+          "A full import without compatibility settings keeps the game's SR configuration.");
+    Check(adapter::Apply(ratios, true, false, &error), "Apply independent SR ratios and the explicit global switch.");
+    {
+      namespace sr = renodx::addons::dlss5::sr;
+      auto individual = ratios;
+      individual.settings["NRDLSSSRUnifiedRatio"] = false;
+      individual.settings["NRDLSSSRGlobalRatio"] = 3333u;
+      individual.settings["NRDLSSSRRatioQuality"] = 5000u;
+      std::atomic_bool ready{false};
+      std::atomic_bool mixed{false};
+      std::jthread reader([&](std::stop_token stop) {
+        do {
+          const auto result = sr::ResolveRatio(sr::GameMode::QUALITY);
+          if (result.basis_points != (result.unified ? 6000u : 5000u)) mixed = true;
+          if (!ready.exchange(true)) ready.notify_one();
+          std::this_thread::yield();
+        } while (!stop.stop_requested());
+      });
+      ready.wait(false);
+      for (int i = 0; i < 4; ++i) {
+        Check(adapter::Apply(individual, true, false, &error) && sr::ResolveRatio(sr::GameMode::QUALITY).basis_points == 5000u
+                  && adapter::Apply(ratios, true, false, &error) && sr::ResolveRatio(sr::GameMode::QUALITY).basis_points == 6000u,
+              "Publish complete per-mode and global SR selections.");
+      }
+      reader.request_stop();
+      reader.join();
+      Check(!mixed.load(), "An SDK query cannot observe the inactive ratio while a backup changes scope.");
+    }
+    presets::Document backup;
+    Check(presets::Parse(presets::Serialize(adapter::Capture(presets::Scope::FULL, Json::object())), &backup),
+          "Round-trip a full SR backup.");
+    const auto shared = adapter::Capture(presets::Scope::QUALITY_MULTIPASS, Json::object());
+    const auto quality = adapter::DefaultsDocument(0);
+    for (const auto& [key, value] : ratios.settings.items()) {
+      Check(backup.settings.at(key) == value && !shared.settings.contains(key)
+                && !profile::Managed(key) && quality.settings.contains(key),
+            "Full backups retain inactive ratios. Only the Quality page and full reset own SR settings.");
+      if (key != "NRDLSSSRGlobalRatio" && !key.starts_with("NRDLSSSRRatio")) continue;
+      const auto* rule = presets::FindRule(key);
+      Check(rule && adapter::ValidateValue(*rule, 0u) && adapter::ValidateValue(*rule, 3333u)
+                && adapter::ValidateValue(*rule, 10000u) && !adapter::ValidateValue(*rule, 3332u)
+                && !adapter::ValidateValue(*rule, 6666.5) && !adapter::ValidateValue(*rule, 10001u),
+            "Render ratios accept only the game default or integral values in range.");
+    }
+  }
   Check(WritePrivateProfileStringA(runtime::kConfigSection, "ProfileGameId", nullptr, ini_path.c_str()) != FALSE,
         "Seed first reset without a persisted profile identity.");
   WritePrivateProfileStringA(nullptr, nullptr, nullptr, ini_path.c_str());

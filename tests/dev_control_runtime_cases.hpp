@@ -567,7 +567,7 @@
           "the development channel reads saved compatibility settings in each receipt and the compact SR query");
     check(set("NRUnifiedDLSSSR", 1)["reason"] == "invalid_value"
               && set("NRDLSSSRPreset", 9u)["reason"] == "invalid_value"
-              && set("NRDLSSSRQuality", 7u)["reason"] == "invalid_value",
+              && set("NRDLSSSRQuality", 8u)["reason"] == "invalid_value",
           "the development channel rejects a non-Boolean switch, a reserved preset and an unknown quality");
     sr::Binding binding{.token = 1, .source = sr::Source::XESS, .requested = sr::ReadSettings(),
                         .create_preset = 11, .create_quality = 2};

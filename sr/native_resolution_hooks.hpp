@@ -85,7 +85,7 @@ inline NVSDK_NGX_Result NVSDK_CONV Optimal(NVSDK_NGX_Parameter* parameters) {
   const NgxNesting nesting(&query_depth);
   const ngx_serial::Call turn;
   if (!callback || !nesting.outermost || InsideDirectCall() || sr::SourceScope::current
-      || !hooks_enabled.load() || sr::RequestedQuality() < 0
+      || !hooks_enabled.load() || !sr::enabled.load()
       || sr::native_resolution::Callback(parameters) != entry.address) return real(parameters);
   return sr::native_resolution::GetOptimalSettings(parameters, real);
 }

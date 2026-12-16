@@ -56,7 +56,7 @@ struct FrameVk {
   float pre_exposure = 1.f;
   float exposure_scale = 1.f;
   float frame_time_ms = 0.f;
-  int quality = -1;  // NGX PerfQuality, or infer from the render/output ratio.
+  GameMode game_mode = GameMode::UNKNOWN;
   bool hdr = false;
   bool auto_exposure = false;
   bool motion_low_res = true;

@@ -375,14 +375,14 @@ inline int Run(const char* project_id_path, const wchar_t* ffx_path = nullptr, c
       gpu.RecordTextureReadback(output.Get(), readback);
       return observed.token;
     };
+    const auto red_minus_green = [](const auto& bytes, size_t x) {
+      Pixel value{};
+      std::memcpy(value.data(), bytes.data() + (OUTPUT_HEIGHT / 2 * OUTPUT_WIDTH + x) * sizeof(value), sizeof(value));
+      return DirectX::PackedVector::XMConvertHalfToFloat(value[0]) - DirectX::PackedVector::XMConvertHalfToFloat(value[1]);
+    };
     const auto image = [&] {
       auto bytes = gpu.ReadTexture(readback);
-      const auto sample = [&](size_t x) {
-        Pixel value{};
-        std::memcpy(value.data(), bytes.data() + (OUTPUT_HEIGHT / 2 * OUTPUT_WIDTH + x) * sizeof(value), sizeof(value));
-        return DirectX::PackedVector::XMConvertHalfToFloat(value[0]) - DirectX::PackedVector::XMConvertHalfToFloat(value[1]);
-      };
-      Check(sample(OUTPUT_WIDTH / 4) > 0.f && sample(OUTPUT_WIDTH * 3 / 4) < 0.f,
+      Check(red_minus_green(bytes, OUTPUT_WIDTH / 4) > 0.f && red_minus_green(bytes, OUTPUT_WIDTH * 3 / 4) < 0.f,
             "game output contains the upscaled red and green halves");
       return bytes;
     };
@@ -736,7 +736,10 @@ inline int Run(const char* project_id_path, const wchar_t* ffx_path = nullptr, c
         const auto observed = sr::Snapshot();
         Check((result != 0) == rejected, "provider propagated only the injected evaluation error");
         Check(observed.evaluations == previous.evaluations + translated && observed.successes == previous.successes + translated
-                  && (!translated || (observed.active && observed.source == source && observed.create_preset == 11))
+                  && (!translated || (observed.active && observed.source == source && observed.create_preset == 11
+                      && observed.render_confirmed && observed.render_width == WIDTH && observed.render_height == HEIGHT
+                      && observed.create_quality == NVSDK_NGX_PerfQuality_Value_MaxQuality
+                      && observed.game_mode == (source == sr::Source::XESS ? sr::GameMode::QUALITY : sr::GameMode::UNKNOWN)))
                   && (step < 4 || observed.creates == previous.creates), "one selected SR writer, no retry of the failed feature");
 #if defined(NR_NEXUS_DEV_CONTROL)
         Check(hooks.counters.forwarded.load() == forwards + (!translated && !rejected)
@@ -749,7 +752,16 @@ inline int Run(const char* project_id_path, const wchar_t* ffx_path = nullptr, c
         }
         if (!rejected) gpu.RecordTextureReadback(output.Get(), readback);
         submit();
-        if (!rejected) image();
+        if (!rejected) {
+          const auto bytes = image();
+          if (source == sr::Source::FFX && step < 3) {
+            // The red/green boundary at input x=320 lands at output x=640
+            // for the 480-wide crop and x=480 for the full 640-wide input.
+            const float difference = red_minus_green(bytes, 560);
+            Check(translated ? difference < 0.f : difference > 0.f, "the next game read follows the FFX render rectangle");
+            std::cout << "SR FFX readback step=" << step << " x=560 red_minus_green=" << difference << std::endl;
+          }
+        }
         std::cout << "SR provider=" << name << " step=" << step << " mock_failure=" << rejected
                   << " ngx=" << (observed.evaluations - previous.evaluations)
                   << " quality=" << (translated ? observed.create_quality : -1) << " fence=" << gpu.serial << '\n';
@@ -759,16 +771,62 @@ inline int Run(const char* project_id_path, const wchar_t* ffx_path = nullptr, c
     if (ffx_path && *ffx_path) {
 #if defined(NR_NEXUS_TEST_FFX_SR)
       namespace amd = sr::ffx::internal;
+      namespace queries = sr::provider_resolution::internal;
       const auto provider = load_provider(ffx_path, amd::hooks);
       const auto create = reinterpret_cast<amd::CreateFn>(GetProcAddress(provider, "ffxCreateContext"));
+      const auto query_ffx = reinterpret_cast<uint32_t (*)(void**, queries::Header*)>(GetProcAddress(provider, "ffxQuery"));
       const auto dispatch = reinterpret_cast<amd::DispatchApiFn>(GetProcAddress(provider, "ffxDispatch"));
       const auto destroy = reinterpret_cast<amd::DestroyFn>(GetProcAddress(provider, "ffxDestroyContext"));
-      Check(create && dispatch && destroy, "real FFX exports");
+      Check(create && query_ffx && dispatch && destroy, "real FFX exports");
       void* context = nullptr;
       amd::Backend backend{{amd::BACKEND_DX12, nullptr}, gpu.device.Get()};
-      amd::CreateInfo config{{amd::CREATE_UPSCALE, &backend.header}, amd::HDR | amd::AUTO_EXPOSURE,
+      amd::CreateInfo config{{amd::CREATE_UPSCALE, &backend.header}, amd::HDR | amd::AUTO_EXPOSURE | amd::DYNAMIC_RESOLUTION,
                              {WIDTH, HEIGHT}, {OUTPUT_WIDTH, OUTPUT_HEIGHT}, nullptr};
       Check(create(&context, &config.header, nullptr) == 0 && context, "real FFX context creation");
+      constexpr uint32_t PERFORMANCE = 3, BALANCED = 2;
+      constexpr auto PERFORMANCE_MODE = sr::GameMode::PERFORMANCE;
+      constexpr sr::RenderExtent DISPLAY{OUTPUT_WIDTH, OUTPUT_HEIGHT};
+      struct Reply {
+        sr::RenderExtent size{};
+        float ratio = 0.f;
+        bool operator==(const Reply&) const = default;
+      };
+      const auto recommendation = [&](uint32_t mode) {
+        Reply reply;
+        queries::RatioQuery ratio{{queries::GET_RATIO}, mode, &reply.ratio};
+        queries::SizeQuery size{{queries::GET_SIZE}, DISPLAY, mode, &reply.size.width, &reply.size.height};
+        Check(query_ffx(&context, &ratio.header) == 0 && query_ffx(&context, &size.header) == 0
+                  && ratio.mode == mode && size.mode == mode && size.display == DISPLAY
+                  && reply.ratio >= 1.f && reply.size.width && reply.size.height,
+              "both public FFX queries retain the requested mode and output");
+        return reply;
+      };
+      sr::enabled = false;
+      const auto sdk_reply = recommendation(PERFORMANCE);
+      const auto balanced = recommendation(BALANCED);
+      const auto prior = sr::SizeQuerySnapshot(sr::Source::FFX, PERFORMANCE_MODE);
+      auto& ratio_setting = sr::game_ratios[static_cast<size_t>(PERFORMANCE_MODE)];
+      const auto saved_ratio = ratio_setting.exchange(6667);
+      sr::enabled = true;
+      const auto selected = recommendation(PERFORMANCE);
+      Check(recommendation(BALANCED) == balanced && balanced.size != selected.size,
+            "both Balanced answers remain unchanged");
+      const auto seen = sr::SizeQuerySnapshot(sr::Source::FFX, PERFORMANCE_MODE);
+      Check(seen.size_queries == prior.size_queries + 1 && seen.ratio_queries == prior.ratio_queries + 1
+                && seen.size_mode == static_cast<int>(PERFORMANCE) && seen.ratio_mode == static_cast<int>(PERFORMANCE)
+                && !seen.size_unified && !seen.ratio_unified && seen.size_basis_points == 6667 && seen.ratio_basis_points == 6667
+                && seen.output == DISPLAY && seen.original == sdk_reply.size && seen.returned == selected.size
+                && seen.original_ratio == sdk_reply.ratio && seen.returned_ratio == selected.ratio
+                && sdk_reply.ratio == 2.f && sdk_reply.size == sr::RenderExtent{OUTPUT_WIDTH / 2, OUTPUT_HEIGHT / 2}
+                && selected.size == sr::RenderExtent{WIDTH, HEIGHT}
+                && static_cast<uint32_t>(OUTPUT_WIDTH / selected.ratio) == selected.size.width
+                && static_cast<uint32_t>(OUTPUT_HEIGHT / selected.ratio) == selected.size.height,
+            "only FFX Performance switches to the requested render percentage");
+      std::cout << "SR FFX Performance=" << sdk_reply.size.width << 'x' << sdk_reply.size.height
+                << " returned=" << selected.size.width << 'x' << selected.size.height
+                << " ratio=" << sdk_reply.ratio << "->" << selected.ratio
+                << " Balanced=" << balanced.size.width << 'x' << balanced.size.height
+                << " output=" << DISPLAY.width << 'x' << DISPLAY.height << std::endl;
       const auto resource = [](ID3D12Resource* texture, uint32_t format, bool uav = false) {
         const auto desc = texture->GetDesc();
         return amd::Resource{texture, FFX_API_RESOURCE_TYPE_TEXTURE2D, format, static_cast<uint32_t>(desc.Width),
@@ -776,17 +834,24 @@ inline int Run(const char* project_id_path, const wchar_t* ffx_path = nullptr, c
                              static_cast<uint32_t>(uav ? FFX_API_RESOURCE_USAGE_UAV : FFX_API_RESOURCE_USAGE_READ_ONLY),
                              static_cast<uint32_t>(uav ? FFX_API_RESOURCE_STATE_UNORDERED_ACCESS : FFX_API_RESOURCE_STATE_COMPUTE_READ)};
       };
-      const amd::DispatchInfo dispatch_info{
+      amd::DispatchInfo dispatch_info{
           .header = {amd::DISPATCH_UPSCALE, nullptr}, .commands = gpu.list.Get(),
           .color = resource(color.Get(), FFX_API_SURFACE_FORMAT_R16G16B16A16_FLOAT),
           .depth = resource(depth.Get(), FFX_API_SURFACE_FORMAT_R32_FLOAT),
           .motion = resource(motion.Get(), FFX_API_SURFACE_FORMAT_R16G16_FLOAT),
           .output = resource(output.Get(), FFX_API_SURFACE_FORMAT_R16G16B16A16_FLOAT, true),
           .jitter = {.25f, -.25f}, .motion_scale = {1.f, 1.f},
-          .render = {WIDTH, HEIGHT}, .upscale = {OUTPUT_WIDTH, OUTPUT_HEIGHT},
+          .upscale = {OUTPUT_WIDTH, OUTPUT_HEIGHT},
           .time_ms = 16.67f, .pre_exposure = 1.f, .near_plane = .1f, .far_plane = 1000.f, .vertical_fov = 1.04f, .meters = 1.f};
-      exercise(sr::Source::FFX, "FFX", amd::hooks, [&] { return dispatch(&context, &dispatch_info.header); });
+      exercise(sr::Source::FFX, "FFX", amd::hooks, [&] {
+        // The game owns the cached recommendation even on a failed takeover.
+        const auto extent = (sr::enabled.load() ? selected.size : sdk_reply.size);
+        dispatch_info.render = {extent.width, extent.height};
+        return dispatch(&context, &dispatch_info.header);
+      });
+      ratio_setting = saved_ratio;
       Check(destroy(&context, nullptr) == 0, "real FFX destruction");
+      sr::provider_resolution::Uninstall();
       sr::ffx::Uninstall();
       FreeLibrary(provider);
 #else
@@ -819,7 +884,6 @@ inline int Run(const char* project_id_path, const wchar_t* ffx_path = nullptr, c
     dlss::RuntimeDx12 caller{.api = dlss::ApiDx12::Sdk(), .device = gpu.device};
     dlss::ContextDx12* feature = nullptr;
     const auto before = sr::Snapshot();
-    sr::quality_mode = 3;
     NVSDK_NGX_Parameter* optimal = nullptr;
     Check(NVSDK_NGX_SUCCEED(NVSDK_NGX_D3D12_GetCapabilityParameters(&optimal)) && optimal,
           "game obtains an actual NGX capability map");
@@ -834,7 +898,7 @@ inline int Run(const char* project_id_path, const wchar_t* ffx_path = nullptr, c
     };
     const auto query = [&](NVSDK_NGX_PerfQuality_Value mode) {
       Recommendation answer{};
-      Check(NVSDK_NGX_SUCCEED(NGX_DLSS_GET_OPTIMAL_SETTINGS(optimal, 3840, 2160, mode,
+      Check(NVSDK_NGX_SUCCEED(NGX_DLSS_GET_OPTIMAL_SETTINGS(optimal, OUTPUT_WIDTH, OUTPUT_HEIGHT, mode,
                 &answer.size.width, &answer.size.height, &answer.maximum.width, &answer.maximum.height,
                 &answer.minimum.width, &answer.minimum.height, &answer.sharpness))
                 && answer.size.width && answer.size.height, "game uses the SDK optimal-size helper");
@@ -847,22 +911,41 @@ inline int Run(const char* project_id_path, const wchar_t* ffx_path = nullptr, c
     sr::enabled = false;
     const auto performance = query(NVSDK_NGX_PerfQuality_Value_MaxPerf);
     const auto quality = query(NVSDK_NGX_PerfQuality_Value_MaxQuality);
-    const auto initial_queries = sr::SizeQuerySnapshot(sr::Source::NATIVE).size_queries;
+    constexpr auto MODE = sr::GameMode::PERFORMANCE;
+    const auto initial_queries = sr::SizeQuerySnapshot(sr::Source::NATIVE, MODE).size_queries;
+    sr::game_ratios[static_cast<size_t>(MODE)] = 6667;
     sr::enabled = true;
     const auto overridden = query(NVSDK_NGX_PerfQuality_Value_MaxPerf);
-    const auto feedback = sr::SizeQuerySnapshot(sr::Source::NATIVE);
-    Check(overridden == quality && feedback.size_queries == initial_queries + 1 && feedback.size_quality == 2
+    Check(query(NVSDK_NGX_PerfQuality_Value_MaxQuality) == quality,
+          "Quality keeps its SDK recommendation, sharpness and dynamic range");
+    const auto feedback = sr::SizeQuerySnapshot(sr::Source::NATIVE, MODE);
+    const auto render = overridden.size;
+    std::cout << "SR NGX query " << OUTPUT_WIDTH << 'x' << OUTPUT_HEIGHT
+              << " Performance=" << performance.size.width << 'x' << performance.size.height
+              << " range=" << performance.minimum.width << 'x' << performance.minimum.height
+              << '-' << performance.maximum.width << 'x' << performance.maximum.height
+              << " basis_points=" << feedback.size_basis_points << " returned=" << render.width << 'x' << render.height
+              << " Quality=" << quality.size.width << 'x' << quality.size.height << std::endl;
+    const bool supported = performance.minimum.width <= WIDTH && performance.minimum.height <= HEIGHT
+        && WIDTH <= performance.maximum.width && HEIGHT <= performance.maximum.height;
+    auto expected = performance;
+    if (supported) {
+      expected.size = {WIDTH, HEIGHT};
+    }
+    Check(overridden == expected && feedback.size_queries == initial_queries + 1
+              && feedback.size_mode == NVSDK_NGX_PerfQuality_Value_MaxPerf && !feedback.size_unified
+              && feedback.size_basis_points == 6667
+              && feedback.output == sr::RenderExtent{OUTPUT_WIDTH, OUTPUT_HEIGHT}
               && feedback.original == performance.size && feedback.returned == overridden.size,
-          "the public SDK returns its actual Quality recommendation and dynamic range for a Performance query");
-    std::cout << "SR NGX query 3840x2160 original=" << performance.size.width << 'x' << performance.size.height
-              << " quality=" << overridden.size.width << 'x' << overridden.size.height << '\n';
+          "only the Performance recommendation can change within its original dynamic range");
+    Check(render.width <= WIDTH && render.height <= HEIGHT, "the actual render rectangle fits the game textures");
     Check(dlss::ContextDx12::Create(&caller,
-              {.width = WIDTH, .height = HEIGHT, .depth_inverted = false, .motion_low_resolution = true},
+              {.width = render.width, .height = render.height, .depth_inverted = false, .motion_low_resolution = true},
               &feature, dlss::ContextDx12::ScratchAllocation::INLINE, [](NVSDK_NGX_Parameter* parameters) {
                 parameters->Set(NVSDK_NGX_Parameter_OutWidth, OUTPUT_WIDTH);
                 parameters->Set(NVSDK_NGX_Parameter_OutHeight, OUTPUT_HEIGHT);
-                parameters->Set(NVSDK_NGX_Parameter_PerfQualityValue, int(NVSDK_NGX_PerfQuality_Value_Balanced));
-                parameters->Set(NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Quality, 10u);
+                parameters->Set(NVSDK_NGX_Parameter_PerfQualityValue, int(NVSDK_NGX_PerfQuality_Value_MaxPerf));
+                parameters->Set(NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Performance, 10u);
               }).result == dlss::Result::READY, "prepare native application parameters");
     Check(feature->RecordFeatureCreate(gpu.list.Get()).result == dlss::Result::READY, "native SR creation");
     std::shared_ptr<dlss::StreamDx12::Output> waiting;
@@ -876,9 +959,9 @@ inline int Run(const char* project_id_path, const wchar_t* ffx_path = nullptr, c
     int caller_quality = -1;
     uint32_t caller_preset = 0;
     Check(NVSDK_NGX_SUCCEED(feature->parameters->Get(NVSDK_NGX_Parameter_PerfQualityValue, &caller_quality))
-              && NVSDK_NGX_SUCCEED(feature->parameters->Get(NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Quality, &caller_preset))
-              && caller_quality == NVSDK_NGX_PerfQuality_Value_Balanced && caller_preset == 10,
-          "restore the game's native quality and preset");
+              && NVSDK_NGX_SUCCEED(feature->parameters->Get(NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Performance, &caller_preset))
+              && caller_quality == NVSDK_NGX_PerfQuality_Value_MaxPerf && caller_preset == 10,
+          "keep the game's Performance mode and restore its original preset");
     clear_output();
     for (auto* resource : {color.Get(), motion.Get(), depth.Get()}) {
       gpu.Transition(resource, INPUT, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -887,7 +970,7 @@ inline int Run(const char* project_id_path, const wchar_t* ffx_path = nullptr, c
     Check(NVSDK_NGX_SUCCEED(feature->EvaluateFeature(
               {.commands = gpu.list.Get(), .color = color.Get(), .motion = motion.Get(), .depth = depth.Get(),
                .output = output.Get(), .jitter_x = frame.jitter_x, .jitter_y = frame.jitter_y, .delta_ms = frame.frame_time_ms},
-              WIDTH, HEIGHT, true)), "native application evaluation");
+              render.width, render.height, true)), "native application evaluates the returned render rectangle");
     if (proxy) {
       const auto& contract = native::create_contracts.at(feature->feature);
       Check(contract.source_device12_identity.Get() == identity && contract.source_recording_device12 == gpu.device.Get()
@@ -904,7 +987,10 @@ inline int Run(const char* project_id_path, const wchar_t* ffx_path = nullptr, c
     const auto observed = sr::Snapshot();
     Check(observed.active && observed.source == sr::Source::NATIVE && observed.creates == before.creates + 1
               && observed.evaluations == before.evaluations + 1 && observed.successes == before.successes + 1
-              && observed.create_preset == 11 && observed.create_quality == NVSDK_NGX_PerfQuality_Value_MaxQuality
+              && observed.create_preset == 11 && observed.create_quality == NVSDK_NGX_PerfQuality_Value_MaxPerf
+              && observed.game_mode == MODE && observed.render_confirmed
+              && observed.render_width == render.width && observed.render_height == render.height
+              && observed.output_width == OUTPUT_WIDTH && observed.output_height == OUTPUT_HEIGHT
               && observed.ngx_preset == -1 && !observed.ngx_preset_override,
           "the game's single native evaluation uses the same settings");
     Check(NVSDK_NGX_SUCCEED(NVSDK_NGX_D3D12_ReleaseFeature(feature->feature)), "release native feature");

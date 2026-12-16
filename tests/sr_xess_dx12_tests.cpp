@@ -131,7 +131,10 @@ int main() {
   CHECK(received.motion_low_res && received.depth_inverted && received.hdr && received.motion_jittered);
   CHECK(received.render_width == 960 && received.render_height == 540
         && received.output_width == 1920 && received.output_height == 1080);
-  CHECK(received.quality == 1 && received.dynamic_resolution && nominal_queries == 1);
+  // Mode 103 is Quality, despite a 1129-wide recommendation and a 960-wide submission.
+  CHECK(received.game_mode == sr::GameMode::QUALITY && received.dynamic_resolution && nominal_queries == 1);
+  CHECK(sr::QualityFromDimensions(received.render_width, received.render_height,
+                                  received.output_width, received.output_height) == 0);
   CHECK(received.jitter_x == 0.125f && received.jitter_y == 0.25f);
   CHECK(received.mv_scale_x == 600.f && received.mv_scale_y == 540.f);
   CHECK(received.exposure_scale == 0.5f && !received.exposure.resource && !received.auto_exposure);
@@ -146,7 +149,9 @@ int main() {
   input.render = {1280, 720};
   CHECK(execute(&a, commands, &input) == 0 && !received.reset
         && received.mv_scale_x == 800.f && received.mv_scale_y == 720.f);
-  CHECK(received.quality == 1 && received.dynamic_resolution && queries == 1 && nominal_queries == 1);
+  CHECK(received.game_mode == sr::GameMode::QUALITY && received.dynamic_resolution && queries == 1 && nominal_queries == 1);
+  CHECK(sr::QualityFromDimensions(received.render_width, received.render_height,
+                                  received.output_width, received.output_height) == 2);
   dispatch_result = sr::DispatchResult::FAILED;
   CHECK(execute(&a, commands, &input) == -1000 && failures == 1 && native_calls == 1);
   dispatch_result = sr::DispatchResult::BYPASS;
@@ -176,17 +181,18 @@ int main() {
   a.init_error = -7;
   CHECK(init(&a, &settings) == -7 && retirements == 1);
   CHECK(execute(&a, commands, &input) == 0 && !received.reset && received.hdr);
-  CHECK(received.quality == 1 && nominal_queries == 2);
+  CHECK(received.game_mode == sr::GameMode::QUALITY && nominal_queries == 2);
   a.init_error = 0;
   CHECK(init(&a, &settings) == 0 && retirements == 2 && last_retired == reinterpret_cast<uintptr_t>(&a));
   CHECK(execute(&a, commands, &input) == 0 && received.reset && !received.motion_low_res && !received.hdr);
-  CHECK(received.quality == 2 && !received.dynamic_resolution && nominal_queries == 3);
+  CHECK(received.game_mode == sr::GameMode::ULTRA_QUALITY && !received.dynamic_resolution && nominal_queries == 3);
   CHECK(received.mv_scale_x == 1200.f && received.mv_scale_y == 1080.f && !received.motion_jittered);
   CHECK(read(received.exposure, 4, 0, 0) && received.exposure_scale == 0.25f && !received.bias.resource);
   b.config.flags = sdk::AUTO_EXPOSURE | sdk::EXPOSURE_TEXTURE;
+  b.config.quality = 105;
   b.supports_nominal = false;
   CHECK(execute(&b, commands, &input) == 0 && received.reset && received.auto_exposure && !received.exposure.resource);
-  CHECK(received.quality == -1 && received.dynamic_resolution && nominal_queries == 4);
+  CHECK(received.game_mode == sr::GameMode::ULTRA_QUALITY_PLUS && received.dynamic_resolution && nominal_queries == 4);
   CHECK(received.mv_scale_x == 1.25f && received.mv_scale_y == -2.f && received.exposure_scale == 0.25f);
   sr::xess::Sweep();
   CHECK(execute(&a, commands, &input) == 0 && !received.reset && !received.auto_exposure);

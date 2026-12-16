@@ -9,6 +9,8 @@ struct Provider {
   struct Recommendation {
     sr::RenderExtent nominal{}, minimum{}, maximum{};
 
+    bool operator==(const Recommendation&) const = default;
+
     bool Contains(sr::RenderExtent size) const {
       return minimum.width <= size.width && size.width <= maximum.width
           && minimum.height <= size.height && size.height <= maximum.height;
@@ -28,7 +30,7 @@ struct Provider {
   sr::provider_resolution::internal::OptimalFn optimal = nullptr;
   uint32_t mode = 0, calls = 0, retirements = 0;
   sr::RenderExtent input{};
-  Recommendation lower{};
+  Recommendation baseline{}, lower{};
   std::vector<std::string> required_instance;
 
   ~Provider() {
@@ -156,7 +158,8 @@ struct Provider {
     Check(context != nullptr, "real XeSS context created");
     // XeSS SDK releases have used different quality labels for 1.5x.
     for (const auto candidate : {104u, 103u}) {
-      input = Size(candidate).nominal;
+      baseline = Size(candidate);
+      input = baseline.nominal;
       if (input == sr::RenderExtent{INPUT_W, INPUT_H}) {
         mode = candidate;
         break;
@@ -168,26 +171,24 @@ struct Provider {
   }
 
   void Enable() {
-    const auto before = sr::SizeQuerySnapshot(sr::Source::XESS);
-    sr::quality_mode = QUALITY + 1;
+    constexpr auto MODE = sr::GameMode::BALANCED;  // XeSS enum 102, independent of the SDK's nominal scale.
+    const auto before = sr::SizeQuerySnapshot(sr::Source::XESS, MODE);
+    sr::game_ratios[static_cast<size_t>(MODE)] = 6667;
     sr::enabled = true;
-    const auto target = Size(mode).nominal;
-    const auto seen = sr::SizeQuerySnapshot(sr::Source::XESS);
-    Check(seen.size_queries == before.size_queries + 1 && seen.size_quality == QUALITY
-              && seen.output == sr::RenderExtent{OUTPUT_W, OUTPUT_H} && seen.original == input
-              && seen.returned == target && input == target, "XeSS query preserves matched DLSS Quality dimensions");
-
     // Open recorded the SDK's unmodified recommendation before either
     // initialization. Preserve its DRS bounds, including on fallback.
     Check(lower.nominal.width && lower.nominal.height && lower.Contains(lower.nominal)
               && lower.nominal.width < input.width && lower.nominal.height < input.height && lower.Contains(input),
-          "XeSS lower mode supports the larger DLSS Quality input within its native range");
+          "XeSS Balanced supports the requested input within its native range");
     const auto changed = Size(LOWER_MODE);
-    const auto query = sr::SizeQuerySnapshot(sr::Source::XESS);
-    Check(query.size_queries == seen.size_queries + 1 && query.size_quality == QUALITY
-              && query.output == seen.output && query.original == lower.nominal && query.returned == changed.nominal
+    Check(Size(mode) == baseline, "the adjacent XeSS mode retains its nominal size and dynamic range");
+    const auto query = sr::SizeQuerySnapshot(sr::Source::XESS, MODE);
+    Check(query.size_queries == before.size_queries + 1 && query.size_mode == static_cast<int>(LOWER_MODE)
+              && !query.size_unified && query.size_basis_points == 6667 && query.output == sr::RenderExtent{OUTPUT_W, OUTPUT_H}
+              && query.original == lower.nominal && query.returned == changed.nominal
+              && query.minimum == lower.minimum && query.maximum == lower.maximum
               && changed.minimum == lower.minimum && changed.maximum == lower.maximum && changed.nominal == input,
-          "XeSS lower-mode query changes the recommendation to Quality while retaining display and DRS bounds");
+          "only the XeSS Balanced recommendation changes, preserving display and DRS bounds");
     // The original XeSS submission has completed and the application has
     // read it back. Reinitialize the same context for the mode just queried.
     input = changed.nominal;

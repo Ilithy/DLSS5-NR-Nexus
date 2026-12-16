@@ -49,6 +49,8 @@ HostRoot、ShaderIncludeDirectory、Fxc、EmbedFile 参数可显式指定已有�
 
 在 `fg-native/sr-runtime-dx12.stdout.log` 核对 `PASS case=sr-runtime-dx12 evidence=NATIVE_NGX+NATIVE_GPU`。每个指定的库还须有一条 `SR provider=FFX OFF_ON_OFF=passed` 或 `SR provider=XeSS OFF_ON_OFF=passed`，覆盖原算法、DLSS 接管、切回、失败后恢复及下游读取。游戏后处理和最终送显另行验证。
 
+传入 FFX 库时，`SR FFX Performance=480x270 returned=640x360 ratio=2->1.5` 表示只给性能档设置 66.67% 后，倍率和分辨率查询一致，平衡档维持原值。夹具在固定大小的输入纹理中依次提交 480×270、640×360、480×270 有效区域，输出固定 960×540。三次 `SR FFX readback` 在输出中线 x=560 的红减绿应依次为正、负、正，用于核对应用实际读到的图像区域。原生 `SR NGX query` 分别记录 Performance 的原推荐、原动态范围、返回值和未修改的 Quality。
+
 `SR borrowed_shutdown=passed source=FFX recovered=XeSS owned=1` 检查调用方关闭借用的 NGX Core 后，旧会话仍有持有者时暂停接管，释放后在同一设备上新建自有会话并恢复执行。
 
 可追加 `-NativeReShadeHostPath $hostDll`，指定项目内的完整 ReShade Add-on 宿主。测试在隔离目录内用只读硬链接加载宿主，记录 `sr-host-input.json`，结束后移除链接。省略此参数时沿用原生设备测试。宿主模式另核对两类回执。
@@ -72,7 +74,7 @@ HostRoot、ShaderIncludeDirectory、Fxc、EmbedFile 参数可显式指定已有�
 
 在 `bridge-motion/sr-runtime-dx11.stdout.log` 核对以下回执。
 
-- `D3D11 FSR3 query Performance=480x270 Quality=640x360 output=960x540` 表示调用方两次向 `ffxFsr3GetRenderResolutionFromQualityMode` 请求 Performance，开启 DLSS 画质档后取得新尺寸。测试按返回值分配颜色、运动与深度纹理，核对实际提交区域。
+- `D3D11 FSR3 query Performance=480x270 basis_points=6667 returned=640x360` 表示同一 Performance 档在关闭和开启接管时，`ffxFsr3GetRenderResolutionFromQualityMode` 分别给出原尺寸和按该档 66.67% 得到的尺寸。另查 `Balanced` 维持原值。测试按返回值分配颜色、运动与深度纹理，核对实际提交区域和 960×540 输出。
 - `D3D11 FSR3 SDK 640x360->960x540 OFF_ON_OFF=passed ngx=0,1,0 application_reads=3` 表示固定上述三张输入，分别关闭、开启、再关闭接管，每次清空并读回同一个输出。DEV 下 `forwarded` 应为 1、0、1，`replaced` 应为 0、1、0。最后再查询应恢复原尺寸。
 - `D3D11 SR native allocated_callbacks=0 creates=1 evaluations=1 successes=1` 检查游戏用空白参数表创建原生 SR 时的版本证据。用同一个 Core 的能力回调核对实际映像，`evidence=2` 为回调映像版本。测试在卸载钩子后再向调用方会话查询比对。
 - `PASS case=sr-runtime-dx11 evidence=NATIVE_NGX+NATIVE_GPU` 覆盖完整用例。游戏是否调用该公开查询、是否按其结果分配纹理，仍需该游戏的运行记录确认。
@@ -100,8 +102,8 @@ $vkSr = @{
 AMD 和 Intel 用例可分别运行。`sr-provider-vk` 的 `$ffxVkDir` 需包含带 AMD 有效签名的 `amd_fidelityfx_loader_vk.dll` 和 `amd_fidelityfx_upscaler_vk.dll`，夹具使用 FSR SDK 2.4 的 Vulkan 接口。`sr-xess-provider-vk` 的 `$xessDll` 指向带 Intel 有效签名且支持 Vulkan 的 `libxess.dll`，需要设备支持计算管线统计查询。只使用项目内已核准、与测试输出同卷的运行库。NVIDIA 运行库也可来自已登记的同卷共享依赖库。请勿使用游戏安装目录。脚本登记只读硬链接，结束后移除，保留 `vulkan-control-mask/native-ngx-runtime-inputs.json` 中的来源和 SHA-256。
 
 - `sr-runtime-vk.stdout.log` 中的 `VK_SR PASS` 覆盖原生 NGX 调用以及 FFX、XeSS 描述符映射到生产录制层。该用例自行构造两种描述符，无需 AMD 或 Intel 运行库。仅此项另查借用的 NGX Core。要求 `borrowed_core_evaluations` 大于零，`before_sdk_shutdown`、`sdk_to_core`、`core_forwarded`、`same_args`、`nr_lease_returns` 和 `restored` 均为 1，确认先归还借用的资源，再原样转发一次调用方的 `Shutdown1`，最后解除观察。
-- `sr-provider-vk.stdout.log` 中的 `VK_PROVIDER PASS` 覆盖真实 AMD 加载器的创建、查询、调度和销毁。核对 `version_query=0` 的 `id` 与创建时的 `selected` 一致，按 `name` 读取实际算法版本（如 3.1.6），与 SDK 2.4.0 和接口头版本 4.1.2 分开记录。同一 Performance 查询在关闭接管时返回 480×270，开启 DLSS 画质档后返回 640×360。实际 FSR 和 DLSS 对照均用 640×360 输入和 960×540 输出。对照帧的 `AMD_compute` 应大于零，接管帧应为零且 `sr_calls=1`。另核对 `FFX_vs_DLSS_changed_rgb_pixels`。
-- `sr-xess-provider-vk.stdout.log` 中的 `VK_XESS PASS` 覆盖 Intel SDK 的 Vulkan 设备要求、上下文、尺寸查询、执行和销毁。先用原生 104 档提交 640×360 并读回，再让 102 档的建议尺寸从 480×270 变为 640×360，按返回值提交同组图像。核对 `application_render` 和 960×540 输出。核对 `outside_SR_compute_invocations`，对照帧应有计算着色器调用，接管帧在 DLSS 与 NR 录制前后都应为零。接管帧还须有 `sr_calls=1`，首帧核对 `XeSS_vs_DLSS_changed_rgb_pixels`。
+- `sr-provider-vk.stdout.log` 中的 `VK_PROVIDER PASS` 覆盖真实 AMD 加载器的创建、查询、调度和销毁。核对 `version_query=0` 的 `id` 与创建时的 `selected` 一致，按 `name` 读取实际算法版本（如 3.1.6），与 SDK 2.4.0 和接口头版本 4.1.2 分开记录。同一 Performance 查询在关闭接管时返回 480×270，只给 Performance 设置 66.67% 后返回 640×360，倍率从 2 变为 1.5，Balanced 沿用原值。实际 FSR 和 DLSS 对照均用 640×360 输入和 960×540 输出。对照帧的 `AMD_compute` 应大于零，接管帧应为零且 `sr_calls=1`。另核对 `FFX_vs_DLSS_changed_rgb_pixels`。
+- `sr-xess-provider-vk.stdout.log` 中的 `VK_XESS PASS` 覆盖 Intel SDK 的 Vulkan 设备要求、上下文、尺寸查询、执行和销毁。先用原生 104 档提交 640×360 并读回，再单独调整 102 档至 66.67%，其建议尺寸从 480×270 变为 640×360，按返回值提交同组图像。核对该档原始动态范围、`application_render` 和 960×540 输出。检查 `outside_SR_compute_invocations` 时，对照帧应有计算着色器调用，接管帧在 DLSS 与 NR 录制前后都应为零。接管帧还须有 `sr_calls=1`，首帧核对 `XeSS_vs_DLSS_changed_rgb_pixels`。
 
 三项均通过公开 SDK 初始化设备并借用该会话，使用合成输入和真实 GPU。`VK_SR SDK capability SR` 和 `evidence` 记录会话提供的 SR 版本证据，`NR metadata` 单列 NR 文件版本。提交并等待 Fence 后比较 SR 与下游读回的 RGB。两项厂商用例和 `sr-runtime-vk` 中的 FFX 路径还检查 NR 接收原始运动与深度图像、成功执行并写回同一输出。单独的 `PASS MOCK` 验证会话交接与清理。游戏的 Vulkan 设备发现、后处理和送显需另行验证。
 

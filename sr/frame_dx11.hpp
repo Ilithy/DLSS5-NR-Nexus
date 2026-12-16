@@ -27,7 +27,7 @@ struct FrameDx11 {
   float mv_scale_x = 1.f, mv_scale_y = 1.f;
   float pre_exposure = 1.f, exposure_scale = 1.f;
   float frame_time_ms = 0.f;
-  int quality = -1;
+  GameMode game_mode = GameMode::UNKNOWN;
   bool hdr = false;
   bool auto_exposure = false;
   bool motion_low_res = true;

@@ -6,7 +6,7 @@
 #include <atomic>
 #include <cstdint>
 
-#include "source.hpp"
+#include "render_size.hpp"
 
 namespace renodx::addons::dlss5::sr {
 
@@ -14,8 +14,8 @@ namespace renodx::addons::dlss5::sr {
 // address streams by (Source::FFX, context), including after address reuse.
 inline std::atomic_uintptr_t next_ffx_lifetime{1};
 
-// Map nominal input sizes to NGX PerfQuality. The SDK-independent provider
-// adapters use these values too. The runtime checks them against the SDK.
+// Map the submitted render area to NGX PerfQuality at feature creation.
+// This does not identify which mode the player selected in the game.
 inline constexpr int QualityFromDimensions(uint32_t render_width, uint32_t render_height,
                                            uint32_t output_width, uint32_t output_height) noexcept {
   if (render_width == 0 || render_height == 0 || render_width > output_width || render_height > output_height) {
@@ -61,7 +61,7 @@ struct FrameDx12 {
   float pre_exposure = 1.f;
   float exposure_scale = 1.f;
   float frame_time_ms = 0.f;
-  int quality = -1;  // NGX PerfQuality, or infer from the render/output ratio.
+  GameMode game_mode = GameMode::UNKNOWN;
   bool hdr = false;
   bool auto_exposure = false;
   bool motion_low_res = true;

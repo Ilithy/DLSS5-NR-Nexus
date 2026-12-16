@@ -83,29 +83,36 @@ inline int Run(const char* project_id_path) {
   using QueryFn = int (*)(uint32_t*, uint32_t*, uint32_t, uint32_t, uint32_t);
   const auto query = reinterpret_cast<QueryFn>(GetProcAddress(module, "ffxFsr3GetRenderResolutionFromQualityMode"));
   Check(query != nullptr, "bind the public FSR3 render size query");
-  const auto performance_size = [&](bool replace) {
-    sr::enabled = replace;
+  constexpr uint32_t FSR3_BALANCED = 2, FSR3_PERFORMANCE = 3;
+  const auto render_size = [&](uint32_t mode) {
     sr::RenderExtent result{};
-    constexpr uint32_t FSR3_PERFORMANCE = 3;
-    Check(query(&result.width, &result.height, OUTPUT_WIDTH, OUTPUT_HEIGHT, FSR3_PERFORMANCE) == 0,
-          "query FSR3 Performance at a fixed presentation resolution");
+    Check(query(&result.width, &result.height, OUTPUT_WIDTH, OUTPUT_HEIGHT, mode) == 0,
+          "query FSR3 at a fixed presentation resolution");
     return result;
   };
-  constexpr auto QUALITY = NVSDK_NGX_PerfQuality_Value_MaxQuality;
-  const auto saved_quality = sr::quality_mode.exchange(QUALITY + 1);
-  const auto original_size = performance_size(false);
-  const auto prior_query = sr::SizeQuerySnapshot(sr::Source::FFX);
-  const auto selected_size = performance_size(true);
-  const auto receipt = sr::SizeQuerySnapshot(sr::Source::FFX);
+  constexpr auto MODE = sr::GameMode::PERFORMANCE;
+  auto& ratio = sr::game_ratios[static_cast<size_t>(MODE)];
+  sr::enabled = false;
+  const auto original_size = render_size(FSR3_PERFORMANCE);
+  const auto balanced_size = render_size(FSR3_BALANCED);
+  const auto prior_query = sr::SizeQuerySnapshot(sr::Source::FFX, MODE);
+  ratio = 6667;
+  sr::enabled = true;
+  const auto selected_size = render_size(FSR3_PERFORMANCE);
+  Check(render_size(FSR3_BALANCED) == balanced_size && balanced_size != selected_size,
+        "the adjacent Balanced mode keeps its SDK recommendation");
+  const auto receipt = sr::SizeQuerySnapshot(sr::Source::FFX, MODE);
   Check(original_size == sr::RenderExtent{480, 270} && selected_size == sr::RenderExtent{640, 360}
-            && receipt.size_queries == prior_query.size_queries + 1 && receipt.size_quality == QUALITY
+            && receipt.size_queries == prior_query.size_queries + 1 && receipt.size_mode == static_cast<int>(FSR3_PERFORMANCE)
+            && !receipt.size_unified && receipt.size_basis_points == 6667
             && receipt.output == sr::RenderExtent{OUTPUT_WIDTH, OUTPUT_HEIGHT}
             && receipt.original == original_size && receipt.returned == selected_size,
-        "production query replaces the SDK's Performance dimensions with the requested DLSS Quality dimensions");
-  sr::quality_mode = saved_quality;
+        "only Performance receives the configured render percentage");
   const auto [WIDTH, HEIGHT] = selected_size;
   std::cout << "D3D11 FSR3 query Performance=" << original_size.width << 'x' << original_size.height
-            << " Quality=" << WIDTH << 'x' << HEIGHT << " output=" << OUTPUT_WIDTH << 'x' << OUTPUT_HEIGHT << '\n';
+            << " basis_points=" << receipt.size_basis_points << " returned=" << WIDTH << 'x' << HEIGHT
+            << " Balanced=" << balanced_size.width << 'x' << balanced_size.height
+            << " output=" << OUTPUT_WIDTH << 'x' << OUTPUT_HEIGHT << '\n';
 #else
   constexpr uint32_t WIDTH = 640, HEIGHT = 360;
 #endif
@@ -236,7 +243,6 @@ inline int Run(const char* project_id_path) {
   Check(prepare && dispatch && destroy && GetProcAddress(module, "ffxGetInterfaceDX11")
             && GetProcAddress(module, "ffxFsr3ContextCreate"), "bind real FidelityFX SDK exports");
   sr::enabled = false;
-  sr::quality_mode = QUALITY + 1;
   for (auto* input_texture : {color.Get(), motion.Get(), depth.Get()}) {
     D3D11_TEXTURE2D_DESC input_desc{};
     input_texture->GetDesc(&input_desc);
@@ -279,6 +285,7 @@ inline int Run(const char* project_id_path) {
     if (replace) {
       check_bindings();
       Check(observed.active && observed.api == sr::Api::DX11 && observed.source == sr::Source::FFX
+                && observed.render_confirmed && observed.game_mode == sr::GameMode::UNKNOWN
                 && observed.create_preset == int(sr::preset.load()) && observed.create_quality == NVSDK_NGX_PerfQuality_Value_MaxQuality
                 && observed.render_width == WIDTH && observed.render_height == HEIGHT
                 && observed.output_width == OUTPUT_WIDTH && observed.output_height == OUTPUT_HEIGHT,
@@ -297,8 +304,8 @@ inline int Run(const char* project_id_path) {
   const auto sdk_before = submit(false);
   const auto translated = submit(true);
   const auto sdk_after = submit(false);
-  Check(performance_size(false) == original_size, "disabling conversion restores the SDK size recommendation");
-  sr::quality_mode = saved_quality;
+  Check(render_size(FSR3_PERFORMANCE) == original_size, "disabling conversion restores the SDK size recommendation");
+  ratio = 0;
   Check(sdk_before != translated && sdk_after != translated, "the downstream copy distinguishes both SDK controls from DLSS");
   context->ClearState();
   Check(destroy(effect) == 0, "release the SDK context after all three downstream reads");
@@ -375,6 +382,8 @@ inline int Run(const char* project_id_path) {
               << native_version.revision << " evidence=" << static_cast<unsigned>(native_version.evidence) << std::endl;
     Check(observed.active && observed.token == binding.token && observed.creates == prior.creates + 1
               && observed.evaluations == prior.evaluations + 1 && observed.successes == prior.successes + 1
+              && observed.game_mode == sr::GameMode::QUALITY && observed.render_confirmed
+              && observed.render_width == WIDTH && observed.render_height == HEIGHT
               && native_version && native_version.evidence == sr::RuntimeEvidence::CALLBACK_IMAGE
               && native_version == binding.runtime && !sr::HasDeviceDx11(identity),
           "one successful native evaluation retains its creation's Core callback identity without translation");

@@ -178,6 +178,9 @@ inline bool ValidateValue(const presets::FieldRule& rule, const Json& value) {
   if (key == kSetDlssSrPreset.key) {
     return std::floor(number) == number && sr::ValidPreset(static_cast<uint32_t>(number));
   }
+  if (IsDlssSrRatioValue(key)) {
+    return std::floor(number) == number && sr::ValidRenderRatio(static_cast<uint32_t>(number));
+  }
   if (key == "NRNvofOutputGrid" || key == "NRAmdAnalysisWidth" || key == "NRNvofAnalysisWidth") {
     if (std::floor(number) != number) return false;
     const auto value = static_cast<uint32_t>(number);
@@ -241,7 +244,7 @@ inline presets::Document DefaultsDocument(int target) {
     const auto* setting = FindSetting(key);
     // SR routing belongs to the Quality page but remains game-specific
     // across NR profile changes and imports without compatibility settings.
-    const bool sr_setting = setting == &kSetUnifiedDlssSr || setting == &kSetDlssSrPreset || setting == &kSetDlssSrQuality;
+    const bool sr_setting = IsDlssSrSetting(key);
     bool owned = false;
     if (target == 0) {
       owned = rule.category == presets::FieldRule::QUALITY || key == "NeuralUplift" || sr_setting;
@@ -501,6 +504,10 @@ inline bool Apply(const presets::Document& document, bool compatibility, bool re
     return false;
   }
   Json writes = Json::object();
+  std::vector<std::pair<const Setting*, float>> sr_changes;
+  const auto setting_value = [](const Json& value) {
+    return value.is_boolean() ? (value.get<bool>() ? 1.f : 0.f) : value.get<float>();
+  };
   SettingEffect effect = SettingEffect::kNone;
   bool restart = false;
   bool restore_configuration_changed = false;
@@ -508,6 +515,7 @@ inline bool Apply(const presets::Document& document, bool compatibility, bool re
   const auto previous_model_steering = ActiveNrModelSteering();
   for (auto& row : changes) {
     const auto* setting = FindSetting(row.key);
+    if (setting && IsDlssSrSetting(row.key)) sr_changes.emplace_back(setting, setting_value(row.after));
     writes[row.key] = row.after;
     if (setting == nullptr || (!setting->IsModelSelection() && !setting->IsModelSteering())) {
       restore_configuration_changed |= setting != &kSetEditReuse;
@@ -622,7 +630,12 @@ inline bool Apply(const presets::Document& document, bool compatibility, bool re
                        : "Configuration write failed; runtime unchanged. Some saved values could not be restored.");
     return false;
   }
+  if (!sr_changes.empty()) {
+    const std::unique_lock lock(sr::ratio_batch_mutex);
+    for (const auto& [setting, value] : sr_changes) setting->StoreLocked(value);
+  }
   for (const auto& row : changes) {
+    if (!sr_changes.empty() && IsDlssSrSetting(row.key)) continue;
     if (const auto index = IndependentFgConfigurationIndex(row.key)) {
       std::optional<uint32_t> value;
       if (!row.after.is_null()) {
@@ -648,7 +661,7 @@ inline bool Apply(const presets::Document& document, bool compatibility, bool re
     if (row.key == kSetIndependentFgOutputFps.key && row.after.is_null()) {
       independent_fg_output_fps.store(kUnconfiguredIndependentFgOutputFps, std::memory_order_relaxed);
     } else if (const auto* setting = FindSetting(row.key)) {
-      setting->StoreLocked(row.after.is_boolean() ? (row.after.get<bool>() ? 1.f : 0.f) : row.after.get<float>());
+      setting->StoreLocked(setting_value(row.after));
     } else if (row.key == "UiHudAnchor" || row.key == "UiHudOffsetX" || row.key == "UiHudOffsetY") {
       auto position = GetHudPosition();
       if (row.key == "UiHudAnchor") {
@@ -1083,6 +1096,18 @@ inline bool Dirty() {
   return false;
 }
 
+inline std::string PreviewValue(const presets::FieldRule* rule, const Json& value) {
+  if (rule) {
+    const std::string_view key(rule->key);
+    if ((key == kSetDlssSrQuality.key || IsDlssSrRatioValue(key)) && ValidateValue(*rule, value)) {
+      const auto number = value.get<uint32_t>();
+      if (key == kSetDlssSrQuality.key) return ui::Tr(kDlssSrGameModes[number]);
+      return number ? FormatDlssSrPercent(number) : ui::Tr("Game default");
+    }
+  }
+  return value.dump();
+}
+
 inline void DrawRows(const std::vector<Difference>& differences) {
   const char* groups[] = {"All groups", "Quality", "Multi-Pass", "Compatibility", "General"};
   if (ImGui::BeginCombo(ui::ControlLabel(ui::Tr("Group")).c_str(), ui::Tr(groups[group_choice]))) {
@@ -1119,8 +1144,9 @@ inline void DrawRows(const std::vector<Difference>& differences) {
         ImGui::TextColored(ui::CurrentTheme().warn, "%s", ui::Tr("Game-dependent setting"));
       }
       const bool automatic = row.key == "EnableHooks" || row.key == "DX11Source" || row.key == "ForeignNr";
-      ImGui::TextWrapped("%s: %s", ui::Tr("Current"), row.before.is_null() ? (automatic ? ui::Tr("Auto") : "-") : row.before.dump().c_str());
-      ImGui::TextWrapped("%s: %s", ui::Tr("Preset"), row.after.dump().c_str());
+      const auto current = row.before.is_null() ? (automatic ? ui::Tr("Auto") : "-") : PreviewValue(row.rule, row.before);
+      ImGui::TextWrapped("%s: %s", ui::Tr("Current"), current.c_str());
+      ImGui::TextWrapped("%s: %s", ui::Tr("Preset"), PreviewValue(row.rule, row.after).c_str());
       ImGui::Separator();
       ImGui::PopID();
     }

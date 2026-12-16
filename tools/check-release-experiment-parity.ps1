@@ -293,6 +293,29 @@ function Get-ReleaseParitySettingCatalog([string]$Config, [string]$Presets, [str
     }
     $iniKeys += @([regex]::Matches($Config, '\{\s*"([A-Za-z_]\w*)"\s*,\s*IniKind::\w+\s*\}') | ForEach-Object { $_.Groups[1].Value })
 
+    # Resolve the actual strict INI reader, including indexed ratio settings.
+    # A row in the editor alone is insufficient evidence of an INI load.
+    $explicitLoader = [regex]::Match($Config,
+        '(?s)\bconst auto load_explicit_setting\s*=\s*\[\]\(const Setting\* setting\)\s*\{(?<body>.*?)\r?\n  \};')
+    if ($explicitLoader.Groups['body'].Value -cmatch '\bReadPresentRestoreRaw\(setting->key\)') {
+        $symbols = @([regex]::Matches($Config, '\bload_explicit_setting\(&(\w+)\);') |
+            ForEach-Object { $_.Groups[1].Value })
+        if ($Config -cmatch '\bfor\s*\(const auto\* setting : kDlssSrSettings\)\s*\{\s*load_explicit_setting\(setting\);\s*\}') {
+            $table = [regex]::Match($Config, '\bstd::array\s+kDlssSrSettings\{([^{}]+)\};').Groups[1].Value
+            $ratios = [regex]::Match($Config, '\bSetting\s+kSetDlssSrRatios\[\]\s*=\s*\{([^;]+)\};').Groups[1].Value
+            $index = 0
+            foreach ($entry in [regex]::Matches($ratios, '\{\s*"(\w+)"\s*,\s*&')) {
+                $configSymbols["kSetDlssSrRatios[$index]"] = $entry.Groups[1].Value
+                $index++
+            }
+            $symbols += @([regex]::Matches($table, '&(\w+(?:\[\d+\])?)') | ForEach-Object { $_.Groups[1].Value })
+        }
+        foreach ($symbol in $symbols) {
+            if (-not $configSymbols.ContainsKey($symbol)) { throw "Unresolved explicit INI setting: $symbol" }
+            $iniKeys += $configSymbols[$symbol]
+        }
+    }
+
     # The spatial layout is read through an actual Settings table iteration.
     $layoutReader = '(?s)\bfor\s*\(const auto\* setting : kFoveatedLayoutSettings\)\s*\{\s*configuration::Get\(nullptr, kConfigSection, setting->key, saved_foveated_layout\.\*setting->spatial_field\);\s*\}'
     if ($Config -cmatch $layoutReader) {

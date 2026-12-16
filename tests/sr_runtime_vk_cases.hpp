@@ -203,7 +203,7 @@ sr::FrameVk Map(sr::Source source, PFN_vkGetDeviceProcAddr proc, bool first) {
     const auto dispatch = XessFrame();
     const sdk::History history{.last = previous, .output = {OUTPUT_W, OUTPUT_H},
                                .flags = sdk::AUTO_EXPOSURE | sdk::INVERTED_DEPTH,
-                               .quality = QUALITY, .dynamic_resolution = false};
+                               .game_mode = sr::GameMode::QUALITY, .dynamic_resolution = false};
     Check(xess::Map(dispatch, {.motion_x = -640.f, .motion_y = 360.f}, history, &frame)
               && frame.output.view == dispatch.output.view, "map XeSS VkImageView inputs");
   }
@@ -567,7 +567,6 @@ void Run(const wchar_t* project_id_path, Case test) {
               << " NR metadata=" << loader_view.nr_requirements.file_version << std::endl;
     sr::enabled = true;
     sr::preset = 11;
-    sr::quality_mode = 0;
     addon::hook_point = addon::kHookUpscaled;
     addon::control_mask_enabled = false;
     addon::stack_passes = 1;
@@ -683,8 +682,10 @@ void Run(const wchar_t* project_id_path, Case test) {
         }
         const auto observed = sr::Snapshot();
         const bool nr_ran = state.nr != nr_before;
+        const auto game_mode = (use_xess ? sr::GameMode::BALANCED : sr::GameMode::QUALITY);
         std::cout << "VK_SR source=" << name << " frame=" << frame << " token=" << observed.token
                   << " preset=" << observed.create_preset << " quality=" << observed.create_quality
+                  << " game_mode=" << static_cast<unsigned>(observed.game_mode)
                   << " ngx_report=" << observed.ngx_preset << " sr_calls=" << state.evaluations - evaluations
                   << " sr_native_inputs=" << state.sr_bound << " nr_calls=" << state.nr - nr_before
                   << " nr_native_md=" << state.nr_bound << std::endl;
@@ -694,6 +695,7 @@ void Run(const wchar_t* project_id_path, Case test) {
                   && observed.evaluations == initial.evaluations + frame + 1
                   && observed.successes == initial.successes + frame + 1
                   && observed.create_preset == 11 && observed.create_quality == QUALITY
+                  && observed.render_confirmed && observed.game_mode == (ffx ? sr::GameMode::UNKNOWN : game_mode)
                   && observed.render_width == INPUT_W && observed.render_height == INPUT_H
                   && observed.output_width == OUTPUT_W && observed.output_height == OUTPUT_H,
               "one real SDK SR evaluation per request, unified settings and original images");

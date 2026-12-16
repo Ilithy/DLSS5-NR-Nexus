@@ -1133,7 +1133,7 @@ inline Json Execute(const Json& request) {
           const auto query = sr::SizeQuerySnapshot(source);
           response["size_queries"][source_name(source)] = {
               {"size_queries", query.size_queries}, {"ratio_queries", query.ratio_queries},
-              {"size_quality", query.size_quality}, {"ratio_quality", query.ratio_quality},
+              {"size_mode", query.size_mode}, {"ratio_mode", query.ratio_mode},
               {"output", extent(query.output)}, {"original", extent(query.original)}, {"returned", extent(query.returned)},
               {"original_ratio", query.original_ratio}, {"returned_ratio", query.returned_ratio}};
         }
@@ -1143,7 +1143,7 @@ inline Json Execute(const Json& request) {
         for (size_t i = 0; i < trace.count; ++i) {
           const auto& query = trace.samples[i];
           discovery["first"].push_back({
-              {"type", query.type}, {"mode", query.mode}, {"quality", query.quality},
+              {"type", query.type}, {"mode", query.mode}, {"basis_points", query.basis_points},
               {"seen_create", query.seen_create}, {"calls", query.calls}, {"thread", query.thread},
               {"executable", query.executable}, {"status", query.status},
               {"output", extent(query.output)}, {"original", extent(query.original)}, {"returned", extent(query.returned)},
@@ -1158,8 +1158,7 @@ inline Json Execute(const Json& request) {
             {"active", status.active}, {"pending", status.pending},
             {"api", status.token == 0 ? "unknown"
                 : (status.api == sr::Api::DX12 ? "DX12" : (status.api == sr::Api::DX11 ? "DX11" : "Vulkan"))},
-            {"requested", {{"enabled", status.requested.enabled}, {"preset", status.requested.preset},
-                           {"quality", status.requested.quality}}},
+            {"requested", {{"enabled", status.requested.enabled}, {"preset", status.requested.preset}}},
             {"create_preset", status.create_preset}, {"create_quality", status.create_quality},
             {"ngx_preset", ngx_reported ? status.ngx_preset : -1},
             {"ngx_preset_override", ngx_reported && status.ngx_preset_override},

@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <optional>
 #include <string_view>
+#include <type_traits>
 
 #include "module_hooks.hpp"
 #include "render_size.hpp"
@@ -90,15 +91,15 @@ inline Queries ffx, xess_optimal;
 inline ModuleHooks<0, 1, std::nullptr_t, LegacyEnabled> legacy_ratio, legacy_size;
 inline ModuleHooks<1, 1, std::nullptr_t> xess_input;
 
-inline int Quality(const auto& call, const ProviderCallScope& scope) noexcept {
-  if (scope.nested || !call.ready) return -1;
-  const int requested = RequestedQuality();
-  if (requested < 0) return -1;
+inline RatioSelection Selection(const auto& call, const ProviderCallScope& scope,
+                                Source source, uint32_t mode) noexcept {
+  if (scope.nested || !call.ready || !enabled.load()) return {};
   if constexpr (std::is_same_v<decltype(call.slot.enabled), LegacyEnabled>) {
-    return call.slot.enabled(call.slot.module) ? requested : -1;
-  } else {
-    return call.slot.enabled() ? requested : -1;
+    if (!call.slot.enabled(call.slot.module)) return {};
+  } else if (!call.slot.enabled()) {
+    return {};
   }
+  return ResolveRatio(source, mode);
 }
 
 // FidelityFX API 1.1.4 and the 4.1.2 upscaler use the same two descriptors.
@@ -122,26 +123,35 @@ struct SizeQuery {
   uint32_t* height;
 };
 
-inline float SetRatio(int requested, uint32_t mode, float original) noexcept {
+inline float SetRatio(RatioSelection selection, uint32_t mode, float original) noexcept {
   // Unsupported FSR2 modes (including Native AA) return zero. FFX and
   // FSR3 also accept mode zero and report 1.0 for it.
-  if (requested < 0 || mode > 4 || !(original >= 1.f && original <= 3.f)) return original;
-  const float result = TargetUpscaleRatio(requested);
-  RecordRatioQuery(Source::FFX, requested, original, result);
+  if (selection.mode == GameMode::UNKNOWN || !(original >= 1.f && original <= 3.f)) return original;
+  const float result = selection.basis_points ? TargetUpscaleRatio(selection.basis_points) : original;
+  RecordRatioQuery(Source::FFX, mode, selection, original, result);
   return result;
 }
 
-inline void SetSize(int requested, uint32_t mode, RenderExtent display, uint32_t* width, uint32_t* height) noexcept {
+inline void SetSize(RatioSelection selection, uint32_t mode, RenderExtent display,
+                    uint32_t* width, uint32_t* height) noexcept {
   // ffxQuery permits either output independently. A zero in the receipt
   // means the game didn't ask the provider for that axis.
-  if (requested < 0 || mode > 4 || width == height || !display.width || !display.height
+  if (selection.mode == GameMode::UNKNOWN || width == height || !display.width || !display.height
       || display.width > INT32_MAX || display.height > INT32_MAX) return;
   const RenderExtent original{width ? *width : 0, height ? *height : 0};
-  const RenderExtent target = TargetRenderSize(requested, display);
-  if (!target.width || !target.height) return;
-  if (width) *width = target.width;
-  if (height) *height = target.height;
-  RecordSizeQuery(Source::FFX, requested, display, original, {width ? *width : 0, height ? *height : 0});
+  if ((width && !original.width) || (height && !original.height)) return;
+  if (selection.basis_points) {
+    // FSR truncates the quotient of two floats. Match a game doing the
+    // same calculation from the separate ratio query, including odd sizes.
+    const auto ratio = TargetUpscaleRatio(selection.basis_points);
+    const auto x = static_cast<uint32_t>(static_cast<float>(display.width) / ratio);
+    const auto y = static_cast<uint32_t>(static_cast<float>(display.height) / ratio);
+    if (x && y) {
+      if (width) *width = x;
+      if (height) *height = y;
+    }
+  }
+  RecordSizeQuery(Source::FFX, mode, selection, display, original, {width ? *width : 0, height ? *height : 0});
 }
 
 template <size_t Index>
@@ -153,20 +163,32 @@ uint32_t Query(void** context, Header* header) noexcept {
   // A null context is a supported global query, often made before Create.
   const auto status = original(context, header);
   if (status != 0 || !header) return status;
+  // The header has no length. Only a successful query establishes its
+  // layout, and an in-place SDK result may already have replaced an input.
+  const auto aliases_descriptor = [header](const auto& args, const void* output) {
+    const auto offset = reinterpret_cast<uintptr_t>(output) - reinterpret_cast<uintptr_t>(header);
+    return output && offset < sizeof(args);
+  };
   if (header->type == GET_RATIO) {
     const auto& args = *reinterpret_cast<const RatioQuery*>(header);
-    const int requested = Quality(call, scope);
+    if (!args.ratio || aliases_descriptor(args, args.ratio)) return status;
+    const auto selection = Selection(call, scope, Source::FFX, args.mode);
+    if (selection.mode == GameMode::UNKNOWN) return status;
 #if defined(NR_NEXUS_DEV_CONTROL)
-    const dev::Capture capture(call.ready && !scope.nested, call.slot.module, args, requested, status);
+    const dev::Capture capture(true, call.slot.module, args, selection.basis_points, status);
 #endif
-    if (requested >= 0 && args.ratio) *args.ratio = SetRatio(requested, args.mode, *args.ratio);
+    *args.ratio = SetRatio(selection, args.mode, *args.ratio);
   } else if (header->type == GET_SIZE) {
     const auto& args = *reinterpret_cast<const SizeQuery*>(header);
-    const int requested = Quality(call, scope);
+    if (args.width == args.height || aliases_descriptor(args, args.width) || aliases_descriptor(args, args.height)) {
+      return status;
+    }
+    const auto selection = Selection(call, scope, Source::FFX, args.mode);
+    if (selection.mode == GameMode::UNKNOWN) return status;
 #if defined(NR_NEXUS_DEV_CONTROL)
-    const dev::Capture capture(call.ready && !scope.nested, call.slot.module, args, requested, status);
+    const dev::Capture capture(true, call.slot.module, args, selection.basis_points, status);
 #endif
-    SetSize(requested, args.mode, args.display, args.width, args.height);
+    SetSize(selection, args.mode, args.display, args.width, args.height);
   }
   return status;
 }
@@ -178,7 +200,7 @@ float Ratio(uint32_t mode) noexcept {
   if (!original) return 0.f;
   const ProviderCallScope scope;
   const float ratio = original(mode);
-  return SetRatio(Quality(call, scope), mode, ratio);
+  return SetRatio(Selection(call, scope, Source::FFX, mode), mode, ratio);
 }
 
 template <size_t Index>
@@ -189,7 +211,9 @@ int32_t Size(uint32_t* width, uint32_t* height, uint32_t display_width, uint32_t
   if (!original) return -1;
   const ProviderCallScope scope;
   const auto status = original(width, height, display_width, display_height, mode);
-  if (status == 0) SetSize(Quality(call, scope), mode, {display_width, display_height}, width, height);
+  if (status == 0) {
+    SetSize(Selection(call, scope, Source::FFX, mode), mode, {display_width, display_height}, width, height);
+  }
   return status;
 }
 
@@ -197,17 +221,20 @@ int32_t Size(uint32_t* width, uint32_t* height, uint32_t display_width, uint32_t
 // all graphics APIs. Leave the driver's DRS bounds intact for fallback.
 using OptimalFn = int32_t (*)(void*, const RenderExtent*, uint32_t, RenderExtent*, RenderExtent*, RenderExtent*);
 
-inline void SetInput(int requested, RenderExtent display, RenderExtent* input,
-                     const RenderExtent* minimum, const RenderExtent* maximum) noexcept {
-  if (input == minimum || input == maximum) return;
+inline void SetInput(RatioSelection selection, uint32_t mode, RenderExtent display, RenderExtent* input,
+                     RenderExtent minimum, RenderExtent maximum) noexcept {
+  if (!display.width || !display.height || !input->width || !input->height) return;
   const auto original = *input;
-  const auto target = TargetRenderSize(requested, display);
-  if (target.width && target.height
-      && (!minimum || (target.width >= minimum->width && target.height >= minimum->height))
-      && (!maximum || (target.width <= maximum->width && target.height <= maximum->height))) {
-    *input = target;
+  if (selection.basis_points && minimum.width && minimum.height) {
+    const auto target = TargetRenderSize(selection.basis_points, display);
+    const auto within_bounds = [&](RenderExtent size) {
+      return size.width <= display.width && size.height <= display.height
+          && size.width >= minimum.width && size.height >= minimum.height
+          && size.width <= maximum.width && size.height <= maximum.height;
+    };
+    if (within_bounds(original) && within_bounds(target)) *input = target;
   }
-  RecordSizeQuery(Source::XESS, requested, display, original, *input);
+  RecordSizeQuery(Source::XESS, mode, selection, display, original, *input, minimum, maximum);
 }
 
 template <size_t Index>
@@ -218,10 +245,11 @@ int32_t Optimal(void* context, const RenderExtent* display, uint32_t mode, Rende
   if (!original) return -1;
   const ProviderCallScope scope;
   const auto status = original(context, display, mode, input, minimum, maximum);
-  if (status == 0 && mode >= 100 && mode <= 106 && display && input && display != input) {
-    const int requested = Quality(call, scope);
-    if (requested >= 0) SetInput(requested, *display, input, minimum, maximum);
-  }
+  if (status != 0 || !display || !input || display == input || display == minimum || display == maximum
+      || input == minimum || input == maximum || (minimum && minimum == maximum)) return status;
+  const auto selection = Selection(call, scope, Source::XESS, mode);
+  if (selection.mode == GameMode::UNKNOWN) return status;
+  SetInput(selection, mode, *display, input, minimum ? *minimum : RenderExtent{}, maximum ? *maximum : RenderExtent{});
   return status;
 }
 
@@ -233,20 +261,21 @@ int32_t Input(void* context, const RenderExtent* display, uint32_t mode, RenderE
   if (!original) return -1;
   const ProviderCallScope scope;
   const auto status = original(context, display, mode, input);
-  if (status != 0 || mode < 100 || mode > 106 || !display || !input || display == input) return status;
-  const int requested = Quality(call, scope);
-  if (requested < 0) return status;
-  // The old entry point has no range outputs. When both are exported use
-  // the range for the actual context (including legacy scaling factors).
+  if (status != 0 || !display || !input || display == input) return status;
+  const auto selection = Selection(call, scope, Source::XESS, mode);
+  if (selection.mode == GameMode::UNKNOWN) return status;
+  // XeSS 1.0/1.1 require the exact input resolution. Only the same SDK's
+  // optimal query (1.2+) can establish a dynamic range for this context.
   const auto optimal = reinterpret_cast<OptimalFn>(call.slot.optional[0]);
-  if (optimal) {
-    RenderExtent preferred{}, minimum{}, maximum{};
-    if (optimal(context, display, mode, &preferred, &minimum, &maximum) == 0) {
-      SetInput(requested, *display, input, &minimum, &maximum);
+  RenderExtent minimum{}, maximum{};
+  if (optimal && selection.basis_points) {
+    RenderExtent preferred{};
+    if (optimal(context, display, mode, &preferred, &minimum, &maximum) != 0) {
+      minimum = {};
+      maximum = {};
     }
-  } else {
-    SetInput(requested, *display, input, nullptr, nullptr);
   }
+  SetInput(selection, mode, *display, input, minimum, maximum);
   return status;
 }
 

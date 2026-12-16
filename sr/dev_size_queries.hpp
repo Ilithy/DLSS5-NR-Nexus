@@ -19,7 +19,7 @@ namespace renodx::addons::dlss5::sr::provider_resolution::dev {
 struct Sample {
   uint64_t type = 0, seen_create = 0, calls = 0;
   uint32_t mode = 0, thread = 0, status = 0;
-  int quality = -1;
+  uint32_t basis_points = 0;
   bool executable = false;
   float original_ratio = 0.f, returned_ratio = 0.f;
   RenderExtent output{}, original{}, returned{};
@@ -51,7 +51,7 @@ struct Capture {
   Sample sample{};
   bool recording = false;
 
-  Capture(bool outer, HMODULE module, const Query& query, int requested, uint32_t status) noexcept : args(query) {
+  Capture(bool outer, HMODULE module, const Query& query, uint32_t basis_points, uint32_t status) noexcept : args(query) {
     if (!outer) return;
     constexpr bool ratio = requires { query.ratio; };
     auto& modes = ratio ? detail::ratios : detail::sizes;
@@ -60,7 +60,7 @@ struct Capture {
     recording = true;
     sample.type = query.header.type;
     sample.mode = query.mode;
-    sample.quality = requested;
+    sample.basis_points = basis_points;
     sample.status = status;
     sample.thread = GetCurrentThreadId();
     sample.executable = module == GetModuleHandleW(nullptr);

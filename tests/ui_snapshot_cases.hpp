@@ -443,6 +443,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                runtime::SettingGroup(runtime::kStrengthSettings),
                runtime::SettingGroup(runtime::kLookSettings), runtime::SettingGroup(runtime::kLookResultSettings),
                runtime::SettingGroup(runtime::kPassLookResultSettings), runtime::SettingGroup(runtime::kHookPointSettings),
+               runtime::SettingGroup(runtime::kDlssSrSettings),
                runtime::SettingGroup(runtime::kPerformanceSettings), runtime::SettingGroup(runtime::kStackingSettings)}) {
         for (const auto* setting : group) {
           round_seven_restore.emplace_back(setting, setting->Get());
@@ -1239,14 +1240,39 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
             "an SR request alone does not claim a successful evaluation");
       choose_setting(settings, preset, "K");
       choose_setting(settings, quality, "Balanced");
-      check(sr::ReadSettings() == sr::Settings{.enabled = true, .preset = 11, .quality = 1}
+      const auto& per_mode = runtime::kSetDlssSrRatios[static_cast<size_t>(sr::GameMode::BALANCED)];
+      choose_setting(settings, per_mode, "66.67%");
+      check(sr::ReadSettings() == sr::Settings{.enabled = true, .preset = 11}
                 && runtime::ReadPresentRestoreRaw(toggle.key) == "1" && runtime::ReadPresentRestoreRaw(preset.key) == "11"
-                && runtime::ReadPresentRestoreRaw(quality.key) == "2" && profile::Snapshot() == initial,
-            "production SR controls persist the preset and mode separately from NR");
+                && runtime::ReadPresentRestoreRaw(quality.key) == "2" && profile::Snapshot() == initial
+                && runtime::ReadPresentRestoreRaw(per_mode.key) == "6667" && !sr::unified_ratio
+                && !sr::ResolveRatio(sr::GameMode::QUALITY).basis_points,
+            "the production ratio control changes Balanced without changing Quality or the model");
+      const auto scope_id = ImHashStr("##value", 0, ImHashStr(runtime::kSetDlssSrUnifiedRatio.key, 0, settings->ID));
+      click(items.at(scope_id));
+      fit_settings_page();
+      choose_setting(settings, runtime::kSetDlssSrGlobalRatio, "50.00%");
+      check(sr::unified_ratio && sr::ResolveRatio(sr::GameMode::QUALITY).basis_points == 5000
+                && !shows_temporal_text(ui::Tr("Game mode to edit"))
+                && shows_temporal_text(ui::Tr("Global render ratio")) && per_mode.Get() == 6667.f,
+            "the explicit global control replaces the editor and keeps per-mode settings");
+      click(items.at(scope_id));
+      fit_settings_page();
+      check(!sr::unified_ratio && sr::ResolveRatio(sr::GameMode::BALANCED).basis_points == 6667
+                && shows_temporal_text(ui::Tr("Render ratio (Balanced)")) && !shows_temporal_text(ui::Tr("Global render ratio")),
+            "turning off unified ratio restores the per-mode controls");
       const bool fsr = scenario.doc_role.empty() && scenario.language == 14;
       sr::Binding binding{.token = 1, .source = (fsr ? sr::Source::FFX : sr::Source::XESS),
-                          .requested = sr::ReadSettings(), .create_preset = 11, .create_quality = 1,
-                          .render_width = 2228, .render_height = 1252, .output_width = 3840, .output_height = 2160};
+                          .requested = sr::ReadSettings(), .create_preset = 11,
+                          .create_quality = sr::QualityFromDimensions(2560, 1440, 3840, 2160),
+                          .render_width = 3840, .render_height = 2160, .output_width = 3840, .output_height = 2160,
+                          .game_mode = (fsr ? sr::GameMode::UNKNOWN : sr::GameMode::BALANCED)};
+      const auto evaluate = [&](uint32_t width, uint32_t height) {
+        renodx::addons::dlss5::bridge::OwnedParameters input;
+        input.Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, width);
+        input.Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, height);
+        sr::ObserveEvaluation(binding, &input, NVSDK_NGX_Result_Success);
+      };
       binding.runtime = {.major = 310, .minor = 9, .patch = 16};
       const auto report_row = [&](const char* label, const std::string& value) {
         const auto row = std::ranges::find_if(rendered_text, [&](const auto& text) {
@@ -1256,6 +1282,10 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
             && std::next(row)->window == settings && std::next(row)->text == value;
       };
       sr::ObserveEvaluation(binding, nullptr, NVSDK_NGX_Result_Success);
+      fit_settings_page();
+      check(!sr::Snapshot().render_confirmed && !shows_temporal_text(ui::Tr("Target render size")),
+            "a create maximum is not presented as an evaluated image");
+      evaluate(2561, 1439);
       auto& cache = sr::internal::driver_cache;
       check(cache.Begin(cache.next_query_ms), "synthetic SR evaluation requests driver feedback");
       cache.Publish({.available = true, .evaluated = true, .preset = 11});
@@ -1279,18 +1309,25 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       binding.ngx_preset = 11;
       binding.runtime.evidence = sr::RuntimeEvidence::FEATURE_IMAGE;
       binding.runtime.revision = 7;
-      binding.render_width = 2560;
-      binding.render_height = 1440;
-      sr::ObserveEvaluation(binding, nullptr, NVSDK_NGX_Result_Success);
+      binding.create_quality = sr::QualityFromDimensions(1920, 1080, 3840, 2160);
+      if (!fsr) {
+        sr::RecordSizeQuery(sr::Source::XESS, 102, sr::ResolveRatio(sr::GameMode::BALANCED),
+                            {3840, 2160}, {1920, 1080}, {2560, 1440}, {1920, 1080}, {3840, 2160});
+      }
+      evaluate(1920, 1080);
       check(cache.Begin(cache.next_query_ms), "the driver can report a mode-only override");
       cache.Publish({.available = true, .evaluated = true, .quality_overridden = true, .preset = 13, .quality = 2});
       fit_settings_page();
       check(report_row("DLSS SR version", "310.9.16.7")
-                && report_row("Target render size", std::string("2227x1253 · ") + ui::Tr("Actual size differs"))
+                && (fsr ? !shows_temporal_text(ui::Tr("Target render size"))
+                        : report_row("Target render size", std::string("2560x1440 · ") + ui::Tr("Actual size differs")))
                 && shows_temporal_text(fsr
-                    ? "DX12 · FSR -> DLSS SR · 2560x1440 -> 3840x2160"
-                    : "DX12 · XeSS -> DLSS SR · 2560x1440 -> 3840x2160"),
+                    ? "DX12 · FSR -> DLSS SR · 1920x1080 -> 3840x2160"
+                    : "DX12 · XeSS -> DLSS SR · 1920x1080 -> 3840x2160"),
             "a different target never replaces the actual render size or asserts why it differs");
+      check(fsr ? !shows_temporal_text(ui::Tr("Last size query"))
+                : report_row("Last size query", "1920x1080 -> 2560x1440"),
+            "only a known game mode can associate a mismatched input with a size recommendation");
       check(report_row("NGX preset report", "K")
                 && shows_temporal_text(ui::Tr("NGX and the driver reported different presets."))
                 && report_row("Driver report", std::string(ui::Tr("DLSS SR preset")) + " M")
@@ -1301,15 +1338,14 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       binding.ngx_preset_override = true;
       binding.runtime.evidence = sr::RuntimeEvidence::NGX_LOG;
       binding.runtime.revision = 0;
-      binding.render_width = 2227;
-      binding.render_height = 1253;
-      sr::ObserveEvaluation(binding, nullptr, NVSDK_NGX_Result_Success);
+      binding.create_quality = sr::QualityFromDimensions(2560, 1440, 3840, 2160);
+      evaluate(2560, 1440);
       check(cache.Begin(cache.next_query_ms), "the driver feedback can refresh");
       cache.Publish({.available = true, .evaluated = scenario.language != 14, .preset_overridden = true, .preset = 13});
       fit_settings_page();
       check(shows_temporal_text(fsr
-                ? "DX12 · FSR -> DLSS SR · 2227x1253 -> 3840x2160"
-                : "DX12 · XeSS -> DLSS SR · 2227x1253 -> 3840x2160"),
+                ? "DX12 · FSR -> DLSS SR · 2560x1440 -> 3840x2160"
+                : "DX12 · XeSS -> DLSS SR · 2560x1440 -> 3840x2160"),
             "the SR source and dimensions use arrows supported by the default font");
       check(report_row("DLSS SR version", "310.9.16")
                 && !shows_temporal_text(ui::Tr("Target render size")),
@@ -1317,8 +1353,10 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       check(report_row("NGX preset report", std::string("M · ") + ui::Tr("Override applied"))
                 && !shows_temporal_text(ui::Tr("NGX and the driver reported different presets."))
                 && report_row("Driver override", std::string(ui::Tr("DLSS SR preset")) + " M")
-                && shows_temporal_text(std::string("K · ") + ui::Tr("Balanced")),
-            "the requested K and replaced M are distinct in the live menu");
+                && report_row("At creation", std::string("K · ") + ui::Tr("Quality"))
+                && (fsr ? !shows_temporal_text(ui::Tr("Game mode in use"))
+                        : report_row("Game mode in use", ui::Tr("Balanced"))),
+            "the application mode, translated DLSS mode and driver preset have independent evidence");
       interaction = "real SR switch, preset and mode controls with a synthetic driver override";
     }
     ImGuiID fg_switch_id = 0;
@@ -3630,9 +3668,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     for (const auto& [setting, value] : round_seven_restore) setting->Store(value);
     if (sr_snapshot) {
       renodx::addons::dlss5::sr::Forget(renodx::addons::dlss5::sr::Snapshot());
-      runtime::kSetUnifiedDlssSr.Persist();
-      runtime::kSetDlssSrPreset.Persist();
-      runtime::kSetDlssSrQuality.Persist();
+      for (const auto* setting : runtime::kDlssSrSettings) {
+        setting->Persist();
+      }
     }
     runtime::nr_adaptive_enabled = saved_adaptive_enabled;
     runtime::nr_adaptive_target_fps = saved_adaptive_target;

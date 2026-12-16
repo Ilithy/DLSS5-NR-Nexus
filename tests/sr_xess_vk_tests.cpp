@@ -176,7 +176,8 @@ int main() {
   CHECK(received.source == sr::Source::XESS && received.context == reinterpret_cast<uintptr_t>(&game)
         && received.command_buffer == commands && received.instance == instance && received.physical_device == physical
         && received.device == device && received.render_width == 960 && received.render_height == 540
-        && received.output_width == 1920 && received.output_height == 1080 && received.quality == 1 && received.dynamic_resolution);
+        && received.output_width == 1920 && received.output_height == 1080
+        && received.game_mode == sr::GameMode::QUALITY && received.dynamic_resolution);
   CHECK(received.motion_low_res && received.motion_jittered && received.hdr && received.depth_inverted
         && received.jitter_x == 0.125f && received.jitter_y == 0.25f && received.mv_scale_x == 600.f
         && received.mv_scale_y == 540.f && received.exposure_scale == 0.5f && !received.exposure.image);
@@ -207,9 +208,11 @@ int main() {
   CHECK(execute(handle, commands, &input) == 2 && native == 7);
   game.scale_result = 0;
   CHECK(execute(handle, commands, &input) == 0 && replaced == 3 && received.reset);
+  config.quality = 105;
   config.flags = 1 | 4 | 16 | 64;
   game.init_result = -5;
   CHECK(init(handle, &config) == -5 && execute(handle, commands, &input) == 0 && replaced == 4 && !received.reset);
+  CHECK(received.game_mode == sr::GameMode::QUALITY);
   game.init_result = 0;
   CHECK(init(handle, &config) == 0 && retired_count == 2);
   const auto depth = input.depth;
@@ -217,6 +220,7 @@ int main() {
   CHECK(execute(handle, commands, &input) == 2 && native == 8);
   input.depth = depth;
   CHECK(execute(handle, commands, &input) == 0 && replaced == 5 && received.reset);
+  CHECK(received.game_mode == sr::GameMode::ULTRA_QUALITY_PLUS && received.render_width == 960);
   CHECK(!received.motion_low_res && !received.hdr && !received.bias.image && received.mv_scale_x == 1200.f
         && received.mv_scale_y == 1080.f && matches(received.exposure, input.exposure, {}, READ)
         && received.exposure_scale == 0.25f);
@@ -234,9 +238,11 @@ int main() {
   // detach DX12. Each Destroy must reach the SDK once and only its owner.
   CHECK(sr::xess::Install(module, EvaluateDx12, RetireDx12, Enabled));
   CHECK(create(instance, physical, device, &handle) == 0);
+  config.quality = UINT32_MAX;
   config.flags = 256 | 4;
   outcome = sr::DispatchResult::SUCCESS;
   CHECK(init(handle, &config) == 0 && execute(handle, commands, &input) == 0 && replaced == 6);
+  CHECK(received.game_mode == sr::GameMode::UNKNOWN);
   CHECK(received.reset && received.auto_exposure && !received.exposure.image && received.exposure_scale == 0.25f
         && received.mv_scale_x == 1.25f && received.mv_scale_y == -2.f);
   other.config = config;

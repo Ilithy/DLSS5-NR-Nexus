@@ -323,7 +323,7 @@ struct Images {
 
 struct FeatureKey {
   uint32_t fixed_width, fixed_height, output_width, output_height;
-  int quality;
+  GameMode game_mode = GameMode::UNKNOWN;
   bool hdr, automatic, low_res, jittered, inverted;
   Settings settings;
   bool operator==(const FeatureKey&) const = default;
@@ -468,7 +468,7 @@ inline Stream* Select(const FrameVk& frame, const FeatureKey& key, const std::sh
 inline bool Valid(const FrameVk& frame) {
   return frame.source != Source::NATIVE && frame.context != 0 && frame.device && frame.command_buffer
       && frame.render_width && frame.render_height && frame.output_width >= frame.render_width
-      && frame.output_height >= frame.render_height && frame.quality >= -1 && frame.quality <= 5
+      && frame.output_height >= frame.render_height
       && std::isfinite(frame.jitter_x) && std::isfinite(frame.jitter_y)
       && std::isfinite(frame.mv_scale_x) && std::isfinite(frame.mv_scale_y)
       && frame.mv_scale_x != 0.f && frame.mv_scale_y != 0.f
@@ -530,15 +530,14 @@ inline DispatchResult RecordVk(const FrameVk& input, const std::shared_ptr<nativ
     if (!runtime->Current()) return Bypass(input, "runtime_retired");
     const auto device = owner::NativeWsiDeviceFor(input.device);
     if ((device && device->SrBlocked()) || (!device && runtime->session_current)) return Bypass(input, "device_retiring");
-    SourceScope source(input.source, settings, static_cast<uint32_t>(input.output.layout), runtime->identity);
+    SourceScope source(input.source, settings, static_cast<uint32_t>(input.output.layout), runtime->identity, input.game_mode);
     Collect(false, input.device);
-    const int inferred = QualityFromDimensions(input.render_width, input.render_height, input.output_width, input.output_height);
-    int quality = settings.quality >= 0 ? settings.quality : input.quality;
-    if (quality < 0 && !input.dynamic_resolution) quality = inferred;
-    const FeatureKey key{input.dynamic_resolution ? 0 : input.render_width,
-                         input.dynamic_resolution ? 0 : input.render_height, input.output_width, input.output_height,
-                         quality, input.hdr, input.auto_exposure, input.motion_low_res, input.motion_jittered,
-                         input.depth_inverted, settings};
+    const FeatureKey key{
+        .fixed_width = (input.dynamic_resolution ? 0 : input.render_width),
+        .fixed_height = (input.dynamic_resolution ? 0 : input.render_height),
+        .output_width = input.output_width, .output_height = input.output_height, .game_mode = input.game_mode,
+        .hdr = input.hdr, .automatic = input.auto_exposure, .low_res = input.motion_low_res,
+        .jittered = input.motion_jittered, .inverted = input.depth_inverted, .settings = settings};
     auto* stream = Select(input, key, runtime, device.get());
     if (!stream) return Bypass(input, "stream_unavailable");
     const bool reset = std::exchange(stream->reset, true);
@@ -558,7 +557,8 @@ inline DispatchResult RecordVk(const FrameVk& input, const std::shared_ptr<nativ
           &stream->dlss, [&](NVSDK_NGX_Parameter* parameters) {
             parameters->Set(NVSDK_NGX_Parameter_OutWidth, input.output_width);
             parameters->Set(NVSDK_NGX_Parameter_OutHeight, input.output_height);
-            parameters->Set(NVSDK_NGX_Parameter_PerfQualityValue, quality >= 0 ? quality : inferred);
+            parameters->Set(NVSDK_NGX_Parameter_PerfQualityValue,
+                            QualityFromDimensions(input.render_width, input.render_height, input.output_width, input.output_height));
             ApplySettings(parameters, settings);
           });
       if (created.result != native_dlaa::ResultVk::READY) {

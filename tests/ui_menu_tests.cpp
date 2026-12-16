@@ -172,6 +172,7 @@ inline BOOL WINAPI Foreground(HWND window) {
 #undef IMGUI_VERSION_NUM
 #include "ui/runtime_monitor.hpp"
 #include "dlssnr.hpp"
+#include "bridge_params.hpp"
 #undef GetWindowThreadProcessId
 #undef ShowWindow
 #undef SetForegroundWindow
@@ -396,13 +397,34 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
       quality.Commit(3.f);
       runtime::LoadConfiguration();
       const auto active = sr::ReadSettings();
-      check(active == sr::Settings{.enabled = true, .preset = 11, .quality = 2}
+      check(active == sr::Settings{.enabled = true, .preset = 11} && quality.Get() == 3.f
+                && !sr::unified_ratio && !sr::ResolveRatio(sr::GameMode::QUALITY).basis_points
                 && previous == runtime::profile_ui::Snapshot(),
-            "SR settings survive configuration reload independently of the NR profile");
+            "an earlier SR mode picks the editor without enabling a render override");
+      const auto& balanced = runtime::kSetDlssSrRatios[static_cast<size_t>(sr::GameMode::BALANCED)];
+      const auto* balanced_rule = presets::FindRule(balanced.key);
+      check(adapter::PreviewValue(balanced_rule, 6667u) == "66.67%"
+                && adapter::PreviewValue(balanced_rule, 0u) == ui::Tr("Game default")
+                && adapter::PreviewValue(balanced_rule, 3332u) == "3332"
+                && adapter::PreviewValue(presets::FindRule(quality.key), 2u) == ui::Tr("Balanced")
+                && adapter::PreviewValue(presets::FindRule(quality.key), 8u) == "8",
+            "preset previews show game modes and percentages without hiding invalid imports");
+      balanced.Commit(6667.f);
+      runtime::kSetDlssSrGlobalRatio.Commit(5000.f);
+      runtime::LoadConfiguration();
+      check(sr::ResolveRatio(sr::GameMode::BALANCED).basis_points == 6667
+                && !sr::ResolveRatio(sr::GameMode::QUALITY).basis_points && sr::ReadSettings() == active,
+            "the inactive global ratio cannot change the game mode currently open for editing");
+      runtime::kSetDlssSrUnifiedRatio.Commit(1.f);
+      runtime::LoadConfiguration();
+      check(sr::ResolveRatio(sr::GameMode::BALANCED).basis_points == 5000
+                && sr::ResolveRatio(sr::GameMode::QUALITY).basis_points == 5000
+                && balanced.Get() == 6667.f && sr::ReadSettings() == active,
+            "explicit unified ratio survives reload without overwriting saved individual ratios");
       const auto backup = adapter::Capture(presets::Scope::FULL, adapter::Json::object());
       const auto page = adapter::DefaultsDocument(0);
       const auto advanced = adapter::DefaultsDocument(2);
-      for (const auto* field : {&enabled, &preset, &quality}) {
+      for (const auto* field : runtime::kDlssSrSettings) {
         check(backup.settings.at(field->key) == adapter::ReadSetting(field->key)
                   && page.settings.contains(field->key) && !advanced.settings.contains(field->key)
                   && !runtime::profile_ui::Managed(field->key),
@@ -413,11 +435,15 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
                 && !adapter::ValidateValue(*rule, 9u) && !adapter::ValidateValue(*rule, 11.5),
             "preset import skips unavailable DLSS model codes and fractional hints");
       preset.Commit(7.f);
-      quality.Commit(7.f);
-      check(sr::ReadSettings() == active, "invalid choices cannot replace a valid DLSS selection");
+      quality.Commit(8.f);
+      balanced.Commit(25.f);
+      check(sr::ReadSettings() == active && quality.Get() == 3.f && balanced.Get() == 6667.f,
+            "invalid choices cannot replace valid DLSS settings");
       load_theme_case((section + "UiTheme=cyber_neon\nNRUnifiedDLSSSR=1x\nNRDLSSSRPreset=6\n"
-                         "NRDLSSSRQuality=2.5\nNRIndependentFG=2.5\n").c_str(), ui::ThemeId::CYBER_NEON);
-      check(sr::ReadSettings() == sr::Settings{} && runtime::kSetIndependentFg.Get() == 0.f,
+                         "NRDLSSSRQuality=2.5\nNRDLSSSRUnifiedRatio=1x\nNRDLSSSRGlobalRatio=3332\n"
+                         "NRDLSSSRRatioBalanced=6600.1\nNRIndependentFG=2.5\n").c_str(), ui::ThemeId::CYBER_NEON);
+      check(sr::ReadSettings() == sr::Settings{} && runtime::kSetIndependentFg.Get() == 0.f
+                && !sr::unified_ratio && !sr::global_ratio && !balanced.Get() && !quality.Get(),
             "malformed preferences cannot opt in to SR or native-only FG");
       std::puts("PASS unified DLSS SR settings and game-specific preset scope");
     }

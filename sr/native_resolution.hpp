@@ -4,6 +4,9 @@
  */
 #pragma once
 
+#include <cstdint>
+#include <initializer_list>
+
 #include <nvsdk_ngx.h>
 #include <nvsdk_ngx_defs_dlssd.h>
 
@@ -16,10 +19,12 @@ namespace renodx::addons::dlss5::sr::native_resolution {
 inline void* Callback(const NVSDK_NGX_Parameter* parameters) {
   if (!parameters) return nullptr;
   void* sr = nullptr;
-  if (NVSDK_NGX_FAILED(parameters->Get(NVSDK_NGX_Parameter_DLSSOptimalSettingsCallback, &sr)) || !sr) {
-    if (NVSDK_NGX_FAILED(parameters->Get(NVSDK_NGX_EParameter_DLSSOptimalSettingsCallback, &sr)) || !sr) {
-      return nullptr;
-    }
+  for (const char* key : {NVSDK_NGX_Parameter_DLSSOptimalSettingsCallback,
+                          NVSDK_NGX_EParameter_DLSSOptimalSettingsCallback}) {
+    void* address = nullptr;
+    if (NVSDK_NGX_FAILED(parameters->Get(key, &address)) || !address) continue;
+    if (sr && sr != address) return nullptr;
+    sr = address;
   }
   void* rr = nullptr;
   if (NVSDK_NGX_SUCCEED(parameters->Get(NVSDK_NGX_Parameter_DLSSDOptimalSettingsCallback, &rr)) && sr == rr) {
@@ -34,13 +39,12 @@ inline void* Callback(const NVSDK_NGX_Parameter* parameters) {
 // sharpness and any driver override. The application owns its lifetime.
 template <typename Query>
 inline NVSDK_NGX_Result GetOptimalSettings(NVSDK_NGX_Parameter* parameters, Query real) {
-  const int requested = RequestedQuality();
-  if (!parameters || requested < 0 || requested > NVSDK_NGX_PerfQuality_Value_DLAA) return real(parameters);
+  if (!parameters || !enabled.load()) return real(parameters);
 
   RenderExtent output{};
   int mode = -1;
   const bool legacy = NVSDK_NGX_FAILED(parameters->Get(NVSDK_NGX_Parameter_Width, &output.width));
-  const auto* quality = legacy ? NVSDK_NGX_EParameter_PerfQualityValue : NVSDK_NGX_Parameter_PerfQualityValue;
+  const auto* quality = (legacy ? NVSDK_NGX_EParameter_PerfQualityValue : NVSDK_NGX_Parameter_PerfQualityValue);
   if ((legacy && NVSDK_NGX_FAILED(parameters->Get(NVSDK_NGX_EParameter_Width, &output.width)))
       || NVSDK_NGX_FAILED(parameters->Get(legacy ? NVSDK_NGX_EParameter_Height : NVSDK_NGX_Parameter_Height,
                                          &output.height))
@@ -48,50 +52,44 @@ inline NVSDK_NGX_Result GetOptimalSettings(NVSDK_NGX_Parameter* parameters, Quer
       || mode < 0 || mode > NVSDK_NGX_PerfQuality_Value_DLAA) {
     return real(parameters);
   }
-  const auto* width = legacy ? NVSDK_NGX_EParameter_OutWidth : NVSDK_NGX_Parameter_OutWidth;
-  const auto* height = legacy ? NVSDK_NGX_EParameter_OutHeight : NVSDK_NGX_Parameter_OutHeight;
-  const auto read = [&](RenderExtent* size) {
-    return NVSDK_NGX_SUCCEED(parameters->Get(width, &size->width))
-        && NVSDK_NGX_SUCCEED(parameters->Get(height, &size->height))
-        && size->width && size->height && size->width <= output.width && size->height <= output.height;
-  };
-
-  const auto original_result = real(parameters);
+  const auto raw_mode = static_cast<uint32_t>(mode);
+  const auto selection = ResolveRatio(Source::NATIVE, raw_mode);
+  const auto result = real(parameters);
+  if (NVSDK_NGX_FAILED(result)) return result;
+  const auto* width = (legacy ? NVSDK_NGX_EParameter_OutWidth : NVSDK_NGX_Parameter_OutWidth);
+  const auto* height = (legacy ? NVSDK_NGX_EParameter_OutHeight : NVSDK_NGX_Parameter_OutHeight);
   RenderExtent original{};
-  if (NVSDK_NGX_FAILED(original_result) || !read(&original)) return original_result;
-  if (mode == requested) {
-    RecordSizeQuery(Source::NATIVE, requested, output, original, original);
-    return original_result;
-  }
-
-  // A successful callback may omit output fields on unsupported modes.
-  // Never let a stale pair from the original query pass validation.
-  const auto result = [&] {
-    struct Restore {
-      NVSDK_NGX_Parameter* parameters;
-      const char* key;
-      int value;
-      ~Restore() { parameters->Set(key, value); }
-    } restore{parameters, quality, mode};
-    parameters->Set(quality, requested);
-    parameters->Set(width, 0u);
-    parameters->Set(height, 0u);
-    return real(parameters);
-  }();
-  RenderExtent returned{};
-  if (NVSDK_NGX_SUCCEED(result) && read(&returned)) {
-    RecordSizeQuery(Source::NATIVE, requested, output, original, returned);
+  if (NVSDK_NGX_FAILED(parameters->Get(width, &original.width))
+      || NVSDK_NGX_FAILED(parameters->Get(height, &original.height))
+      || !original.width || !original.height || original.width > output.width || original.height > output.height) {
     return result;
   }
-  // Re-run the caller's query to restore every SDK-specific output, including
-  // optional DRS bounds. A failed second mode can have written a partial map.
-  parameters->Set(width, original.width);
-  parameters->Set(height, original.height);
-  const auto restored = real(parameters);
-  if (NVSDK_NGX_SUCCEED(restored) && read(&returned)) {
-    RecordSizeQuery(Source::NATIVE, requested, output, original, returned);
+
+  // NGX_DLSS_GET_OPTIMAL_SETTINGS initializes every missing bound from
+  // the recommendation. Changing it would also change the game's DRS range.
+  const auto read_axis = [&](const char* key) {
+    uint32_t value = 0;
+    return NVSDK_NGX_SUCCEED(parameters->Get(key, &value)) ? value : 0u;
+  };
+  const RenderExtent minimum{read_axis(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Min_Render_Width),
+                             read_axis(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Min_Render_Height)};
+  const RenderExtent maximum{read_axis(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Max_Render_Width),
+                             read_axis(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Max_Render_Height)};
+  const auto within_bounds = [&](RenderExtent size) {
+    return size.width >= minimum.width && size.height >= minimum.height
+        && size.width <= maximum.width && size.height <= maximum.height;
+  };
+  auto returned = original;
+  const auto target = TargetRenderSize(selection.basis_points, output);
+  if (target != original && minimum.width && minimum.height && maximum.width && maximum.height
+      && maximum.width <= output.width && maximum.height <= output.height
+      && within_bounds(original) && within_bounds(target)) {
+    parameters->Set(width, target.width);
+    parameters->Set(height, target.height);
+    returned = target;
   }
-  return restored;
+  RecordSizeQuery(Source::NATIVE, raw_mode, selection, output, original, returned, minimum, maximum);
+  return result;
 }
 
 }  // namespace renodx::addons::dlss5::sr::native_resolution

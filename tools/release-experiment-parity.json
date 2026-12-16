@@ -3,19 +3,24 @@
     {
       "id": "unified-dlss-sr",
       "state": "ready",
-      "intent": ["NRUnifiedDLSSSR", "NRDLSSSRPreset", "NRDLSSSRQuality"],
+      "intent": ["NRUnifiedDLSSSR", "NRDLSSSRPreset", "NRDLSSSRQuality", "NRDLSSSRUnifiedRatio", "NRDLSSSRGlobalRatio",
+                 "NRDLSSSRRatioPerformance", "NRDLSSSRRatioBalanced", "NRDLSSSRRatioQuality", "NRDLSSSRRatioUltraPerformance",
+                 "NRDLSSSRRatioUltraQuality", "NRDLSSSRRatioNativeAA", "NRDLSSSRRatioUltraQualityPlus"],
       "commands": [],
       "producer": "The game supplies native NGX on DX11, DX12 or Vulkan, FFX or XeSS on DX12 or Vulkan, FSR 2 on DX11, DX12 or Vulkan, or FSR 3 on DX11. Supported resolution queries provide the game's original size or ratio.",
-      "consumer": "Native and translated DLSS SR share mode and preset settings. Translation evaluates once into the game's output on its immediate context, command list or command buffer. The native path reuses the game's evaluation.",
-      "success": "A supported dispatch selects one writer. Query responses and actual render dimensions remain distinct. Creation requests, NGX reports, driver overrides and the active runtime version each retain their own evidence.",
+      "consumer": "Each supported size query uses the requested game mode unless the player selects one shared ratio. Native and translated DLSS share a separate preset. Native DLSS reuses the game's evaluation and original quality mode. Translation evaluates once into the game's output.",
+      "success": "Recommendations respect the SDK's dynamic range. The edited mode, query response, active mode, evaluated input region and output stay distinct. A supported dispatch selects one writer. NGX and driver reports retain their own evidence.",
       "refusal": "An attempted evaluation cannot trigger a second writer. A preferred search path cannot identify the loaded runtime. Missing or ambiguous feedback leaves the effective preset unknown.",
       "fallback": "Disabled or unsupported requests retain the game's queries and upscaler. Returning from DLSS resets the original history. OptiScaler retains its public FFX entry.",
       "sources": [
         ["dlssnr.hpp", "native_resolution_hooks::Install(family.api, slot, module);"],
         ["dlssnr.hpp", "native_resolution_hooks::Release(family.api, slot);"],
         ["sr/native_resolution_hooks.hpp", "return sr::native_resolution::GetOptimalSettings(parameters, real);"],
-        ["sr/native_resolution.hpp", "RecordSizeQuery(Source::NATIVE, requested, output, original, returned);"],
-        ["sr/render_size.hpp", "inline int RequestedQuality() noexcept"],
+        ["sr/native_resolution.hpp", "RecordSizeQuery(Source::NATIVE, raw_mode, selection, output, original, returned, minimum, maximum);"],
+        ["sr/render_size.hpp", "inline RatioSelection ResolveRatio(GameMode mode) noexcept"],
+        ["sr/render_size.hpp", "inline constexpr GameMode GameModeFor("],
+        ["sr/render_size.hpp", "inline constexpr float TargetUpscaleRatio("],
+        ["dlssnr.hpp", "ToggleSetting(text, kSetDlssSrUnifiedRatio,"],
         ["sr/render_size.hpp", "inline constexpr RenderExtent TargetRenderSize("],
         ["dlssnr.hpp", "sr::provider_resolution::Install(module, Kind::FFX,"],
         ["sr/fsr2.hpp", "provider_resolution::Install(module, provider_resolution::Kind::FSR2, internal::QueryEnabled)"],
@@ -34,7 +39,8 @@
         ["dlssnr.hpp", "sr::CallCreate(sr::Api::DX12,"],
         ["d3d11_bridge.hpp", "sr::CallCreate(sr::Api::DX11,"],
         ["vulkan_path.hpp", "sr::CallCreate(sr::Api::VULKAN,"],
-        ["sr/policy.hpp", "ApplySettings(parameters, overrides);"],
+        ["sr/policy.hpp", "ApplySettings(parameters, settings);"],
+        ["sr/policy.hpp", "current.render_confirmed = NVSDK_NGX_SUCCEED(result)"],
         ["sr/policy.hpp", "inline void ObserveEvaluation("],
         ["sr/policy.hpp", "request->runtime = ResolveRuntime("],
         ["sr/runtime_identity.hpp", "inline RuntimeIdentity ResolveRuntime("],
@@ -94,7 +100,7 @@
           "receipt": "^SR PROVIDER SIZE PASS .+$",
           "scenarios": ["provider-size-queries"],
           "expect": {
-            "provider-size-queries": "^SR PROVIDER SIZE PASS ffx=2 fsr2=2 fsr3=2 xess=2$"
+            "provider-size-queries": "^SR PROVIDER SIZE PASS ffx=2 fsr2=2 fsr3=2 xess=2 per_mode=5000 unified=5800 xess_modes=7 legacy_width=1280$"
           }
         },
         {

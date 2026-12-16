@@ -239,7 +239,7 @@ int main() {
   const auto ratio = reinterpret_cast<decltype(&ffxFsr2GetUpscaleRatioFromQualityMode)>(
       GetProcAddress(module, "ffxFsr2GetUpscaleRatioFromQualityMode"));
   sr::enabled = true;
-  sr::quality_mode = 1;
+  sr::game_ratios[static_cast<size_t>(sr::GameMode::QUALITY)] = 5000;
   CHECK(ratio && ratio(1) == 2.f);
   const auto dispatch = [&](const auto& input) {
     current_size = sizeof(input);

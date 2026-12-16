@@ -51,7 +51,7 @@ struct ApiDx11 {
 
 struct KeyDx11 {
   uint32_t width, height, output_width, output_height;
-  int quality;
+  GameMode game_mode = GameMode::UNKNOWN;
   bool hdr, auto_exposure, motion_low_res, motion_jittered, depth_inverted;
   Settings settings;
   bool operator==(const KeyDx11&) const = default;
@@ -368,8 +368,7 @@ inline DispatchResult DispatchDx11(const FrameDx11& input) noexcept {
         || !std::isfinite(frame.mv_scale_y) || frame.mv_scale_y == 0.f
         || !std::isfinite(frame.pre_exposure) || frame.pre_exposure <= 0.f
         || !std::isfinite(frame.exposure_scale) || frame.exposure_scale <= 0.f
-        || !std::isfinite(frame.frame_time_ms) || frame.frame_time_ms < 0.f
-        || frame.quality < -1 || frame.quality > NVSDK_NGX_PerfQuality_Value_DLAA) return DispatchResult::BYPASS;
+        || !std::isfinite(frame.frame_time_ms) || frame.frame_time_ms < 0.f) return DispatchResult::BYPASS;
 
     auto* context = frame.immediate;
     NativeFromReShadeProxy(&context);
@@ -453,14 +452,10 @@ inline DispatchResult DispatchDx11(const FrameDx11& input) noexcept {
       }
     }
     if (phase != Phase::READY || owner->unproven) return DispatchResult::BYPASS;
-    int quality = (settings.quality >= 0 ? settings.quality : frame.quality);
-    if (quality < 0 && !frame.dynamic_resolution) {
-      quality = inferred;
-    }
     const internal::KeyDx11 key{
         .width = (frame.dynamic_resolution ? 0 : frame.render_width),
         .height = (frame.dynamic_resolution ? 0 : frame.render_height),
-        .output_width = frame.output_width, .output_height = frame.output_height, .quality = quality,
+        .output_width = frame.output_width, .output_height = frame.output_height, .game_mode = frame.game_mode,
         .hdr = frame.hdr, .auto_exposure = frame.auto_exposure, .motion_low_res = frame.motion_low_res,
         .motion_jittered = frame.motion_jittered, .depth_inverted = frame.depth_inverted, .settings = settings};
     internal::StreamDx11* stream = nullptr;
@@ -539,7 +534,7 @@ inline DispatchResult DispatchDx11(const FrameDx11& input) noexcept {
       owner->phase.store(Phase::EXPIRED, std::memory_order_release);
       registry.pending = true;
     };
-    const SourceScope source(frame.source, settings, UINT32_MAX, owner->runtime_identity);
+    const SourceScope source(frame.source, settings, UINT32_MAX, owner->runtime_identity, frame.game_mode);
     if (!stream->handle) {
       size_t bytes = 0;
       auto result = api.allocate(&stream->parameters);
@@ -549,7 +544,7 @@ inline DispatchResult DispatchDx11(const FrameDx11& input) noexcept {
         params->Set(NVSDK_NGX_Parameter_Height, frame.render_height);
         params->Set(NVSDK_NGX_Parameter_OutWidth, frame.output_width);
         params->Set(NVSDK_NGX_Parameter_OutHeight, frame.output_height);
-        params->Set(NVSDK_NGX_Parameter_PerfQualityValue, quality >= 0 ? quality : inferred);
+        params->Set(NVSDK_NGX_Parameter_PerfQualityValue, inferred);
         params->Set(NVSDK_NGX_Parameter_CreationNodeMask, 1u);
         params->Set(NVSDK_NGX_Parameter_VisibilityNodeMask, 1u);
         params->Set(NVSDK_NGX_Parameter_DLSS_Enable_Output_Subrects, 1);

@@ -9,6 +9,7 @@
 #include <mutex>
 
 #include "module_hooks.hpp"
+#include "render_size.hpp"
 
 namespace renodx::addons::dlss5::sr::xess::internal {
 
@@ -46,7 +47,7 @@ struct History {
   DispatchResult last = DispatchResult::BYPASS;
   Point output{};
   uint32_t flags = 0;
-  int quality = -1;
+  GameMode game_mode = GameMode::UNKNOWN;
   bool dynamic_resolution = true;
 };
 
@@ -87,12 +88,15 @@ struct Scales {
 inline void Describe(History& state, void* context, const Configuration& config, FARPROC query) noexcept {
   state.output = config.output;
   state.flags = config.flags;
+  state.game_mode = GameModeFor(Source::XESS, config.quality);
   using GetOptimal = int32_t (*)(void*, const Point*, uint32_t, Point*, Point*, Point*);
   const auto get_optimal = reinterpret_cast<GetOptimal>(query);
+  // Query only the SDK's dynamic bounds. Its recommendation need not be
+  // the render area that the application eventually submits.
   Point nominal{}, minimum{}, maximum{};
-  if (get_optimal && get_optimal(context, &config.output, config.quality, &nominal, &minimum, &maximum) == 0) {
-    state.quality = QualityFromDimensions(nominal.x, nominal.y, config.output.x, config.output.y);
-    if (state.quality >= 0) state.dynamic_resolution = minimum.x != maximum.x || minimum.y != maximum.y;
+  if (get_optimal && get_optimal(context, &config.output, config.quality, &nominal, &minimum, &maximum) == 0
+      && minimum.x && minimum.y && minimum.x <= maximum.x && minimum.y <= maximum.y) {
+    state.dynamic_resolution = minimum.x != maximum.x || minimum.y != maximum.y;
   }
 }
 

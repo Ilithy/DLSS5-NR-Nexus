@@ -152,20 +152,40 @@ struct Provider {
   }
 
   void Enable() {
-    const auto original = Size(3);  // FFX Performance
-    const auto before = sr::SizeQuerySnapshot(sr::Source::FFX);
-    sr::quality_mode = QUALITY + 1;
+    constexpr uint32_t PERFORMANCE = 3, BALANCED = 2;
+    constexpr auto MODE = sr::GameMode::PERFORMANCE;
+    const auto ratio = [&](uint32_t mode) {
+      float result = 0.f;
+      queries::RatioQuery request{{queries::GET_RATIO}, mode, &result};
+      Check(query(&context, &request.header) == 0 && result >= 1.f, "query the public FFX scale factor");
+      return result;
+    };
+    const auto original = Size(PERFORMANCE);
+    const auto original_ratio = ratio(PERFORMANCE);
+    const auto balanced = Size(BALANCED);
+    const auto balanced_ratio = ratio(BALANCED);
+    const auto before = sr::SizeQuerySnapshot(sr::Source::FFX, MODE);
+    sr::game_ratios[static_cast<size_t>(MODE)] = 6667;
     sr::enabled = true;
-    input = Size(3);
-    const auto seen = sr::SizeQuerySnapshot(sr::Source::FFX);
+    input = Size(PERFORMANCE);
+    const auto scale = ratio(PERFORMANCE);
+    Check(Size(BALANCED) == balanced && ratio(BALANCED) == balanced_ratio && balanced != input,
+          "FFX Balanced retains both provider answers");
+    const auto seen = sr::SizeQuerySnapshot(sr::Source::FFX, MODE);
     std::cout << "VK_PROVIDER performance=" << original.width << 'x' << original.height
-              << " DLSS_quality=" << input.width << 'x' << input.height
+              << " basis_points=" << seen.size_basis_points << " returned=" << input.width << 'x' << input.height
+              << " ratio=" << original_ratio << "->" << scale << " Balanced=" << balanced.width << 'x' << balanced.height
               << " output=" << seen.output.width << 'x' << seen.output.height << std::endl;
-    Check(seen.size_queries == before.size_queries + 1 && seen.size_quality == QUALITY
+    Check(seen.size_queries == before.size_queries + 1 && seen.size_mode == static_cast<int>(PERFORMANCE)
+              && seen.ratio_queries == before.ratio_queries + 1 && seen.ratio_mode == static_cast<int>(PERFORMANCE)
+              && !seen.size_unified && !seen.ratio_unified && seen.size_basis_points == 6667 && seen.ratio_basis_points == 6667
+              && seen.original_ratio == original_ratio && seen.returned_ratio == scale && original_ratio == 2.f
+              && static_cast<uint32_t>(OUTPUT_W / scale) == input.width
+              && static_cast<uint32_t>(OUTPUT_H / scale) == input.height
               && seen.output == sr::RenderExtent{OUTPUT_W, OUTPUT_H} && seen.original == original
               && original == sr::RenderExtent{OUTPUT_W / 2, OUTPUT_H / 2}
               && seen.returned == input && input == sr::RenderExtent{INPUT_W, INPUT_H},
-          "the same real FFX query switches to the DLSS render size while preserving the display size");
+          "the FFX Performance size and reciprocal scale agree at the original presentation size");
   }
 
   void Dispatch(bool original) {

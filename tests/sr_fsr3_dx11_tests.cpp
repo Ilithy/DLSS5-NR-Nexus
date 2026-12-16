@@ -215,7 +215,7 @@ int main() {
   const auto direct_ratio = reinterpret_cast<decltype(&ffxFsr3UpscalerGetUpscaleRatioFromQualityMode)>(
       GetProcAddress(module, "ffxFsr3UpscalerGetUpscaleRatioFromQualityMode"));
   sr::enabled = true;
-  sr::quality_mode = 1;
+  sr::game_ratios[static_cast<size_t>(sr::GameMode::QUALITY)] = 5000;
   CHECK(ratio && direct_ratio && ratio(1) == 2.f && direct_ratio(1) == 2.f);
   fixture_effect_version = 0xc01003;
   CHECK(ratio(1) == 2.f && direct_ratio(1) == 1.5f);

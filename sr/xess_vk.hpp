@@ -154,7 +154,7 @@ inline bool Map(const Execution& input, const sdk::Scales& scales, const sdk::Hi
   frame->mv_scale_x = scales.motion_x;
   frame->mv_scale_y = scales.motion_y;
   frame->exposure_scale = scales.Exposure(flags, input.exposure_scale);
-  frame->quality = history.quality;
+  frame->game_mode = history.game_mode;
   frame->hdr = (flags & sdk::LDR_COLOR) == 0;
   frame->auto_exposure = automatic;
   frame->motion_low_res = low;

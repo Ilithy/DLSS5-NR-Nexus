@@ -41,7 +41,7 @@ struct FeatureKeyDx12 {
   const void* device = nullptr;
   uint32_t fixed_width = 0, fixed_height = 0;
   uint32_t output_width = 0, output_height = 0;
-  int quality = -1;
+  GameMode game_mode = GameMode::UNKNOWN;
   bool hdr = false, auto_exposure = false, motion_low_res = false, motion_jittered = false, depth_inverted = false;
   Settings settings;
   bool operator==(const FeatureKeyDx12&) const = default;
@@ -222,16 +222,13 @@ inline DispatchResult DispatchDx12(const FrameDx12& input) noexcept {
       if (nexus::NrWaitsForTeardown(commands)) return DispatchResult::BYPASS;
     }
 
-    // Dynamic resolution changes only the evaluation subrect. If a nominal
-    // quality isn't available, infer once at creation, not on every resize.
-    const auto inferred = QualityFromDimensions(frame.render_width, frame.render_height, frame.output_width, frame.output_height);
-    int quality = settings.quality >= 0 ? settings.quality : frame.quality;
-    if (quality < 0 && !frame.dynamic_resolution) quality = inferred;
+    // Dynamic subrect changes reuse the feature. Only the game's actual
+    // mode belongs in this key, never a queried or configured render ratio.
     const internal::FeatureKeyDx12 key{
         .device = device.Get(), .fixed_width = (frame.dynamic_resolution ? 0 : frame.render_width),
         .fixed_height = (frame.dynamic_resolution ? 0 : frame.render_height),
         .output_width = frame.output_width, .output_height = frame.output_height,
-        .quality = quality, .hdr = frame.hdr, .auto_exposure = frame.auto_exposure,
+        .game_mode = frame.game_mode, .hdr = frame.hdr, .auto_exposure = frame.auto_exposure,
         .motion_low_res = frame.motion_low_res, .motion_jittered = frame.motion_jittered,
         .depth_inverted = frame.depth_inverted, .settings = settings};
     auto& registry = internal::registry;
@@ -298,8 +295,7 @@ inline DispatchResult DispatchDx12(const FrameDx12& input) noexcept {
         || !std::isfinite(frame.mv_scale_y) || frame.mv_scale_y == 0.f
         || !std::isfinite(frame.pre_exposure) || frame.pre_exposure <= 0.f
         || !std::isfinite(frame.exposure_scale) || frame.exposure_scale <= 0.f
-        || !std::isfinite(frame.frame_time_ms) || frame.frame_time_ms < 0.f
-        || frame.quality < -1 || frame.quality > NVSDK_NGX_PerfQuality_Value_DLAA) {
+        || !std::isfinite(frame.frame_time_ms) || frame.frame_time_ms < 0.f) {
       return stream->Report("invalid_input");
     }
     native_dlaa::Status status{.result = native_dlaa::Result::BUSY, .reason = "initializing"};
@@ -375,7 +371,7 @@ inline DispatchResult DispatchDx12(const FrameDx12& input) noexcept {
       return stream->Report("resource_or_region_mismatch");
     }
 
-    const SourceScope scope(frame.source, settings, frame.output.state, runtime->runtime_identity);
+    const SourceScope scope(frame.source, settings, frame.output.state, runtime->runtime_identity, frame.game_mode);
     nexus::ComputeStateEnvelope state(frame.command_list);
     state.StopCapture();
     if (!state.CanInject()) return stream->Report("awaiting_command_list_reset");
@@ -449,7 +445,8 @@ inline DispatchResult DispatchDx12(const FrameDx12& input) noexcept {
           &stream->dlss, native_dlaa::ContextDx12::ScratchAllocation::INLINE, [&](NVSDK_NGX_Parameter* params) {
             params->Set(NVSDK_NGX_Parameter_OutWidth, frame.output_width);
             params->Set(NVSDK_NGX_Parameter_OutHeight, frame.output_height);
-            params->Set(NVSDK_NGX_Parameter_PerfQualityValue, quality >= 0 ? quality : inferred);
+            params->Set(NVSDK_NGX_Parameter_PerfQualityValue,
+                        QualityFromDimensions(frame.render_width, frame.render_height, frame.output_width, frame.output_height));
             ApplySettings(params, settings);
           });
       if (status.result != native_dlaa::Result::READY) {

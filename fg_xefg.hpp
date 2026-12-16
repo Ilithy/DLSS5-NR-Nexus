@@ -86,6 +86,7 @@ struct OrdinaryPresentAccess {
   uint64_t call = 0;
   bool allowed = false;
   bool requires_off_turn = false;
+  uint64_t game_input_generation = 0;
   bool operator==(const OrdinaryPresentAccess&) const = default;
 };
 
@@ -4947,7 +4948,16 @@ inline OrdinaryPresentAccess QueryOrdinaryPresentLocked(uintptr_t swapchain, uin
     // Explicit post-FG compatibility can deliver several actual Presents
     // within one SDK call. The ordinary path tracks those versions itself.
     access.call = (service_requested ? active_call : 0);
-    access.requires_off_turn = service_requested && !temporal_owned;
+    // When the game has yielded this receiver to the Nexus frontend it only
+    // contributes guides. No SDK off-present can delimit our base colour turn.
+    // Keep the lease in the access so a detach/rebind also revokes a pending write.
+    if (service_requested && !blocked && !active_call && !temporal_owned) {
+      const auto lease = input::route.Current();
+      if (lease.source == input::Source::XESS_FG && lease.context == access.context) {
+        access.game_input_generation = lease.generation;
+      }
+    }
+    access.requires_off_turn = service_requested && !temporal_owned && access.game_input_generation == 0;
   }
   access.allowed = !blocked;
   return access;

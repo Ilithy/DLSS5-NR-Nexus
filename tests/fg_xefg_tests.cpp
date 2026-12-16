@@ -454,6 +454,23 @@ void TestStockOffSourceTurn(Gpu* gpu, const Session& session) {
   const auto native = xefg::QueryOrdinaryPresent(context.proxy_identity, color, output);
   const auto writer = xefg::QueryOrdinaryPresent(owner, color, output);
   Check(native.allowed && writer.allowed && writer.requires_off_turn, "stock guarded path exercises the real SDK ownership requirement");
+  namespace input = renodx::addons::dlss5::fg::input;
+  const auto receiver = reinterpret_cast<uintptr_t>(session.handle);
+  input::route.Configure(input::Source::XESS_FG);
+  input::route.Attach(owner);
+  const auto ticket = input::route.Begin(input::Source::XESS_FG, receiver);
+  Check(xefg::QueryOrdinaryPresent(owner, color, output) == writer, "pending input cannot bypass the SDK turn");
+  input::route.Complete(ticket, true, true);
+  const auto captured = xefg::QueryOrdinaryPresent(owner, color, output);
+  Check(captured.allowed && !captured.requires_off_turn && captured.game_input_generation == ticket.generation,
+        "yielded game XeFG receiver lets Nexus record NR before interpolation");
+  input::route.Detach(owner, true);
+  Check(xefg::TryRecordOrdinaryPresentDelivery(captured, [] {}) == xefg::OrdinaryPresentRecordResult::kOwnerRejected,
+        "previous input generation cannot commit to a resized output");
+  input::route.Forget(input::Source::XESS_FG, receiver);
+  input::route.Complete(input::route.Begin(input::Source::XESS_FG, receiver + 1), true, true);
+  Check(xefg::QueryOrdinaryPresent(owner, color, output) == writer, "another receiver does not unlock the SDK turn");
+  input::route.Configure(input::Source::NEXUS);
   const auto check = [&](adapter::PresentUpdate update, uint64_t token, bool allow) {
     adapter::BridgeSourcePresent entry(host.Get(), 0);
     entry.update = update;

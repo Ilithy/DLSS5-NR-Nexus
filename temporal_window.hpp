@@ -3496,7 +3496,9 @@ class NexusStreamlineSession final : public temporal_backend::standalone_xefg::s
       if (queue == nullptr || FAILED(queue->QueryInterface(IID_PPV_ARGS(&display)))
           || FAILED(display->GetDevice(IID_PPV_ARGS(&device)))) return DXGI_ERROR_UNSUPPORTED;
       Microsoft::WRL::ComPtr<ID3D12Device> recording;
-      if (native_inference_ && temporal_backend::sl_game::Lookup(temporal_backend::sl_game::COMMON)) {
+      // Both inference models initialize the same NGX core. A second device
+      // face here lets private slShutdown invalidate the game's live handles.
+      if (temporal_backend::sl_game::Lookup(temporal_backend::sl_game::COMMON)) {
         // ReShade D3D12Device registers the live application view on its
         // physical device. Confirm the association on this queue, not by GPU LUID.
         static constexpr GUID proxy_id{0x2523aff4, 0x978b, 0x4939, {0xba, 0x16, 0x8e, 0xe8, 0x76, 0xa4, 0xcb, 0x2a}};

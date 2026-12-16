@@ -664,6 +664,12 @@ inline void* InstallNativeWsiEntry(const char* name, void* entry, bool* observed
   return entry;
 }
 
+inline bool VulkanFgRequested() noexcept {
+  return independent_dxgi_backend.load(std::memory_order_relaxed) == kDlssMfgEngine
+      ? fg::input::route.Selected() == fg::input::Source::NEXUS && EffectiveIndependentFgEnabled()
+      : EstimatedIndependentFgEnabled();
+}
+
 inline int32_t VKAPI_CALL HookedLayerCreateDevice(
     VkPhysicalDevice physical, const void* info, const void* allocator, VkDevice* out) {
   VkInstance instance = nullptr;
@@ -680,7 +686,7 @@ inline int32_t VKAPI_CALL HookedLayerCreateDevice(
   const auto instance_proc = (link != nullptr ? link->pfnNextGetInstanceProcAddr : nullptr);
   const auto device_proc = (link != nullptr ? link->pfnNextGetDeviceProcAddr : nullptr);
   const auto set_loader_data = temporal::vulkan::DeviceLoaderDataCallback(original);
-  const bool reserve = EstimatedIndependentFgEnabled();
+  const bool reserve = VulkanFgRequested();
   bool timeline_available = false;
   std::vector<std::string> required{"VK_KHR_external_memory_win32", "VK_KHR_external_semaphore_win32"};
   std::vector<VkExtensionProperties> available;
@@ -920,6 +926,51 @@ inline int32_t VKAPI_CALL HookedLayerCreateDevice(
       + (pending.native != nullptr ? "; downstream device preparation applied" : "; original device parameters retained"));
   return result;
 }
+// Vulkan does not expose an HWND query on an existing surface. Keep
+// the originating instance and surface together; focus is not an identity.
+struct SurfaceWindow {
+  VkInstance instance = VK_NULL_HANDLE;
+  HWND window = nullptr;
+};
+inline std::unordered_map<VkSurfaceKHR, SurfaceWindow> surface_windows;
+inline PFN_vkCreateWin32SurfaceKHR real_create_surface = nullptr;
+inline PFN_vkDestroySurfaceKHR real_destroy_surface = nullptr;
+inline detour_guard::Record surface_records[2];
+
+inline VkResult VKAPI_CALL CreateSurface(VkInstance instance, const VkWin32SurfaceCreateInfoKHR* info,
+    const VkAllocationCallbacks* allocator, VkSurfaceKHR* surface) {
+  const auto result = real_create_surface(instance, info, allocator, surface);
+  if (result == VK_SUCCESS && info != nullptr && surface != nullptr) {
+    GuardHook([&] {
+      std::lock_guard lock(context_mutex);
+      surface_windows[*surface] = {instance, info->hwnd};
+    });
+  }
+  return result;
+}
+
+inline void VKAPI_CALL DestroySurface(VkInstance instance, VkSurfaceKHR surface, const VkAllocationCallbacks* allocator) {
+  {
+    std::lock_guard lock(context_mutex);
+    const auto found = surface_windows.find(surface);
+    if (found != surface_windows.end() && found->second.instance == instance) surface_windows.erase(found);
+  }
+  real_destroy_surface(instance, surface, allocator);
+}
+
+inline HWND SurfaceHwnd(VkInstance instance, VkSurfaceKHR surface) {
+  std::lock_guard lock(context_mutex);
+  const auto found = surface_windows.find(surface);
+  return found != surface_windows.end() && found->second.instance == instance ? found->second.window : nullptr;
+}
+
+inline const detour_guard::Hook kSurfaceHooks[] = {
+    {"vkCreateWin32SurfaceKHR", reinterpret_cast<void**>(&real_create_surface),
+     reinterpret_cast<void*>(&CreateSurface), &surface_records[0]},
+    {"vkDestroySurfaceKHR", reinterpret_cast<void**>(&real_destroy_surface),
+     reinterpret_cast<void*>(&DestroySurface), &surface_records[1]},
+};
+
 inline const detour_guard::Hook kContextHooks[] = {
     {"vkGetInstanceProcAddr", reinterpret_cast<void**>(&real_layer_gipa),
      reinterpret_cast<void*>(&HookedLayerGipa), &context_records[0]},
@@ -953,6 +1004,15 @@ inline void InstallContextHooks(HMODULE host = nullptr) {
     active_vulkan_host = layer;
   }
   context_hooks_installed = true;
+  if (independent_dxgi_backend.load(std::memory_order_relaxed) == kDlssMfgEngine && VulkanFgRequested()) {
+    for (const auto& hook : kSurfaceHooks) *hook.real = reinterpret_cast<void*>(real_layer_gipa(nullptr, hook.name));
+    if (real_create_surface && real_destroy_surface
+        && detour_guard::AttachAll(kSurfaceHooks, &failed) != std::size(kSurfaceHooks)) {
+      for (const auto& hook : kSurfaceHooks) {
+        if (hook.record->target != nullptr) NoteDetourRemoval(detour_guard::Detach(hook));
+      }
+    }
+  }
   // Resolve the application's already loaded public loader, never another
   // copy or a second Vulkan instance. This normally runs in stock
   // ReShade's instance creation, before the application enumerates.
@@ -984,6 +1044,9 @@ inline void UninstallContextHooks() {
     active_vulkan_host = nullptr;
   }
   if (context_hooks_installed) {
+    for (const auto& hook : kSurfaceHooks) {
+      if (hook.record->target != nullptr) NoteDetourRemoval(detour_guard::Detach(hook));
+    }
     for (const detour_guard::Hook& hook : kContextHooks) {
       NoteDetourRemoval(detour_guard::Detach(hook));
     }
@@ -995,6 +1058,7 @@ inline void UninstallContextHooks() {
   }
   std::lock_guard lock(context_mutex);
   instances_by_dispatch.clear();
+  surface_windows.clear();
   dlaa_loader_instances.clear();
   device_contexts.clear();
   game_sr_sessions.clear();
@@ -5012,7 +5076,7 @@ inline NVSDK_NGX_Result EvaluateBody(
     return result;
   }
   const bool nr_requested = enabled.load(std::memory_order_relaxed);
-  if (!nr_requested && !EstimatedIndependentFgEnabled()) {
+  if (!nr_requested && !VulkanFgRequested()) {
     nr_off_seen_ns.store(SteadyNowNs(), std::memory_order_relaxed);
     CountNrDecline(NrDeclineReason::kNrDisabledEvaluation);
     return result;

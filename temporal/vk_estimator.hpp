@@ -71,6 +71,19 @@ struct EstimatorSlot {
 };
 
 struct Estimator {
+  static constexpr DXGI_FORMAT SourceFormat(VkFormat format) noexcept {
+    switch (format) {
+      case VK_FORMAT_R8G8B8A8_UNORM:
+      case VK_FORMAT_R8G8B8A8_SRGB: return DXGI_FORMAT_R8G8B8A8_UNORM;
+      case VK_FORMAT_B8G8R8A8_UNORM:
+      case VK_FORMAT_B8G8R8A8_SRGB: return DXGI_FORMAT_B8G8R8A8_UNORM;
+      case VK_FORMAT_A2B10G10R10_UNORM_PACK32: return DXGI_FORMAT_R10G10B10A2_UNORM;
+      case VK_FORMAT_R16G16B16A16_SFLOAT: return DXGI_FORMAT_R16G16B16A16_FLOAT;
+      default: return DXGI_FORMAT_UNKNOWN;
+    }
+  }
+
+
   InteropDevice device;
   EstimatorApi api;
   void* context = nullptr;
@@ -130,7 +143,8 @@ struct Estimator {
   Estimator(const Device& native, const EstimatorApi& functions, VkQueue game_queue,
       VkExtent2D size, VkFormat format, Shader shader, const wchar_t* assets,
       std::unique_ptr<InteropDevice> prepared_device = nullptr, InteropDevice::UnwrapDevice unwrap = nullptr,
-      AmdAnalysisSettings settings = {}, AnalysisExtent active = {}, bool allow_estimation = true)
+      AmdAnalysisSettings settings = {}, AnalysisExtent active = {}, bool allow_estimation = true,
+      ID3D12CommandQueue* output_queue = nullptr)
       : device(prepared_device != nullptr ? std::move(*prepared_device) : InteropDevice(native, unwrap)),
         api(functions), extent(size), source_format(format), graphics_queue(game_queue), queue_family(native.queue_family) {
     const auto create = (allow_estimation ? api.create : api.create_native_guides);
@@ -140,15 +154,8 @@ struct Estimator {
         || graphics_queue == VK_NULL_HANDLE || queue_family == UINT32_MAX) {
       throw std::runtime_error("Invalid Vulkan estimator producer or backend contract");
     }
-    switch (source_format) {
-      case VK_FORMAT_R8G8B8A8_UNORM:
-      case VK_FORMAT_R8G8B8A8_SRGB: dx12_format = DXGI_FORMAT_R8G8B8A8_UNORM; break;
-      case VK_FORMAT_B8G8R8A8_UNORM:
-      case VK_FORMAT_B8G8R8A8_SRGB: dx12_format = DXGI_FORMAT_B8G8R8A8_UNORM; break;
-      case VK_FORMAT_A2B10G10R10_UNORM_PACK32: dx12_format = DXGI_FORMAT_R10G10B10A2_UNORM; break;
-      case VK_FORMAT_R16G16B16A16_SFLOAT: dx12_format = DXGI_FORMAT_R16G16B16A16_FLOAT; break;
-      default: throw std::runtime_error("Vulkan source wire format has no matching D3D12 analysis format");
-    }
+    dx12_format = SourceFormat(source_format);
+    if (dx12_format == DXGI_FORMAT_UNKNOWN) throw std::runtime_error("Vulkan source wire format has no matching D3D12 analysis format");
     const auto get = [&](const char* name) { return native.device_proc(native.device, name); };
     create_pool = reinterpret_cast<PFN_vkCreateCommandPool>(get("vkCreateCommandPool"));
     destroy_pool = reinterpret_cast<PFN_vkDestroyCommandPool>(get("vkDestroyCommandPool"));
@@ -172,7 +179,12 @@ struct Estimator {
       throw std::runtime_error("Vulkan estimator command dispatch incomplete");
     }
     const D3D12_COMMAND_QUEUE_DESC queue_description{};
-    if (FAILED(device.dx12->CreateCommandQueue(&queue_description, IID_PPV_ARGS(&queue)))) throw std::runtime_error("Vulkan estimator D3D12 queue failed");
+    // WSI bridges consume the normalized M/D before the next estimate can
+    // reuse it. A shared queue makes that dependency explicit without a CPU wait.
+    queue = output_queue;
+    if (!queue && FAILED(device.dx12->CreateCommandQueue(&queue_description, IID_PPV_ARGS(&queue)))) {
+      throw std::runtime_error("Vulkan estimator D3D12 queue failed");
+    }
     const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
     D3D12_RESOURCE_DESC description{.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
         .Width = extent.width, .Height = extent.height, .DepthOrArraySize = 1, .MipLevels = 1,

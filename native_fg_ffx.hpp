@@ -97,8 +97,12 @@ inline void Destroyed(uint64_t generation, void* context) {
 }
 
 inline Image CaptureResource(Role role, const Resource& resource, Dimensions region, ID3D12GraphicsCommandList* list) {
+  // Game backends can start with FFX COMMON and OR in their read bits.
+  // COMMON contributes zero in D3D12, unlike the API's explicit bit 0.
+  auto binding = resource;
+  if (binding.state == 5 || binding.state == 9 || binding.state == 13) binding.state &= ~1u;
   sr::ResourceDx12 bound;
-  if (!api::Bind(resource, region, &bound)) return {};
+  if (!api::Bind(binding, region, &bound)) return {};
   return Capture(role, bound.resource, bound.state, 0, 0, region.width, region.height, !list, list);
 }
 
@@ -128,7 +132,11 @@ inline bool Consume(uint64_t generation, void* context, const Header* descriptio
   if (owner.source != Source::FSR_FG || owner.context != reinterpret_cast<uintptr_t>(context)) return false;
   ComPtr<ID3D12GraphicsCommandList> list;
   list.Attach(NativeStreamlineCommandList(reinterpret_cast<sl::CommandBuffer*>(request.commands)));
-  const bool tracked = list && InstallPresentSourceHooks(list.Get());
+  // These snapshots track the recording and its queue fence directly.
+  // They don't need the Present color write watch (which requires a single
+  // vtable across every command list in the process).
+  const bool tracked = list && (list->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT
+                                || list->GetType() == D3D12_COMMAND_LIST_TYPE_COMPUTE);
   RuntimeLock lock(runtime_mutex);
   auto it = contexts.find(owner.context);
 #if defined(NR_NEXUS_DEV_CONTROL)

@@ -257,7 +257,6 @@ inline void ObserveTags(uint32_t view, std::optional<uint32_t> index, const sl::
   if (owner.source != Source::DLSS_G || owner.context != view || tags == nullptr) return;
   ComPtr<ID3D12GraphicsCommandList> list;
   list.Attach(NativeStreamlineCommandList(commands));
-  if (list && !InstallPresentSourceHooks(list.Get())) list.Reset();
   RuntimeLock lock(runtime_mutex);
   auto& frame = batch.For(owner, index);
   for (uint32_t i = 0; i < count; ++i) {

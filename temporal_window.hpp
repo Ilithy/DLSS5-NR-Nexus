@@ -2852,6 +2852,7 @@ inline void PublishIndependentWindowFrame(uintptr_t frontend, uint64_t buffer_ge
     if (same_source && native.lease && receipt.first_read_fence && receipt.first_read_value) {
       const temporal_backend::client::GuideSubmission::ReadPoint read{receipt.first_read_fence, receipt.first_read_value};
       native.hudless.MarkRead(read);
+      native.edited_hudless.MarkRead(read);
       native.ui.MarkRead(read);
     }
     const auto prepared = std::exchange(entry->second.prepared_fg_motion, {});
@@ -3144,7 +3145,7 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
         }
       };
       // Never substitute an unedited game scene for an enhanced base.
-      if (!frame->nr_edited) use(input.hudless, &inputs->hudless);
+      use(frame->nr_edited ? input.edited_hudless : input.hudless, &inputs->hudless);
       if (!inputs->ui.texture) use(input.ui, &inputs->ui);
     }
     const auto& delivery = (!converted && matches(state.temporal_delivery) ? state.temporal_delivery : standalone);

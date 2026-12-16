@@ -886,6 +886,7 @@ struct RetiredNrFeature {
 
 struct CodecPipeline {
   ID3D12RootSignature* root_signature = nullptr;
+  ID3D12PipelineState* native_hudless = nullptr;
   ID3D12PipelineState* encode = nullptr;
   ID3D12PipelineState* control_mask = nullptr;
   ID3D12PipelineState* decode = nullptr;
@@ -1347,6 +1348,14 @@ struct PresentNrColorWrite {
   uint64_t workload = 0;
 };
 
+// ProcessInline owns the original/final color pair until its writeback.
+// The native receipt and FG layer shader depend on the later Present types.
+namespace native_fg_input {
+struct Receipt;
+inline void TransferEdit(Receipt* receipt, ID3D12Device* device, ID3D12GraphicsCommandList* commands,
+                         ID3D12Resource* source, ID3D12Resource* base, D3D12_RESOURCE_STATES base_state);
+}  // namespace native_fg_input
+
 // What the Present hook point changes in the after path (ProcessInline's
 // `present`; present_path.hpp fills it).  The back buffer is ProcessInline's
 // Output and rests in PRESENT, not in the UAV state a DLSS output rests in;
@@ -1435,6 +1444,7 @@ struct PresentTarget {
   uintptr_t swapchain_identity = 0;
   fg::xefg::OrdinaryPresentAttempt ordinary_attempt;
   PresentNrColorWrite* nr_color_write = nullptr;
+  native_fg_input::Receipt* native_layers = nullptr;
   std::optional<temporal_backend::MotionSourceDx12> nr_motion_source;
   DXGI_FORMAT swapchain_format = DXGI_FORMAT_UNKNOWN;
   bool d3d11_bridge = false;
@@ -7323,6 +7333,7 @@ inline void VisitCodecObjects(CodecPipeline* codec, auto visit) {
   visit(codec->foveated_sdr_encode);
   visit(codec->foveated_sdr_decode);
   visit(codec->foveated_sdr_reduce_unshaped);
+  visit(codec->native_hudless);
   visit(codec->foveated_hdr_encode);
   visit(codec->foveated_hdr_resolve);
   visit(codec->foveated_hdr_reduce_unshaped);
@@ -19711,6 +19722,9 @@ inline bool RecordInline(
         ++sr_output_marker.copies;
       }
 #endif
+      if (present && present->native_layers && !x && !y) {
+        native_fg_input::TransferEdit(present->native_layers, device, command_list, source, output, output_rest);
+      }
       Transition(command_list, output, output_rest, D3D12_RESOURCE_STATE_COPY_DEST, 0u);
       CopyMip0(command_list, output, source, nullptr, x, y);
     };

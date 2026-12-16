@@ -13,6 +13,7 @@ using Microsoft::WRL::ComPtr;
 
 struct Copy {
   ComPtr<ID3D12Resource> image;
+  ComPtr<ID3D12DescriptorHeap> heap;
   std::shared_ptr<submission::RecordingStatus> recording;
   GuideSubmission::ReadPoint read;
 
@@ -34,7 +35,7 @@ struct Copy {
   }
 };
 
-enum class Role : uint8_t { MOTION, DEPTH, HUDLESS, UI };
+enum class Role : uint8_t { MOTION, DEPTH, HUDLESS, UI, EDITED_HUDLESS, COUNT };
 struct Image {
   ComPtr<ID3D12Resource> texture;
   D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
@@ -64,7 +65,40 @@ struct Image {
 
 // Only short-lived views require a copy. Never retain a swap-chain buffer;
 // the recorded identity is compared against the actual application color.
-inline std::array<std::vector<std::shared_ptr<Copy>>, 4> pools;
+inline std::array<std::vector<std::shared_ptr<Copy>>, static_cast<size_t>(Role::COUNT)> pools;
+inline std::shared_ptr<Copy> Acquire(Role role, ID3D12Device* device, D3D12_RESOURCE_DESC shape) {
+  auto& pool = pools[static_cast<size_t>(role)];
+  auto entry = std::ranges::find_if(pool, [](const auto& item) { return item.use_count() == 1 && item->Reusable(); });
+  if (entry == pool.end()) {
+    if (pool.size() >= StreamlineViewportState::kFrames) return {};
+    pool.push_back(std::make_shared<Copy>());
+    entry = pool.end() - 1;
+  }
+  auto& copy = **entry;
+  if (copy.image) {
+    const auto existing = copy.image->GetDesc();
+    ComPtr<ID3D12Device> owner;
+    if (existing.Width != shape.Width || existing.Height != shape.Height || existing.Format != shape.Format
+        || FAILED(copy.image->GetDevice(IID_PPV_ARGS(&owner))) || device != owner.Get()) {
+      copy.image.Reset();
+      copy.heap.Reset();
+    }
+  }
+  constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+  if (!copy.image) {
+    if (role == Role::EDITED_HUDLESS && !SupportsCodecFormat(device, shape.Format)) return {};
+    D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
+    shape.Flags = role == Role::EDITED_HUDLESS ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE;
+    shape.Alignment = 0;
+    shape.MipLevels = 1;
+    shape.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &shape,
+            read, nullptr, IID_PPV_ARGS(&copy.image)))) return {};
+  }
+  copy.read = {};
+  return *entry;
+}
+
 inline Image Capture(Role role, ID3D12Resource* resource, D3D12_RESOURCE_STATES state,
                      uint32_t x, uint32_t y, uint32_t width, uint32_t height,
                      bool through_present, ID3D12GraphicsCommandList* commands) {
@@ -82,33 +116,12 @@ inline Image Capture(Role role, ID3D12Resource* resource, D3D12_RESOURCE_STATES 
   if (through_present && !(shape.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)) return image;
   if (!commands || (commands->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT
                     && commands->GetType() != D3D12_COMMAND_LIST_TYPE_COMPUTE)) return {};
-  auto& pool = pools[static_cast<size_t>(role)];
-  auto entry = std::ranges::find_if(pool, [](const auto& item) { return item.use_count() == 1 && item->Reusable(); });
-  if (entry == pool.end()) {
-    if (pool.size() >= StreamlineViewportState::kFrames) return {};
-    pool.push_back(std::make_shared<Copy>());
-    entry = pool.end() - 1;
-  }
-  auto& copy = **entry;
   ComPtr<ID3D12Device> device;
   if (FAILED(commands->GetDevice(IID_PPV_ARGS(&device)))) return {};
-  if (copy.image) {
-    const auto existing = copy.image->GetDesc();
-    ComPtr<ID3D12Device> owner;
-    if (existing.Width != shape.Width || existing.Height != shape.Height || existing.Format != shape.Format
-        || FAILED(copy.image->GetDevice(IID_PPV_ARGS(&owner))) || device != owner) copy.image.Reset();
-  }
+  const auto snapshot = Acquire(role, device.Get(), shape);
+  if (!snapshot) return {};
+  auto& copy = *snapshot;
   constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-  if (!copy.image) {
-    D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
-    shape.Flags = D3D12_RESOURCE_FLAG_NONE;
-    shape.Alignment = 0;
-    shape.MipLevels = 1;
-    shape.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-    if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &shape,
-            read, nullptr, IID_PPV_ARGS(&copy.image)))) return {};
-  }
-  copy.read = {};
   copy.recording = submission::ObserveRecording(commands);
   if (!copy.recording) return {};
   submission::TrackUse(commands, copy.image.Get(), submission::UseKind::kIndependentGuide);
@@ -120,7 +133,7 @@ inline Image Capture(Role role, ID3D12Resource* resource, D3D12_RESOURCE_STATES 
   Transition(commands, resource, D3D12_RESOURCE_STATE_COPY_SOURCE, state, 0);
   image.texture = copy.image;
   image.state = read;
-  image.snapshot = *entry;
+  image.snapshot = snapshot;
   return image;
 }
 
@@ -146,7 +159,7 @@ struct Receipt {
   Lease lease;
   uint64_t epoch = 0, sequence = 0, token = 0;
   bool ready = false;
-  Image hudless, ui;
+  Image hudless, ui, edited_hudless;
 
   bool Matches(uintptr_t frontend, uint64_t generation, uint64_t frame) const {
     return ready && lease.frontend == frontend && epoch == generation && frame == sequence

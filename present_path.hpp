@@ -4837,6 +4837,38 @@ inline uint64_t PresentColourVersion(PresentStream& stream, const void* backbuff
 #include "native_fg_tag_source.hpp"
 #include "fg_native.hpp"
 
+// Transfer the final base edit while the unmodified B is still available.
+// Reusing the game's original H with the enhanced B would classify the NR
+// delta as HUD. Never evaluate NR again, or combine different color spaces.
+inline void native_fg_input::TransferEdit(Receipt* receipt, ID3D12Device* device, ID3D12GraphicsCommandList* commands,
+                                          ID3D12Resource* source, ID3D12Resource* base, D3D12_RESOURCE_STATES base_state) {
+  const auto shape = base->GetDesc();
+  const auto result = source->GetDesc();
+  if (!receipt->hudless.FitsLayer(shape) || source == base || result.Width != shape.Width || result.Height != shape.Height
+      || CodecViewFormat(ConcreteResourceFormat(result.Format)) != shape.Format
+      || ((shape.Flags | result.Flags) & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)) return;
+  const auto surface = Acquire(Role::EDITED_HUDLESS, device, shape);
+  if (!surface || !fg_service::EnsureNativeLayerHeap(device, surface->heap.GetAddressOf())
+      || !EnsureCodecRootSignature(device)
+      || !CreateCodecPipelineState(device, __native_fg_color, &codec_pipeline.native_hudless,
+          L"DLSS5 native FG HUD-less layer", "native FG HUD-less layer", codec_pipeline.root_signature, true)) return;
+  surface->recording = submission::ObserveRecording(commands);
+  if (!surface->recording) return;
+
+  constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+  const auto& h = receipt->hudless;
+  Transition(commands, source, D3D12_RESOURCE_STATE_COPY_SOURCE, read);
+  Transition(commands, base, base_state, read, 0u);
+  Transition(commands, h.texture.Get(), h.state, read, 0u);
+  fg_service::DispatchNativeLayers(device, commands, codec_pipeline.native_hudless, surface->heap.Get(),
+      {source, base, h.texture.Get(), nullptr, nullptr}, {surface->image.Get(), nullptr}, shape.Format, h.width, h.height);
+  Transition(commands, h.texture.Get(), read, h.state, 0u);
+  Transition(commands, base, read, base_state, 0u);
+  Transition(commands, source, read, D3D12_RESOURCE_STATE_COPY_SOURCE);
+  receipt->edited_hudless = {.texture = surface->image, .state = read, .identity = h.identity,
+                              .width = h.width, .height = h.height, .snapshot = surface};
+}
+
 // Recording order cannot establish the consumer's color. Inspect actual
 // submissions, including later completed writes that no longer block a queue.
 inline const char* OrdinaryPresentReceiptRejection(OrdinaryPresentOwnerState* state, ID3D12CommandQueue* consumer_queue,
@@ -5656,6 +5688,10 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
     if (target.temporal_delivery != nullptr || (target.ordinary_attempt && !mixed
         && target.domain == present_restore_scope::Domain::FINAL_PRESENT)) {
       recording_target.nr_color_write = &written_color;
+    }
+    if (converted && shared_guides && stream.temporal_frontend == standalone_xefg_frontend.load(std::memory_order_acquire)
+        && stream.native_input.hudless.texture && !recording_target.source_color) {
+      recording_target.native_layers = &stream.native_input;
     }
     if (bound_motion || bound_depth) recording_target.spatial_frame = {};
     const bool accepted = ProcessInline(slot->list, handle, &block, &touched, &recording_target, &recording);

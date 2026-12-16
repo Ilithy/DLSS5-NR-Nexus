@@ -1,6 +1,6 @@
 // Preserve the final NR image. Distribute its edit into the auxiliary FG
 // colors while keeping B = U + (1-a)H and valid premultiplied UI values.
-// All values stay in the caller's normalized, encoded color domain.
+// Coupled UI uses normalized code values. HUD-less only keeps the source domain.
 Texture2D<float4> EnhancedBack : register(t0);
 Texture2D<float4> OriginalBack : register(t1);
 Texture2D<float4> OriginalHudless : register(t2);
@@ -10,6 +10,7 @@ RWTexture2D<float4> UiOutput : register(u1);
 
 cbuffer ColorConstants : register(b0) {
   uint2 Size;
+  uint HudlessOnly;
 };
 
 [numthreads(16, 16, 1)]
@@ -18,6 +19,12 @@ void main(uint3 id : SV_DispatchThreadID) {
   const float3 b = EnhancedBack.Load(int3(id.xy, 0)).rgb;
   const float3 original = OriginalBack.Load(int3(id.xy, 0)).rgb;
   const float4 h = OriginalHudless.Load(int3(id.xy, 0));
+  if (HudlessOnly != 0) {
+    // Preserve the game's B-H HUD residual in the original color space.
+    // The destination format handles UNORM bounds; scRGB stays unclipped.
+    HudlessOutput[id.xy] = float4(h.rgb + (b - original), h.a);
+    return;
+  }
   const float a = saturate(OriginalUi.Load(int3(id.xy, 0)).a);
   float3 scene;
   float3 ui;

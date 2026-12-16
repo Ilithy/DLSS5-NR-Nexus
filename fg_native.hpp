@@ -483,6 +483,79 @@ inline bool NeedsNativeColorCoupling(const fg::FrameInput& input,
       && PreFgResource(parameters, NVSDK_NGX_DLSSG_Parameter_UI) == input.ui;
 }
 
+inline bool EnsureNativeLayerHeap(ID3D12Device* device, ID3D12DescriptorHeap** heap) {
+  if (!*heap) {
+    const D3D12_DESCRIPTOR_HEAP_DESC desc{.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        .NumDescriptors = 9, .Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+    if (FAILED(device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(heap)))) return false;
+    const auto cpu = (*heap)->GetCPUDescriptorHandleForHeapStart();
+    const auto stride = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    const D3D12_SHADER_RESOURCE_VIEW_DESC null_srv{
+        .Format = DXGI_FORMAT_R16G16_FLOAT, .ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D,
+        .Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, .Texture2D = {.MipLevels = 1}};
+    device->CreateShaderResourceView(nullptr, &null_srv, DescriptorHeapSlot(cpu, 7, stride));
+    device->CreateConstantBufferView(nullptr, DescriptorHeapSlot(cpu, 8, stride));
+  }
+  return true;
+}
+
+inline void DispatchNativeLayers(ID3D12Device* device, ID3D12GraphicsCommandList* list,
+                                 ID3D12PipelineState* pipeline, ID3D12DescriptorHeap* heap,
+                                 const std::array<ID3D12Resource*, 5>& sources,
+                                 const std::array<ID3D12Resource*, 2>& outputs, DXGI_FORMAT format,
+                                 uint32_t width, uint32_t height, const native_renderer::Snapshot* renderer = nullptr) {
+  constexpr auto kRead = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+  const auto cpu = heap->GetCPUDescriptorHandleForHeapStart();
+  const auto stride = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+  for (uint32_t i = 0; i < sources.size(); ++i) {
+    auto* resource = sources[i];
+    const D3D12_SHADER_RESOURCE_VIEW_DESC desc{
+        .Format = (resource != nullptr ? CodecViewFormat(ConcreteResourceFormat(resource->GetDesc().Format))
+                                       : DXGI_FORMAT_R32_FLOAT),
+        .ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D,
+        .Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, .Texture2D = {.MipLevels = 1}};
+    device->CreateShaderResourceView(resource, &desc, DescriptorHeapSlot(cpu, i == 4 ? 6 : i, stride));
+    if (resource != nullptr) {
+      submission::TrackUse(list, resource);
+    }
+  }
+  for (uint32_t i = 0; i < outputs.size(); ++i) {
+    auto* resource = outputs[i];
+    const D3D12_UNORDERED_ACCESS_VIEW_DESC desc{
+        .Format = format,
+        .ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D};
+    device->CreateUnorderedAccessView(resource, nullptr, &desc, DescriptorHeapSlot(cpu, 4 + i, stride));
+    if (resource != nullptr) {
+      submission::TrackUse(list, resource);
+      Transition(list, resource, kRead, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    }
+  }
+  submission::TrackUse(list, heap);
+  submission::TrackUse(list, pipeline);
+  submission::TrackUse(list, codec_pipeline.root_signature);
+  list->SetDescriptorHeaps(1, &heap);
+  list->SetComputeRootSignature(codec_pipeline.root_signature);
+  list->SetPipelineState(pipeline);
+  const auto gpu = heap->GetGPUDescriptorHandleForHeapStart();
+  list->SetComputeRootDescriptorTable(0, gpu);
+  list->SetComputeRootDescriptorTable(1, DescriptorHeapSlot(gpu, 4, stride));
+  list->SetComputeRootDescriptorTable(3, DescriptorHeapSlot(gpu, 6, stride));
+  list->SetComputeRootDescriptorTable(4, DescriptorHeapSlot(gpu, 7, stride));
+  list->SetComputeRootDescriptorTable(5, DescriptorHeapSlot(gpu, 8, stride));
+  const uint32_t size[4]{width, height, renderer == nullptr && outputs[1] == nullptr ? 1u : 0u};
+  list->SetComputeRoot32BitConstants(2, 4, size, 0);
+  if (renderer != nullptr) {
+    static_assert(sizeof(renderer->profile) == 4 * sizeof(float));
+    list->SetComputeRoot32BitConstants(2, 4, &renderer->profile, 4);
+  }
+  list->Dispatch((width + 15) / 16, (height + 15) / 16, 1);
+  for (auto* resource : outputs) {
+    if (resource != nullptr) {
+      Transition(list, resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kRead);
+    }
+  }
+}
+
 inline bool PrepareNativeColorInputs(Stream* stream, Slot* slot, const fg::FrameInput& input,
                                      const native_renderer::Snapshot* renderer = nullptr) {
   if (input.color_x != 0 || input.color_y != 0) return false;
@@ -542,26 +615,12 @@ inline bool PrepareNativeColorInputs(Stream* stream, Slot* slot, const fg::Frame
               D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, resource, L"DLSS5 coupled FG color")) return false;
     }
   }
-  if (slot->color_heap == nullptr) {
-    const D3D12_DESCRIPTOR_HEAP_DESC desc{.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-        .NumDescriptors = 9, .Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
-    if (FAILED(stream->device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&slot->color_heap)))) return false;
-    const auto cpu = slot->color_heap->GetCPUDescriptorHandleForHeapStart();
-    const auto stride = stream->device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-    const D3D12_SHADER_RESOURCE_VIEW_DESC null_srv{
-        .Format = DXGI_FORMAT_R16G16_FLOAT, .ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D,
-        .Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, .Texture2D = {.MipLevels = 1}};
-    stream->device->CreateShaderResourceView(nullptr, &null_srv, DescriptorHeapSlot(cpu, 7, stride));
-    stream->device->CreateConstantBufferView(nullptr, DescriptorHeapSlot(cpu, 8, stride));
-  }
-  return true;
+  return EnsureNativeLayerHeap(stream->device, &slot->color_heap);
 }
 
 inline void RecordNativeColorInputs(Stream* stream, Slot* slot, ID3D12GraphicsCommandList* list,
                                     const fg::FrameInput& input, const native_renderer::Snapshot* renderer = nullptr) {
   constexpr auto kRead = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-  const auto cpu = slot->color_heap->GetCPUDescriptorHandleForHeapStart();
-  const auto stride = stream->device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
   // Both operations use the codec tables. Renderer composition writes only B,
   // consuming the exact H result and the two snapshots from its producer.
   std::array<ID3D12Resource*, 5> sources{slot->color[0], input.backbuffer, input.hudless, input.ui, nullptr};
@@ -572,57 +631,12 @@ inline void RecordNativeColorInputs(Stream* stream, Slot* slot, ID3D12GraphicsCo
     Transition(list, input.backbuffer, input.backbuffer_state, kRead);
     Transition(list, input.hudless, input.hudless_state, kRead);
   }
-  for (uint32_t i = 0; i < sources.size(); ++i) {
-    auto* resource = sources[i];
-    const D3D12_SHADER_RESOURCE_VIEW_DESC desc{
-        .Format = (resource != nullptr ? CodecViewFormat(ConcreteResourceFormat(resource->GetDesc().Format))
-                                       : DXGI_FORMAT_R32_FLOAT),
-        .ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D,
-        .Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, .Texture2D = {.MipLevels = 1}};
-    stream->device->CreateShaderResourceView(resource, &desc, DescriptorHeapSlot(cpu, i == 4 ? 6 : i, stride));
-    if (resource != nullptr) {
-      submission::TrackUse(list, resource);
-    }
-  }
-  for (uint32_t i = 0; i < outputs.size(); ++i) {
-    auto* resource = outputs[i];
-    const D3D12_UNORDERED_ACCESS_VIEW_DESC desc{
-        .Format = (renderer != nullptr ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R16G16B16A16_UNORM),
-        .ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D};
-    stream->device->CreateUnorderedAccessView(resource, nullptr, &desc, DescriptorHeapSlot(cpu, 4 + i, stride));
-    if (resource != nullptr) {
-      submission::TrackUse(list, resource);
-      Transition(list, resource, kRead, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    }
-  }
-  auto* pipeline = (renderer != nullptr ? stream->renderer_pipeline : stream->color_pipeline);
-  submission::TrackUse(list, slot->color_heap);
-  submission::TrackUse(list, pipeline);
-  submission::TrackUse(list, codec_pipeline.root_signature);
-  list->SetDescriptorHeaps(1, &slot->color_heap);
-  list->SetComputeRootSignature(codec_pipeline.root_signature);
-  list->SetPipelineState(pipeline);
-  const auto gpu = slot->color_heap->GetGPUDescriptorHandleForHeapStart();
-  list->SetComputeRootDescriptorTable(0, gpu);
-  list->SetComputeRootDescriptorTable(1, DescriptorHeapSlot(gpu, 4, stride));
-  list->SetComputeRootDescriptorTable(3, DescriptorHeapSlot(gpu, 6, stride));
-  list->SetComputeRootDescriptorTable(4, DescriptorHeapSlot(gpu, 7, stride));
-  list->SetComputeRootDescriptorTable(5, DescriptorHeapSlot(gpu, 8, stride));
-  const uint32_t size[4]{input.color_width, input.color_height};
-  list->SetComputeRoot32BitConstants(2, 4, size, 0);
-  if (renderer != nullptr) {
-    static_assert(sizeof(renderer->profile) == 4 * sizeof(float));
-    list->SetComputeRoot32BitConstants(2, 4, &renderer->profile, 4);
-  }
-  list->Dispatch((input.color_width + 15) / 16, (input.color_height + 15) / 16, 1);
+  DispatchNativeLayers(stream->device, list, renderer ? stream->renderer_pipeline : stream->color_pipeline,
+      slot->color_heap, sources, outputs, renderer ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R16G16B16A16_UNORM,
+      input.color_width, input.color_height, renderer);
   if (renderer != nullptr) {
     Transition(list, input.hudless, kRead, input.hudless_state);
     Transition(list, input.backbuffer, kRead, input.backbuffer_state);
-  }
-  for (auto* resource : outputs) {
-    if (resource != nullptr) {
-      Transition(list, resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kRead);
-    }
   }
   slot->color_inputs_prepared = renderer == nullptr;
 }

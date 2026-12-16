@@ -30,53 +30,33 @@ struct Configuration {
 static_assert(sizeof(Dispatch) == 1304 && offsetof(Dispatch, reset) == 1280);
 static_assert(sizeof(Configuration) == 216 && offsetof(Configuration, hudless) == 32);
 
-struct Backend {
-  HMODULE module;
-  uint64_t generation;
-  std::array<uintptr_t, 16> callbacks;
-};
+// Creation may have cached its backend before our first swapchain. The
+// public version callback is the first slot of FfxInterface on all of
+// these SDKs. Identify its provider, never call through a game pointer
+// or infer DX12 from the game's name, a DLL path or a device address.
+inline bool IsDx12Backend(uintptr_t callback) {
+  HMODULE module = nullptr;
+  return callback
+      && GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            reinterpret_cast<LPCWSTR>(callback), &module)
+      && GetProcAddress(module, "ffxGetInterfaceDX12")
+      && GetProcAddress(module, "ffxGetSwapchainDX12")
+      && !GetProcAddress(module, "ffxGetInterfaceVK")
+      && !GetProcAddress(module, "ffxGetInterfaceDX11");
+}
+
 struct Context {
   HMODULE module;
   uint64_t generation;
-  void* device;
   uint32_t flags;
   abi::Extent max_render, display;
   uintptr_t chain = 0;
   uint64_t dispatch = 0;
 };
 
-inline sr::ModuleHooks<0, 1, std::nullptr_t> factories, layers;
+inline sr::ModuleHooks<0, 1, std::nullptr_t> layers;
 inline sr::ModuleHooks<0, 5, std::nullptr_t> effects;
-inline std::unordered_map<void*, Backend> interfaces;
 inline std::unordered_map<uintptr_t, Context> contexts;
-
-template <size_t Index>
-int32_t Factory(void* output, void* device, void* scratch, size_t bytes, uint32_t count) {
-  const auto call = factories.slots[Index].Enter();
-  auto original = reinterpret_cast<int32_t (*)(void*, void*, void*, size_t, uint32_t)>(call.slot.real[0]);
-  if (!original) return abi::BACKEND_ERROR;
-  const auto result = original(output, device, scratch, bytes, count);
-  if (result || !call.ready || !output || !device) return result;
-  uint32_t (*version)(void*);
-  std::memcpy(&version, output, sizeof(version));
-  // Only ask a real DX12 factory. SDK 1.1+ has a larger function table.
-  const auto sdk = version ? version(output) : 0;
-#if defined(NR_NEXUS_DEV_CONTROL)
-  ++legacy_trace.factories;
-  legacy_trace.sdk = sdk;
-#endif
-  if (sdk != abi::SDK_1_0_1) return result;
-  const auto& table = *static_cast<const abi::LegacyInterface*>(output);
-  if (table.device == device) {
-    try {
-      RuntimeLock lock(runtime_mutex);
-      interfaces[device] = Backend{call.slot.module, call.slot.generation, table.callbacks};
-    } catch (...) {
-      // An untracked factory leaves frame generation with the game.
-    }
-  }
-  return result;
-}
 
 template <size_t Index>
 int32_t Create(void* context, const Creation* descriptor) {
@@ -84,31 +64,27 @@ int32_t Create(void* context, const Creation* descriptor) {
   const auto original = reinterpret_cast<int32_t (*)(void*, const Creation*)>(call.slot.real[0]);
   if (!original) return abi::BACKEND_ERROR;
   const auto result = original(context, descriptor);
+  if (result || !call.ready || !context || !descriptor || (descriptor->flags & abi::UPSCALING_ONLY)) return result;
+  const bool dx12 = IsDx12Backend(descriptor->shared.callbacks.front());
 #if defined(NR_NEXUS_DEV_CONTROL)
   ++legacy_trace.creations;
-  legacy_trace.flags = descriptor ? descriptor->flags : 0;
+  legacy_trace.flags = descriptor->flags;
+  legacy_trace.dx12 = dx12;
 #endif
-  if (!result && call.ready && context && descriptor && !(descriptor->flags & abi::UPSCALING_ONLY)) {
-    try {
-      RuntimeLock lock(runtime_mutex);
-      if (interfaces.empty()) return result;
-      const auto& table = descriptor->interpolation;
-      const auto factory = interfaces.find(table.device);
-      if (factory != interfaces.end() && factory->second.callbacks == table.callbacks
-          && table.device == descriptor->upscaling.device) {
-        fg::input::Expose(Source::FSR_30_FG);
-        if (fg::input::route.Selected() != Source::FSR_30_FG) return result;
-        const auto key = reinterpret_cast<uintptr_t>(context);
-        fg::input::route.Forget(Source::FSR_30_FG, key);
+  if (!dx12) return result;
+  fg::input::Expose(Source::FSR_30_FG);
+  if (fg::input::route.Selected() != Source::FSR_30_FG) return result;
+  try {
+    RuntimeLock lock(runtime_mutex);
+    const auto key = reinterpret_cast<uintptr_t>(context);
+    fg::input::route.Forget(Source::FSR_30_FG, key);
+    contexts[key] = Context{call.slot.module, call.slot.generation, descriptor->flags,
+                            descriptor->max_render, descriptor->display};
 #if defined(NR_NEXUS_DEV_CONTROL)
-        ++legacy_trace.tracked;
+    ++legacy_trace.tracked;
 #endif
-        contexts[key] = Context{call.slot.module, call.slot.generation, table.device,
-                                descriptor->flags, descriptor->max_render, descriptor->display};
-      }
-    } catch (...) {
-      // Preserve a successful application context even if registration fails.
-    }
+  } catch (...) {
+    // Preserve a successful application context even if registration fails.
   }
   return result;
 }
@@ -270,13 +246,9 @@ int32_t Skip(void* context) {
 
 inline void Install(HMODULE module) {
   constexpr auto enabled = +[]() noexcept { return true; };
-  if (GetProcAddress(module, "ffxGetInterfaceDX12")) {
-    factories.Install(module, nullptr, nullptr, enabled, {"ffxGetInterfaceDX12"}, {},
-        []<size_t I>() { return std::array{reinterpret_cast<void*>(&Factory<I>)}; });
-    if (fg::input::route.Selected() == Source::FSR_30_FG) {
-      layers.Install(module, nullptr, nullptr, enabled, {"ffxRegisterFrameinterpolationUiResourceDX12"}, {},
-          []<size_t I>() { return std::array{reinterpret_cast<void*>(&RegisterUi<I>)}; });
-    }
+  if (fg::input::route.Selected() == Source::FSR_30_FG && GetProcAddress(module, "ffxGetInterfaceDX12")) {
+    layers.Install(module, nullptr, nullptr, enabled, {"ffxRegisterFrameinterpolationUiResourceDX12"}, {},
+        []<size_t I>() { return std::array{reinterpret_cast<void*>(&RegisterUi<I>)}; });
   }
   if (!GetProcAddress(module, "ffxFsr3DispatchFrameGeneration")
       || GetProcAddress(module, "ffxFsr3ContextDispatchFrameGenerationPrepare")
@@ -291,17 +263,11 @@ inline void Install(HMODULE module) {
 }
 
 inline void Sweep() {
-  factories.Sweep();
   layers.Sweep();
   effects.Sweep();
   RuntimeLock lock(runtime_mutex);
-  std::erase_if(interfaces, [](const auto& pair) {
-    return !factories.Find(pair.second.module, pair.second.generation).module;
-  });
   std::erase_if(contexts, [](const auto& pair) {
-    if (effects.Find(pair.second.module, pair.second.generation).module && interfaces.contains(pair.second.device)) {
-      return false;
-    }
+    if (effects.Find(pair.second.module, pair.second.generation).module) return false;
     fg::input::route.Forget(Source::FSR_30_FG, pair.first);
     return true;
   });
@@ -310,7 +276,6 @@ inline void Sweep() {
 inline void Uninstall() {
   layers.Uninstall();
   effects.Uninstall();
-  factories.Uninstall();
 }
 
 }  // namespace native_fg_input::fsr30

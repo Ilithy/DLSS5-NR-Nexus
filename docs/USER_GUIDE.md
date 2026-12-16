@@ -27,7 +27,7 @@ Use Windows x64 and check the [GPU and driver requirements](../README.md#en-gpu)
 
 1. Close the game, back up existing add-ons, ReShade settings and DLLs, and download the [latest stable Windows x64 main ZIP](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest#release-assets). Find the actual game EXE; it may be under `Binaries/Win64`.
 2. For a fresh **DX11 or DX12** setup, put the bundled **`dxgi.dll`** beside that EXE only if ReShade and OptiScaler are not installed and that directory has no `dxgi.dll`. Keep its name. If you already use ReShade or OptiScaler, keep your setup and check full Add-on support compatible with API 18. Avoid loading ReShade twice. For **Vulkan**, keep the compatible setup or select Vulkan in the [official full Add-on installer](https://reshade.me/). Renaming the bundled DLL does not configure the layer.
-3. Copy `renodx-dlss5.addon64` and its entire companion folder into the active ReShade Add-on directory. Use `AddonPath` if set, otherwise use the actual EXE directory. Keep the bundled licenses. **v1.4.0** uses `nexus-temporal/`. The **unreleased 1.5.0-dev.1 build** uses `NR-Nexus/`, including `NR-Nexus/nexus-temporal.dll`.
+3. Copy `renodx-dlss5.addon64` and its entire companion folder into the active ReShade Add-on directory. Use `AddonPath` if set, otherwise use the actual EXE directory. Keep the bundled licenses. **v1.4.0** uses `nexus-temporal/`. The **unreleased 1.5.0-dev.2 build** uses `NR-Nexus/`, including `NR-Nexus/nexus-temporal.dll`.
 4. **Neural Rendering.** If you do not have a compatible NR runtime, download [the separate DLSS NR runtime ZIP from the same release](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest#release-assets). Look for `RTX-20-50-series-DLSSNR-DLL-*.zip`. Keep `nvngx_dlssnr.dll` at the top level beside the add-on or game EXE, outside the companion folder. Keep its original name. The main ZIP does not include this community runtime for RTX 20–50 series. If the new Nexus release lists the same DLL version you already installed, keep yours without downloading it again.
 5. **DLSS Super Resolution and Nexus optical-flow DLAA.** Never rename or overwrite the game’s own SR files. In v1.4.0, copy `nvngx_dlss.dll` from the ZIP root only if the file is absent beside the add-on. In the development build, keep `NR-Nexus/nvngx_dlss.dll` in its subfolder. [Check which version is running](#en-unified-sr).
 6. Open **Home → Add-ons → NR Nexus**. Turn on **Optical flow estimation** for missing motion, Nexus DLAA or frame generation that needs estimates. **Version & about/Diagnostics** lists the loaded version and runtime. **F11** shows active NR and FG status. [Quick start](#en-start)
@@ -81,15 +81,21 @@ The modern layout has **Quality**, **Multi-Pass**, **Frame generation**, **Diagn
 **Off by default.** Follow the [installation instructions for your version](#en-install). In **Quality → Processing & compatibility**, enable **Unified DLSS SR**. Leave FSR or XeSS selected in the game. On supported paths, DLSS performs the upscaling and writes the image the game reads next. Native DLSS uses the same settings on the game's existing call. NR can stay off.
 
 - **DLSS SR preset** chooses a model hint. **Auto** keeps the original choice. Pick **J**, **K**, **L** or **M** to request a specific preset.
-- **DLSS SR mode** requests a quality mode. **Auto** follows the game or the original upscaler’s scale. In **v1.4.0**, use the game’s own quality setting to change render resolution.
+- In **v1.4.0**, **DLSS SR mode** requests a quality mode. **Auto** follows the game or the original upscaler’s scale. Use the game’s own quality setting to change render resolution.
 - **Last DLSS SR call** shows the source and actual input and output sizes. **At creation** shows the preset and mode sent to DLSS. For pending changes, reselect the upscaler in the game or restart the game.
 - Check **NGX preset report** for the preset NGX reported when it created this DLSS feature. **Driver override** applies to the game process. For example, you might request K and see the driver apply M. If the preset is unconfirmed, some games include `[SuperSampling] Override Reported: ModelPreset` in their own log. Values 10–13 correspond to J–M. `Applied: Yes` means the override took effect.
 
-![XeSS input, DLSS creation settings and a driver override](images/ui/dlss-sr.webp)
+![Per-mode render ratio and DLSS preset feedback in the development build](images/ui/dlss-sr.webp)
 
-**In the unreleased 1.5.0-dev.1 build**
+**Set a render ratio in the unreleased 1.5.0-dev.2 build**
 
-- When a supported game asks the upscaler for a render size, **DLSS SR mode** also changes the recommended resolution. **DLAA** requests the output resolution. You may need to reselect the upscaler or restart the game to trigger a new query. A game may use fixed sizes, cache a previous answer or adjust resolution dynamically. If **Target render size** appears, compare it with the actual input under **Last DLSS SR call**.
+1. Leave **Unified ratio** off to adjust one mode. Under **Game mode to edit**, choose the mode selected in the game, for example **Balanced**. The selector only chooses which saved ratio to edit.
+2. Set **Render ratio (Balanced)** to **66.67%**. At 3840×2160 this requests about 2560×1440 instead of the 1920×1080 you get at 50%. The percentage applies to each dimension. Pick **Game default** to clear this mode, or set a **Custom ratio** from 33.33% to 100%. The DLSS model preset is independent.
+3. To share one value across supported modes, turn on **Unified ratio** and set **Global render ratio**. Turn it off to restore your individual ratios. Upgrading from an older build keeps your former mode as the editing selection. Set a ratio to start overriding sizes.
+4. Reselect upscaling in the game or restart it so the game asks for sizes again. Check **Last DLSS SR call** for the actual input and output. **Game mode in use** appears when the game identifies a mode at initialization. A game can choose a different mode if two recommendations coincide. When replacing XeSS or FSR, **At creation** can show a different DLSS mode because Nexus matches it to the actual input size.
+
+The game decides how to use a recommendation. Nexus keeps the SDK’s dynamic resolution limits, including when you use one ratio for all modes. An out-of-range request keeps the original size. Some games cache sizes or use their own scale. When the actual input differs from a known target, **Target render size** shows the requested size. **Last size query** can also show the original and returned recommendation for that mode and output.
+
 - **DLSS SR version** identifies the runtime used by the last successful super resolution call. For FSR/XeSS replacement and optical flow DLAA, Nexus looks in `NR-Nexus/` first when starting its own NGX session. A game that has already initialized NGX can keep its runtime. The NVIDIA driver may prioritize an over-the-air (OTA) update. **Not reported** means Nexus could not confirm the active version.
 
 | Game setting | In-game checks for v1.4.0 |
@@ -101,14 +107,14 @@ The modern layout has **Quality**, **Multi-Pass**, **Frame generation**, **Diagn
 
 **FSR 2 compatibility.** Both versions support recognized public DX11 and DX12 backends for standalone FSR 2.0, 2.1 and 2.2. The specialized Unreal Engine DX11 path tested in **The Bridge Curse** was removed in the development build. That path remains available in v1.4.0, where DLSS does not inherit the original RCAS sharpening strength.
 
-**Changing the render resolution in the development build.** The following tests kept the game output at 3840×2160. Check the actual input size after applying a mode.
+**What games actually rendered.** The output stayed at 3840×2160. The DX12 checks below used the new ratio controls. Earlier checks on Vulkan and DX11 show how those games handled size recommendations.
 
 | Game and API | What changed with Unified DLSS SR |
 | --- | --- |
-| **The Witcher 3**, DX12 | Quality changed native DLSS input from 1920×1080 to 2560×1440. With XeSS selected, DLSS took over and the input changed from 1670×940 to 2560×1440. |
-| **The Bridge Curse**, DX12 | With FSR 2 selected, Performance changed the input from 2560×1440 to 1920×1080. |
+| **The Witcher 3**, DX12 | With XeSS Balanced selected, changing only Balanced to 66.67% raised the DLSS input from 1920×1080 to 2560×1440. Native DLSS Balanced used 1920×1080 at 50% and 2560×1440 with a unified 66.67% ratio. |
+| **The Bridge Curse**, DX12 | Setting just the FSR 2 Quality ratio to 50% changed input from 2560×1440 to 1920×1080. DLSS, NR and independent XeSS-FG ran together. |
 | **Baldur’s Gate 3**, Vulkan | Performance changed native DLSS input from 2560×1440 to 1920×1080. With XeSS selected, DLSS took over but the game kept rendering at 1280×720 even with Quality requested. |
-| **Luto**, DX12 | DLSS replaced FidelityFX Upscale. The game kept rendering at 2560×1440 after receiving the Performance ratio. |
+| **Luto**, DX12 | In the title scene, native DLSS used 2562×1441 by default. Setting Quality to 50% or 75% gave 1920×1080 or 2880×1620. With FidelityFX Upscale selected, DLSS took over but the game kept rendering at 2560×1440 after receiving the 50% recommendation. |
 | **Stray** with Luma, DX11 | DLSS replaced the FSR 3.1.2 upscaler. Both this path and native DLSS used a full 4K input with Performance requested. An NVIDIA driver crash on exit recurred with native DLSS. It has also occurred without Nexus loaded. |
 
 The development build recognizes specific FSR 3.1.2 and 3.1.4 SDK interfaces on DX11. Vulkan FidelityFX Upscale and standalone FSR 2 still need in-game checks. DX11 XeSS replacement is unavailable.
@@ -789,7 +795,7 @@ Full reset retains support policies EnableHooks/DX11Source/ForeignNr, exception 
 
 1. 关闭游戏，备份已有插件、ReShade 配置和 DLL。下载 [最新正式版 Windows x64 主包](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest#release-assets)，找到游戏实际运行的 EXE，可能在 `Binaries/Win64` 等子目录。
 2. **DX11 或 DX12** 首次安装、未安装 ReShade 或 OptiScaler，且 EXE 旁没有 `dxgi.dll` 时，把包内 **`dxgi.dll`** 原名放到实际 EXE 旁。已安装 ReShade 或 OptiScaler 时沿用原装法，核对兼容 API 18 的完整 Add-on 支持和实际路径，避免重复加载。**Vulkan** 沿用兼容安装，或用[官方完整 Add-on 安装程序](https://reshade.me/)选择 Vulkan；不能改名套用包内 DLL。
-3. 将 `renodx-dlss5.addon64` 和整个配套文件夹放到 ReShade 实际加载的 Add-on 目录。已配置 `AddonPath` 时用该路径，否则用实际 EXE 目录。保留随包许可文件。**v1.4.0** 使用 `nexus-temporal/`。**尚未发布的开发版 1.5.0-dev.1** 使用 `NR-Nexus/`，其中包括 `NR-Nexus/nexus-temporal.dll`。
+3. 将 `renodx-dlss5.addon64` 和整个配套文件夹放到 ReShade 实际加载的 Add-on 目录。已配置 `AddonPath` 时用该路径，否则用实际 EXE 目录。保留随包许可文件。**v1.4.0** 使用 `nexus-temporal/`。**尚未发布的开发版 1.5.0-dev.2** 使用 `NR-Nexus/`，其中包括 `NR-Nexus/nexus-temporal.dll`。
 4. **神经渲染。** 没有兼容 NR runtime 时，另行下载 [同一版本的独立 DLSS NR 运行库 ZIP](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest#release-assets)。在附件里找 `RTX-20-50-series-DLSSNR-DLL-*.zip`。将包内 `nvngx_dlssnr.dll` 保留原名，放到插件或游戏 EXE 所在的根目录，留在配套文件夹外。主包不含此面向 RTX 20–50 系列的社区运行库。升级 Nexus 时，如果已安装的 DLL 与附件版号相同，直接沿用，无需重下。
 5. **DLSS 超分和 Nexus 光流 DLAA。** 请勿重命名或覆盖游戏原有的超分文件。使用 v1.4.0 时，若插件旁没有 `nvngx_dlss.dll`，从主包根目录复制该文件到插件旁。开发版请将 `NR-Nexus/nvngx_dlss.dll` 留在配套文件夹内。[查看实际运行版本](#zh-unified-sr)。
 6. 按 **Home → Add-ons → NR Nexus** 打开菜单。需要补足运动矢量、使用 Nexus DLAA 或依赖估算的补帧时，开启**光流估算**。到**版本与关于／诊断**核对版本及 Runtime，按 **F11** 查看 NR 和补帧状态。[快速上手](#zh-start)
@@ -843,15 +849,21 @@ Full reset retains support policies EnableHooks/DX11Source/ForeignNr, exception 
 **默认关闭。** 先按[相应版本的安装说明](#zh-install)放好配套文件，再到**画质 → 处理与兼容性**开启**统一 DLSS 超分**。游戏内仍选 FSR 或 XeSS。在支持的路径上，DLSS 会接管超分，将结果写入游戏后续读取的图像。原生 DLSS 沿用游戏原来的调用，共用同一套设置。关闭 NR 也能使用。
 
 - **DLSS 超分预设**用于选择模型。**自动**保留原选项，也可以指定 **J、K、L 或 M**。
-- **DLSS 超分档位**用于请求画质档位。**自动**沿用游戏选择或根据原超分比例匹配。在 **v1.4.0** 中，要改变渲染分辨率，请调游戏自己的画质档位。
+- 在 **v1.4.0** 中，**DLSS 超分档位**用于请求画质档位。**自动**沿用游戏选择或根据原超分比例匹配。要改变渲染分辨率，请调游戏自己的画质档位。
 - **上次超分**显示来源及实际输入、输出分辨率。**创建时的设置**显示交给 DLSS 的预设和档位。若提示等待生效，请在游戏内重新选择超分方式，或重启游戏。
 - **NGX 报告的预设**显示 NGX 创建当前 DLSS 功能时报告的预设。**驱动已覆盖**针对整个游戏进程，例如请求 K 时，驱动可能实际指定 M。若预设未确认，部分游戏会在自己的日志中记录 `[SuperSampling] Override Reported: ModelPreset`。数值 10–13 对应 J–M，`Applied: Yes` 表示覆盖已生效。
 
-![XeSS 输入、创建时的 DLSS 设置与驱动覆盖提示](images/ui/dlss-sr-zh.webp)
+![开发版的逐档渲染比例与 DLSS 预设反馈](images/ui/dlss-sr-zh.webp)
 
-**尚未发布的开发版 1.5.0-dev.1**
+**在尚未发布的开发版 1.5.0-dev.2 中设置渲染比例**
 
-- 支持的游戏向超分组件查询渲染分辨率时，**DLSS 超分档位**还会改变建议分辨率。选 **DLAA** 会请求与输出相同的分辨率。有时需要在游戏内重新选择超分方式或重启游戏，才会重新查询。游戏可能使用固定尺寸、沿用缓存或动态调整分辨率。看到**目标渲染分辨率**提示时，请与**上次超分**的实际输入尺寸对照。
+1. 只改一个档位时，保持**统一比例**关闭。在**编辑游戏档位**里选游戏正在使用的档位，例如**平衡**。这里选的是要编辑的比例，游戏内的选项不会跟着切换。
+2. 把**渲染比例（平衡）**设为 **66.67%**。比例分别作用于宽和高。以 3840×2160 输出为例，50% 对应 1920×1080，66.67% 对应约 2560×1440。选**游戏默认**可取消这一档的修改，也可在 33.33% 到 100% 之间设置**自定义比例**。DLSS 模型预设单独设置。
+3. 如需所有受支持档位共用一个比例，打开**统一比例**并设置**全局渲染比例**。关闭后恢复之前保存的各档比例。从旧版升级时，原档位仅用来选中编辑对象，需设置比例才会生效。
+4. 在游戏里重新选择超分方式或重启，让游戏重新查询尺寸。看**上次超分**核对实际输入和输出。游戏在初始化时提供了档位信息，才会显示**游戏当前档位**。两个档位的建议尺寸相同时，游戏可能改用另一个档位。接管 XeSS 或 FSR 时，Nexus 会按实际输入尺寸匹配 DLSS 档位，因此**创建时的设置**可能与游戏档位不同。
+
+游戏自行决定是否采纳建议尺寸。逐档和统一设置都会保留组件给出的动态分辨率上下限，目标超出范围时沿用原建议。有些游戏会缓存尺寸或自行计算比例。如果能确定目标且实际输入与之不同，面板会显示**目标渲染分辨率**。有对应记录时，还能在**上次尺寸查询**中查看该档位和输出分辨率下的原建议值与返回值。
+
 - **DLSS 超分版本**显示上次成功执行超分时使用的运行库版本。接管 FSR／XeSS 和使用光流 DLAA 时，Nexus 自行初始化 NGX 会优先在 `NR-Nexus/` 中查找。游戏已初始化 NGX 时可能沿用游戏的运行库，NVIDIA 驱动也可能优先使用在线更新（OTA）的版本。显示**未报告**表示 Nexus 无法确认实际运行版本。
 
 | 游戏内设置 | v1.4.0 实测结果 |
@@ -863,14 +875,14 @@ Full reset retains support policies EnableHooks/DX11Source/ForeignNr, exception 
 
 **FSR 2 兼容范围。** 两个版本均支持独立版 FSR 2.0、2.1 和 2.2 中已识别的公开 DX11、DX12 后端。开发版已移除《女鬼桥：开魂路》DX11 实测使用的虚幻引擎专用路径。v1.4.0 仍可使用这条路径，DLSS 不继承原有的 RCAS 锐化强度。
 
-**开发版的渲染分辨率实测。** 以下测试均保持游戏输出为 3840×2160。切换档位后，请查看游戏实际提交的输入尺寸。
+**游戏实际采用的渲染分辨率。** 以下实测均保持 3840×2160 输出。表中的 DX12 场景使用新的比例设置验证，Vulkan 和 DX11 列出此前开发版实测的建议尺寸采纳情况。
 
 | 游戏与接口 | 开启统一 DLSS 超分后的效果 |
 | --- | --- |
-| 《巫师 3》DX12 | 选择画质档，原生 DLSS 的输入从 1920×1080 变为 2560×1440。游戏内选择 XeSS 时，DLSS 接管超分，输入从 1670×940 变为 2560×1440。 |
-| 《女鬼桥：开魂路》DX12 | 游戏内选择 FSR 2 时，性能档将输入从 2560×1440 改为 1920×1080。 |
+| 《巫师 3》DX12 | 游戏内选 XeSS 平衡档，只把平衡调至 66.67%，DLSS 实际输入从 1920×1080 变为 2560×1440。原生 DLSS 平衡档设为 50% 时输入 1920×1080，开启 66.67% 的统一比例后为 2560×1440。 |
+| 《女鬼桥：开魂路》DX12 | 只把 FSR 2 画质档设为 50%，输入从 2560×1440 改为 1920×1080。DLSS、NR 和独立 XeSS-FG 同时运行。 |
 | 《博德之门 3》Vulkan | 性能档将原生 DLSS 的输入从 2560×1440 改为 1920×1080。游戏内选择 XeSS 时，DLSS 接管超分，但请求画质档后游戏仍以 1280×720 渲染。 |
-| 《Luto》DX12 | DLSS 接管了 FidelityFX Upscale。游戏收到性能档建议比例后，仍以 2560×1440 渲染。 |
+| 《Luto》DX12 | 标题场景的原生 DLSS 默认输入 2562×1441。把画质档设为 50% 或 75% 时，实际输入分别为 1920×1080 和 2880×1620。游戏内选 FidelityFX Upscale 时，DLSS 接管了超分，但游戏收到 50% 的建议后仍以 2560×1440 渲染。 |
 | 使用 Luma 的《迷失》DX11 | DLSS 接管了 FSR 3.1.2 超分。请求性能档后，这条路径和原生 DLSS 均收到完整的 4K 输入。原生 DLSS 下再次遇到退出时的 NVIDIA 驱动崩溃。未加载 Nexus 时也曾复现。 |
 
 开发版适配了 DX11 下特定的 FSR 3.1.2 和 3.1.4 SDK 接口。Vulkan 下的 FidelityFX Upscale 和独立版 FSR 2 仍待游戏实测。DX11 暂不支持接管 XeSS。

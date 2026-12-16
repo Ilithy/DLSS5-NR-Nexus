@@ -43439,6 +43439,7 @@ inline bool Shutdown(bool proof_gated) {
   // (runtime_lock.hpp).  `shutting_down` stays raised until the unmap is
   // done, so no thread can adopt the module while it is going away.
   HMODULE unload = nullptr;
+  std::shared_ptr<temporal_backend::standalone_xefg::streamline::Session> retiring_output;
   {
     RuntimeLock lock(runtime_mutex);
     if (!DiscardAsyncAutoscalePreparation()) {
@@ -43531,6 +43532,7 @@ inline bool Shutdown(bool proof_gated) {
     // this teardown does not put a fresh fence into the emptied map.
     submission::ResetAll();
     ReleaseQueueCompletions();
+    retiring_output = NexusStreamlineSession::TakeRetiring();
   }
   // Outside runtime_mutex, still refusing new work: drop the resolved symbols
   // and unmap the runtime if this session owns the reference.
@@ -43538,6 +43540,12 @@ inline bool Shutdown(bool proof_gated) {
   sr::ShutdownDx11();
   sr::ShutdownDx12();
   sr::InvalidateDriverStatus();
+  if (retiring_output) {
+    const auto result = retiring_output->Session::Close();
+    Log(SUCCEEDED(result) ? reshade::log::level::info : reshade::log::level::error,
+        SUCCEEDED(result) ? "Streamline output closed after NR" : "Streamline output shutdown failed after NR");
+    retiring_output.reset();
+  }
   ReleaseNgxLoaderSymbols(unload);
   // The bridge's private device goes after the NR runtime that was
   // initialized on it.

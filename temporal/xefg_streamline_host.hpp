@@ -95,6 +95,7 @@ class Host {
   static bool UsesNgxDevice(ID3D12Device* device) noexcept {
     return device != nullptr && ngx_device_.load(std::memory_order_acquire) == device;
   }
+  bool Initialized() const noexcept { return initialized_; }
   const char* LastStage() const noexcept { return stage_; }
   sl::Result LastResult() const noexcept { return result_; }
   uint32_t MaximumInterpolations() const noexcept { return maximum_; }

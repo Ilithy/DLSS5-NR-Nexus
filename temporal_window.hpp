@@ -3474,7 +3474,8 @@ inline void RememberStandaloneXeFGSettings(void* context) noexcept {
 
 enum class StandaloneXeFGHandoff { NONE, DX12, DX11, DX11_LEGACY };
 
-class NexusStreamlineSession final : public temporal_backend::standalone_xefg::streamline::Session {
+class NexusStreamlineSession final : public temporal_backend::standalone_xefg::streamline::Session,
+                                     public std::enable_shared_from_this<NexusStreamlineSession> {
  public:
   explicit NexusStreamlineSession(std::filesystem::path directory, bool native_inference = false)
       : directory_(std::move(directory)), native_inference_(native_inference) {}
@@ -3572,8 +3573,16 @@ class NexusStreamlineSession final : public temporal_backend::standalone_xefg::s
     }
   }
 
-#if defined(NR_NEXUS_DEV_CONTROL)
+  // runtime_mutex protects the handoff. A shared NGX feature must outlive
+  // its command lists but be released *before* the SL host calls slShutdown.
+  static std::shared_ptr<Session> TakeRetiring() noexcept {
+    if (!retiring_) return {};
+    return std::move(std::exchange(retiring_, nullptr)->keep_alive_);
+  }
+
   HRESULT Close() noexcept override {
+    if (!host.Initialized()) return Session::Close();
+#if defined(NR_NEXUS_DEV_CONTROL)
     GuardHook([] {
       std::vector<submission::RecordingBlocker> blockers;
       const auto proof = TeardownProof(&blockers);
@@ -3582,11 +3591,23 @@ class NexusStreamlineSession final : public temporal_backend::standalone_xefg::s
           + " proof=" + std::to_string(static_cast<uint32_t>(proof)));
       LogRecordedWorkBlockers("Streamline close", blockers);
     });
-    const auto result = Session::Close();
-    Log(reshade::log::level::info, SUCCEEDED(result) ? "Streamline output closed" : "Streamline output close failed");
-    return result;
-  }
 #endif
+    if (teardown_pending.load(std::memory_order_acquire) || teardown_owned.load(std::memory_order_acquire)) {
+      const auto result = Disable();
+      if (FAILED(result)) return result;
+      RuntimeLock lock(runtime_mutex);
+      if (parameter_runtime_via_core.load() || std::ranges::any_of(retired_nr_features,
+              [](const RetiredNrFeature& feature) { return feature.via_core; })) {
+        // Host::Create already enforces a single live private SL instance.
+        keep_alive_ = weak_from_this().lock();
+        if (!keep_alive_) return E_UNEXPECTED;
+        retiring_ = this;
+        Log(reshade::log::level::info, "Streamline output disabled; retaining NGX until NR releases its core features");
+        return S_OK;
+      }
+    }
+    return Session::Close();
+  }
 
   HRESULT Present(IDXGISwapChain4* chain, UINT interval, UINT flags,
                   const temporal_backend::standalone_xefg::streamline::Inputs* inputs,
@@ -3599,6 +3620,9 @@ class NexusStreamlineSession final : public temporal_backend::standalone_xefg::s
   }
 
  private:
+  // The unresolved lease must never invoke driver shutdown from DLL detach.
+  inline static NexusStreamlineSession* retiring_ = nullptr;
+  std::shared_ptr<Session> keep_alive_;
   const std::filesystem::path directory_;
   const bool native_inference_;
 };

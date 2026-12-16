@@ -154,7 +154,9 @@ Compatible DX11 Bridge and DX12 windows default to **Intel XeSS-FG**. Vulkan use
 2. Turn on **Frame generation**, set **FG multiplier** to **3×** or higher and restart the game. You don't need optical flow estimation. The selected engine replaces the game's interpolation; the two multipliers do not stack. With DLSS-G input, Nexus leaves Streamline to the game and uses another pacing mode.
 3. Check **This window** for the input and engine in use. With no matching motion and depth after handover, Nexus shows base frames only. To switch back, choose **Nexus FG**, turn off the game's frame generation and restart.
 
-All four game inputs have been tested with Intel XeSS-FG at 3× on DX12. DX11 and Vulkan accept only **Nexus FG** as input. AMD FSR and NVIDIA VFG engines also require **Nexus FG**. In *The Witcher 3*, exiting with the game's XeSS-FG and NR can cause a crash, including with conversion off.
+All four game inputs have been tested with Intel XeSS-FG at 3× on DX12. DX11 and Vulkan accept only **Nexus FG** as input. AMD FSR and NVIDIA VFG engines also require **Nexus FG**.
+
+**The Witcher 3.** If enabling the game's XeSS-FG leaves you with the original image and no extra frames, choose **XeSS-FG** as the input and **Intel XeSS-FG** as the engine in Nexus. Enable frame generation in Nexus and restart the game.
 
 **Using the game’s motion and depth.** With estimation off, select Intel XeSS-FG or AMD FSR on DirectX and turn on **Independent frame generation**. A saved choice from an older build may need to be turned on again. Only frames with matching game motion and depth are eligible. Enable estimation if you want Nexus to fill gaps. On earlier releases, turn on estimation first for these engines. NVIDIA VFG uses two consecutive color frames and needs neither input.
 
@@ -924,7 +926,9 @@ Nexus 适配了 DX11 下特定的 FSR 3.1.2 和 3.1.4 SDK 接口。Vulkan 下的
 2. 开启**补帧**，将**补帧倍率**设为 **3×** 或更高，然后重启游戏。无需开启光流估算。游戏只提供数据，由所选引擎插帧，两边的倍率不会叠加。选择 DLSS-G 输入时，Streamline 由游戏使用，Nexus 改用其他排帧方式。
 3. 查看**本局**显示的实际输入和引擎。接管后，如果当帧缺少匹配的运动矢量和深度，就只显示基础帧。要换回原来的模式，选择 **Nexus FG**，关闭游戏内补帧并重启。
 
-DX12 下，四种游戏原生输入均已实测 Intel XeSS-FG 3×。DX11 和 Vulkan 仅支持 **Nexus FG** 输入；使用 AMD FSR 或 NVIDIA VFG 引擎时，输入也只能是 **Nexus FG**。《巫师3》同时使用游戏自带的 XeSS-FG 和 NR 时可能在退出游戏时崩溃，关闭转换也出现过。
+DX12 下，四种游戏原生输入均已实测 Intel XeSS-FG 3×。DX11 和 Vulkan 仅支持 **Nexus FG** 输入；使用 AMD FSR 或 NVIDIA VFG 引擎时，输入也只能是 **Nexus FG**。
+
+**《巫师3》**：如果打开游戏自带的 XeSS-FG 后只剩原画、没有插帧，请在 Nexus 中将补帧输入选为 **XeSS-FG**，引擎选为 **Intel XeSS-FG**，开启补帧并重启游戏。
 
 **使用游戏的运动矢量和深度。** 使用 DirectX 时，先关闭估算，再选 Intel XeSS-FG 或 AMD FSR，开启**独立帧生成**。旧版保存的开关可能需要重新开启。此时只有运动矢量和深度都与画面匹配的帧才能补帧。希望 Nexus 补足缺失输入时，开启估算。早期发行版使用这两种引擎时，请先开启估算。NVIDIA VFG 使用前后两张颜色图，无需运动矢量和深度。
 

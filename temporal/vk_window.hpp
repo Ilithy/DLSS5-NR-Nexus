@@ -69,6 +69,8 @@ struct PresentNvofReceipt {
   int64_t observed_ns = 0;
 };
 
+class VulkanMfg;
+
 struct PresentWindow {
   vulkan_backend::Device device;
   vulkan_backend::Window identity;
@@ -106,6 +108,7 @@ struct PresentWindow {
   vulkan_backend::SdkApi sdk;
   SetFfxOutputLimitVk set_output_limit = nullptr;
   void* proxy = nullptr;
+  VulkanMfg* mfg = nullptr;  // Borrowed from proxy, owned by sdk.destroy.
   std::unique_ptr<vulkan_backend::InteropDevice> prepared_interop;
   std::unique_ptr<vulkan_backend::Estimator> estimator;
   bool estimator_has_nr_or_fg_reader = false;
@@ -209,6 +212,7 @@ inline std::shared_ptr<PresentWindow> PresentWindowFor(VkDevice device, VkSwapch
 }
 
 struct PresentOutputReceipt {
+  bool mfg = false;
   bool registered = false;
   bool independent_attached = false;
   bool companion_available = false;
@@ -240,7 +244,7 @@ inline PresentOutputReceipt ReadPresentOutputReceipt(VkDevice device, VkImage im
   for (const auto& [swapchain, window] : present_windows.windows) {
     if (window->device.device != device || !std::ranges::any_of(window->images,
             [image](const PresentSlot& slot) { return slot.image == image; })) continue;
-    PresentOutputReceipt receipt{.registered = true, .independent_attached = window->proxy != nullptr,
+    PresentOutputReceipt receipt{.mfg = window->mfg != nullptr, .registered = true, .independent_attached = window->proxy != nullptr,
         .companion_available = window->module != nullptr, .fg_startup = window->fg_startup};
     if (const auto ns = window->nr_last_submitted_ns.load(std::memory_order_relaxed); ns != 0) {
       receipt.last_nr_submission_ns = ns;
@@ -618,6 +622,8 @@ inline ID3D12Device* UnwrapPresentInteropDevice(ID3D12Device* device) {
   return device;
 }
 
+#include "vk_dlss_mfg.hpp"
+
 inline bool CreateTemporalSwapchain(void*, const vulkan_backend::Device* device,
     const VkSwapchainCreateInfoKHR* info, const VkAllocationCallbacks* allocations,
     VkSwapchainKHR* swapchain, VkResult* result) noexcept {
@@ -633,6 +639,14 @@ inline bool CreateTemporalSwapchain(void*, const vulkan_backend::Device* device,
     window->format = info->imageFormat;
     window->color_space = info->imageColorSpace;
     auto adjusted = *info;
+    if (info->oldSwapchain != VK_NULL_HANDLE) {
+      const auto old = PresentWindowFor(device->device, info->oldSwapchain);
+      if (old && old->mfg) {
+        std::unique_lock calls(old->calls);
+        old->mfg->Retire();
+        adjusted.oldSwapchain = VK_NULL_HANDLE;
+      }
+    }
     const auto capabilities = reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR>(
         device->instance_proc(device->instance, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR"));
     VkSurfaceCapabilitiesKHR surface{};
@@ -665,7 +679,7 @@ inline bool CreateTemporalSwapchain(void*, const vulkan_backend::Device* device,
         && (independent_dxgi_backend.load(std::memory_order_relaxed) == kNvidiaVfgEngine
             || fg::input::route.Selected() != fg::input::Source::NEXUS)) {
       window->fg_startup = Startup::UNSUPPORTED;
-    } else if (!EstimatedIndependentFgEnabled()) {
+    } else if (!VulkanFgRequested()) {
       window->fg_startup = Startup::NOT_REQUESTED;
     } else if (window->module == nullptr && companion == Companion::MISSING_OR_INCOMPATIBLE) {
       window->fg_startup = Startup::MISSING_COMPONENTS;
@@ -676,6 +690,31 @@ inline bool CreateTemporalSwapchain(void*, const vulkan_backend::Device* device,
     } else if (window->module != nullptr &&
         (device->present_queue == VK_NULL_HANDLE || device->acquire_queue == VK_NULL_HANDLE)) {
       window->fg_startup = Startup::UNSUPPORTED;
+    } else if (window->module != nullptr && independent_dxgi_backend.load(std::memory_order_relaxed) == kDlssMfgEngine) {
+      const auto owner = NativeWsiDeviceFor(device->device);
+      const auto hwnd = SurfaceHwnd(device->instance, info->surface);
+      window->fg_startup = Startup::UNSUPPORTED;
+      if (owner && hwnd && VulkanMfg::Supported(adjusted, *owner)) {
+        try {
+          auto candidate = std::make_unique<VulkanMfg>(*device);
+          window->fg_startup = candidate->Create(adjusted, *window->module, hwnd);
+          if (window->fg_startup == Startup::UNKNOWN) {
+            window->prepared_interop = candidate->GuideDevice();
+            window->sdk = kVulkanMfgApi;
+            window->mfg = candidate.release();
+            window->proxy = window->mfg;
+            *swapchain = reinterpret_cast<VkSwapchainKHR>(window->mfg);
+            *result = VK_SUCCESS;
+          }
+        } catch (const std::exception& error) {
+          window->fg_startup = Startup::FAILED;
+          Log(reshade::log::level::warning, error.what());
+        }
+      }
+      Log(window->mfg ? reshade::log::level::info : reshade::log::level::warning,
+          std::format("Vulkan DLSS MFG: surface={} attached={} startup={} format={} flags={} sharing={}",
+              hwnd != nullptr, window->mfg != nullptr, static_cast<unsigned>(window->fg_startup), static_cast<int>(info->imageFormat),
+              info->flags, static_cast<int>(info->imageSharingMode)));
     } else if (window->module != nullptr) {
       const auto query = reinterpret_cast<vulkan_backend::QuerySdkApi>(
           GetProcAddress(window->module->image, "NexusTemporalQueryVulkanSdk"));
@@ -733,7 +772,9 @@ inline bool CreateTemporalSwapchain(void*, const vulkan_backend::Device* device,
       try {
         // The real lower WSI create already runs outside ReShade's D3D12
         // wrapping path. Extension resources and model work remain lazy.
-        window->prepared_interop = std::make_unique<vulkan_backend::InteropDevice>(*device, UnwrapPresentInteropDevice);
+        if (!window->prepared_interop) {
+          window->prepared_interop = std::make_unique<vulkan_backend::InteropDevice>(*device, UnwrapPresentInteropDevice);
+        }
       } catch (const std::exception& error) {
         Log(reshade::log::level::warning, error.what());
       }
@@ -839,7 +880,8 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
   bool edited = false;
   const bool active = temporal_callbacks_active.load(std::memory_order_acquire);
   const bool allow_estimation = TemporalGuideEstimationEnabled();
-  const bool fg = active && allow_estimation && window->proxy != nullptr && EstimatedIndependentFgEnabled();
+  const bool fg = active && window->proxy != nullptr
+      && (window->mfg ? EffectiveIndependentFgEnabled() : allow_estimation && EstimatedIndependentFgEnabled());
   stage_plan::Plan plan;
   {
     std::shared_lock lock(present_restore_configuration.mutex);
@@ -880,7 +922,7 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
     CollectDisabledVulkanDlaa(window, native_queue);
   }
   const bool new_acquire = slot.acquire_id != 0 && slot.acquire_id != slot.presented_acquire;
-  if (!allow_estimation && !nr && new_acquire) {
+  if (!allow_estimation && !nr && !fg && new_acquire) {
     // There is no analyzed source for this actual present. A retained proxy
     // must warm up again rather than pair two sources across the OFF interval.
     window->timeline.Reset();
@@ -980,7 +1022,8 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
                     .create_native_guides = module.create_native_guides, .record_native_guides = module.record_native_guides},
                native_queue, window->extent, window->format,
                temporal_backend::Shader{.data = __temporal_guides.data(), .size = __temporal_guides.size()}, module.assets.c_str(),
-                std::move(window->prepared_interop), UnwrapPresentInteropDevice, amd_settings, analysis_source, allow_estimation);
+                std::move(window->prepared_interop), UnwrapPresentInteropDevice, amd_settings, analysis_source, allow_estimation,
+                window->mfg ? window->mfg->Queue() : nullptr);
         } catch (const std::exception& error) {
           window->estimator_unavailable = true;
           Log(reshade::log::level::warning, error.what());
@@ -1161,7 +1204,7 @@ inline VkResult AroundHostPresent(PFN_vkQueuePresentKHR real, VkQueue queue, con
     return real(queue, original);
   }
   const bool nr = enabled.load(std::memory_order_relaxed) && hook_point.load(std::memory_order_relaxed) == kHookPresent;
-  const bool fg = EstimatedIndependentFgEnabled();
+  const bool fg = VulkanFgRequested();
   const bool request_dlaa = EffectiveNativeDlaaEnabled() && !NrYieldsToForeign();
   if (!nr && !fg && !request_dlaa) return real(queue, original);
   HostPresentScope scoped{.queue = queue};
@@ -1321,7 +1364,7 @@ inline VkResult PresentTemporalFrame(PresentWindow* window, VkQueue native_queue
   auto request = original;
   auto& slot = window->images[request.pImageIndices[0]];
   const bool fg = temporal_callbacks_active.load(std::memory_order_acquire) && window->proxy != nullptr
-      && EstimatedIndependentFgEnabled();
+      && (window->mfg ? EffectiveIndependentFgEnabled() : EstimatedIndependentFgEnabled());
   const auto submit = reinterpret_cast<PFN_vkQueueSubmit>(window->device.device_proc(window->device.device, "vkQueueSubmit"));
   const PreparedPresent* upstream = nullptr;
   if (const auto* scoped = host_present_scope; scoped != nullptr && scoped->queue == native_queue) {
@@ -1353,7 +1396,7 @@ inline VkResult PresentTemporalFrame(PresentWindow* window, VkQueue native_queue
     return result;
   };
   const bool finalized_after_estimate = upstream != nullptr;
-  if (fg && prepared.fg_requested && receipt.completion_value != 0 && receipt.dx12.motion_ready) {
+  if (!window->mfg && fg && prepared.fg_requested && receipt.completion_value != 0 && receipt.dx12.motion_ready) {
     // The source copy ran before ReShade. FG's first color read must instead
     // follow the exact after-effects dependency furnished by the lower WSI.
     if (!waits_consumed && request.waitSemaphoreCount != 0) {
@@ -1453,11 +1496,14 @@ inline VkResult PresentTemporalFrame(PresentWindow* window, VkQueue native_queue
       ++window->media_missed;
       generated.status = temporal_backend::WindowResult::MEDIA_BASE_ONLY;
     }
-    const vulkan_backend::SdkConfiguration config{
+    vulkan_backend::SdkConfiguration config{
         .backend_sequence = generated.backend_sequence, .extent = window->extent, .enabled = ready,
         .generate = vulkan_backend::Generator::RecordImport, .context = window->generator.get()};
     temporal_backend::ffx_pacing::Receipt pacing;
-    if (window->module->apply_ffx_pacing_vk != nullptr) {
+    VulkanMfg::Frame bridge{source, receipt, prepared.frame_ms, prepared.nr_edited};
+    if (window->mfg) {
+      config = {.extent = window->extent, .enabled = fg && prepared.fg_requested, .context = &bridge};
+    } else if (window->module->apply_ffx_pacing_vk != nullptr) {
       const auto settings = RequestedFfxPacing();
       window->module->apply_ffx_pacing_vk(window->proxy, window->identity.generation, &settings, &pacing);
     }
@@ -1466,6 +1512,10 @@ inline VkResult PresentTemporalFrame(PresentWindow* window, VkQueue native_queue
     const bool limit_bound = window->set_output_limit != nullptr
         && window->set_output_limit(window->proxy, cap, &limit);
     const auto result = window->sdk.present(window->proxy, native_queue, &request, &config);
+    if (window->mfg) {
+      ready = bridge.generated;
+      generated.ready_value = ready ? receipt.completion_value : 0;
+    }
     vulkan_backend::SdkPresentCounts counts;
     window->sdk.counts(window->proxy, &counts);
     {

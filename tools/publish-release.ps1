@@ -36,10 +36,12 @@ if ($IndependentNrZip -or $IndependentNrSha256) {
         throw 'Supply the independent NR ZIP together with its verified SHA-256.'
     }
     $taskNrZip = (Resolve-Path -LiteralPath $IndependentNrZip).Path
+    if ([IO.Path]::GetFileName($taskNrZip) -cnotmatch '^RTX-20-50-series-DLSSNR-DLL-[0-9]+(?:\.[0-9]+){3}\.zip$') {
+        throw 'Name the independent NR ZIP RTX-20-50-series-DLSSNR-DLL-<four-part DLL version>.zip.'
+    }
     if (-not (Test-Path -LiteralPath $taskNrZip -PathType Leaf) -or
-        [IO.Path]::GetFileName($taskNrZip) -cnotmatch '^DLSSNR-DLL-[0-9.]+-[A-Za-z0-9-]+\.zip$' -or
         (Get-FileHash -LiteralPath $taskNrZip -Algorithm SHA256).Hash -ine $IndependentNrSha256) {
-        throw 'The independent NR ZIP does not match the expected name and SHA-256.'
+        throw 'The independent NR ZIP does not match the verified SHA-256.'
     }
     $taskFiles += $taskNrZip
 }
@@ -78,7 +80,7 @@ function Assert-ReleaseAsset {
     param([object]$Asset, [string]$Path)
     $taskFile = Get-Item -LiteralPath $Path
     $taskDigest = 'sha256:' + (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
-    if ($Asset.state -cne 'uploaded' -or $Asset.size -ne $taskFile.Length -or $Asset.digest -cne $taskDigest) {
+    if ($Asset.name -cne $taskFile.Name -or $Asset.state -cne 'uploaded' -or $Asset.size -ne $taskFile.Length -or $Asset.digest -cne $taskDigest) {
         throw "Existing/uploaded asset differs; it will not be overwritten: $($taskFile.Name)"
     }
 }

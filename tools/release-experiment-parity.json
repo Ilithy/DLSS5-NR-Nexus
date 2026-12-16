@@ -7,13 +7,13 @@
       "globalIntent": [],
       "commands": [],
       "producer": "The selected game's SDK yields frame generation to the owner of the DX12 output, then supplies the base frame's motion and depth.",
-      "consumer": "Use the same frame's guide pair for Present NR and the selected compatible standalone engine. Preserve HUD layers only in a matching color domain.",
+      "consumer": "Use the same frame's guide pair for Present NR and Intel XeMFG. AMD FSR and NVIDIA VFG accept Nexus FG only. Preserve HUD layers only in a matching color domain.",
       "success": "The current frame enters interpolation once, with any base edit applied to its compatible HUD-less layer.",
       "refusal": "An inactive receiver, foreign viewport, failed handover, stale token, or missing native pair cannot start a second interpolation.",
       "fallback": "Leave the original generator active before handover. After handover deliver base frames when guides are missing; never substitute estimated guides for a native input.",
       "sources": [
         ["fg_input.hpp", "Lease Begin(Source source,"],
-        ["fg_native_options.hpp", "input::route.Begin(input::Source::DLSS_G, view)"],
+        ["fg_native_options.hpp", "input::route.Begin(input::Source::DLSS_G, view, 0, native_output)"],
         ["native_fg_ffx.hpp", "inline uint32_t Configure(HMODULE module"],
         ["native_fg_fsr30.hpp", "int32_t Configure(void* context, const Configuration* descriptor)"],
         ["native_fg_input_dx12.hpp", "inline constexpr fg::xefg::GameInput kCallbacks"],
@@ -39,10 +39,11 @@
           "name": "present-guide-models",
           "log": "present-guide-models",
           "receipt": "^PASS present-guide-models evidence=WARP\\+MOCK real_neutral=warm slots=3 model_recording=actual_warp real_Service_submission=actual_warp original_provider=mock$",
-          "scenarios": ["guide-pair", "hudless"],
+          "scenarios": ["guide-pair", "hudless", "paired"],
           "expect": {
             "guide-pair": "^warmup=once duplicate=ignored gap=reset foreign-layer=omitted disable=revoked$",
-            "hudless": "^base=64 edit=80 original=96 enhanced=112 alpha=96$"
+            "hudless": "^base=64 edit=80 original=96 enhanced=112 alpha=96$",
+            "paired": "^scene=112 ui=24 alpha=128 enhanced=80$"
           }
         }
       ]

@@ -255,11 +255,14 @@ constexpr const char* InputLabel(fg::input::Source source) {
   return "Unconfirmed";
 }
 
+constexpr bool SupportsInputRoute(fg::input::Source source, bool dx12, Engine engine) {
+  return source == fg::input::Source::NEXUS
+      || (dx12 && engine == Engine::INTEL_XEFG && static_cast<uint32_t>(source) <= fg::input::kLastSource);
+}
+
 constexpr bool SupportsInput(fg::input::Source source, bool dx12, Engine engine, uint32_t available) {
-  if (source == fg::input::Source::NEXUS) return true;
-  const auto id = static_cast<uint32_t>(source);
-  return dx12 && id <= fg::input::kLastSource && (available & (1u << id)) != 0
-      && (engine == Engine::INTEL_XEFG || engine == Engine::AMD_FSR);
+  return source == fg::input::Source::NEXUS
+      || (SupportsInputRoute(source, dx12, engine) && (available & (1u << static_cast<uint32_t>(source))) != 0);
 }
 
 constexpr const char* EngineLabel(Engine engine) {

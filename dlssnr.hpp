@@ -36954,17 +36954,9 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     constexpr uint32_t kIndependentFgEngineValues[] = {
         static_cast<uint32_t>(panel::Engine::INTEL_XEFG), static_cast<uint32_t>(panel::Engine::NVIDIA_VFG),
         static_cast<uint32_t>(panel::Engine::AMD_FSR)};
-    if (game_input) {
-      constexpr const char* kConvertedEngines[] = {panel::EngineLabel(panel::Engine::INTEL_XEFG),
-                                                  panel::EngineLabel(panel::Engine::AMD_FSR)};
-      constexpr uint32_t kConvertedValues[] = {static_cast<uint32_t>(panel::Engine::INTEL_XEFG),
-                                               static_cast<uint32_t>(panel::Engine::AMD_FSR)};
-      ChoiceSetting(text, kSetIndependentDxgiBackend, "FG engine", kConvertedEngines,
-          "The change takes effect after restarting the game.", {}, kConvertedValues);
-    } else {
-      ChoiceSetting(text, kSetIndependentDxgiBackend, "FG engine", kIndependentFgEngines,
-          "The change takes effect after restarting the game.", {}, kIndependentFgEngineValues);
-    }
+    const size_t count = game_input ? 1u : std::size(kIndependentFgEngines);
+    ChoiceSetting(text, kSetIndependentDxgiBackend, "FG engine", std::span(kIndependentFgEngines).first(count),
+        "The change takes effect after restarting the game.", {}, std::span(kIndependentFgEngineValues).first(count));
   }
   settings.engine.requested = independent_dxgi_backend.load(std::memory_order_relaxed);
   const auto requested_engine = static_cast<panel::Engine>(settings.engine.requested);
@@ -36976,7 +36968,9 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
       actual.vfg_failure ? panel::Engine::NVIDIA_VFG : requested_engine);
   const bool vfg_for_window = !external && !vulkan_output && window_engine == panel::Engine::NVIDIA_VFG;
   const bool native_only = !game_input && !estimation && (xefg_controls || (fsr_controls && !vulkan_output));
-  const bool fg_toggle_available = game_input ? dx12_output : (estimation || vfg_controls || vfg_for_window || native_only);
+  const bool fg_toggle_available = game_input
+      ? panel::SupportsInputRoute(static_cast<Input>(settings.input.requested), dx12_output, settings_engine)
+      : (estimation || vfg_controls || vfg_for_window || native_only);
   ImGui::BeginDisabled(!fg_toggle_available);
   ToggleSetting(text, kSetIndependentFg, game_input ? "Frame generation"
       : external ? "Provide inputs to external FG" : "Independent frame generation",

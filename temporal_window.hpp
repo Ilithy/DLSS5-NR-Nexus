@@ -3994,7 +3994,8 @@ inline HRESULT CreateIndependentDxgi(
     std::filesystem::path library;
     Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
     const bool dx12 = SUCCEEDED(request->device_or_queue->QueryInterface(IID_PPV_ARGS(&queue)));
-    if (fg::input::route.Selected() != fg::input::Source::NEXUS && (!dx12 || use_vfg)) {
+    namespace panel = ui::independent_fg_panel;
+    if (!panel::SupportsInputRoute(fg::input::route.Selected(), dx12, static_cast<panel::Engine>(engine))) {
       return decline(Startup::UNSUPPORTED);
     }
     auto create_frontend12 = module->create_frontend12;
@@ -4133,7 +4134,8 @@ inline HRESULT CreateIndependentDxgi(
           route != S_OK) return route;
       return decline(result == WindowResult::INVALID_INPUT ? Startup::UNSUPPORTED : Startup::FAILED);
     }
-    if (SUCCEEDED((*output)->SetPrivateData(kIndependentFrontendEngine, sizeof(engine), &engine))) {
+    const HRESULT registered = (*output)->SetPrivateData(kIndependentFrontendEngine, sizeof(engine), &engine);
+    if (SUCCEEDED(registered) && dx12 && use_xefg) {
       fg::input::route.Attach(reinterpret_cast<uintptr_t>(*output), reinterpret_cast<uintptr_t>(request->window));
     }
     if (use_xefg) {

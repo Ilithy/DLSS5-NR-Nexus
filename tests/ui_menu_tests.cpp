@@ -753,6 +753,16 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
               && !panel::SupportsInput(Source::DLSS_G, false, panel::Engine::INTEL_XEFG, 2)
               && !panel::SupportsInput(Source::DLSS_G, true, panel::Engine::NVIDIA_VFG, 2),
               "native inputs require a live compatible SDK, renderer and output engine");
+        check(panel::SupportsInput(Source::NEXUS, true, panel::Engine::AMD_FSR, 0)
+                  && panel::SupportsInput(Source::NEXUS, false, panel::Engine::AMD_FSR, 0),
+              "AMD FSR remains available with Nexus FG");
+        for (const auto source : {Source::DLSS_G, Source::FSR_FG, Source::FSR_30_FG, Source::XESS_FG}) {
+          check(panel::SupportsInput(source, true, panel::Engine::INTEL_XEFG, UINT32_MAX)
+                    && !panel::SupportsInput(source, false, panel::Engine::INTEL_XEFG, UINT32_MAX)
+                    && !panel::SupportsInput(source, true, panel::Engine::AMD_FSR, UINT32_MAX)
+                    && !panel::SupportsInput(source, true, panel::Engine::NVIDIA_VFG, UINT32_MAX),
+                "game FG conversion is exclusive to DX12 XeMFG; other renderers accept only Nexus FG");
+        }
         namespace adapter = runtime::preset_ui;
         constexpr const char* retired = "NRNativeGuideSingleView";
         const auto* rule = presets::FindRule(retired);

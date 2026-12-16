@@ -1409,6 +1409,21 @@ inline void SubmitGameFgGuides(PresentStream& stream, ID3D12CommandQueue* queue,
     motion.MarkRead(read);
     depth.MarkRead(read);
   }
+#if defined(NR_NEXUS_DEV_CONTROL)
+  namespace trace = temporal_backend::xefg_stage_timing;
+  if (trace::Enabled()) {
+    TraceLoggingWrite(trace::Provider(), "NativeFgGuideSubmit", TraceLoggingLevel(5),
+        TraceLoggingUInt64(lease.frontend, "Frontend"), TraceLoggingUInt64(frame.source_generation, "Epoch"),
+        TraceLoggingUInt64(frame.source_sequence, "Sequence"), TraceLoggingUInt64(*packet->token, "FrameToken"),
+        TraceLoggingUInt32(motion_size.Format, "MotionFormat"), TraceLoggingUInt32(depth_size.Format, "DepthFormat"),
+        TraceLoggingUInt32(motion.state, "MotionState"), TraceLoggingUInt32(depth.state, "DepthState"),
+        TraceLoggingUInt32(frame.reset, "Reset"), TraceLoggingUInt32(params.reset, "GameReset"),
+        TraceLoggingUInt32(params.jittered, "Jittered"), TraceLoggingUInt32(submitted, "Submitted"),
+        TraceLoggingUInt32(static_cast<bool>(read), "ReadSubmitted"),
+        TraceLoggingUInt32(submitted && delivery.guides.motion_ready, "MotionReady"),
+        TraceLoggingUInt32(submitted && delivery.guides.depth_ready, "DepthReady"));
+  }
+#endif
   if (!submitted || !read || !delivery.HasGuides(frame.source_generation, frame.source_sequence)) return;
   // A reset frame populates history but cannot supply a motion pair. Keep
   // its sequence so the next frame can leave WARMING without exposing it.
@@ -1446,7 +1461,6 @@ inline void SubmitGameFgGuides(PresentStream& stream, ID3D12CommandQueue* queue,
         + " token=" + std::to_string(out.token) + " native motion/depth delivered before Present");
   }
 #if defined(NR_NEXUS_DEV_CONTROL)
-  namespace trace = temporal_backend::xefg_stage_timing;
   if (!trace::Enabled()) return;
   TraceLoggingWrite(trace::Provider(), "NativeFgGuideDelivery", TraceLoggingLevel(5),
       TraceLoggingUInt32(static_cast<uint32_t>(lease.source), "Source"), TraceLoggingUInt64(out.token, "FrameToken"),

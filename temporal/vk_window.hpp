@@ -661,8 +661,9 @@ inline bool CreateTemporalSwapchain(void*, const vulkan_backend::Device* device,
     }
     using Startup = temporal_dxgi::StartupOutcome;
     using Companion = temporal_backend::client::CompanionStatus;
-    if (independent_dxgi_backend.load(std::memory_order_relaxed) == kNvidiaVfgEngine
-        && independent_fg_enabled.load(std::memory_order_relaxed) != 0) {
+    if (independent_fg_enabled.load(std::memory_order_relaxed) != 0
+        && (independent_dxgi_backend.load(std::memory_order_relaxed) == kNvidiaVfgEngine
+            || fg::input::route.Selected() != fg::input::Source::NEXUS)) {
       window->fg_startup = Startup::UNSUPPORTED;
     } else if (!EstimatedIndependentFgEnabled()) {
       window->fg_startup = Startup::NOT_REQUESTED;

@@ -246,8 +246,8 @@ class VulkanMfg {
       if (wait != WAIT_OBJECT_0) return VK_ERROR_DEVICE_LOST;
     }
     if (retired_->GetCompletedValue() == UINT64_MAX) return VK_ERROR_DEVICE_LOST;
-    // A reserved queue signals only the application's acquire objects. No
-    // dummy window, second native Present or competing frame clock.
+    // The reserved queue signals the application's acquire objects. No
+    // acquisition or present on the private ICD metadata surface.
     const VkSubmitInfo signal{.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
         .signalSemaphoreCount = semaphore ? 1u : 0u, .pSignalSemaphores = semaphore ? &semaphore : nullptr};
     const auto result = submit_(interop_.native.acquire_queue, 1, &signal, fence);

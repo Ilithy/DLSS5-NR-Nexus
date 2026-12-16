@@ -942,7 +942,7 @@
       "producer": "The selected Nexus or game input supplies the edited base and the corresponding camera, depth and motion.",
       "consumer": "A single Streamline proxy consumes one base with either original NVIDIA inference or matching XeFG phases. Source, inference provider and presentation ownership are separate.",
       "success": "The proxy reports the requested group and the bound provider records each interpolation phase. Display cadence is checked separately.",
-      "refusal": "No supported proxy, input pair or complete group means no inferred success. Only Nexus FG is admitted on the DX11 bridge.",
+      "refusal": "No supported proxy, input pair or complete group means no inferred success. Only Nexus FG is admitted on the DX11 and Vulkan bridges.",
       "fallback": "The game retains its original output on startup failure; a missing frame input leaves the base in place.",
       "sources": [
         ["dlssnr.hpp", "inline constexpr Setting kSetDlssMfgModel{"],
@@ -951,7 +951,10 @@
         ["temporal_window.hpp", "if (!dlss_mfg && created == WindowResult::FAILED"],
         ["temporal/standalone_dlss_mfg.hpp", "session_->Present(chain_.Get(), sync, flags,"],
         ["temporal/standalone_dlss_mfg.hpp", "receipt->generation_scheduled = submission.interpolated"],
-        ["temporal/xefg_streamline_output.hpp", "if (provider.NativeInference()) {"]
+        ["temporal/xefg_streamline_output.hpp", "if (provider.NativeInference()) {"],
+        ["temporal/vk_window.hpp", "VulkanMfg::Supported(adjusted, *owner)"],
+        ["temporal/vk_dlss_mfg.hpp", "create.functions.create = &CreateStandaloneDlssMfg<false, Resolve>;"],
+        ["temporal/vk_dlss_mfg.hpp", "if (frame.generated) delivered_.generated += interpolations_;"]
       ],
       "cases": [
         {

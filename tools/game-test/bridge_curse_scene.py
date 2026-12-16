@@ -18,9 +18,9 @@ CONTINUE_HOVER_SECONDS = 2
 REFERENCES = {
     "content-screen": ((30, 19, 130, 49), .80),
     "main-menu": ((7, 39, 21, 47), .88),
-    # The left brick wall and doorway retain their structure when the light in
-    # the far corridor varies.
-    "checkpoint": ((4, 17, 44, 74), .90),
+    # Match the doorway, corridor lamp and lit floor tiles. The near left
+    # pillar changes contrast as the light moves. Exclude the lower-right HUD.
+    "checkpoint": ((52, 17, 151, 88), .90),
 }
 FSR_REFERENCES = {
     # The help strip survives the transition into the first settings tab.

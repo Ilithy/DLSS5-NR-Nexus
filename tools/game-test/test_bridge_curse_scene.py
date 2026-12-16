@@ -41,6 +41,18 @@ class BridgeCurseSceneTests(unittest.TestCase):
         }
         self.assertEqual(scene.classify(ambiguous, mixed)[0], "unknown")
 
+    def test_checkpoint_uses_corridor_even_when_left_pillar_lighting_reverses(self):
+        checkpoint = self.frames["checkpoint"]
+        pillar = (0, 0, 1152, checkpoint.height)
+        relit = checkpoint.copy()
+        relit.paste(checkpoint.crop(pillar).point(lambda value: 255 - value), pillar)
+        self.assertEqual(scene.classify(relit, self.references)[0], "checkpoint")
+
+        # The same wall alone cannot identify a different view of the corridor.
+        other = checkpoint.copy()
+        other.paste(0, (pillar[2], 0, checkpoint.width, checkpoint.height))
+        self.assertEqual(scene.classify(other, self.references)[0], "unknown")
+
     def test_present_api_uses_only_current_owner_present_verdicts(self):
         binary = self.root / "bin"
         binary.mkdir()

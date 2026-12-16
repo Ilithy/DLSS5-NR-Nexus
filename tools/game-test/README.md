@@ -16,6 +16,7 @@
   要求 Steam 已运行。runner 从同一已核对的 Steam 安装直接创建游戏进程，固定传入 `-dx11` 或 `-dx12`，按子进程身份保护启动、窗口和退出。
   `-Preflight` 可先检查安装和候选；`-Scene continue -ReferenceDirectory <本地 D 盘参考图目录>`
   用同一 3840×2160 场景的 `content-screen.png`、`main-menu.png`、`checkpoint.png` 确认警告页、继续和进档。
+  检查点按门框、走廊壁灯和地砖匹配，避开光照变化明显的左柱和右下角图标。连续两帧相关度均须达到 0.90，且画面亮度、前台归属检查通过。
   光标移到“继续”后，须在原启动时限内持续两秒确认主菜单才能点击，画面变化会重新确认。
   参考图与当前游戏语言和 HDR／SDR 模式对应。runner 仅在核对本次进程、可见对话框与已知存档保护警告的完整匹配条件后确认，
   跨进程子控件文字读取有超时上限。无法识别时保留现场并停止输入，配置和存档保护持续至退出恢复。
@@ -310,12 +311,17 @@ SDK成功和标记录制不等于屏幕像素确认，XeFG生成失败还可能�
 `NRUnifiedDLSSSR`（布尔）、`NRDLSSSRPreset`（0 或 10–13）和 `NRDLSSSRQuality`（0–6），
 在写入回执的 `state.settings` 读回本项。`client.sr_output_marker()` 只读，返回三项保存值 `settings`、`sr` 的来源、创建编号、
 创建参数、实际输入／输出尺寸和执行计数，`driver` 的进程级覆盖反馈，以及 `upscaled_nr` 的本阶段累计计数。
+`sr.runtime.available` 为真时读取实际版本号 `major.minor.patch`。`evidence` 为 1、2、3 时分别来自 NGX 同步加载报告、回调所在映像、特性模块，0 缺失、4 冲突。
+`size_queries` 按 DLSS、FSR、XeSS 分列游戏查询尺寸与倍率的次数、最近原值和返回值。游戏可缓存、遍历或忽略建议，须再核对成功执行时的 `sr.render_width/height` 与 `sr.output_width/height`。
+`ffx_queries.first` 保存进程内前 16 次有效的外层 FFX 查询。按 `mode`、`seen_create` 和 `calls` 区分初始推荐值与每帧范围查询，`ratio_modes`／`size_modes` 按原档累计。游戏可能在关闭某超分时仍为菜单查询其所有档位。
+`vk_rejections.sites` 按来源、原因和资源保留最先出现的 32 组 Vulkan 转入失败及计数，`last` 是最近一次。重点核对 `reason`、`sdk`、`render`、`output`。资源 0–5 依次是颜色、运动、深度、曝光、遮罩、输出，−1 表示未指向单一资源。实际成功数仍看对应的 Provider 和 SR 增量。
 `sr.requested.quality` 为创建时解码后的 NGX 编号（−1 表示继承），`create_preset` 是送入创建调用的提示。
 `sr.ngx_preset` 是同次创建的 NGX Core 回调报告，`ngx_preset_override` 标明该回调是否确认已覆盖。仅在成功执行后使用。游戏管理的回调、缺失或冲突的报告保留 −1。
 驱动值 −1 表示未确认，`ambiguous` 表示与 RR 共用的字段不能单独归属 SR。`reported_preset`、
 `reported_mode` 和 `reported_ratio` 保留驱动原始字段。用 `sr.successes` 的增量核对执行，
 再核对驱动是否有效、无歧义及相应覆盖标志。重建后 `driver.evaluated` 可能清零，不能单凭该位排除覆盖。
-对照 `ffx`、`fsr2` 或 `xess` 的相邻快照，`installed` 为本进程装钩成功次数，`created` 为超分创建或初始化成功次数。
+`driver.dll_loaded` 和 `driver.dll_selected` 分别表示驱动报告已加载和选用 SR 运行库。两者均为进程反馈，所选文件版本还要核对 `sr.runtime`。
+对照 `ffx`、`fsr2`、`fsr3_dx11.combined`、`fsr3_dx11.upscaler`、`xess` 或 `xess_vk` 的相邻快照，`installed` 为本进程装钩成功次数，`created` 为超分创建或初始化成功次数。
 `calls` 为外层超分调用，`forwarded` 为原实现，`attempted` 为尝试交给 DLSS，
 `replaced` 为接管成功，`failed` 为接管失败。`ffx.seen_create`、`ffx.seen_dispatch` 覆盖所有描述符类型的
 外层调用，`last_create_type` 和 `last_dispatch_type` 记录最近类型。计数可在一次调用执行中采到，须留意采样边界。
@@ -334,12 +340,13 @@ DX12 独立 XeFG 可以从 `StandaloneXeFGDx12GuideDecision` 核对自动视图�
 
 要核对游戏是否使用超分及 NR 写回，先采无图案的画面，再分别开启两个短窗口。
 `client.sr_output_marker("arm", stage="sr")` 在 DLSS 成功后标记原游戏输出。DX11 在立即上下文
-将 RGB 局部写回，允许关闭 NR。DX12 在单 Pass Upscaled 的 NR 读入前写回。
-`stage="nr"` 标记模型执行成功、即将写回的末级 NR 颜色，适用于 DX11／DX12 单 Pass Upscaled，
+将 RGB 局部写回，允许关闭 NR。DX12 和 Vulkan 在单 Pass Upscaled 的 NR 读入前写回。Vulkan 仅支持游戏提交的内联路径，需要可写的原始输出视图。
+`stage="nr"` 标记模型执行成功、即将写回的末级 NR 颜色，适用于 DX11／DX12／Vulkan 单 Pass Upscaled，
 以及独立 FG 的单 Pass Present。后者要求已选中当前原生输入，只标记应用底帧。
 使用整幅有效输出，线性支持 RGBA16F 和 R11G11B10F，SDR 支持 RGBA8 和 RGB10A2，PQ 支持 RGB10A2。
 线性 SR／NR 标记用黑色 0 和按本次 NGX 预曝光缩放的白色 1，预曝光缺失或无效时按 1 处理。
-独立的 FG 标记及 PQ、SDR 亮度不变。
+若线性标记局部过曝，可在 SR 和 NR 两次 `arm` 时传相同的 `linear_white_scale=0.125`（命令行 `--linear-white-scale 0.125`）。
+白点倍率范围为 1/4096 至 1，默认每次为 1，按 `marker.linear_white_scale` 核对。仅调低标记白点，保持像素判定标准、独立 FG 标记及 PQ、SDR 亮度不变。
 DX11 直接标记要求 D3D11.1 立即上下文及 ClearView，DX12 标记要求工作纹理支持对应类型的 UAV 读写。
 两窗均最多 128 个标记或 3 秒，调用 `client.sr_output_marker("stop")` 后保留最后状态，再采干净画面。
 图案起点默认为有效宽度的 1/4、高度的 1/3。高光裁剪时可在两窗使用同一组非负整数像素原点，

@@ -27956,6 +27956,9 @@ inline void InstallUpscalerHooks(HMODULE module, bool dx11, bool dx12, bool vulk
   if ((dx12 || vulkan) && exports("ffxDispatch")
       && !temporal_backend::opti_ffx::OwnsPublicUpscaleEntry(module)
       && sr::ffx::Install(module, sr::DispatchDx12, sr::RetireDx12, UnifiedSrRequested, sr::DispatchVk, sr::RetireVk)) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+    sr::provider_resolution::dev::Observe(&sr::ffx::internal::hooks.counters);
+#endif
     sr::provider_resolution::Install(module, Kind::FFX, UnifiedSrRequested);
   }
   const bool xess12 = dx12 && sr::xess::Install(module, sr::DispatchDx12, sr::RetireDx12, UnifiedSrRequested);

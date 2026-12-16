@@ -11,6 +11,9 @@
 
 #include "module_hooks.hpp"
 #include "render_size.hpp"
+#if defined(NR_NEXUS_DEV_CONTROL)
+#include "dev_size_queries.hpp"
+#endif
 
 namespace renodx::addons::dlss5::sr::provider_resolution {
 
@@ -153,10 +156,16 @@ uint32_t Query(void** context, Header* header) noexcept {
   if (header->type == GET_RATIO) {
     const auto& args = *reinterpret_cast<const RatioQuery*>(header);
     const int requested = Quality(call, scope);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    const dev::Capture capture(call.ready && !scope.nested, call.slot.module, args, requested, status);
+#endif
     if (requested >= 0 && args.ratio) *args.ratio = SetRatio(requested, args.mode, *args.ratio);
   } else if (header->type == GET_SIZE) {
     const auto& args = *reinterpret_cast<const SizeQuery*>(header);
     const int requested = Quality(call, scope);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    const dev::Capture capture(call.ready && !scope.nested, call.slot.module, args, requested, status);
+#endif
     SetSize(requested, args.mode, args.display, args.width, args.height);
   }
   return status;

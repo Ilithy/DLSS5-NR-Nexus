@@ -19,6 +19,7 @@ struct SrOutputMarker {
   uint64_t temporal_sequence = 0;
   DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
   uint8_t encoding = 0;
+  float linear_white_scale = 1.f;
   uintptr_t sr_motion = 0;
   uintptr_t sr_depth = 0;
   uintptr_t nr_motion = 0;
@@ -33,11 +34,12 @@ struct SrOutputMarker {
   uint32_t bridge_copies = 0;
 
   void Arm(const sr::Binding& binding, bool nr, int64_t now,
-           std::optional<fg_output_marker::Region> origin = std::nullopt) {
+           std::optional<fg_output_marker::Region> origin = std::nullopt, float white_scale = 1.f) {
     const auto generation = window.request_generation;
     *this = {.after_nr = nr, .at_present = nr && hook_point.load() == kHookPresent,
              .api = binding.api, .source = binding.source, .token = binding.token,
              .configuration = configuration_generation.load(),
+             .linear_white_scale = white_scale,
              .width = binding.output_width, .height = binding.output_height, .requested_region = origin};
     window.request_generation = generation;
     window.Arm(now);
@@ -45,6 +47,11 @@ struct SrOutputMarker {
 
   fg_output_marker::Region Region() const {
     return requested_region.value_or(fg_output_marker::RegionFor(width, height));
+  }
+
+  float LinearWhite(float pre_exposure) const {
+    // Keep the same representable range across DX11, DX12 and Vulkan.
+    return fg_output_marker::SrLinearWhite(fg_output_marker::SrLinearWhite(pre_exposure) * linear_white_scale);
   }
 
   bool Admit(const NVSDK_NGX_Handle* handle, uint64_t generation, uint64_t current_token, uint64_t current_sequence) {
@@ -162,7 +169,7 @@ struct SrOutputMarker {
       return;
     }
     const float pre_exposure = GetFloat(parameters, NVSDK_NGX_Parameter_DLSS_Pre_Exposure, 1.f);
-    const float white = encoding == 1 ? fg_output_marker::SrLinearWhite(pre_exposure)
+    const float white = encoding == 1 ? LinearWhite(pre_exposure)
                                      : (encoding == 2 ? .6287278400f : 4.f);
     const float black = encoding == 1 ? 0.f : (encoding == 2 ? .2996990924f : .125f);
     const float high[]{white, white, white, 1.f};
@@ -235,7 +242,7 @@ struct SrOutputMarker {
     const auto result = fg_output_marker::Record(device, list, state.get(), surface,
         width, height, workset->hdr_mode, after_nr,
         (after_nr ? ~fg_output_marker::kPatternBits : fg_output_marker::kPatternBits), &region,
-        fg_output_marker::Surface::SR, pre_exposure);
+        fg_output_marker::Surface::SR, encoding == 1 ? LinearWhite(pre_exposure) : pre_exposure);
     Transition(list, surface, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
     if (result != fg_output_marker::Result::RECORDED) {
       window.Stop(result == fg_output_marker::Result::NOT_SUPPORTED ? "unsupported_surface" : "marker_recording_failed");

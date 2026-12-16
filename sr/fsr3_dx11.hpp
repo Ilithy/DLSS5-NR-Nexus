@@ -64,6 +64,7 @@ int32_t GetInterface(void* output, void* device, void* scratch, size_t bytes, ui
   }
   try {
     interfaces.insert_or_assign(Key{call.slot.generation, device}, backend);
+    backends.Count(&ProviderCounters::created);
   } catch (...) {
     // The original API succeeded. Leave the untracked backend with FSR.
   }
@@ -226,6 +227,7 @@ struct Provider {
     const ProviderCallScope scope;
     if (call.ready && !scope.nested) {
       hooks.attempted[Index].store(slot.generation, std::memory_order_release);
+      hooks.Count(&ProviderCounters::seen_create);
     }
     const auto result = original(context, description);
     if (!call.ready || scope.nested || result != 0 || !context || !description) return result;
@@ -240,6 +242,7 @@ struct Provider {
     else entry = {};
     try {
       contexts.insert_or_assign(key, entry);
+      if (supported) hooks.Count(&ProviderCounters::created);
     } catch (...) {
       // A successful game-owned creation must stay usable on allocation failure.
     }
@@ -254,19 +257,26 @@ struct Provider {
     if (!original) return abi::BACKEND_ERROR;
     const ProviderCallScope scope;
     if (!call.ready || scope.nested || !context || !description) return original(context, description);
+    hooks.Count(&ProviderCounters::seen_dispatch);
+    hooks.Count(&ProviderCounters::calls);
     const auto forward = [&](const Request* input) {
+      hooks.Count(&ProviderCounters::forwarded);
       return original(context, input);
     };
     const Key key{slot.generation, context};
     Context entry;
     if (!contexts.if_contains(key, [&](const auto& pair) { entry = pair.second; }) || !entry.lifetime) {
+      hooks.Count(&ProviderCounters::unknown_context);
       return forward(description);
     }
     DispatchResult result = DispatchResult::BYPASS;
     if (slot.enabled()) {
       FrameDx11 frame;
       if (MapFrame(entry, *description, &frame)) {
+        hooks.Count(&ProviderCounters::attempted);
         result = slot.dispatch(frame);
+      } else {
+        hooks.Count(&ProviderCounters::invalid_input);
       }
     }
     int32_t status = result == DispatchResult::FAILED ? abi::BACKEND_ERROR : 0;
@@ -278,6 +288,9 @@ struct Provider {
       status = forward(&local);
       if (status != 0) return status;
       if (entry.previous == DispatchResult::SUCCESS) slot.retire(Source::FFX, entry.lifetime);
+    } else {
+      // A failed evaluation may already have touched the destination.
+      hooks.Count(result == DispatchResult::SUCCESS ? &ProviderCounters::replaced : &ProviderCounters::failed);
     }
     if (entry.previous != result) {
       contexts.modify_if(key, [&](auto& pair) {

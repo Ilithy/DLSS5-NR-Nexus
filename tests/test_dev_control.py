@@ -72,6 +72,7 @@ class ClientTests(unittest.TestCase):
             client.sr_output_marker('stop')
         requests = self.transport.requests
         self.assertTrue(all(request['op'] == 'sr_output_marker' for request in requests))
+        self.assertTrue(all('linear_white_scale' not in request for request in requests))
         self.assertEqual([(r['action'], r.get('stage')) for r in requests],
                          [('status', None), ('arm', 'sr'), ('stop', None), ('arm', 'nr'), ('stop', None)])
         for action, stage in [('arm', None), ('arm', 'other'), ('status', 'sr'), ('stop', 'nr'), ('unknown', None)]:
@@ -95,6 +96,30 @@ class ClientTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 client.sr_output_marker(action, x=0, y=0)
         self.assertEqual(len(self.transport.requests), 1)
+
+    def test_sr_marker_linear_white_scale_is_bounded_and_arm_only(self):
+        client = self.client()
+        for stage, scale in [('sr', 1 / 4096), ('nr', 1)]:
+            client.sr_output_marker('arm', stage=stage, linear_white_scale=scale)
+            self.assertEqual(self.transport.requests[-1]['linear_white_scale'], scale)
+        for value in (0, -1, 1 / 4097, 1.0001, float('nan'), float('inf'), True, False, '0.5', []):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                client.sr_output_marker('arm', stage='sr', linear_white_scale=value)
+        for action in ('status', 'stop'):
+            with self.assertRaises(ValueError):
+                client.sr_output_marker(action, linear_white_scale=0.5)
+        args = ['dev_control.py', '--pid', '42', '--process-created', '123', 'sr-output-marker']
+        with mock.patch.object(dev, 'Client', return_value=client), redirect_stdout(io.StringIO()):
+            with mock.patch.object(sys, 'argv', args + ['arm', '--stage', 'nr', '--x', '0', '--y', '128',
+                                                        '--linear-white-scale', '0.125']):
+                self.assertEqual(dev.main(), 0)
+            for invalid in (['stop'], ['status'], ['arm', '--stage', 'sr', '--linear-white-scale', 'inf']):
+                argv = args + invalid + ([] if invalid[0] == 'arm' else ['--linear-white-scale', '1'])
+                with mock.patch.object(sys, 'argv', argv), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                    dev.main()
+        self.assertEqual(len(self.transport.requests), 3)
+        request = self.transport.requests[-1]
+        self.assertEqual((request['linear_white_scale'], request['x'], request['y']), (0.125, 0, 128))
 
     def test_online_update_uses_production_commands_with_no_nr_setting_write(self):
         client = self.client()

@@ -1573,7 +1573,7 @@ class ScriptBackendTests(unittest.TestCase):
                 root = Path(directory)
                 session = runner.Session(dict(executable=str(root / 'game.exe'), logs=[],
                                               control_backend='script', startup_timeout=10), root)
-                session.window = dict(pid=123, created=1, hwnd=456, path='game.exe')
+                session.window = dict(pid=123, created=1, hwnd=456, path='game.exe', title='Game')
                 observations = iter((dict(text='跳过'), dict(text=title)))
                 with mock.patch.object(runner.desktop, 'same_process', return_value=True):
                     with mock.patch.object(runner.desktop, 'window_alive', return_value=True):
@@ -1607,7 +1607,7 @@ class ScriptBackendTests(unittest.TestCase):
                 root = Path(directory)
                 session = runner.Session(dict(executable=str(root / 'game.exe'), logs=[],
                                               control_backend=backend, startup_timeout=1), root)
-                session.window = dict(pid=123, created=1, hwnd=456, path='game.exe')
+                session.window = dict(pid=123, created=1, hwnd=456, path='game.exe', title='Game')
                 with mock.patch.object(runner.desktop, 'same_process', return_value=True), \
                         mock.patch.object(runner.desktop, 'window_alive', return_value=True), \
                         mock.patch.object(session, 'observe', return_value=dict(text=text)), \
@@ -1625,7 +1625,7 @@ class ScriptBackendTests(unittest.TestCase):
             root = Path(directory)
             session = runner.Session(dict(executable=str(root / 'game.exe'), logs=[],
                                           control_backend='script', startup_timeout=120), root)
-            session.window = dict(pid=123, created=1, hwnd=456, path='game.exe')
+            session.window = dict(pid=123, created=1, hwnd=456, path='game.exe', title='Game')
             observation = dict(text='unexpected TOKEN_STATE expecting TOKEN_IDENT near state')
             with mock.patch.object(runner.desktop, 'same_process', return_value=True):
                 with mock.patch.object(runner.desktop, 'window_alive', return_value=True):
@@ -1635,6 +1635,49 @@ class ScriptBackendTests(unittest.TestCase):
                                 with self.assertRaisesRegex(RuntimeError, 'script_compilation_error'):
                                     session.wait_main_menu_ocr(timeout=1, script_startup=True)
             event.assert_called_once_with('script_compilation_error', ocr_text=runner.compact(observation['text']))
+
+    def test_script_startup_waits_for_title_before_first_observation(self):
+        for hwnd in (101, 202):
+            with self.subTest(hwnd=hwnd), project_temporary_directory() as directory:
+                root = Path(directory)
+                session = runner.Session(dict(executable='game.exe', logs=[], control_backend='script'), root)
+                original = dict(hwnd=101, pid=123, created=456, path='game.exe', title='',
+                                command_line='game.exe -debugscripts', termination_authorized=False)
+                session.window = original
+                blank = dict(hwnd=hwnd, pid=123, created=456, path='game.exe', title='  ')
+                ready = blank | {'title': '任意标题'}
+                with mock.patch.object(runner.desktop, 'same_process', return_value=True), \
+                        mock.patch.object(runner.desktop, 'window_alive', side_effect=lambda w: w['hwnd'] == hwnd), \
+                        mock.patch.object(runner.desktop, 'window_exists', return_value=False), \
+                        mock.patch.object(runner.desktop, 'windows', side_effect=[[blank], [ready]]) as windows, \
+                        mock.patch.object(session, 'observe', return_value=dict(text='读取游戏 新游戏 退出游戏')) as observe, \
+                        mock.patch.object(session, 'evidence'), mock.patch.object(session, 'key') as key, \
+                        mock.patch.object(runner.time, 'sleep') as sleep:
+                    session.wait_main_menu_ocr(timeout=1, script_startup=True)
+                self.assertEqual(windows.call_count, 2)
+                sleep.assert_called_once_with(.25)
+                observe.assert_called_once_with('startup', script_startup=True)
+                key.assert_not_called()
+                self.assertEqual(session.window, original | ready)
+                self.assertEqual(json.loads((root / 'owned-process.json').read_bytes()), session.window)
+
+    def test_script_startup_does_not_leave_live_untitled_hwnd_or_extend_deadline(self):
+        with project_temporary_directory() as directory:
+            session = runner.Session(dict(executable='game.exe', logs=[], control_backend='script'), Path(directory))
+            original = dict(hwnd=101, pid=123, created=456, path='game.exe', title='')
+            session.window = original
+            other = original | {'hwnd': 202, 'title': 'Game'}
+            with mock.patch.object(runner.desktop, 'same_process', return_value=True), \
+                    mock.patch.object(runner.desktop, 'window_alive', return_value=True), \
+                    mock.patch.object(runner.desktop, 'windows', side_effect=[[original, other], [other], [original]]), \
+                    mock.patch.object(session, 'observe') as observe, mock.patch.object(session, 'key') as key, \
+                    mock.patch.object(runner.time, 'sleep'), \
+                    mock.patch.object(runner.time, 'monotonic', side_effect=[0, 0, .25, .5, 1]):
+                with self.assertRaisesRegex(TimeoutError, 'main_menu_timeout'):
+                    session.wait_main_menu_ocr(timeout=1, script_startup=True)
+            self.assertEqual(session.window, original)
+            observe.assert_not_called()
+            key.assert_not_called()
 
     def test_startup_rebinds_recreated_window_with_same_process_identity(self):
         with project_temporary_directory() as directory:
@@ -1661,8 +1704,8 @@ class ScriptBackendTests(unittest.TestCase):
                 root = Path(directory)
                 session = runner.Session(dict(executable='game.exe', logs=[], control_backend='script',
                                               ocr_executable='fixture-ocr.exe', startup_timeout=10), root)
-                original = dict(hwnd=101, pid=123, created=456, path='game.exe', command_line='game.exe -debugscripts')
-                replacement = dict(hwnd=202, pid=123, created=456, path='game.exe')
+                original = dict(hwnd=101, pid=123, created=456, path='game.exe', title='Game', command_line='game.exe -debugscripts')
+                replacement = dict(hwnd=202, pid=123, created=456, path='game.exe', title='Game')
                 session.window = original
                 alive = {101}
                 foreground = 101
@@ -1730,7 +1773,7 @@ class ScriptBackendTests(unittest.TestCase):
             session = runner.Session(dict(executable='game.exe', logs=[], control_backend='script'), root)
             original = dict(hwnd=101, pid=123, created=456, path='game.exe')
             session.window = original
-            replacement = original | {'hwnd': 202}
+            replacement = original | {'hwnd': 202, 'title': 'Game'}
             for field, value in (('pid', 124), ('path', 'other.exe'), ('created', 457)):
                 with self.subTest(field=field), \
                         mock.patch.object(runner.desktop, 'same_process', return_value=True), \

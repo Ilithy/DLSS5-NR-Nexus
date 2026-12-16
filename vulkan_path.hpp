@@ -2762,6 +2762,9 @@ struct PresentGuideEvidence {
   std::shared_ptr<look::ColorDelivery>* look_delivery = nullptr;
 };
 
+#if defined(NR_NEXUS_DEV_CONTROL)
+#include "sr/dev_output_marker_vk.hpp"
+#endif
 
 inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
                                  const NVSDK_NGX_Handle* handle,
@@ -3567,6 +3570,25 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
                            images[kOriginal], 0, &original_box);
   barrier(output_image, resource_usage::copy_source, resource_usage::unordered_access);
   transition(kOriginal, resource_usage::shader_resource);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  const bool witness_sr = sr_output_marker.window.enabled && !input.vulkan_present_route
+      && group.stage == stage_plan::Stage::UPSCALED && stack == 1 && !input.plan.mixed
+      && AdmitSrMarker(api_device, handle, feature.ngx, out, motion_info.Image, depth_info.Image,
+                       output_x, output_y, width, height, hdr_mode);
+  if (witness_sr && !sr_output_marker.after_nr) {
+    RecordSrMarker(cmd, views[kOriginal], out.ImageView,
+                   GetFloat(parameters, NVSDK_NGX_Parameter_DLSS_Pre_Exposure, 1.f));
+    // Read the marker back from the game's real SR image. The codec's copy
+    // must contain exactly what the application would have consumed here.
+    const auto roi = sr_output_marker.Region();
+    const subresource_box box{roi.x, roi.y, 0, roi.x + roi.width, roi.y + roi.height, 1};
+    barrier(output_image, resource_usage::unordered_access, resource_usage::copy_source);
+    transition(kOriginal, resource_usage::copy_dest);
+    cmd->copy_texture_region(output_image, output_subresource, &box, images[kOriginal], 0, &box);
+    barrier(output_image, resource_usage::copy_source, resource_usage::unordered_access);
+    transition(kOriginal, resource_usage::shader_resource);
+  }
+#endif
   const uint32_t groups_x = (width + 15) / 16;
   const uint32_t groups_y = (height + 15) / 16;
   // Push-descriptor bindings 0..3 sampled (t0..t3), 4.. storage (u0, u1),
@@ -4327,6 +4349,9 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
       }
     }
     if (record_spatial_monitor && spatial_monitor.pending.samples != 0) spatial_monitor.Mark(command_buffer, 2);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (witness_sr) ObserveSrMarkerInputs(nr, result);
+#endif
     last_result = static_cast<uint32_t>(result);
     SetControlMaskParameters(nr, nullptr, 0, 0, 0);
     slot.control_mask_bound = false;
@@ -4438,6 +4463,17 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     transition(kOriginal, resource_usage::shader_resource);
     dispatch_look(passes - 1u, kOriginal, result_settings[passes - 1u], true, false, false, true, false);
   }
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (witness_sr && recorded_passes == 1) {
+    if (sr_output_marker.after_nr) {
+      barrier(output_image, resource_usage::unordered_access, resource_usage::unordered_access);
+      transition(kOriginal, resource_usage::shader_resource);
+      RecordSrMarker(cmd, views[kOriginal], out.ImageView,
+                     GetFloat(parameters, NVSDK_NGX_Parameter_DLSS_Pre_Exposure, 1.f));
+    }
+    ++sr_output_marker.copies;
+  }
+#endif
   // Make the output's writes visible to what the game records next.
   barrier(output_image, resource_usage::unordered_access, resource_usage::unordered_access);
   RestoreComputeState(cmd);
@@ -4564,6 +4600,10 @@ inline void OnDestroyGameDevice() {
     if (program.handle != 0) device->destroy_pipeline(program);
     program = {};
   }
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (sr_marker_pipeline.handle != 0) device->destroy_pipeline(sr_marker_pipeline);
+  sr_marker_pipeline = {};
+#endif
   if (codec_layout.handle != 0) device->destroy_pipeline_layout(codec_layout);
   codec_layout = {};
   DestroyControlMaskPipeline(device, &native_control_mask_pipeline);

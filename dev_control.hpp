@@ -1025,11 +1025,16 @@ inline Json Execute(const Json& request) {
       return value != request.end() && value->is_number_unsigned() && *value <= UINT32_MAX;
     };
     std::optional<fg_output_marker::Region> origin;
-    if (request.size() == 6 && coordinate("x") && coordinate("y")) {
+    const auto scale = request.find("linear_white_scale");
+    const double white_scale = scale == request.end() ? 1.0 : (scale->is_number() ? scale->get<double>() : 0.0);
+    const auto arm_fields = request.size() - (scale != request.end());
+    if (arm_fields == 6 && coordinate("x") && coordinate("y")) {
       origin = fg_output_marker::Region{.x = request["x"].get<uint32_t>(), .y = request["y"].get<uint32_t>()};
     }
-    const bool valid = action == "arm" ? (request.size() == 4 || origin.has_value()) && (stage == "sr" || stage == "nr")
-                                       : request.size() == 3 && (observing || action == "stop");
+    const bool valid = action == "arm"
+        ? (arm_fields == 4 || origin.has_value()) && (stage == "sr" || stage == "nr")
+            && white_scale >= 1.0 / 4096.0 && white_scale <= 1.0
+        : request.size() == 3 && (observing || action == "stop");
     if (!valid) {
       if (observing) return response;
       return finish();
@@ -1048,7 +1053,8 @@ inline Json Execute(const Json& request) {
         const auto status = sr::Snapshot();
         const auto driver = sr::DriverSnapshot();
         const bool direct11 = status.api == sr::Api::DX11 && stage == "sr";
-        const bool present_nr = stage == "nr" && hook_point.load() == kHookPresent && EffectiveIndependentFgEnabled();
+        const bool present_nr = status.api != sr::Api::VULKAN && stage == "nr"
+            && hook_point.load() == kHookPresent && EffectiveIndependentFgEnabled();
         if (observing) {
           response.update({{"ok", true}, {"status", "observed"}, {"reason", "sr_status"}});
         } else if (action == "stop") {
@@ -1059,7 +1065,7 @@ inline Json Execute(const Json& request) {
         } else if (configuration_busy || window.enabled || (fg_output_marker_window.enabled
             && now - fg_output_marker_window.armed_ns < fg_output_marker_window.MAX_DURATION_NS)) {
           response["reason"] = "configuration_or_marker_busy";
-        } else if (!status.active || status.token == 0 || (status.api != sr::Api::DX12 && status.api != sr::Api::DX11)) {
+        } else if (!status.active || status.token == 0) {
           response["reason"] = "no_active_sr";
         } else if (!direct11 && (!enabled.load() || stack_passes.load() != 1
                    || (hook_point.load() != kHookUpscaled && !present_nr))) {
@@ -1067,7 +1073,7 @@ inline Json Execute(const Json& request) {
         } else if (!present_nr && origin && !origin->Fits(status.output_width, status.output_height)) {
           response["reason"] = "marker_out_of_bounds";
         } else {
-          marker.Arm(status, stage == "nr", now, origin);
+          marker.Arm(status, stage == "nr", now, origin, static_cast<float>(white_scale));
           response.update({{"ok", true}, {"status", "armed"}, {"reason", "marker_requested"}});
         }
         const auto source_name = [](sr::Source source) {
@@ -1095,12 +1101,54 @@ inline Json Execute(const Json& request) {
             {"last_flags", fsr2.last_create_type.load()}, {"resource_stride", fsr2.last_dispatch_type.load()},
             {"dx12_interfaces", diagnostics.dx12_interfaces.load()}, {"compact_contexts", diagnostics.compact_contexts.load()},
             {"dx11_interfaces", sr::fsr2::dx11::internal::backends.counters.created.load()},
+            {"vk_interfaces", sr::fsr2::vk::internal::backends.counters.created.load()},
             {"raw_delta", diagnostics.raw_delta.load()}, {"frame_ms", diagnostics.frame_ms.load()},
             {"named_contexts", diagnostics.named_contexts.load()}, {"unmatched_backends", diagnostics.unmatched_backends.load()},
             {"unknown_layouts", diagnostics.unknown_layouts.load()}, {"callbacks_in_module", diagnostics.callbacks_in_module.load()},
             {"render_width", diagnostics.render_width.load()}, {"render_height", diagnostics.render_height.load()},
             {"jitter_x", diagnostics.jitter_x.load()}, {"jitter_y", diagnostics.jitter_y.load()}});
         response["xess"] = provider_counts(sr::xess::internal::hooks.counters);
+        response["xess_vk"] = provider_counts(sr::xess::vk::internal::hooks.counters);
+        const auto vk = sr::vk_runtime::dev::Snapshot();
+        const auto rejection = [&](const sr::vk_runtime::dev::Rejection& value) {
+          return Json{{"reason", value.reason ? value.reason : ""}, {"source", source_name(value.source)},
+                      {"count", value.count}, {"sdk", value.sdk}, {"render", {value.width, value.height}},
+                      {"output", {value.output_width, value.output_height}}, {"input", value.input},
+                      {"aspects", value.aspects}, {"view_aspects", value.view_aspects},
+                      {"format", value.format}, {"actual_format", value.actual_format},
+                      {"layout", value.layout}, {"tracked_layout", value.tracked_layout}};
+        };
+        auto& rejected = response["vk_rejections"];
+        rejected = {{"sites", Json::array()}};
+        if (vk.count) rejected["last"] = rejection(vk.last);
+        for (size_t i = 0; i < vk.count; ++i) rejected["sites"].push_back(rejection(vk.sites[i]));
+        response["fsr3_dx11"] = {
+            {"interfaces", sr::fsr3::dx11::internal::backends.counters.created.load()},
+            {"combined", provider_counts(sr::fsr3::dx11::internal::Provider<true>::hooks.counters)},
+            {"upscaler", provider_counts(sr::fsr3::dx11::internal::Provider<false>::hooks.counters)}};
+        const auto extent = [](sr::RenderExtent size) {
+          return Json{{"width", size.width}, {"height", size.height}};
+        };
+        for (const auto source : {sr::Source::NATIVE, sr::Source::FFX, sr::Source::XESS}) {
+          const auto query = sr::SizeQuerySnapshot(source);
+          response["size_queries"][source_name(source)] = {
+              {"size_queries", query.size_queries}, {"ratio_queries", query.ratio_queries},
+              {"size_quality", query.size_quality}, {"ratio_quality", query.ratio_quality},
+              {"output", extent(query.output)}, {"original", extent(query.original)}, {"returned", extent(query.returned)},
+              {"original_ratio", query.original_ratio}, {"returned_ratio", query.returned_ratio}};
+        }
+        const auto trace = sr::provider_resolution::dev::Snapshot();
+        auto& discovery = response["ffx_queries"];
+        discovery = {{"ratio_modes", trace.ratio_modes}, {"size_modes", trace.size_modes}, {"first", Json::array()}};
+        for (size_t i = 0; i < trace.count; ++i) {
+          const auto& query = trace.samples[i];
+          discovery["first"].push_back({
+              {"type", query.type}, {"mode", query.mode}, {"quality", query.quality},
+              {"seen_create", query.seen_create}, {"calls", query.calls}, {"thread", query.thread},
+              {"executable", query.executable}, {"status", query.status},
+              {"output", extent(query.output)}, {"original", extent(query.original)}, {"returned", extent(query.returned)},
+              {"original_ratio", query.original_ratio}, {"returned_ratio", query.returned_ratio}});
+        }
         for (const auto* setting : {&kSetUnifiedDlssSr, &kSetDlssSrPreset, &kSetDlssSrQuality}) {
           response["settings"][setting->key] = preset_ui::ReadSetting(setting->key);
         }
@@ -1119,8 +1167,14 @@ inline Json Execute(const Json& request) {
             {"output_width", status.output_width}, {"output_height", status.output_height},
             {"creates", status.creates}, {"evaluations", status.evaluations}, {"successes", status.successes},
             {"last_result", status.last_result}};
+        const auto& runtime = status.runtime;
+        response["sr"]["runtime"] = {
+            {"available", status.active && static_cast<bool>(runtime)}, {"major", runtime.major},
+            {"minor", runtime.minor}, {"patch", runtime.patch}, {"revision", runtime.revision},
+            {"evidence", static_cast<unsigned>(runtime.evidence)}};
         response["driver"] = {
             {"available", driver.available}, {"evaluated", driver.evaluated}, {"ambiguous", driver.ambiguous},
+            {"dll_loaded", driver.dll_loaded}, {"dll_selected", driver.dll_selected},
             {"failed", driver.failed}, {"preset_overridden", driver.preset_overridden},
             {"quality_overridden", driver.quality_overridden}, {"ratio_overridden", driver.ratio_overridden},
             {"dlaa_overridden", driver.dlaa_overridden}, {"preset", driver.preset}, {"quality", driver.quality},
@@ -1134,9 +1188,11 @@ inline Json Execute(const Json& request) {
         response["marker"] = {
             {"request_generation", window.request_generation}, {"enabled", window.enabled}, {"bound", window.bound},
             {"stopped", window.stopped}, {"reason", window.reason}, {"stage", marker.after_nr ? "nr" : "sr"},
-            {"api", marker.token == 0 ? "unknown" : (marker.api == sr::Api::DX11 ? "DX11" : "DX12")},
+            {"api", marker.token == 0 ? "unknown"
+                : (marker.api == sr::Api::DX12 ? "DX12" : (marker.api == sr::Api::DX11 ? "DX11" : "Vulkan"))},
             {"present_nr", marker.at_present}, {"application_color", marker.application_color},
             {"format", static_cast<uint32_t>(marker.format)}, {"hdr_mode", marker.encoding},
+            {"linear_white_scale", marker.linear_white_scale},
             {"sr_capture", marker.capture}, {"epoch", marker.epoch}, {"temporal_sequence", marker.temporal_sequence},
             {"source", marker.token == 0 ? "unknown" : source_name(marker.source)}, {"token", marker.token},
             {"source_generation", window.binding.source_generation}, {"configuration", marker.configuration},

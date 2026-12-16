@@ -260,12 +260,22 @@ inline int Run(const char* project_id_path) {
     context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_LINESTRIP);
     ++native::present_generation;
     const auto prior = sr::Snapshot();
+#if defined(NR_NEXUS_DEV_CONTROL)
+    const auto& counters = sr::fsr3::dx11::internal::Provider<true>::hooks.counters;
+    const auto calls = counters.calls.load(), forwarded = counters.forwarded.load(), replaced = counters.replaced.load();
+#endif
     Check(dispatch(effect, request) == 0, "dispatch through the FSR3 SDK boundary");
     const auto observed = sr::Snapshot();
     std::cout << "D3D11 FSR3 sdk replace=" << replace << " evaluations=" << observed.evaluations - prior.evaluations
               << " successes=" << observed.successes - prior.successes << '\n';
     Check(observed.evaluations == prior.evaluations + replace && observed.successes == prior.successes + replace,
           "exactly one NGX evaluation on takeover and none on pass-through");
+#if defined(NR_NEXUS_DEV_CONTROL)
+    std::cout << "D3D11 FSR3 sdk calls=" << counters.calls - calls << " forwarded=" << counters.forwarded - forwarded
+              << " replaced=" << counters.replaced - replaced << '\n';
+    Check(counters.calls == calls + 1 && counters.forwarded == forwarded + !replace && counters.replaced == replaced + replace,
+          "only one provider owns each SDK dispatch");
+#endif
     if (replace) {
       check_bindings();
       Check(observed.active && observed.api == sr::Api::DX11 && observed.source == sr::Source::FFX

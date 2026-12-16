@@ -1704,7 +1704,7 @@
     "native_ui_alpha_preflight": "UI alpha observation."
   },
   "testCommands": {
-    "sr_output_marker": "Bounded diagnostic SR or NR output marker for downstream image attribution.",
+    "sr_output_marker": "Reads shared SR state, size queries, runtime evidence and provider counters. Only the bounded diagnostic marker writes to SR or NR output for image attribution.",
     "fg_output_marker": "Explicit diagnostic marker injection.",
     "xefg_present_probe": "Test-only XeFG output/controller probe and calibration."
   },
@@ -1729,6 +1729,12 @@
     }
   },
   "diagnosticWrites": {
+    "Vulkan SR output marker": {
+      "file": "sr/dev_output_marker_vk.hpp",
+      "start": "inline bool AdmitSrMarker(",
+      "anchors": ["!marker.window.enabled", "!marker.Admit(", "!marker.Region().Fits(", "cmd->dispatch(roi.width / 8, roi.height / 8, 1);", "inline void ObserveSrMarkerInputs(", "++marker.accepted;"],
+      "forbidden": "\\bsr::(?:ApplySettings|CallCreate|DispatchVk|ObserveEvaluation|RecordSizeQuery|RecordRatioQuery)\\s*\\(|\\bnr->Set\\s*\\("
+    },
     "Native tag inventory": {
       "file": "native_fg_tag_source.hpp",
       "start": "inline void ObserveTags(",
@@ -1782,6 +1788,7 @@
     "present_path.hpp InstallNativePremiseBarrierHooks": "diagnostic",
     "present_path.hpp native_tag_source::ObservePremiseBarrierCall": "diagnostic",
     "present_path.hpp native_tag_source::ObservePremiseCopy": "diagnostic",
-    "present_path.hpp native_tag_source::ObservePremiseEvent": "diagnostic"
+    "present_path.hpp native_tag_source::ObservePremiseEvent": "diagnostic",
+    "vulkan_path.hpp ObserveSrMarkerInputs": "test"
   }
 }

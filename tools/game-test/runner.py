@@ -565,27 +565,35 @@ class Session:
                        diagnostics=getattr(error, 'diagnostics', None))
             raise
 
-    def refresh_startup_window(self):
-        """Rebind a recreated startup HWND only while process identity is unchanged."""
+    def refresh_startup_window(self, *, require_title=False):
+        """Wait for the owned window, rebinding only after its HWND is destroyed."""
         previous = self.window
         if not previous or not desktop.same_process(previous):
             raise RuntimeError('unexpected_exit')
-        if desktop.window_alive(previous):
+        alive = desktop.window_alive(previous)
+        if alive and (not require_title or previous.get('title', '').strip()):
             return True
-        if desktop.window_exists(previous['hwnd']):
+        if not alive and desktop.window_exists(previous['hwnd']):
             raise RuntimeError('Target startup window identity changed')
+        # Witcher can expose a transparent, untitled startup window. Its title
+        # can appear in place or the game can replace the HWND altogether.
         candidates = [window for window in desktop.windows(self.cfg['executable'])
-                      if window['hwnd'] != previous['hwnd']
+                      if (alive or window['hwnd'] != previous['hwnd'])
                       and window['pid'] == previous['pid']
                       and window['created'] == previous['created']
                       and window['path'] == previous['path']]
-        if len(candidates) != 1 or not desktop.window_alive(candidates[0]):
+        if len(candidates) != 1:
             return False
-        if desktop.window_exists(previous['hwnd']):
+        candidate = candidates[0]
+        if ((alive and candidate['hwnd'] != previous['hwnd'])
+                or (require_title and not candidate.get('title', '').strip())
+                or not desktop.window_alive(candidate)):
+            return False
+        if not alive and desktop.window_exists(previous['hwnd']):
             raise RuntimeError('Target startup window identity changed')
-        self.window = previous | candidates[0]
+        self.window = previous | candidate
         dump(self.out / 'owned-process.json', self.window)
-        self.event('startup_window_rebound', previous_hwnd=previous['hwnd'],
+        self.event('startup_window_titled' if alive else 'startup_window_rebound', previous_hwnd=previous['hwnd'],
                    hwnd=self.window['hwnd'], pid=self.window['pid'],
                    created=self.window['created'])
         return True
@@ -796,7 +804,7 @@ class Session:
         last_skip = 0
         startup_observation = script_startup and self.ui_state == 'starting'
         while time.monotonic() < deadline:
-            if startup_observation and not self.refresh_startup_window():
+            if startup_observation and not self.refresh_startup_window(require_title=True):
                 time.sleep(.25)
                 continue
             try:

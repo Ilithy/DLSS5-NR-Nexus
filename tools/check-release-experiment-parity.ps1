@@ -452,7 +452,7 @@ function Get-ReleaseParityRegistration([string]$SourceRoot, [switch]$AllowPendin
     }
 
     $macroSites = @{}
-    $adapterFiles = @('addon.cpp','d3d11_bridge.hpp','dlssnr.hpp','fg_native.hpp','fg_native_options.hpp','fg_xefg.hpp','present_path.hpp')
+    $adapterFiles = @('addon.cpp','d3d11_bridge.hpp','dlssnr.hpp','fg_native.hpp','fg_native_options.hpp','fg_xefg.hpp','present_path.hpp','vulkan_path.hpp')
     $registrations = '\b((?:\w+::)*(?:[rR]egister(?:_event|\w+)|unregister_event|(?:Configure|Install|Uninstall|Attach|Detach)\w+))(?=\s*(?:<[^;]+?>)?\s*\()'
     $adapterProducers = '\b((?:\w+::)*(?:Forget|Observe|Publish|Track)\w+)(?=\s*(?:<[^;]+?>)?\s*\()'
     $productionFiles = @(Get-ChildItem -LiteralPath $SourceRoot -File | Where-Object Extension -in @('.cpp','.hpp') | ForEach-Object Name)

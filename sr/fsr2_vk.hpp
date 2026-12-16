@@ -56,6 +56,7 @@ int32_t GetInterface(abi::Interface* output, void* scratch, size_t bytes,
       || std::ranges::find(table.callbacks, 0u) != table.callbacks.end()) {
     return result;
   }
+  backends.Count(&ProviderCounters::created);
   try {
     interfaces.insert_or_assign(key, Backend{table.callbacks, bytes, {physical, proc, call.slot.dispatch}, call.slot.retire});
   } catch (...) {

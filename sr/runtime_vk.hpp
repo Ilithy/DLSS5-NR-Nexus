@@ -7,6 +7,7 @@
 #include <list>
 #include <memory>
 
+#include "dev_dispatch_vk.hpp"
 #include "frame_vk.hpp"
 #include "policy.hpp"
 #include "../temporal/native_dlaa_vulkan.hpp"
@@ -22,6 +23,9 @@ using Proof = owner::GuideSubmitProof;
 
 inline DispatchResult Bypass([[maybe_unused]] const FrameVk& frame, [[maybe_unused]] const char* reason,
                              [[maybe_unused]] uint32_t sdk = 0) noexcept {
+#if defined(NR_NEXUS_DEV_CONTROL)
+  dev::Rejected(frame, {.reason = reason, .sdk = sdk});
+#endif
   return DispatchResult::BYPASS;
 }
 
@@ -116,6 +120,9 @@ struct Images {
   uint32_t count = 0;
   VkImage read_only_depth = VK_NULL_HANDLE;
   VkMemoryBarrier depth_access{};
+#if defined(NR_NEXUS_DEV_CONTROL)
+  dev::Rejection rejection{.reason = "image_functions"};
+#endif
 
   bool PrepareBarrier(const ResourceVk& input, VkFormat format, VkImageSubresourceRange range,
                       VkImageLayout layout, bool output) {
@@ -125,10 +132,16 @@ struct Images {
     VkImageAspectFlags proven = 0;
     if (const auto found = shadow->image_states.find(image); found != shadow->image_states.end()) {
       const auto& state = found->second;
+#if defined(NR_NEXUS_DEV_CONTROL)
+      rejection.tracked_layout = static_cast<int>(state.layout);
+#endif
       if (state.ownership_transfer || state.layout != input.layout
           || (state.aspects && (state.aspects & range.aspectMask) != range.aspectMask)) return false;
       proven = state.aspects;
     } else if (stencil && ended.image == input.image) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+      rejection.tracked_layout = static_cast<int>(ended.state.layout);
+#endif
       if (ended.state.layout != input.layout) return false;
       proven = ended.state.aspects;
     }
@@ -175,6 +188,9 @@ struct Images {
         const auto& range = actual.range;
         if (actual.image != input.image || actual.format != format || range.baseMipLevel || range.baseArrayLayer) return false;
         aspects = range.aspectMask;
+#if defined(NR_NEXUS_DEV_CONTROL)
+        rejection.view_aspects = aspects;
+#endif
         if (aspects != both) return aspects == depth;
       }
     }
@@ -185,6 +201,10 @@ struct Images {
 
   bool Add(const ResourceVk& input, Input kind, uint32_t width, uint32_t height, native_dlaa::ImageVk* target) {
     using namespace reshade::api;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    rejection = {.reason = "image_extent_or_usage", .aspects = input.range.aspectMask, .input = static_cast<int>(kind),
+                 .format = static_cast<int>(input.format), .layout = static_cast<int>(input.layout)};
+#endif
     if (input.image == VK_NULL_HANDLE) {
       return input.view == VK_NULL_HANDLE && (kind == Input::EXPOSURE || kind == Input::BIAS);
     }
@@ -207,6 +227,10 @@ struct Images {
         || uint64_t(input.x) + width > desc.texture.width || uint64_t(input.y) + height > desc.texture.height
         || (kind == Input::EXPOSURE && (input.x != 0 || input.y != 0))) return false;
     auto format = NativeFormat(desc.texture.format);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    rejection.reason = "image_view";
+    rejection.actual_format = static_cast<int>(format);
+#endif
     if (input.view != VK_NULL_HANDLE) {
       const auto view = resource_view{reinterpret_cast<uint64_t>(input.view)};
       if (device->get_resource_from_view(view).handle != image.handle) return false;
@@ -216,22 +240,35 @@ struct Images {
           || (actual.texture.layer_count != 1 && actual.texture.layer_count != UINT32_MAX)) return false;
       format = NativeFormat(actual.format);
     }
+#if defined(NR_NEXUS_DEV_CONTROL)
+    rejection.reason = "image_format";
+    rejection.actual_format = static_cast<int>(format);
+#endif
     if (!Accepts(kind, format) || (input.format != VK_FORMAT_UNDEFINED && input.format != format)) return false;
     const bool stencil = format == VK_FORMAT_D24_UNORM_S8_UINT || format == VK_FORMAT_D32_SFLOAT_S8_UINT;
     const bool depth = stencil || format == VK_FORMAT_D16_UNORM || format == VK_FORMAT_D32_SFLOAT
                        || format == VK_FORMAT_X8_D24_UNORM_PACK32;
     const VkImageAspectFlags aspect = depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
     auto view = input.view;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    rejection.reason = "image_aspect";
+#endif
     if (depth) {
       if (!SelectDepthView(input, format, view)) return false;
     } else if (input.range.aspectMask != 0 && input.range.aspectMask != aspect) {
       return false;
     }
+#if defined(NR_NEXUS_DEV_CONTROL)
+    rejection.reason = "image_layout";
+#endif
     if (!KnownLayout(input.layout, depth)) return false;
     const VkImageSubresourceRange range{aspect, 0, 1, 0, 1};
     const auto layout = output ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     if (!PrepareBarrier(input, format, range, layout, output)) return false;
     if (view == VK_NULL_HANDLE) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+      rejection.reason = "image_view_create";
+#endif
       const VkImageViewCreateInfo info{.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = input.image,
                                        .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = format, .subresourceRange = range};
       if (create(recording.device, &info, nullptr, &view) != VK_SUCCESS || view == VK_NULL_HANDLE) return false;
@@ -508,6 +545,9 @@ inline DispatchResult RecordVk(const FrameVk& input, const std::shared_ptr<nativ
     auto recording = std::make_unique<Recording>();
     Images images{.recording = *recording, .list = list, .shadow = owner::Shadow(list)};
     if (!images.Prepare(input, *runtime)) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+      dev::Rejected(input, images.rejection);
+#endif
       return DispatchResult::BYPASS;
     }
     if (!stream->dlss) {

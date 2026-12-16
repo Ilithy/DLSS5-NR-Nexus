@@ -89,6 +89,7 @@ int32_t Create(VkInstance instance, VkPhysicalDevice physical, VkDevice device, 
     return result;
   }
   if (previous.active) previous.retire(Source::XESS, key);
+  hooks.Count(&ProviderCounters::created);
   return result;
 }
 
@@ -174,10 +175,13 @@ int32_t Execute(void* context, VkCommandBuffer commands, const Execution* input)
   if (!original) return sdk::ERROR_UNKNOWN;
   const ProviderCallScope scope;
   if (!call.ready || scope.nested) return original(context, commands, input);
+  hooks.Count(&ProviderCounters::calls);
   const auto key = reinterpret_cast<uintptr_t>(context);
   Context entry{};
   if (!context || !input || !commands || !contexts.if_contains(key, [&](const auto& pair) { entry = pair.second; })
       || !entry.initialized || entry.history.generation != slot.generation) {
+    hooks.Count(&ProviderCounters::unknown_context);
+    hooks.Count(&ProviderCounters::forwarded);
     return original(context, commands, input);
   }
   const auto update = [&](DispatchResult result, bool active) {
@@ -189,6 +193,7 @@ int32_t Execute(void* context, VkCommandBuffer commands, const Execution* input)
     });
   };
   const auto fallback = [&] {
+    hooks.Count(&ProviderCounters::forwarded);
     if (entry.history.last == DispatchResult::BYPASS) return original(context, commands, input);
     auto restart = *input;
     restart.reset = 1;
@@ -206,13 +211,16 @@ int32_t Execute(void* context, VkCommandBuffer commands, const Execution* input)
   if (!slot.enabled()) return fallback();
   sdk::Scales scales;
   if (!scales.Read(context, slot.optional.data(), entry.history.flags, input->render, entry.history.output)) {
+    hooks.Count(&ProviderCounters::unknown_context);
     return fallback();
   }
   FrameVk frame{.source = Source::XESS, .context = key, .command_buffer = commands, .device = entry.device,
                 .physical_device = entry.physical, .instance = entry.instance, .get_device_proc_addr = entry.proc};
   if (!Map(*input, scales, entry.history, &frame)) {
+    hooks.Count(&ProviderCounters::invalid_input);
     return fallback();
   }
+  hooks.Count(&ProviderCounters::attempted);
   const auto result = slot.dispatch(frame);
   if (result == DispatchResult::BYPASS) {
     // The runtime may have allocated a session before declining this
@@ -221,6 +229,7 @@ int32_t Execute(void* context, VkCommandBuffer commands, const Execution* input)
     return fallback();
   }
   update(result, true);
+  hooks.Count(result == DispatchResult::SUCCESS ? &ProviderCounters::replaced : &ProviderCounters::failed);
   return result == DispatchResult::SUCCESS ? 0 : sdk::ERROR_UNKNOWN;
 }
 }  // namespace internal

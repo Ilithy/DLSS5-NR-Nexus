@@ -2,11 +2,14 @@
 #pragma once
 
 #include <windows.h>
+#include <psapi.h>
 
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <filesystem>
 #include <memory>
+#include <vector>
 
 namespace renodx::addons::dlss5::temporal_backend::sl_game {
 
@@ -19,8 +22,34 @@ inline constexpr std::array<const wchar_t*, COUNT> NAMES{
 
 struct Bindings final {
   std::array<HMODULE, COUNT> images{};
-  Bindings() noexcept {
-    for (size_t i = 0; i < COUNT; ++i) GetModuleHandleExW(0, NAMES[i], &images[i]);
+  explicit Bindings(const std::filesystem::path& output) {
+    // A destroyed swapchain does not imply that the interposer was
+    // unmapped. Windows may return our own image for a basename even
+    // after the game has loaded a different one from its directory.
+    std::array<HMODULE, COUNT> own{};
+    for (size_t i = 0; i < COUNT; ++i) own[i] = GetModuleHandleW((output / NAMES[i]).c_str());
+    std::vector<HMODULE> loaded;
+    if (own[INTERPOSER]) {
+      DWORD bytes = 0;
+      if (EnumProcessModules(GetCurrentProcess(), nullptr, 0, &bytes)) {
+        loaded.resize(bytes / sizeof(HMODULE));
+        if (!EnumProcessModules(GetCurrentProcess(), loaded.data(), bytes, &bytes)) loaded.clear();
+        if (bytes / sizeof(HMODULE) < loaded.size()) loaded.resize(bytes / sizeof(HMODULE));
+      }
+    }
+    for (size_t i = 0; i < COUNT; ++i) {
+      if (!own[i]) {
+        GetModuleHandleExW(0, NAMES[i], &images[i]);
+        continue;
+      }
+      for (auto other : loaded) {
+        if (!other || other == own[i]) continue;
+        wchar_t name[MAX_PATH]{};
+        if (!GetModuleBaseNameW(GetCurrentProcess(), other, name, MAX_PATH) || _wcsicmp(name, NAMES[i])) continue;
+        if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                reinterpret_cast<LPCWSTR>(other), &images[i])) break;
+      }
+    }
   }
   ~Bindings() {
     for (auto image : images) {

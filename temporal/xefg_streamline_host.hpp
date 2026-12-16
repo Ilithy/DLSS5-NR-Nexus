@@ -115,7 +115,8 @@ class Host {
                  const DXGI_SWAP_CHAIN_DESC1* description, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fullscreen,
                  IDXGIOutput* restrict_output, IDXGISwapChain1** output,
                  sl::PFun_LogMessageCallback* logger = nullptr, bool allow_game = false,
-                 ID3D12Device* game_recording_device = nullptr) noexcept {
+                 ID3D12Device* game_recording_device = nullptr,
+                 bool (*prepare_game_reflex)() = nullptr) noexcept {
     if (output == nullptr) return E_POINTER;
     *output = nullptr;
     if (!directory.is_absolute() || factory == nullptr || queue == nullptr || window == nullptr || description == nullptr
@@ -129,12 +130,17 @@ class Host {
     };
     reserved_ = true;
     try {
-      const auto game = std::make_shared<sl_game::Bindings>();
+      const auto game = std::make_shared<sl_game::Bindings>(directory);
       const auto interposer = game->images[sl_game::INTERPOSER];
+      // A game can load just its interposer (or an unrelated SL plugin)
+      // after the first swapchain. Resolve the active feature images by
+      // their entry points below; a named sl.common DLL is not mandatory.
       if (std::ranges::any_of(game->images, [](HMODULE module) { return module != nullptr; })
-          && (!allow_game || interposer == nullptr || game->images[sl_game::COMMON] == nullptr
+          && (!allow_game || interposer == nullptr
               || !GetProcAddress(interposer, "slGetFeatureFunction"))) return fail(DXGI_ERROR_NOT_CURRENTLY_AVAILABLE);
       sl_game::game.store(game, std::memory_order_release);
+      stage_ = "game_reflex";
+      if (prepare_game_reflex && !prepare_game_reflex()) return fail(DXGI_ERROR_UNSUPPORTED);
       game_reflex_ = game->images[sl_game::REFLEX] != nullptr;
       game_interposer_.store(interposer != nullptr, std::memory_order_release);
       stage_ = "queue_device";

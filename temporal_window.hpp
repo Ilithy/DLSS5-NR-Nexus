@@ -3526,7 +3526,6 @@ class NexusStreamlineSession final : public temporal_backend::standalone_xefg::s
           return value;
         } : nullptr);
         const bool dlss_mfg = independent_dxgi_backend.load(std::memory_order_relaxed) == kDlssMfgEngine;
-        if (dlss_mfg && !fg::native_options::PrepareOutputReflex()) return DXGI_ERROR_UNSUPPORTED;
         sl::PFun_LogMessageCallback* report = nullptr;
 #if defined(NR_NEXUS_DEV_CONTROL)
         report = +[](sl::LogType level, const char* message) {
@@ -3539,7 +3538,7 @@ class NexusStreamlineSession final : public temporal_backend::standalone_xefg::s
         };
 #endif
         const auto result = host.Create(directory_, factory, queue, window, description, fullscreen, restrict_output, &proxy,
-            report, dlss_mfg, recording.Get());
+            report, dlss_mfg, recording.Get(), dlss_mfg ? &fg::native_options::PrepareOutputReflex : nullptr);
         if (FAILED(result)) {
 #if defined(NR_NEXUS_DEV_CONTROL)
           Log(reshade::log::level::warning, std::string("Streamline output creation failed at ")

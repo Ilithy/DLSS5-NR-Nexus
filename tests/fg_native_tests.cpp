@@ -4067,6 +4067,21 @@ int RunNativeOptionsResumeTest(bool delayed_options) {
       hooks::HookedGameReflexOptions(request);
       hooks::HookedGameReflexSleep(FakeFrameToken{6});
       Check(native_mode == ReflexMode::eOff && waits == 6, "honor the game's Reflex Off");
+      namespace clock = renodx::addons::dlss5::temporal_backend::sl_game;
+      substitutions.Atomic(&clock::output_reflex);
+      substitutions.Atomic(&clock::game_limit_us);
+      substitutions.Atomic(&clock::game_boost);
+      request.mode = ReflexMode::eLowLatencyWithBoost;
+      request.frameLimitUs = 8621;
+      hooks::HookedGameReflexOptions(request);
+      const auto before = statistics;
+      clock::output_reflex.store(true);
+      hooks::HookedGameReflexSleep(FakeFrameToken{7});
+      Check(clock::game_boost.load() && clock::game_limit_us.load() == 8621 && statistics == before && waits == 6,
+            "private DLSS-G keeps Boost and cap without an extra game Reflex or XeLL wait");
+      clock::output_reflex.store(false);
+      hooks::HookedGameReflexSleep(FakeFrameToken{8});
+      Check(statistics == before + 1 && waits == 6, "return Sleep to the game after private output stops");
       reflex::target.Unbind(&ids);
       route.Configure(input::Source::NEXUS);
       std::cout << "NR_RELEASE_PARITY native-fg-input reflex wait=single token=matched stats=retained native=restored\n";

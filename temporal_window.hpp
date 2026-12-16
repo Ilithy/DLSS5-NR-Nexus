@@ -3374,7 +3374,8 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
     inputs->depth.state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     inputs->motion_scale_x = static_cast<float>(color.Width);
     inputs->motion_scale_y = static_cast<float>(color.Height);
-    if (converted && input.lease.source == fg::input::Source::DLSS_G
+    if (converted && independent_dxgi_backend.load(std::memory_order_relaxed) != kDlssMfgEngine
+        && input.lease.source == fg::input::Source::DLSS_G
         && fg::native_reflex::active.load(std::memory_order_acquire) && input.lease == fg::input::route.Current()) {
       inputs->reflex_input = input.lease;
       inputs->reflex_token = static_cast<uint32_t>(input.token);
@@ -3499,6 +3500,8 @@ class NexusStreamlineSession final : public temporal_backend::standalone_xefg::s
       Microsoft::WRL::ComPtr<IDXGISwapChain1> proxy;
       {
         temporal_dxgi::InternalCreationScope creation(restrict_output);
+        const bool dlss_mfg = independent_dxgi_backend.load(std::memory_order_relaxed) == kDlssMfgEngine;
+        if (dlss_mfg && !fg::native_options::PrepareOutputReflex()) return DXGI_ERROR_UNSUPPORTED;
         sl::PFun_LogMessageCallback* report = nullptr;
 #if defined(NR_NEXUS_DEV_CONTROL)
         report = +[](sl::LogType level, const char* message) {
@@ -3511,7 +3514,7 @@ class NexusStreamlineSession final : public temporal_backend::standalone_xefg::s
         };
 #endif
         const auto result = host.Create(directory_, factory, queue, window, description, fullscreen, restrict_output, &proxy,
-            report, independent_dxgi_backend.load(std::memory_order_relaxed) == kDlssMfgEngine);
+            report, dlss_mfg);
         if (FAILED(result)) return result;
       }
       // slSetD3DDevice loads the NGX core. No feature has been enabled yet.

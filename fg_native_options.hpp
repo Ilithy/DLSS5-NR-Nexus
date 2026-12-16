@@ -212,6 +212,8 @@ static sl::Result HookedGameReflexOptions(const sl::ReflexOptions& options) {
     result = reflex_sleep.options(options);
   }
   if (result == sl::Result::eOk) {
+    temporal_backend::sl_game::game_limit_us.store(options.frameLimitUs, std::memory_order_release);
+    temporal_backend::sl_game::game_boost.store(options.mode == sl::ReflexMode::eLowLatencyWithBoost, std::memory_order_release);
     if (transferable) {
       reflex_sleep.requested = options;
     } else {
@@ -234,6 +236,18 @@ static sl::Result HookedGameReflexSleep(const sl::FrameToken& frame) {
   using native_reflex::WaitResult;
   std::lock_guard lock(reflex_sleep.mutex);
   const auto token = static_cast<uint32_t>(frame);
+  if (temporal_backend::sl_game::output_reflex.load(std::memory_order_acquire)) {
+    // The physical writer starts the next interval before returning from
+    // Present. The game's own PCL markers continue to identify its input.
+#if defined(NR_NEXUS_DEV_CONTROL)
+    namespace trace = temporal_backend::xefg_stage_timing;
+    if (trace::Enabled()) {
+      TraceLoggingWrite(trace::Provider(), "NativeFgOutputReflex", TraceLoggingLevel(5),
+          TraceLoggingUInt32(token, "FrameToken"));
+    }
+#endif
+    return sl::Result::eOk;
+  }
   const auto wait = !stopped.load(std::memory_order_acquire) && reflex_sleep.options != nullptr && reflex_sleep.requested
                       ? native_reflex::target.Sleep(token, &YieldReflexSleep) : WaitResult::ORIGINAL;
   if (wait == WaitResult::ORIGINAL) RestoreReflexSleep();
@@ -848,12 +862,13 @@ inline void* FindLatencyEntry(HMODULE plugin, const char* name) {
   return InPluginImage(plugin, size, entry) ? entry : nullptr;
 }
 
-inline void PollReflexTranslation() {
-  if (!native_reflex::active.load(std::memory_order_acquire) || input::route.Selected() != input::Source::DLSS_G
-      || stopped.load(std::memory_order_acquire)) return;
+inline void PollReflexTranslation(bool output = false) {
+  if (stopped.load(std::memory_order_acquire)) return;
+  if (!output && (!native_reflex::active.load(std::memory_order_acquire)
+                  || input::route.Selected() != input::Source::DLSS_G)) return;
   if (reflex_sleep.options != nullptr && reflex_sleep.sleep != nullptr && pcl_marker.installed) return;
   const auto now = NowNs();
-  if (now < reflex_sleep.next_probe_ns) return;
+  if (!output && now < reflex_sleep.next_probe_ns) return;
   reflex_sleep.next_probe_ns = now + 1'000'000'000;
   if (reflex_sleep.options == nullptr && reflex_sleep.sleep == nullptr) {
     HMODULE module = nullptr;
@@ -975,6 +990,13 @@ inline OptionsImage FindCreateProvider(uint64_t generation) {
   return selected;
 }
 }  // namespace internal
+
+inline bool PrepareOutputReflex() {
+  if (!temporal_backend::sl_game::Lookup(temporal_backend::sl_game::REFLEX)) return true;
+  std::lock_guard lock(internal::state.mutex);
+  internal::PollReflexTranslation(true);
+  return internal::reflex_sleep.sleep != nullptr && internal::reflex_sleep.options != nullptr;
+}
 
 // Call outside DllMain and without the host's runtime lock: discovery takes
 // the loader lock, and AttachAll owns the existing Detours transaction lock.

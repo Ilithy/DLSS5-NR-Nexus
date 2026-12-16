@@ -5,6 +5,7 @@
 
 #include <array>
 #include <atomic>
+#include <cstdint>
 #include <memory>
 
 namespace renodx::addons::dlss5::temporal_backend::sl_game {
@@ -31,6 +32,13 @@ struct Bindings final {
 };
 
 inline std::atomic<std::shared_ptr<const Bindings>> game;
+
+// The private DLSS-G plugin checks Sleep against its own frame tokens. A
+// game's Reflex Sleep is not visible on that clock, even on the same GPU.
+// Preserve the game limiter and Boost when the output host takes the wait.
+inline std::atomic_bool output_reflex{false};
+inline std::atomic_uint32_t game_limit_us{0};
+inline std::atomic_bool game_boost{false};
 
 inline HMODULE Lookup(Module which) noexcept {
   const auto source = game.load(std::memory_order_acquire);

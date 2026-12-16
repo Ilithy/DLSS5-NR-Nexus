@@ -256,7 +256,7 @@ class Host {
       if (intervals_[next_slot_].busy) return S_FALSE;
       if (SetReflex(true) != sl::Result::eOk) return E_FAIL;
       if (ReserveInterval(epoch, sequence, &interval) != sl::Result::eOk) return E_FAIL;
-      interval->before_input = before_input && !game_reflex_;
+      interval->before_input = before_input;
     }
     const auto result = StartInterval(interval);
     std::lock_guard lock(intervals_mutex_);
@@ -576,6 +576,7 @@ class Host {
     std::unique_lock lifetime(lifetime_);
     if (!reserved_) return S_OK;
     auto hr = ReleasePacing();
+    if (game_reflex_) sl_game::output_reflex.store(false, std::memory_order_release);
     factory_.Reset();
     if (initialized_) {
       const auto result = shutdown_();
@@ -602,17 +603,19 @@ class Host {
 
  private:
   sl::Result SetReflex(bool enabled) noexcept {
-    if (reflex_enabled_ == enabled) return sl::Result::eOk;
-    // Keep the game's Reflex policy and its existing input wait (including
-    // Reflex-to-XeLL). The output host still needs its own frame tokens.
-    if (game_reflex_) {
-      reflex_enabled_ = enabled;
-      return sl::Result::eOk;
-    }
+    const auto limit = enabled && game_reflex_ ? sl_game::game_limit_us.load(std::memory_order_acquire) : 0u;
+    const auto boost = enabled && game_reflex_ && sl_game::game_boost.load(std::memory_order_acquire);
+    if (reflex_enabled_ == enabled && limit == limit_us_ && boost == boost_) return sl::Result::eOk;
     sl::ReflexOptions options{};
-    options.mode = (enabled ? sl::ReflexMode::eLowLatency : sl::ReflexMode::eOff);
+    options.mode = enabled ? (boost ? sl::ReflexMode::eLowLatencyWithBoost : sl::ReflexMode::eLowLatency) : sl::ReflexMode::eOff;
+    options.frameLimitUs = limit;
     const auto result = reflex_options_(options);
-    if (result == sl::Result::eOk) reflex_enabled_ = enabled;
+    if (result == sl::Result::eOk) {
+      reflex_enabled_ = enabled;
+      boost_ = boost;
+      limit_us_ = limit;
+      if (game_reflex_) sl_game::output_reflex.store(enabled, std::memory_order_release);
+    }
     return result;
   }
 
@@ -681,10 +684,6 @@ class Host {
 
   sl::Result StartInterval(Interval* interval) const noexcept {
     if (interval->simulation_start.has_value()) return *interval->simulation_start;
-    if (game_reflex_) {
-      interval->simulation_start = marker_(sl::PCLMarker::eSimulationStart, *interval->token);
-      return *interval->simulation_start;
-    }
 #if defined(NR_NEXUS_DEV_CONTROL)
     interval->sleep_begin_qpc = static_cast<int64_t>(xefg_stage_timing::Qpc());
 #endif
@@ -721,7 +720,8 @@ class Host {
 
   static inline std::atomic_bool owned_{false};
   static inline std::atomic_bool game_interposer_{false};
-  bool game_reflex_ = false;
+  bool game_reflex_ = false, boost_ = false;
+  uint32_t limit_us_ = 0;
   static inline std::atomic<ID3D12Device*> ngx_device_{nullptr};
   HMODULE module_ = nullptr;
   ComPtr<ID3D12Device> device_;

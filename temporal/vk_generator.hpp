@@ -38,6 +38,37 @@ struct Generated {
 #endif
 };
 
+// Read the actual post-effects source, then return its layout to the WSI
+// owner. The consuming DIRECT queue waits on this submission's shared fence.
+inline void ExportPresentedColor(VkCommandBuffer commands, PFN_vkCmdPipelineBarrier barrier,
+    PFN_vkCmdCopyImageToBuffer image_to_buffer, uint32_t queue_family, DXGI_FORMAT format,
+    const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& footprint, const Source& source, SharedBuffer* input) {
+  const VkImageSubresourceRange subresource{.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .levelCount = 1, .layerCount = 1};
+  VkImageMemoryBarrier image{.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+      .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+      .oldLayout = source.layout, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+      .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .image = source.color, .subresourceRange = subresource};
+  VkBufferMemoryBarrier memory{.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+      .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL,
+      .dstQueueFamilyIndex = queue_family, .buffer = input->buffer, .size = input->bytes};
+  barrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+      0, 0, nullptr, 1, &memory, 1, &image);
+  const uint32_t pixel_bytes = (format == DXGI_FORMAT_R16G16B16A16_FLOAT ? 8u : 4u);
+  const VkBufferImageCopy region{.bufferRowLength = footprint.Footprint.RowPitch / pixel_bytes,
+      .bufferImageHeight = source.extent.height, .imageSubresource = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .layerCount = 1},
+      .imageExtent = {source.extent.width, source.extent.height, 1}};
+  image_to_buffer(commands, source.color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, input->buffer, 1, &region);
+  std::swap(image.oldLayout, image.newLayout);
+  image.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+  image.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT;
+  memory.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+  memory.dstAccessMask = 0;
+  std::swap(memory.srcQueueFamilyIndex, memory.dstQueueFamilyIndex);
+  barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+      0, 0, nullptr, 1, &memory, 1, &image);
+}
+
 struct Generator {
   Estimator* estimator = nullptr;
   GeneratorApi api;
@@ -161,30 +192,8 @@ struct Generator {
       const VkCommandBufferBeginInfo begin{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
           .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
       if (estimator->reset(slot.export_commands, 0) != VK_SUCCESS || estimator->begin(slot.export_commands, &begin) != VK_SUCCESS) return pending;
-      const VkImageSubresourceRange subresource{.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .levelCount = 1, .layerCount = 1};
-      VkImageMemoryBarrier image{.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-          .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
-          .oldLayout = source.layout, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-          .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-          .image = source.color, .subresourceRange = subresource};
-      VkBufferMemoryBarrier memory{.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
-          .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL,
-          .dstQueueFamilyIndex = estimator->queue_family, .buffer = input->buffer, .size = input->bytes};
-      estimator->barrier(slot.export_commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-          0, 0, nullptr, 1, &memory, 1, &image);
-      const uint32_t pixel_bytes = (estimator->dx12_format == DXGI_FORMAT_R16G16B16A16_FLOAT ? 8u : 4u);
-      const VkBufferImageCopy region{.bufferRowLength = estimator->source_footprint.Footprint.RowPitch / pixel_bytes,
-          .bufferImageHeight = source.extent.height, .imageSubresource = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .layerCount = 1},
-          .imageExtent = {source.extent.width, source.extent.height, 1}};
-      estimator->image_to_buffer(slot.export_commands, source.color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, input->buffer, 1, &region);
-      std::swap(image.oldLayout, image.newLayout);
-      image.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-      image.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT;
-      memory.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-      memory.dstAccessMask = 0;
-      std::swap(memory.srcQueueFamilyIndex, memory.dstQueueFamilyIndex);
-      estimator->barrier(slot.export_commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-          0, 0, nullptr, 1, &memory, 1, &image);
+      ExportPresentedColor(slot.export_commands, estimator->barrier, estimator->image_to_buffer,
+          estimator->queue_family, estimator->dx12_format, estimator->source_footprint, source, input);
       if (estimator->end(slot.export_commands) != VK_SUCCESS) return pending;
       const VkD3D12FenceSubmitInfoKHR values{.sType = VK_STRUCTURE_TYPE_D3D12_FENCE_SUBMIT_INFO_KHR,
           .signalSemaphoreValuesCount = 1, .pSignalSemaphoreValues = &value};

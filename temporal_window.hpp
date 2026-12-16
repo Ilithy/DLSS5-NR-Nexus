@@ -3707,7 +3707,7 @@ inline void FinishStreamlineGameRelease(bool released) noexcept {
   }
 }
 
-template <bool DeviceScoped>
+template <bool DeviceScoped, temporal_backend::standalone_xefg_present::ResolveInputs Resolve = &ResolveStandaloneXeFGInputs>
 inline temporal_backend::WindowResult CreateStandaloneDlssMfg(
     const temporal_backend::CreateWindowDx12* info, void** owner, IDXGISwapChain4** output) noexcept {
   using namespace temporal_backend;
@@ -3719,7 +3719,7 @@ inline temporal_backend::WindowResult CreateStandaloneDlssMfg(
   try {
     if (!fg::PinRuntimeCallback()) return WindowResult::FAILED;
     auto session = NexusStreamlineSession::Acquire(info->library_path, info->queue, true, DeviceScoped);
-    auto window = std::make_unique<dlss_mfg::Window>(session, &ResolveStandaloneXeFGInputs,
+    auto window = std::make_unique<dlss_mfg::Window>(session, Resolve,
         dlss_mfg_startup.load(std::memory_order_acquire).multiplier - 1);
     auto native = *info;
     renodx::utils::directx::NativeFromReShadeProxy(&native.queue);
@@ -3763,7 +3763,8 @@ inline temporal_backend::WindowResult PrepareStandaloneXeFGWindow(
 inline temporal_backend::WindowResult CreateStandaloneXeFG(
     const temporal_backend::CreateWindowDx12* window, void** owner, IDXGISwapChain4** output,
     StandaloneXeFGHandoff handoff,
-    temporal_backend::standalone_xefg_output::BridgeCopyOrder* dx11_copy_order = nullptr) noexcept {
+    temporal_backend::standalone_xefg_output::BridgeCopyOrder* dx11_copy_order = nullptr,
+    temporal_backend::standalone_xefg_present::ResolveInputs resolve = &ResolveStandaloneXeFGInputs) noexcept {
   using namespace temporal_backend;
   const bool managed_handoff = handoff == StandaloneXeFGHandoff::DX11 || handoff == StandaloneXeFGHandoff::DX12;
   const bool dx11 = handoff == StandaloneXeFGHandoff::DX11 || handoff == StandaloneXeFGHandoff::DX11_LEGACY;
@@ -3816,7 +3817,7 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
                   },
                   .tensor_fatbin = (tensor ? frame_generation_path.parent_path() / L"xefg_cuda_layers.fatbin"
                                            : std::filesystem::path{})},
-         .resolve = &ResolveStandaloneXeFGInputs, .retirement_failure = &RetainStandaloneXeFGRetirement,
+         .resolve = resolve, .retirement_failure = &RetainStandaloneXeFGRetirement,
          .context = window->window,
          .settings = settings,
          .device_identity = +[](IUnknown* device) noexcept -> const void* {

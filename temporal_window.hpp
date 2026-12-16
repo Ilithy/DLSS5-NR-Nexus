@@ -3511,7 +3511,17 @@ class NexusStreamlineSession final : public temporal_backend::standalone_xefg::s
              }, native_inference_)) return DXGI_ERROR_UNSUPPORTED;
       Microsoft::WRL::ComPtr<IDXGISwapChain1> proxy;
       {
-        temporal_dxgi::InternalCreationScope creation(restrict_output);
+        // SL creates its own presentation queue on the recording device.
+        // DXGI must retain the physical queue across Present, not a wrapper.
+        temporal_dxgi::InternalCreationScope creation(restrict_output, recording ? +[](IUnknown* value) noexcept {
+          const bool mapped = renodx::utils::directx::NativeFromReShadeProxy(&value);
+#if defined(NR_NEXUS_DEV_CONTROL)
+          if (mapped) Log(reshade::log::level::info, "DLSS MFG: bound physical presentation queue");
+#else
+          (void)mapped;
+#endif
+          return value;
+        } : nullptr);
         const bool dlss_mfg = independent_dxgi_backend.load(std::memory_order_relaxed) == kDlssMfgEngine;
         if (dlss_mfg && !fg::native_options::PrepareOutputReflex()) return DXGI_ERROR_UNSUPPORTED;
         sl::PFun_LogMessageCallback* report = nullptr;

@@ -143,14 +143,19 @@ struct FactoryState {
 inline FactoryState factory_state;
 inline thread_local bool internal_creation = false;
 inline thread_local IDXGIOutput* internal_restrict_output = nullptr;
+using PhysicalQueue = IUnknown* (*)(IUnknown*) noexcept;
+inline thread_local PhysicalQueue internal_queue = nullptr;
 struct InternalCreationScope {
   bool previous_creation = internal_creation;
   IDXGIOutput* previous_output = internal_restrict_output;
-  explicit InternalCreationScope(IDXGIOutput* restrict_output = nullptr) {
+  PhysicalQueue previous_queue = internal_queue;
+  explicit InternalCreationScope(IDXGIOutput* restrict_output = nullptr, PhysicalQueue physical_queue = nullptr) {
+    internal_queue = physical_queue;
     internal_creation = true;
     internal_restrict_output = restrict_output;
   }
   ~InternalCreationScope() {
+    internal_queue = previous_queue;
     internal_restrict_output = previous_output;
     internal_creation = previous_creation;
   }
@@ -167,6 +172,7 @@ inline HRESULT STDMETHODCALLTYPE FactoryCreateHwndHook(IDXGIFactory2* factory, I
                                                        IDXGIOutput* restrict_output, IDXGISwapChain1** output) {
   const void* origin = _ReturnAddress();
   if (internal_creation) {
+    if (internal_queue) device = internal_queue(device);
     return factory_state.create_hwnd(factory, device, window, description, fullscreen,
                                      (restrict_output != nullptr ? restrict_output : internal_restrict_output), output);
   }
@@ -195,7 +201,10 @@ inline HRESULT STDMETHODCALLTYPE FactoryCreateHwndHook(IDXGIFactory2* factory, I
 inline HRESULT STDMETHODCALLTYPE FactoryCreateHook(IDXGIFactory* factory, IUnknown* device,
                                                    DXGI_SWAP_CHAIN_DESC* description, IDXGISwapChain** output) {
   const void* origin = _ReturnAddress();
-  if (internal_creation) return factory_state.create(factory, device, description, output);
+  if (internal_creation) {
+    if (internal_queue) device = internal_queue(device);
+    return factory_state.create(factory, device, description, output);
+  }
   std::shared_lock lock(factory_state.mutex);
   InternalCreationScope creation;
   if (device == nullptr || description == nullptr || output == nullptr || factory_state.callbacks.create == nullptr) {

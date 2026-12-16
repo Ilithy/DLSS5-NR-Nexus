@@ -1502,6 +1502,12 @@ class Window {
             TraceLoggingUInt64(ingress_snapshot.allocation_ticks, "AllocationCpuTicks"),
             TraceLoggingUInt32(ingress_snapshot.allocated_mask, "AllocatedMask"),
             TraceLoggingBool(ingress_snapshot.retained_base, "RetainedBase"),
+            TraceLoggingBool(interpolation_eligible, "InterpolationEligible"),
+            TraceLoggingUInt32(source_frame.base.texture ? source_frame.base.texture->GetDesc().Format : 0, "BaseFormat"),
+            TraceLoggingUInt32(source_frame.hudless.texture ? source_frame.hudless.texture->GetDesc().Format : 0, "HudlessFormat"),
+            TraceLoggingUInt32(source_frame.ui.texture ? source_frame.ui.texture->GetDesc().Format : 0, "UiFormat"),
+            TraceLoggingUInt64(reinterpret_cast<uintptr_t>(source_frame.hudless.texture), "HudlessSource"),
+            TraceLoggingUInt64(reinterpret_cast<uintptr_t>(source_frame.ui.texture), "UiSource"),
             TraceLoggingInt32(result, "Result"));
       }
 #else

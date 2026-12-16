@@ -3184,6 +3184,15 @@ struct SdkHooks {
     const auto declaration = InvalidateBridgeOff(handle, "context_initializing", ReceiverOperation::INITIALIZE);
     ApplicationBinding application;
     if (!stopped.load() && parameters && modules[Index].complete) application.Capture(parameters->application_swapchain);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (parameters && game_input.load()) {
+      char message[224];
+      std::snprintf(message, sizeof(message), "XeFG input bind: context=%p queue=%p app=%p native=%llx device=%p",
+          handle, static_cast<void*>(queue), static_cast<void*>(parameters->application_swapchain),
+          static_cast<unsigned long long>(application.identity), static_cast<void*>(application.device12.Get()));
+      LogDiagnostic(message);
+    }
+#endif
     const auto status = reinterpret_cast<int32_t (*)(void*, ID3D12CommandQueue*, const abi::Init*)>(modules[Index].real[0])(
         handle, queue, parameters);
     if (status == 0 && modules[Index].complete && !stopped.load()) {
@@ -3266,6 +3275,14 @@ struct SdkHooks {
         const auto identity = Identity(returned);
         auto* const native_receiver = renodx::utils::directx::NativeIdentity(returned);
         const auto receiver_identity = reinterpret_cast<uintptr_t>(native_receiver);
+#if defined(NR_NEXUS_DEV_CONTROL)
+        if (game_input.load()) {
+          char message[192];
+          std::snprintf(message, sizeof(message), "XeFG input receiver: context=%p proxy=%p native=%llx",
+                        handle, *output, static_cast<unsigned long long>(receiver_identity));
+          LogDiagnostic(message);
+        }
+#endif
         ComPtr<IDXGISwapChain1> receiver;
         HWND window = nullptr;
         if (receiver_identity != 0 && SUCCEEDED(returned->QueryInterface(IID_PPV_ARGS(&receiver))) && receiver != nullptr) {
@@ -3959,6 +3976,13 @@ struct SdkHooks {
     if (!stopped.load()) PinRuntimeCallback();
     const auto declaration = InvalidateBridgeOff(handle, "context_destroying", ReceiverOperation::DESTROY);
     const auto status = reinterpret_cast<int32_t (*)(void*)>(modules[Index].real[8])(handle);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (game_input.load()) {
+      char message[128];
+      std::snprintf(message, sizeof(message), "XeFG input destroy: context=%p status=%d", handle, status);
+      LogDiagnostic(message);
+    }
+#endif
 #if defined(NR_NEXUS_DEV_CONTROL) && defined(NR_NEXUS_TEST_XEFG_PRESENT_PROBE)
     xefg_present_probe::Observe([&] {
       xefg_present_probe::ContextDestroyed(static_cast<uint32_t>(Index), reinterpret_cast<uintptr_t>(handle), status);

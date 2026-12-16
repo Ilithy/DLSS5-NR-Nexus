@@ -1500,6 +1500,13 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
   const auto owner = ordinary_present_attempts.find(swapchain);
   const bool xefg = stream.temporal_frontend != 0
       && stream.temporal_frontend == standalone_xefg_frontend.load(std::memory_order_acquire);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (game_input && early_guides) {
+    native_fg_input::TracePending(stream.temporal_frontend, stream.temporal_epoch,
+                                 stream.temporal_source.pair.current.source.sequence,
+                                 stream.standalone_source.application_color);
+  }
+#endif
   if (early_guides) {
     if (!application_attempt || owner == ordinary_present_attempts.end() || owner->second.attempt != application_attempt
         || owner->second.output != stream.application_output || !owner->second.pre_effects_full_color || !stream.temporal_fg_owner

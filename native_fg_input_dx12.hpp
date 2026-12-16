@@ -196,6 +196,43 @@ struct Batch {
 };
 inline Batch batch;
 
+#if defined(NR_NEXUS_DEV_CONTROL)
+// The SL call can precede ETW start by many frames. Record the last observed
+// handoff alongside each still-live input set, before Present consumes it.
+inline void TracePending(uintptr_t frontend, uint64_t epoch, uint64_t sequence, uintptr_t color) {
+  namespace trace = temporal_backend::xefg_stage_timing;
+  if (!trace::Enabled()) return;
+  const auto& options = fg::native_options::internal::sl_options;
+  const auto current = fg::input::route.Current();
+  TraceLoggingWrite(trace::Provider(), "NativeFgGuideInput", TraceLoggingLevel(5),
+      TraceLoggingUInt32(static_cast<uint32_t>(fg::input::route.Selected()), "Selected"),
+      TraceLoggingUInt64(frontend, "Frontend"), TraceLoggingUInt64(epoch, "Epoch"),
+      TraceLoggingUInt64(sequence, "Sequence"), TraceLoggingUInt64(color, "ApplicationColor"),
+      TraceLoggingUInt32(options.calls.load(), "SlCalls"), TraceLoggingUInt32(options.viewport.load(), "SlView"),
+      TraceLoggingUInt32(options.version.load(), "SlVersion"), TraceLoggingUInt32(options.requested.load(), "SlMode"),
+      TraceLoggingUInt32(options.forwarded.load(), "SlForwarded"), TraceLoggingUInt32(options.result.load(), "SlResult"),
+      TraceLoggingUInt64(options.frontend.load(), "SlFrontend"), TraceLoggingUInt64(current.frontend, "ActiveFrontend"),
+      TraceLoggingUInt64(current.context, "Context"), TraceLoggingUInt64(current.generation, "Generation"),
+      TraceLoggingUInt32(static_cast<uint32_t>(batch.frames.size()), "Packets"),
+      TraceLoggingUInt64(batch.present_id.value_or(UINT64_MAX), "PresentId"));
+  for (const auto& frame : batch.frames) {
+    TraceLoggingWrite(trace::Provider(), "NativeFgGuidePacket", TraceLoggingLevel(5),
+        TraceLoggingUInt64(frontend, "Frontend"), TraceLoggingUInt64(epoch, "Epoch"),
+        TraceLoggingUInt64(sequence, "Sequence"), TraceLoggingUInt64(frame.token.value_or(UINT64_MAX), "FrameToken"),
+        TraceLoggingUInt64(batch.lease.generation, "Generation"), TraceLoggingUInt64(frame.backbuffer, "Backbuffer"),
+        TraceLoggingUInt64(frame.motion.identity, "Motion"), TraceLoggingUInt64(frame.depth.identity, "Depth"),
+        TraceLoggingUInt64(frame.hudless.identity, "Hudless"), TraceLoggingUInt64(frame.ui.identity, "UI"),
+        TraceLoggingUInt32(frame.motion.snapshot != nullptr, "MotionCopy"),
+        TraceLoggingUInt32(frame.depth.snapshot != nullptr, "DepthCopy"),
+        TraceLoggingUInt32(frame.prepared, "Prepared"), TraceLoggingUInt32(frame.Complete(), "Complete"),
+        TraceLoggingFloat(frame.parameters ? frame.parameters->scale_x : 0.f, "ScaleX"),
+        TraceLoggingFloat(frame.parameters ? frame.parameters->scale_y : 0.f, "ScaleY"),
+        TraceLoggingFloat(frame.parameters ? frame.parameters->jitter_x : 0.f, "JitterX"),
+        TraceLoggingFloat(frame.parameters ? frame.parameters->jitter_y : 0.f, "JitterY"));
+  }
+}
+#endif
+
 inline void ObserveConstants(uint32_t view, uint32_t index, const sl::Constants& values,
                              const std::optional<StreamlineCameraConstants>& camera, bool success) {
   const auto owner = fg::input::route.Current();

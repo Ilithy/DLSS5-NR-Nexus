@@ -355,6 +355,14 @@ inline sl::Result ProbeSetOptions(PFun_slDLSSGSetOptions* real, const sl::Viewpo
 }
 #endif
 
+#if defined(NR_NEXUS_DEV_CONTROL)
+struct OptionObservation {
+  std::atomic_uint32_t calls{}, viewport{}, version{}, requested{}, forwarded{}, result{};
+  std::atomic_uintptr_t frontend{};
+};
+static OptionObservation sl_options;
+#endif
+
 static sl::Result HookedSetOptions(const sl::ViewportHandle& viewport, const sl::DLSSGOptions& options) {
   if (!stopped.load(std::memory_order_acquire)) PinRuntimeCallback();
   const auto view = static_cast<uint32_t>(viewport);
@@ -375,6 +383,17 @@ static sl::Result HookedSetOptions(const sl::ViewportHandle& viewport, const sl:
 #endif
   input::route.Complete(ticket, bytes != 0 && options.mode != sl::DLSSGMode::eOff,
                         bytes != 0 && result == sl::Result::eOk);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (input::route.Selected() == input::Source::DLSS_G) {
+    sl_options.viewport = view;
+    sl_options.version = static_cast<uint32_t>(options.structVersion);
+    sl_options.requested = static_cast<uint32_t>(options.mode);
+    sl_options.forwarded = static_cast<uint32_t>(forwarded.mode);
+    sl_options.result = static_cast<uint32_t>(result);
+    sl_options.frontend = ticket.frontend;
+    ++sl_options.calls;
+  }
+#endif
   // Enabled modes clear an explicit Off request; actual NGX evaluation
   // remains the evidence required to acquire native processing ownership.
   if (result == sl::Result::eOk && !stopped.load(std::memory_order_acquire)

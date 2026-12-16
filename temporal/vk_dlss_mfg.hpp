@@ -37,6 +37,15 @@ class VulkanMfg {
   ~VulkanMfg() {
     Retire();
     const auto device = interop_.native.device;
+    if (identity_) destroy_swapchain_(device, identity_, nullptr);
+    if (identity_surface_) destroy_surface_(interop_.native.instance, identity_surface_, nullptr);
+    if (identity_window_) {
+      if (GetWindowThreadProcessId(identity_window_, nullptr) == GetCurrentThreadId()) {
+        DestroyWindow(identity_window_);
+      } else {
+        PostMessageW(identity_window_, WM_CLOSE, 0, 0);
+      }
+    }
     if (pool_) destroy_pool_(device, pool_, nullptr);
     for (auto& slot : slots_) {
       if (slot.image) destroy_image_(device, slot.image, nullptr);
@@ -51,8 +60,10 @@ class VulkanMfg {
   ID3D12CommandQueue* Queue() const noexcept { return queue_.Get(); }
   std::unique_ptr<Interop> GuideDevice() const { return std::make_unique<Interop>(interop_); }
 
-  // The handle is consumed exclusively by the registered WSI entry points.
-  // Optional native paths which pass it on to an ICD are not bridgeable.
+  VkSwapchainKHR Identity() const noexcept { return identity_; }
+
+  // Optional operations such as waiting for a Vulkan presentation ID
+  // require an ICD display queue, not a Streamline DXGI output.
   static bool Supported(const VkSwapchainCreateInfoKHR& info, const NativeWsiDevice& owner) {
     const auto& dispatch = owner.dispatch;
     const auto flags = VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR;
@@ -148,6 +159,7 @@ class VulkanMfg {
           || FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, slot.allocator.Get(),
               nullptr, IID_PPV_ARGS(&slot.commands))) || FAILED(slot.commands->Close())) return Startup::FAILED;
     }
+    if (!CreateIdentity(info)) return Startup::UNSUPPORTED;
     const auto choice = dlss_mfg_startup.load(std::memory_order_acquire);
     interpolations_ = choice.multiplier - 1;
     const bool nvidia = choice.model == 0;
@@ -329,6 +341,42 @@ class VulkanMfg {
   }
 
  private:
+  // ReShade associates its runtime via vkSetPrivateData immediately after
+  // create. Private data and debug labels need a real ICD object, not a
+  // pointer to our adapter. A tiny non-visible surface supplies that identity
+  // without competing for the game's HWND. It is never acquired or presented.
+  bool CreateIdentity(const VkSwapchainCreateInfoKHR& request) {
+    const auto& vk = interop_.native;
+    const auto create_surface = reinterpret_cast<PFN_vkCreateWin32SurfaceKHR>(
+        vk.instance_proc(vk.instance, "vkCreateWin32SurfaceKHR"));
+    const auto capabilities = reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR>(
+        vk.instance_proc(vk.instance, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR"));
+    destroy_surface_ = reinterpret_cast<PFN_vkDestroySurfaceKHR>(vk.instance_proc(vk.instance, "vkDestroySurfaceKHR"));
+    const auto create = reinterpret_cast<PFN_vkCreateSwapchainKHR>(vk.device_proc(vk.device, "vkCreateSwapchainKHR"));
+    destroy_swapchain_ = reinterpret_cast<PFN_vkDestroySwapchainKHR>(vk.device_proc(vk.device, "vkDestroySwapchainKHR"));
+    if (!create_surface || !destroy_surface_ || !capabilities || !create || !destroy_swapchain_) return false;
+    RECT bounds{};
+    if (!GetWindowRect(window_, &bounds)) return false;
+    const auto module = GetModuleHandleW(nullptr);
+    identity_window_ = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"STATIC", L"", WS_POPUP,
+        bounds.left, bounds.top, 1, 1, nullptr, nullptr, module, nullptr);
+    if (!identity_window_) return false;
+    const VkWin32SurfaceCreateInfoKHR win{.sType = VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR,
+        .hinstance = module, .hwnd = identity_window_};
+    if (create_surface(vk.instance, &win, nullptr, &identity_surface_) != VK_SUCCESS) return false;
+    VkSurfaceCapabilitiesKHR caps{};
+    if (capabilities(vk.physical, identity_surface_, &caps) != VK_SUCCESS) return false;
+    const VkSwapchainCreateInfoKHR info{.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
+        .surface = identity_surface_, .minImageCount = caps.minImageCount,
+        .imageFormat = request.imageFormat, .imageColorSpace = request.imageColorSpace,
+        .imageExtent = caps.currentExtent.width == UINT32_MAX ? caps.minImageExtent : caps.currentExtent,
+        .imageArrayLayers = 1, .imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+        .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        .preTransform = caps.currentTransform, .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
+        .presentMode = VK_PRESENT_MODE_FIFO_KHR, .clipped = VK_TRUE};
+    return create(vk.device, &info, nullptr, &identity_) == VK_SUCCESS;
+  }
+
   static bool Prepare(const temporal_dxgi::Dx12SourceFrame*, temporal_backend::WindowFrameDx12* output, void* instance) noexcept {
     auto* self = static_cast<VulkanMfg*>(instance);
     if (!self->current_) return false;
@@ -403,6 +451,11 @@ class VulkanMfg {
   VkExtent2D extent_{};
   VkFormat format_{};
   HWND window_ = nullptr;
+  HWND identity_window_ = nullptr;
+  VkSurfaceKHR identity_surface_{};
+  VkSwapchainKHR identity_{};
+  PFN_vkDestroySurfaceKHR destroy_surface_ = nullptr;
+  PFN_vkDestroySwapchainKHR destroy_swapchain_ = nullptr;
   RECT client_{};
   HANDLE event_ = nullptr;
   std::mutex acquire_, counters_;

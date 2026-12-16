@@ -703,7 +703,7 @@ inline bool CreateTemporalSwapchain(void*, const vulkan_backend::Device* device,
             window->sdk = kVulkanMfgApi;
             window->mfg = candidate.release();
             window->proxy = window->mfg;
-            *swapchain = reinterpret_cast<VkSwapchainKHR>(window->mfg);
+            *swapchain = window->mfg->Identity();
             *result = VK_SUCCESS;
           }
         } catch (const std::exception& error) {

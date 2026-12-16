@@ -5,8 +5,8 @@
 
 #pragma once
 
-#include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <mutex>
@@ -77,30 +77,36 @@ class FrameIds {
     return slot.id != 0 && slot.token == token ? &slot : nullptr;
   }
 
+  void Confirm(uint32_t token, uint32_t id) noexcept {
+    anchor_ = {.token = token, .id = id};
+  }
+
   Slot* Reserve(uint32_t token, uint32_t next) noexcept {
-    if (auto* slot = Find(token)) return slot;
-    if (next == 0 || highest_ == std::numeric_limits<uint32_t>::max()
-        || (last_token_ && static_cast<int32_t>(token - *last_token_) <= 0)) return nullptr;
-    highest_ = std::max(next, highest_ + 1);
-    last_token_ = token;
+    if (auto* slot = Find(token)) return slot->id >= next ? slot : nullptr;
+    const auto advance = static_cast<int32_t>(token - anchor_.token);
+    if (anchor_.id == 0 || next == 0 || advance <= 0 || static_cast<size_t>(advance) > slots_.size()
+        || static_cast<uint64_t>(anchor_.id) + advance > std::numeric_limits<uint32_t>::max()) return nullptr;
+    const auto id = anchor_.id + static_cast<uint32_t>(advance);
+    if (id < next || id <= last_reservation_) return nullptr;
+    last_reservation_ = id;
     auto& slot = slots_[token % slots_.size()];
-    slot = {.token = token, .id = highest_};
+    slot = {.token = token, .id = id};
     return &slot;
   }
 
   uint32_t Present(std::optional<uint32_t> token, uint32_t next) noexcept {
-    if (next == 0) return 0;
     if (auto* slot = (token ? Find(*token) : nullptr); slot != nullptr && slot->id >= next && slot->slept) {
       return slot->id;
     }
-    if (next > highest_) return next;
-    return highest_ + 1;
+    // Beside the game thread, the render thread can still be presenting an
+    // older token. A reservation for a later token cannot change its ID.
+    return next;
   }
 
  private:
   std::array<Slot, 8> slots_{};
-  std::optional<uint32_t> last_token_;
-  uint32_t highest_ = 0;
+  Slot anchor_;
+  uint32_t last_reservation_ = 0;
 };
 
 }  // namespace renodx::addons::dlss5::fg::native_reflex

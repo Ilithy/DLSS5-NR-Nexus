@@ -1410,10 +1410,12 @@ inline WindowResult Prepare(void* context, const WindowFrameDx12* frame, WindowR
     }
 #endif
     PrepareResolved(&owner, native);
-    if (bind_reflex != nullptr && have_reflex_input && owner.receipt.result == WindowResult::READY
-        && inputs.reflex_input != owner.reflex_input) {
-      owner.reflex_input = inputs.reflex_input;
-      *bind_reflex = true;
+    if (bind_reflex != nullptr && have_reflex_input && owner.receipt.result == WindowResult::READY) {
+      owner.reflex_ids.Confirm(inputs.reflex_token, native.present_id);
+      if (inputs.reflex_input != owner.reflex_input) {
+        owner.reflex_input = inputs.reflex_input;
+        *bind_reflex = true;
+      }
     }
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (have_reflex_input && xefg_stage_timing::Enabled()) {

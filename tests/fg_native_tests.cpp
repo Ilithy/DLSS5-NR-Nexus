@@ -4022,6 +4022,7 @@ int RunNativeOptionsResumeTest(bool delayed_options) {
       Check(hooks::HookedGameReflexOptions(request) == sl::Result::eOk, "game requested Reflex");
       Check(hooks::HookedGameReflexSleep(FakeFrameToken{0}) == sl::Result::eOk && waits == 1 && statistics == 1,
             "without a matched XeMFG owner preserve original Sleep");
+      ids.Confirm(0, 6);
       reflex::target.Bind(&ids, +[](void*, const input::Lease&, uint32_t token, reflex::Yield yield) noexcept {
         if (!yield()) return reflex::WaitResult::ORIGINAL;
         auto* slot = ids.Reserve(token, 7);
@@ -4040,10 +4041,10 @@ int RunNativeOptionsResumeTest(bool delayed_options) {
       hooks::HookedPCLMarker(sl::PCLMarker::eSimulationStart, FakeFrameToken{1});
       hooks::HookedPCLMarker(sl::PCLMarker::ePresentStart, FakeFrameToken{1});
       Check(native_mode == ReflexMode::eOff && waits == 2 && statistics == 5 && marks == 1
-                && ids.Present(1, 7) == 7 && ids.Present(9, 7) == 8,
+                && ids.Present(1, 7) == 7 && ids.Present(9, 7) == 7,
             "one wait with unchanged PCL and an exact token, no duplicate SDK Present marker");
       hooks::HookedGameReflexSleep(FakeFrameToken{2});
-      Check(native_mode == request.mode && waits == 3 && statistics == 6 && ids.Present(2, 7) == 9,
+      Check(native_mode == request.mode && waits == 3 && statistics == 6 && ids.Present(2, 8) == 8,
             "a failed Intel attempt does not also wait in Reflex for that token");
       request.frameLimitUs = 16000;
       hooks::HookedGameReflexOptions(request);
@@ -4055,6 +4056,13 @@ int RunNativeOptionsResumeTest(bool delayed_options) {
       route.Detach(3);
       hooks::HookedGameReflexSleep(FakeFrameToken{5});
       Check(native_mode == request.mode && waits == 6 && ids.Find(5) == nullptr, "restore Reflex after losing the exact output");
+      reflex::FrameIds split;
+      split.Confirm(540, 777);
+      auto* ahead = split.Reserve(542, 778);
+      Check(ahead != nullptr && ahead->id == 779, "game thread starts two tokens ahead");
+      ahead->slept = true;
+      Check(split.Present(541, 778) == 778 && split.Present(542, 779) == 779,
+            "a future reservation never skips the older render thread's present ID");
       request.mode = ReflexMode::eOff;
       hooks::HookedGameReflexOptions(request);
       hooks::HookedGameReflexSleep(FakeFrameToken{6});

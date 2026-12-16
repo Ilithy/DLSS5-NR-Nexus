@@ -12,6 +12,7 @@
 #include <string_view>
 
 #include "../brand.h"
+#include "../fg_input.hpp"
 #include "../temporal_fg_api.hpp"
 #include "../temporal/vfg_configuration.hpp"
 
@@ -69,7 +70,7 @@ inline constexpr uint32_t kDefaultVfgModel = 1;
 inline constexpr std::array kVfgModelNames{"Low", "Medium", "High"};
 
 constexpr bool OwnsSetting(std::string_view key) {
-  return key == "NRIndependentFG" || key == "NRIndependentFGBackend" || key == "NRPresentFrames"
+  return key == "NRIndependentFG" || key == "NRIndependentFGBackend" || key == fg::input::kKey || key == "NRPresentFrames"
       || key == "NRPresentFgSource" || key == "NRPresentBlockHudless" || key == kVfgMultiplierKey || key == kVfgModelKey
       || key == kVfgPreferDriverKey || key == kVfgDynamicKey || key == kVfgDynamicMaximumKey || key == kDynamicTargetFpsKey
       || key == kVfgTargetLimitKey || key == kXeFGTargetLimitKey
@@ -144,6 +145,7 @@ struct Settings {
   SettingState hook_policy;
   SettingState vfg_multiplier;
   SettingState vfg_model;
+  SettingState input;
 };
 
 struct VfgOutputLimitObservation {

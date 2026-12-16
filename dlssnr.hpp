@@ -2619,6 +2619,7 @@ inline constexpr PreSrSelection nr_before_upscale{};
 // The Present hook point's settings (defaults:: explains each).
 inline std::atomic_uint32_t present_guides = defaults::kPresentGuides;
 inline std::atomic_uint32_t independent_fg_enabled{0};
+inline std::atomic_uint32_t requested_fg_input{0};
 inline std::atomic_uint32_t native_dlaa_enabled{0};
 inline std::atomic_bool temporal_guide_estimation_enabled{false};
 
@@ -2692,7 +2693,7 @@ inline constexpr std::array<std::string_view, 38> independent_temporal_parameter
 inline constexpr size_t kMotionPersistenceCount = 14;
 inline constexpr std::array independent_fg_config_keys{
     "NRIndependentFG", "NRIndependentFGBackend", "NRPresentBlockHudless", "EnableHooks",
-    ui::independent_fg_panel::kVfgMultiplierKey, ui::independent_fg_panel::kVfgModelKey};
+    ui::independent_fg_panel::kVfgMultiplierKey, ui::independent_fg_panel::kVfgModelKey, fg::input::kKey};
 struct TemporalParameterSaveState {
   std::optional<double> expected;
   std::optional<double> confirmed;
@@ -33525,7 +33526,7 @@ inline void ApplySettingEffect(SettingEffect effect) {
 inline std::array<ui::independent_fg_panel::SettingState*, independent_fg_config_keys.size()> IndependentFgConfigurationFields(
     ui::independent_fg_panel::Settings* values) {
   return {&values->enabled, &values->engine, &values->xefg_single_color, &values->hook_policy,
-          &values->vfg_multiplier, &values->vfg_model};
+          &values->vfg_multiplier, &values->vfg_model, &values->input};
 }
 
 inline constexpr uint32_t kAutomaticIndependentFgHookPolicy = UINT32_MAX;
@@ -33963,7 +33964,8 @@ struct Setting {
           && sr::ValidRenderRatio(static_cast<uint32_t>(value));
     }
     if (u == &sr::preset || u == &dlss_sr_edit_mode || b == &sr::enabled || b == &sr::unified_ratio
-        || u == &independent_fg_enabled || u == &independent_dxgi_backend || u == &independent_vfg_multiplier || u == &independent_vfg_model
+        || u == &independent_fg_enabled || u == &independent_dxgi_backend || u == &requested_fg_input
+        || u == &independent_vfg_multiplier || u == &independent_vfg_model
         || u == &independent_fg_output_fps || u == &independent_xefg_dynamic || u == &independent_xefg_dynamic_maximum
         || u == &independent_vfg_dynamic_target_limit || u == &independent_xefg_dynamic_target_limit) {
       const auto* rule = presets::FindRule(key);
@@ -34033,6 +34035,8 @@ inline constexpr Setting kSetPresentGuides{
     SettingEffect::kHistory};
 inline constexpr Setting kSetIndependentFg{
     "NRIndependentFG", &independent_fg_enabled, 0u, SettingEffect::kNone};
+inline constexpr Setting kSetFgInput{
+    fg::input::kKey, &requested_fg_input, 0u, SettingEffect::kNone};
 inline constexpr Setting kSetIndependentDxgiBackend{
     "NRIndependentFGBackend", &independent_dxgi_backend, defaults::kIndependentDxgiBackend, SettingEffect::kNone};
 inline constexpr Setting kSetIndependentVfgMultiplier{
@@ -34731,7 +34735,7 @@ inline constexpr const Setting* kHookPointSettings[] = {
     &kSetNvofOutputGrid, &kSetNvofInputWidth, &kSetNvofTemporalHints, &kSetNvofAnalysisSize, &kSetNvofSourcePercent,
     &kSetPresentWhite, &kSetPresentUiCorrection, &kSetPresentSdrRestorePolicy};
 inline constexpr const Setting* kFrameGenerationSettings[] = {
-    &kSetIndependentFg, &kSetIndependentDxgiBackend, &kSetPresentFrames,
+    &kSetIndependentFg, &kSetFgInput, &kSetIndependentDxgiBackend, &kSetPresentFrames,
     &kSetPresentFgSource, &kSetPresentBlockHudless,
     &kSetIndependentVfgMultiplier, &kSetIndependentVfgModel, &kSetVfgPreferDriver,
     &kSetIndependentVfgDynamic, &kSetIndependentVfgDynamicMaximum, &kSetIndependentFgDynamicTarget,
@@ -42328,6 +42332,7 @@ inline void LoadConfiguration() {
     load_explicit_setting(setting);
   }
   load_explicit_setting(&kSetIndependentFg);
+  load_explicit_setting(&kSetFgInput);
   for (const auto* setting : {&kSetIndependentDxgiBackend, &kSetIndependentVfgMultiplier, &kSetIndependentVfgModel}) {
     auto value = static_cast<uint32_t>(setting->fallback);
     if (const auto raw = ReadPresentRestoreRaw(setting->key)) {
@@ -42555,7 +42560,7 @@ inline void LoadConfiguration() {
     const std::array requested{independent_fg_enabled.load(), independent_dxgi_backend.load(),
                                present_block_hudless.load() ? 1u : 0u,
                                hook_mode_stored ? saved_hook_mode : kAutomaticIndependentFgHookPolicy,
-                               independent_vfg_multiplier.load(), independent_vfg_model.load()};
+                               independent_vfg_multiplier.load(), independent_vfg_model.load(), requested_fg_input.load()};
     std::unique_lock lock(independent_fg_saved.mutex);
     const auto fields = IndependentFgConfigurationFields(&independent_fg_saved.values);
     for (size_t i = 0; i < fields.size(); ++i) {

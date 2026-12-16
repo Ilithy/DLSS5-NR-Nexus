@@ -497,11 +497,17 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
       check(engine.Get() == 0.f && motion.Get() == 0.f && nvof_preset.Get() == 1.f
                 && saved_amd.quality == temporal::AmdAnalysisQuality::STANDARD && saved_amd.size == temporal::AmdAnalysisSize::PRESET,
             "older explicit FSR, AMD Standard and Preset, and NVOF Balanced selections survive an upgrade");
+      check(runtime::kSetFgInput.Get() == 0.f, "old profiles keep Nexus FG as input");
+      load_theme_case((old_choices + "NRFrameGenerationInput=1\n").c_str(), ui::ThemeId::CYBER_NEON);
+      check(runtime::kSetFgInput.Get() == 1.f && engine.Get() == 0.f && runtime::kSetIndependentFg.Get() == 0.f,
+            "selecting a game's FG protocol does not change the engine or turn on generation");
+      load_theme_case((old_choices + "NRFrameGenerationInput=2.5\n").c_str(), ui::ThemeId::CYBER_NEON);
+      check(runtime::kSetFgInput.Get() == 0.f, "a partially parsed input never opts into FG conversion");
       std::puts("PASS production FG and motion defaults and saved preferences");
       {
         namespace presets = renodx::addons::dlss5::presets;
         constexpr uint32_t kVfgTestMaxMultiplier = 4;
-        for (const auto* setting : {&engine, &vfg_multiplier, &vfg_model}) {
+        for (const auto* setting : {&engine, &vfg_multiplier, &vfg_model, &runtime::kSetFgInput}) {
           const auto index = runtime::IndependentFgConfigurationIndex(setting->key);
           const auto* rule = presets::FindRule(setting->key);
           check(index && rule && rule->category == presets::FieldRule::COMPATIBILITY
@@ -534,7 +540,8 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
                 "direct setting writes and presets reject fractional and out-of-range choices");
         }
         const auto captured = runtime::preset_ui::Capture(presets::Scope::FULL, runtime::preset_ui::Json::object());
-        check(captured.settings.value(engine.key, 0u) == 2u
+        check(captured.settings.value(runtime::kSetFgInput.key, 0u) == 4u
+                  && captured.settings.value(engine.key, 0u) == 2u
                   && captured.settings.value(vfg_multiplier.key, 0u) == kVfgTestMaxMultiplier
                   && captured.settings.value(vfg_model.key, 0u) == 2u && runtime::kSetXeFGInterpolations.Get() == 1.f,
               "full presets capture VFG separately from the existing XeFG multiplier");

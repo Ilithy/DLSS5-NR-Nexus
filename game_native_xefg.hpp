@@ -192,39 +192,24 @@ inline bool SnapshotInputs(ID3D12GraphicsCommandList* list, ID3D12Device* device
                            const std::array<SnapshotCopy,6>& copies, size_t copy_count) {
   constexpr auto kSnapshotState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
   std::array<D3D12_RESOURCE_BARRIER,12> barriers{};
-  std::array<IUnknown*,6> source_identities{};
-  std::array<UINT,6> source_barriers{};
-  size_t source_count = 0;
   UINT count = 0;
   const auto transition = [&](ID3D12Resource* resource, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
+    for (UINT i = 0; i < count; ++i) {
+      const auto& previous = barriers[i].Transition;
+      if (previous.pResource == resource) return previous.StateBefore == before && previous.StateAfter == after;
+    }
     auto& barrier = barriers[count++];
     barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
     barrier.Transition = {resource, 0u, before, after};
+    return true;
   };
   for (size_t i = 0; i < copy_count; ++i) {
     const auto& copy = copies[i];
-    if (!PrepareSnapshot(device,copy.source,copy.target)) return false;
-    const auto identity = renodx::utils::directx::NativeIdentity(copy.source);
-    size_t j = 0;
-    for (; j < source_count; ++j) {
-      const auto& previous = barriers[source_barriers[j]].Transition;
-      if (copy.source == previous.pResource || (identity && identity == source_identities[j])) {
-        if (previous.StateBefore != copy.state) return false;
-        break;
-      }
-    }
-    if (j == source_count) {
-      source_barriers[source_count] = count;
-      source_identities[source_count++] = identity;
-      transition(copy.source,copy.state,D3D12_RESOURCE_STATE_COPY_SOURCE);
-    }
-    // Destinations are distinct Nexus-owned images; they cannot alias a game input.
-    transition(copy.target->Get(),kSnapshotState,D3D12_RESOURCE_STATE_COPY_DEST);
+    if (!PrepareSnapshot(device,copy.source,copy.target)
+        || !transition(copy.source,copy.state,D3D12_RESOURCE_STATE_COPY_SOURCE)
+        || !transition(copy.target->Get(),kSnapshotState,D3D12_RESOURCE_STATE_COPY_DEST)) return false;
   }
-  for (size_t i = 0; i < copy_count; ++i) {
-    submission::TrackUse(list,copies[i].source);
-    submission::TrackUse(list,copies[i].target->Get());
-  }
+  for (UINT i = 0; i < count; ++i) submission::TrackUse(list,barriers[i].Transition.pResource);
   const auto end = std::remove_if(barriers.begin(),barriers.begin()+count,[](const auto& barrier) {
     return barrier.Transition.StateBefore == barrier.Transition.StateAfter;
   });

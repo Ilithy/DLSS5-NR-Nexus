@@ -388,10 +388,11 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
       return (available != s.slots.end() ? available->get() : nullptr);
     };
     auto* next = available_slot();
-    if (!next) {
-      PruneCompletedSubmissionUses();
-      next = available_slot();
-    }
+    // The ordinary submission retirement already reclaims closed recordings.
+    // Do not sweep other queues, control worksets and screenshot proofs on
+    // the SDK's first-phase worker while it is trying to hand off a frame.
+    // Grow only within the real presentation depth instead; unretired slots
+    // remain untouched even if their last GPU fence has completed.
     if (!next && s.slots.size() < s.source_capacity) {
       next = s.slots.emplace_back(std::make_unique<Slot>()).get();
     }

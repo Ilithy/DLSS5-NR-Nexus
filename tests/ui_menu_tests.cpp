@@ -555,10 +555,10 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
         check(captured.settings.value(runtime::kSetFgInput.key, 0u) == 4u
                   && captured.settings.value(engine.key, 0u) == 3u
                   && captured.settings.value(runtime::kSetDlssMfgModel.key, 0u) == 1u
-                  && captured.settings.value(runtime::kSetDlssMfgMultiplier.key, 0u) == 4u
+                  && captured.settings.value(runtime::kSetDlssMfgMultiplier.key, 0u) == 6u
                   && captured.settings.value(vfg_multiplier.key, 0u) == kVfgTestMaxMultiplier
                   && captured.settings.value(vfg_model.key, 0u) == 2u && runtime::kSetXeFGInterpolations.Get() == 1.f,
-              "XeSS-FG caps the inherited DLSS-G 6x choice at 4x without changing the other engines");
+              "the XeSS-FG model preserves the 6x request without changing the other engines");
         load_theme_case((section + "UiTheme=cyber_neon\nNRIndependentFGBackend=2.5\n"
                           "NRIndependentVFGMultiplier=1\nNRIndependentVFGModel=3\n").c_str(), ui::ThemeId::CYBER_NEON);
         check(engine.Get() == 1.f && vfg_multiplier.Get() == 2.f && vfg_model.Get() == 1.f,

@@ -540,8 +540,8 @@ int wmain(int argc, wchar_t** argv) try {
   const auto warmup = static_cast<UINT>(std::stoul(argv[5]));
   const auto samples = static_cast<UINT>(std::stoul(argv[6]));
   const bool streamline = argc >= 11;
-  const auto maximum = (streamline ? sdk::compatibility::MAX_INTERPOLATIONS + 1 : 4u);
-  Require(multiplier >= 2 && multiplier <= maximum && width >= 640 && width <= 3840 && height >= 360 && height <= 2160
+  const auto maximum_multiplier = (streamline ? sdk::compatibility::MAX_INTERPOLATIONS + 1 : 4u);
+  Require(multiplier >= 2 && multiplier <= maximum_multiplier && width >= 640 && width <= 3840 && height >= 360 && height <= 2160
       && warmup >= 1 && warmup <= 100 && samples >= 2 && samples <= 512, "fixture bounds");
   const bool tensor = std::wstring_view(argv[7]) != L"baseline";
   const std::wstring_view receiver_mode = argv[8];

@@ -958,9 +958,9 @@ inline int RunCase(bool simulate_interpolation, PresentStatus present_status = P
       if (!check(returned_while_held && fixture.tail_boundary_flags == flags,
                  "confirmed tail: the application passes its exact flags and returns while the old producer is held")) return 1;
       const auto preserves_present_arguments = [&](UINT first, UINT count) {
-        const UINT physical_flags = fixture.requested_pacing == sdk::PacingMode::NEXUS_SOFTWARE
+        const UINT physical_flags = (!owner->handoff->base_active && fixture.requested_pacing == sdk::PacingMode::NEXUS_SOFTWARE
                                         ? source_flags
-                                        : source_flags | DXGI_PRESENT_DO_NOT_WAIT;
+                                        : source_flags | DXGI_PRESENT_DO_NOT_WAIT);
         for (UINT index = first; index < first + count; ++index) {
           if (fixture.physical_arguments[index] != std::pair{interval, physical_flags}) return false;
         }

@@ -2715,7 +2715,7 @@ class Window {
     // guide reads before Present. There is no second queue borrowing these
     // guides and no Streamline tag consumer for a retained snapshot.
     const bool use_application_guides = !split_guides && queue_.Get() == ingress_queue_.Get()
-        && output_timing_->streamline != nullptr && output_timing_->streamline->GeneratedPhasesOnly();
+        && UsesStreamlineOutput() && output_timing_->streamline->GeneratedPhasesOnly();
     const std::array resources{&frame->base, split_guides || use_application_guides ? nullptr : &frame->motion,
                                split_guides || use_application_guides ? nullptr : &frame->depth,
                                use_application_guides ? nullptr : &frame->hudless,

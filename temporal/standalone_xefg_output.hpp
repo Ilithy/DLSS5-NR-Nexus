@@ -2173,8 +2173,9 @@ class SwapChain final : public IDXGISwapChain4 {
       // A confirmed Intel group queues its final snapshot signal after
       // all generated images. Streamline can take the batch now and wait
       // on that GPU dependency rather than on the output thread.
+      const bool phase_only = streamline != nullptr && streamline->GeneratedPhasesOnly();
       const bool gpu_ordered_snapshot = streamline != nullptr && streamline->UsesOrderedSnapshotQueue()
-          && ingress_base == nullptr && item.snapshot.has_value();
+          && (ingress_base == nullptr || phase_only) && item.snapshot.has_value();
       [[maybe_unused]] int64_t snapshot_wait_begin = 0;
       const auto expired = [&](int64_t when) noexcept {
         return high_plan.discard || (can_pace && (timing_->Cancelled() || (high_plan.expires != 0 && when > high_plan.expires)));
@@ -2226,7 +2227,7 @@ class SwapChain final : public IDXGISwapChain4 {
       }
       StagedOutput::Transfer transfer;
       [[maybe_unused]] const auto copy_begin = OutputQpc();
-      if (result == S_OK) {
+      if (result == S_OK && !phase_only) {
         // Use the current physical buffer while this worker owns it. The
         // copy can run during the cadence wait, and the physical Present is
         // ordered after the copy on the same DIRECT queue.
@@ -2368,12 +2369,22 @@ class SwapChain final : public IDXGISwapChain4 {
                 // without reactivating the feature during shutdown.
                 const bool disabled = confirmed_batch.first <= streamline_disabled_through_;
                 const UINT count = disabled ? 0u : (ingress_base ? 1u : generated_count);
-                result = streamline->Present(physical_.Get(), item.interval, flags,
-                    disabled ? nullptr : confirmation.inputs.get(), std::span(images.data(), count), &delivered);
-                // A successful flip is irreversible even if the following
-                // retirement signal fails. Never replay B on that failure.
-                retirement = staged_.SealPresentation(&transfer, delivered.host.input_fence.Get(),
-                    delivered.host.input_value, confirmation.inputs);
+                if (phase_only) {
+                  uint64_t issued_value = 0;
+                  for (UINT i = 0; i < generated_count; ++i) {
+                    issued_value = (std::max)(issued_value, staged_.PendingSnapshotWrite(generated[i]));
+                  }
+                  result = streamline->AcceptPhases(disabled ? nullptr : confirmation.inputs.get(),
+                      std::span(images.data(), disabled ? 0u : generated_count),
+                      staged_.SnapshotWriteFence(), issued_value, &delivered);
+                } else {
+                  result = streamline->Present(physical_.Get(), item.interval, flags,
+                      disabled ? nullptr : confirmation.inputs.get(), std::span(images.data(), count), &delivered);
+                  // A successful flip is irreversible even if the following
+                  // retirement signal fails. Never replay B on that failure.
+                  retirement = staged_.SealPresentation(&transfer, delivered.host.input_fence.Get(),
+                      delivered.host.input_value, confirmation.inputs);
+                }
               } else if (streamline != nullptr && streamline->GeneratedPhasesOnly()) {
                 // The composition receiver exists only to satisfy Intel's
                 // swap-chain interface. It never submits a physical flip.
@@ -2517,7 +2528,10 @@ class SwapChain final : public IDXGISwapChain4 {
         timing_->Fail(failure);
       }
       if (item.snapshot.has_value()) {
-        for (UINT i = 0; i < generated_count; ++i) staged_.ReleaseSnapshot(generated[i], transfer.fence_value);
+        for (UINT i = 0; i < generated_count; ++i) {
+          staged_.ReleaseSnapshot(generated[i], transfer.fence_value,
+              phase_only ? delivered.host.input_fence.Get() : nullptr, phase_only ? delivered.host.input_value : 0);
+        }
         staged_.ReleaseSnapshot(*item.snapshot, transfer.fence_value);
         confirmed_pacing.Sent(confirmed_batch, confirmed_position, entry, result == S_OK);
       } else {

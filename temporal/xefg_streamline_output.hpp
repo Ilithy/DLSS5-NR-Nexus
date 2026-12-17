@@ -88,6 +88,8 @@ class Session : public standalone_xefg_output::PresentationProxy {
   // Generated phases can have a consumer on a different queue without this
   // session being the owner of the game's physical Streamline swap chain.
   virtual bool GeneratedPhasesOnly() const noexcept { return false; }
+  virtual HRESULT AcceptPhases(const Inputs*, std::span<ID3D12Resource* const>,
+                                ID3D12Fence*, uint64_t, Submission*) noexcept { return E_NOTIMPL; }
   virtual uint32_t MaximumInterpolations() const noexcept { return host.MaximumInterpolations(); }
   virtual bool Supports(const DXGI_SWAP_CHAIN_DESC1& description, DXGI_COLOR_SPACE_TYPE color_space,
                         uint32_t interpolations) const noexcept {

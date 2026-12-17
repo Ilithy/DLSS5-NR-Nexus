@@ -389,6 +389,8 @@ class StagedOutput {
     if (room.index == snapshot_count_) return DXGI_ERROR_WAS_STILL_DRAWING;
 
     auto& snapshot = snapshots_[room.index];
+    snapshot.external_read.Reset();
+    snapshot.external_value = 0;
     if (const auto hr = snapshot.allocator->Reset(); FAILED(hr)) return LatchFailure(hr);
     if (const auto hr = snapshot_commands_->Reset(snapshot.allocator.Get(), nullptr); FAILED(hr)) return LatchFailure(hr);
     auto* source = buffers_[current_].image.Get();
@@ -478,6 +480,13 @@ class StagedOutput {
     if (index >= snapshot_count_ || !snapshots_[index].pending) return nullptr;
     return snapshots_[index].image.Get();
   }
+
+  uint64_t PendingSnapshotWrite(UINT index) const noexcept {
+    std::shared_lock lock(mutex_);
+    return index < snapshot_count_ && snapshots_[index].pending ? snapshots_[index].write_retire : 0;
+  }
+
+  ID3D12Fence* SnapshotWriteFence() const noexcept { return handoff_fence_.Get(); }
 
   // The worker owns the slot until ReleaseSnapshot, even on cancellation.
   // Admission must publish the index before its FIFO hands it to the worker.
@@ -569,13 +578,21 @@ class StagedOutput {
 
   // A discarded item supplies zero. A submitted copy retains its recorded
   // read retirement even if returning that copy to the caller failed.
-  void ReleaseSnapshot(UINT index, uint64_t display_fence_value) noexcept {
+  void ReleaseSnapshot(UINT index, uint64_t display_fence_value,
+                       ID3D12Fence* external_fence = nullptr, uint64_t external_value = 0) noexcept {
     std::unique_lock lock(mutex_);
     if (index >= snapshot_count_ || !snapshots_[index].pending) return;
     auto& snapshot = snapshots_[index];
     snapshot.read_retire = (std::max)(snapshot.read_retire, display_fence_value);
+    snapshot.external_read = external_fence;
+    snapshot.external_value = external_value;
     snapshot.pending = false;
     RefreshCapacity();
+    // The borrowed game's GPU read must not wait ahead of a later Intel
+    // write on either queue. Wake admission on the external reader fence.
+    if (external_fence != nullptr && external_fence->GetCompletedValue() < external_value) {
+      if (const auto hr = external_fence->SetEventOnCompletion(external_value, capacity_); FAILED(hr)) LatchFailure(hr);
+    }
   }
 
   // The sole output worker takes the slot from the FIFO. The caller drains
@@ -898,6 +915,8 @@ class StagedOutput {
     ComPtr<ID3D12CommandAllocator> allocator;
     uint64_t write_retire = 0;
     uint64_t read_retire = 0;
+    ComPtr<ID3D12Fence> external_read;
+    uint64_t external_value = 0;
     bool pending = false;
   };
 
@@ -1054,7 +1073,7 @@ class StagedOutput {
         room.next_write = (std::min)(room.next_write, snapshot.write_retire);
       } else if (snapshot.read_retire > room.read_completed) {
         room.next_read = (std::min)(room.next_read, snapshot.read_retire);
-      } else {
+      } else if (snapshot.external_read == nullptr || snapshot.external_read->GetCompletedValue() >= snapshot.external_value) {
         if (room.available == 0) room.index = index;
         if (++room.available == needed) break;
       }

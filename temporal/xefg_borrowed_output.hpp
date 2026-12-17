@@ -60,7 +60,6 @@ class PhaseSink final : public streamline::Session {
     if (FAILED(queue->QueryInterface(IID_PPV_ARGS(&writer_))) || FAILED(writer_->GetDevice(IID_PPV_ARGS(&device_)))) {
       return E_NOINTERFACE;
     }
-    if (const auto hr = device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&issued_)); FAILED(hr)) return hr;
     auto scratch = *options;
     scratch.Scaling = DXGI_SCALING_STRETCH;
     scratch.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
@@ -96,12 +95,13 @@ class PhaseSink final : public streamline::Session {
     changed_.notify_all();
   }
 
-  HRESULT Present(IDXGISwapChain4*, UINT, UINT, const streamline::Inputs* inputs,
-                  std::span<ID3D12Resource* const> images, streamline::Submission* result) noexcept override {
+  HRESULT AcceptPhases(const streamline::Inputs* inputs, std::span<ID3D12Resource* const> images,
+                       ID3D12Fence* issued, uint64_t value, streamline::Submission* result) noexcept override {
     if (result == nullptr) return E_POINTER;
     *result = {};
     if (inputs == nullptr || !inputs->frame.enabled || inputs->frame.constants.resetHistory || images.empty()
         || images.size() != inputs->frame.interpolations || images.size() > MaximumInterpolations()) return S_OK;
+    if (issued == nullptr || value == 0) return E_INVALIDARG;
     try {
       std::lock_guard lock(mutex_);
       if (!expected_ || expected_->generation != inputs->frame.source_epoch
@@ -116,10 +116,9 @@ class PhaseSink final : public streamline::Session {
         }
         phases->images[i] = images[i];
       }
-      phases->issued = issued_;
-      phases->value = ++issued_value_;
+      phases->issued = issued;
+      phases->value = value;
       if (const auto hr = device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&phases->retired)); FAILED(hr)) return hr;
-      if (const auto hr = writer_->Signal(issued_.Get(), phases->value); FAILED(hr)) return hr;
       result->host.input_fence = phases->retired;
       result->host.input_value = 1;
       available_ = std::move(phases);
@@ -138,8 +137,6 @@ class PhaseSink final : public streamline::Session {
   std::shared_ptr<const Phases> available_;
   ComPtr<ID3D12CommandQueue> writer_;
   ComPtr<ID3D12Device> device_;
-  ComPtr<ID3D12Fence> issued_;
-  uint64_t issued_value_ = 0;
   bool published_ = false;
 };
 

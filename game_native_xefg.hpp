@@ -162,13 +162,8 @@ inline bool EnsureImages(Session* state, const recording::Configuration& request
   return true;
 }
 
-struct SnapshotCopy {
-  ID3D12Resource* source;
-  D3D12_RESOURCE_STATES state;
-  ComPtr<ID3D12Resource>* target;
-};
-
-inline bool PrepareSnapshot(ID3D12Device* device, ID3D12Resource* source, ComPtr<ID3D12Resource>* target) {
+inline bool CopyInput(ID3D12GraphicsCommandList* list, ID3D12Device* device, ID3D12Resource* source,
+                      D3D12_RESOURCE_STATES source_state, ComPtr<ID3D12Resource>* target, bool depth_plane = false) {
   if (!source) return false;
   const auto desc = source->GetDesc();
   if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.DepthOrArraySize != 1
@@ -185,50 +180,24 @@ inline bool PrepareSnapshot(ID3D12Device* device, ID3D12Resource* source, ComPtr
                               D3D12_RESOURCE_FLAG_NONE, state, &image, L"" NR_NEXUS_NAME " direct XeSS input")) return false;
     target->Attach(image);
   }
-  return true;
-}
-
-inline bool SnapshotInputs(ID3D12GraphicsCommandList* list, ID3D12Device* device,
-                           const std::array<SnapshotCopy,6>& copies, size_t copy_count) {
-  constexpr auto kSnapshotState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-  std::array<D3D12_RESOURCE_BARRIER,12> barriers{};
-  UINT count = 0;
-  const auto transition = [&](ID3D12Resource* resource, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
-    for (UINT i = 0; i < count; ++i) {
-      const auto& previous = barriers[i].Transition;
-      if (previous.pResource == resource) return previous.StateBefore == before && previous.StateAfter == after;
-    }
-    auto& barrier = barriers[count++];
-    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-    barrier.Transition = {resource, 0u, before, after};
-    return true;
-  };
-  for (size_t i = 0; i < copy_count; ++i) {
-    const auto& copy = copies[i];
-    if (!PrepareSnapshot(device,copy.source,copy.target)
-        || !transition(copy.source,copy.state,D3D12_RESOURCE_STATE_COPY_SOURCE)
-        || !transition(copy.target->Get(),kSnapshotState,D3D12_RESOURCE_STATE_COPY_DEST)) return false;
+  if (depth_plane) {
+    // A depth subresource requires a full plane copy and a null source box.
+    // The model does not consume the stencil plane.
+    submission::TrackUse(list,source);
+    submission::TrackUse(list,target->Get());
+    Transition(list,source,source_state,D3D12_RESOURCE_STATE_COPY_SOURCE,0u);
+    Transition(list,target->Get(),state,D3D12_RESOURCE_STATE_COPY_DEST,0u);
+    D3D12_TEXTURE_COPY_LOCATION input{}, copy{};
+    input.pResource=source;
+    input.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    copy.pResource=target->Get();
+    copy.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    list->CopyTextureRegion(&copy,0,0,0,&input,nullptr);
+    Transition(list,target->Get(),D3D12_RESOURCE_STATE_COPY_DEST,state,0u);
+    Transition(list,source,D3D12_RESOURCE_STATE_COPY_SOURCE,source_state,0u);
+  } else {
+    fg_service::CopyColor(list,target->Get(),state,source,source_state);
   }
-  for (UINT i = 0; i < count; ++i) submission::TrackUse(list,barriers[i].Transition.pResource);
-  const auto end = std::remove_if(barriers.begin(),barriers.begin()+count,[](const auto& barrier) {
-    return barrier.Transition.StateBefore == barrier.Transition.StateAfter;
-  });
-  count = static_cast<UINT>(end-barriers.begin());
-  if (count) list->ResourceBarrier(count,barriers.data());
-  for (size_t i = 0; i < copy_count; ++i) {
-    const auto& copy = copies[i];
-    D3D12_TEXTURE_COPY_LOCATION from{}, to{};
-    from.pResource=copy.source;
-    from.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-    to.pResource=copy.target->Get();
-    to.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-    // Each owned image matches mip zero; the model only consumes the depth plane, never stencil.
-    list->CopyTextureRegion(&to,0,0,0,&from,nullptr);
-  }
-  for (UINT i = 0; i < count; ++i) {
-    std::swap(barriers[i].Transition.StateBefore,barriers[i].Transition.StateAfter);
-  }
-  if (count) list->ResourceBarrier(count,barriers.data());
   return true;
 }
 
@@ -454,17 +423,17 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
 #if defined(NR_NEXUS_DEV_CONTROL)
     timing.transition=timing.Now();
 #endif
-    const std::array<SnapshotCopy,6> copies{{
-        {clean,clean_state,&target.owned[0]},
-        {depth,producer_state,&target.owned[1]},
-        {motion,producer_state,&target.owned[2]},
-        {original_base,read,&target.owned[3]},
-        {alpha,producer_state,&target.owned[4]},
-        {original_clean,original_clean_state,&target.owned[5]},
-    }};
-    if (!SnapshotInputs(list,s.device.Get(),copies,hud ? copies.size() : 3)) return reject("source snapshots");
+    if (!CopyInput(list,s.device.Get(),clean,clean_state,&target.owned[0])
+        || !CopyInput(list,s.device.Get(),depth,producer_state,&target.owned[1],true)
+        || !CopyInput(list,s.device.Get(),motion,producer_state,&target.owned[2])) return reject("guide snapshots");
 #if defined(NR_NEXUS_DEV_CONTROL)
-    timing.guides=timing.hud=timing.Now();
+    timing.guides=timing.Now();
+#endif
+    if (hud && (!CopyInput(list,s.device.Get(),original_base,read,&target.owned[3])
+                || !CopyInput(list,s.device.Get(),alpha,producer_state,&target.owned[4])
+                || !CopyInput(list,s.device.Get(),original_clean,original_clean_state,&target.owned[5]))) return reject("HUD snapshots");
+#if defined(NR_NEXUS_DEV_CONTROL)
+    timing.hud=timing.Now();
 #endif
     target.capture = submission::ObserveRecording(list);
     target.hud = hud;

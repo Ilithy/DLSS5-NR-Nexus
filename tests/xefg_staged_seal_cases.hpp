@@ -418,6 +418,35 @@ void Run(const Check& check) {
 
   {
     Output output;
+    Microsoft::WRL::ComPtr<ID3D12Fence> game_reader;
+    if (!require(output.Initialize(fixture.application_queue.Get(), fixture.display_queue.Get(), chain,
+                                   description.BufferCount, count) == S_OK
+                     && SUCCEEDED(fixture.graphics_device->CreateFence(0, D3D12_FENCE_FLAG_NONE,
+                                                                       IID_PPV_ARGS(&game_reader))),
+                 "external game phase retirement uses separate WARP fences")) return;
+    UINT held = 0;
+    if (!require(output.AdmitSnapshot(false, &slot, &ready, &held) == S_OK
+                     && output.PendingSnapshotWrite(held) == ready && output.SnapshotWriteFence() != nullptr,
+                 "a generated texture exports its already-submitted producer write")) return;
+    output.ReleaseSnapshot(held, 0, game_reader.Get(), 1);
+    std::array<UINT, count - 1> later{};
+    for (auto& image : later) {
+      if (!require(output.AdmitSnapshot(false, &slot, &ready, &image) == S_OK && image != held,
+                   "later Intel writes cannot recycle a live game phase")) return;
+    }
+    const auto observed = [&] { return output.SnapshotWriteFence()->GetCompletedValue() >= ready; };
+    UINT extra = 0;
+    if (!require(Await(observed) && game_reader->GetCompletedValue() == 0
+                     && output.AdmitSnapshot(false, &slot, &ready, &extra) == DXGI_ERROR_WAS_STILL_DRAWING,
+                 "the producer progresses without a game reader wait but reuse is backpressured")) return;
+    if (!require(SUCCEEDED(game_reader->Signal(1)) && output.AdmitSnapshot(false, &slot, &ready, &extra) == S_OK
+                     && extra == held, "the exact staging slot reopens after external ownership retires")) return;
+    for (const auto image : later) output.ReleaseSnapshot(image, 0);
+    output.ReleaseSnapshot(extra, 0);
+  }
+
+  {
+    Output output;
     const auto release = [](Fixture* owner) { owner->block_old->Signal(6); };
     std::unique_ptr<Fixture, decltype(release)> gate(&fixture, release);
     UINT image = 0;

@@ -447,7 +447,16 @@ function Get-ReleaseParityRegistration([string]$SourceRoot, [switch]$AllowPendin
         $keys = $catalog[$directory]
         foreach ($key in $settings) {
             if ($directory -ceq 'presets' -and $globalSettings.Contains($key)) {
-                if ($keys -ccontains $key) { throw "Preset registration found for global formal intent: $key" }
+                if ($keys -ccontains $key) {
+                    # An explicit EXCLUDED row is inventory only. Verify that no other
+                    # row, including an alias, makes the same key portable.
+                    $excluded = '\{\s*\.key\s*=\s*"' + [regex]::Escape($key) +
+                        '"\s*,[^{}]*?\.category\s*=\s*FieldRule::EXCLUDED\s*\}'
+                    $remaining = [regex]::new($excluded).Replace($presets, '', 1)
+                    if ($remaining -ceq $presets -or (Get-ReleaseParitySettingCatalog $config $remaining $presetRuntime $iniSources $lookAccumulation $fgPanel).presets -ccontains $key) {
+                        throw "Applicable or duplicate preset registration found for global formal intent: $key"
+                    }
+                }
                 continue
             }
             if ($keys -cnotcontains $key) { throw "Missing $directory registration for formal intent: $key" }

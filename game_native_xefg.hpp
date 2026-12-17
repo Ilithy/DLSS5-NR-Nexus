@@ -68,8 +68,10 @@ struct Session {
   bool paired = false;
   bool bypass = false;
   bool skip_generation = false;
+  bool source_rendered = false;
   bool invalid = false;
   uint64_t frame_id = 0;
+  output_framerate::OutputIdentity group_output;
   const void* base_identity = nullptr;
   const void* list_identity = nullptr;
   std::pair<uint64_t, uint64_t> group_recording{};
@@ -143,7 +145,7 @@ inline bool EnsureImages(Session* state, const recording::Configuration& request
 }
 
 inline bool CopyInput(ID3D12GraphicsCommandList* list, ID3D12Device* device, ID3D12Resource* source,
-                      D3D12_RESOURCE_STATES source_state, ComPtr<ID3D12Resource>* target) {
+                      D3D12_RESOURCE_STATES source_state, ComPtr<ID3D12Resource>* target, bool depth_plane = false) {
   if (!source) return false;
   const auto desc = source->GetDesc();
   if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.DepthOrArraySize != 1
@@ -160,7 +162,24 @@ inline bool CopyInput(ID3D12GraphicsCommandList* list, ID3D12Device* device, ID3
                               D3D12_RESOURCE_FLAG_NONE, state, &image, L"" NR_NEXUS_NAME " direct XeSS input")) return false;
     target->Attach(image);
   }
-  fg_service::CopyColor(list,target->Get(),state,source,source_state);
+  if (depth_plane) {
+    // A depth subresource requires a full plane copy and a null source box.
+    // The model does not consume the stencil plane.
+    submission::TrackUse(list,source);
+    submission::TrackUse(list,target->Get());
+    Transition(list,source,source_state,D3D12_RESOURCE_STATE_COPY_SOURCE,0u);
+    Transition(list,target->Get(),state,D3D12_RESOURCE_STATE_COPY_DEST,0u);
+    D3D12_TEXTURE_COPY_LOCATION input{}, copy{};
+    input.pResource=source;
+    input.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    copy.pResource=target->Get();
+    copy.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    list->CopyTextureRegion(&copy,0,0,0,&input,nullptr);
+    Transition(list,target->Get(),D3D12_RESOURCE_STATE_COPY_DEST,state,0u);
+    Transition(list,source,D3D12_RESOURCE_STATE_COPY_SOURCE,source_state,0u);
+  } else {
+    fg_service::CopyColor(list,target->Get(),state,source,source_state);
+  }
   return true;
 }
 
@@ -174,10 +193,7 @@ inline void ExplainAdmission(const char* reason) {
 inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Handle* handle,
     const NVSDK_NGX_Parameter* parameters, const NativePreFgBindings& prepared,
     const output_framerate::OutputIdentity& owner) {
-  if (!active || !owner || !list || !handle || !parameters
-      || dlss_mfg_startup.load(std::memory_order_acquire).model != 1
-      || !IndependentFgEnabledForEngine(kDlssMfgEngine) || fg::input::route.Selected() != fg::input::Source::DLSS_G
-      || fg::xefg::OwnsStream()) return {};
+  if (!active || !owner || !list || !handle || !parameters) return {};
   auto found = sessions.find(handle);
   uint32_t count = 1, phase = 1;
   GetUIntIfPresent(parameters, NVSDK_NGX_DLSSG_Parameter_MultiFrameCount, &count);
@@ -186,6 +202,8 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
     ExplainAdmission("phase count or index");
     return {};
   }
+  if (phase == 1 && (!IndependentFgEnabledForEngine(kDlssMfgEngine)
+        || fg::input::route.Selected() != fg::input::Source::DLSS_G || fg::xefg::OwnsStream())) return {};
   if (found == sessions.end()) {
     if (phase != 1) return {};
     auto value = std::make_unique<Session>();
@@ -272,7 +290,13 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
     if (hud && (!alpha || alpha->GetDesc().Width != base_desc.Width || alpha->GetDesc().Height != base_desc.Height
         || !compatible(game_hudless->GetDesc()))) return reject("actual HUD alpha geometry");
     if (!motion || !depth || motion->GetDesc().Width != depth->GetDesc().Width
-        || motion->GetDesc().Height != depth->GetDesc().Height) return reject("motion/depth geometry");
+        || motion->GetDesc().Height != depth->GetDesc().Height
+        || !whole(NVSDK_NGX_DLSSG_Parameter_MVecsSubrectBaseX,NVSDK_NGX_DLSSG_Parameter_MVecsSubrectBaseY,
+                  NVSDK_NGX_DLSSG_Parameter_MVecsSubrectWidth,NVSDK_NGX_DLSSG_Parameter_MVecsSubrectHeight,motion->GetDesc())
+        || !whole(NVSDK_NGX_DLSSG_Parameter_DepthSubrectBaseX,NVSDK_NGX_DLSSG_Parameter_DepthSubrectBaseY,
+                  NVSDK_NGX_DLSSG_Parameter_DepthSubrectWidth,NVSDK_NGX_DLSSG_Parameter_DepthSubrectHeight,depth->GetDesc())) {
+      return reject("motion/depth geometry");
+    }
     float xscale=0, yscale=0;
     if (!GetFloatIfPresent(parameters,NVSDK_NGX_DLSSG_Parameter_MvecScaleX,xscale)
         || !GetFloatIfPresent(parameters,NVSDK_NGX_DLSSG_Parameter_MvecScaleY,yscale)
@@ -305,7 +329,7 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
     submission::TrackUse(list,&s);
     submission::TrackUse(list,&target);
     if (!CopyInput(list,s.device.Get(),clean,clean_state,&target.owned[0])
-        || !CopyInput(list,s.device.Get(),depth,producer_state,&target.owned[1])
+        || !CopyInput(list,s.device.Get(),depth,producer_state,&target.owned[1],true)
         || !CopyInput(list,s.device.Get(),motion,producer_state,&target.owned[2])
         || (hud && (!CopyInput(list,s.device.Get(),original_base,read,&target.owned[3])
                     || !CopyInput(list,s.device.Get(),alpha,producer_state,&target.owned[4])
@@ -328,8 +352,8 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
     if (NVSDK_NGX_SUCCEED(parameters->Get(NVSDK_NGX_DLSSG_Parameter_CameraViewToClip,&projection)) && projection) {
       std::memcpy(target.input.projection.data(),projection,sizeof(target.input.projection));
     }
-    const bool reset = GetUInt(parameters,NVSDK_NGX_DLSSG_Parameter_Reset) != 0
-        || GetUInt(parameters,NVSDK_NGX_DLSSG_Parameter_NotRenderingGameFrames) != 0;
+    const bool reset = GetUInt(parameters,NVSDK_NGX_DLSSG_Parameter_Reset) != 0;
+    s.source_rendered = GetUInt(parameters,NVSDK_NGX_DLSSG_Parameter_NotRenderingGameFrames) == 0;
     s.previous=s.current;
     s.current=static_cast<uint32_t>(next);
     s.expected=1;
@@ -337,14 +361,15 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
     s.base_identity=base_identity;
     s.list_identity=list_identity;
     s.group_recording=list_recording;
+    s.group_output=owner;
     const bool sequence = !frame_id || !s.frame_id || frame_id == s.frame_id + 1;
-    s.skip_generation=reset || !enable || !s.paired || !sequence;
+    s.skip_generation=reset || !s.source_rendered || !enable || !s.paired || !sequence;
     s.frame_id = frame_id;
     s.paired=false;
     s.bypass=false;
   }
   if (phase != s.expected || count != s.total || s.base_identity != base_identity || s.list_identity != list_identity
-      || s.group_recording != list_recording || (s.frame_id && frame_id && s.frame_id != frame_id)) {
+      || s.group_recording != list_recording || s.group_output != owner || (s.frame_id && frame_id && s.frame_id != frame_id)) {
     ExplainAdmission("phase changed source identity or command recording");
     return failed();
   }
@@ -357,7 +382,7 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
       list->CopyBufferRegion(flags,0,s.flags.Get(),s.skip_generation ? 4 : 0,4);
     }
     ++s.expected;
-    if (phase == count) s.paired = !s.invalid && enable;
+    if (phase == count) s.paired = !s.invalid && s.source_rendered && enable;
     return NVSDK_NGX_Result_Success;
   };
   auto* generated=s.generated[phase-1].Get();

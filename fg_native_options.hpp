@@ -832,6 +832,15 @@ inline bool ObservesPresentDecisions() noexcept {
       && !internal::stopped.load(std::memory_order_acquire);
 }
 
+inline output_framerate::OutputIdentity ActivePresentOutput() {
+  const auto* present = internal::PresentDecisionScope::active;
+  if (!present || !present->output_identity || !present->present_call
+      || internal::stopped.load(std::memory_order_acquire)) return {};
+  if (output_framerate::MatchNativeSwapchain(present->native_swapchain) != present->output_identity
+      || output_framerate::NativeBindingGeneration(present->output_identity) != present->binding_generation) return {};
+  return present->output_identity;
+}
+
 inline frame_source::Frame CurrentPresentFrame(const void* output, ID3D12Resource* back_buffer) {
   const auto* present = internal::PresentDecisionScope::active;
   if (present == nullptr || !present->output_identity || present->sdk_back_buffer == 0

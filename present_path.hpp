@@ -4871,7 +4871,27 @@ inline std::optional<NVSDK_NGX_Result> TryNativeGameXeFG(ID3D12GraphicsCommandLi
     const output_framerate::OutputIdentity& owner) {
   if (dlss_mfg_startup.load(std::memory_order_acquire).model != 1) return {};
   RuntimeLock lock(runtime_mutex);
+  uint32_t phase = 1;
+  GetUIntIfPresent(parameters, NVSDK_NGX_DLSSG_Parameter_MultiFrameIndex, &phase);
+  if (phase > 1) {
+    const auto previous = native_game_xefg::sessions.find(handle);
+    if (previous != native_game_xefg::sessions.end()) {
+      const auto& group = *previous->second;
+      if (!group.bypass && group.expected > 1 && group.expected <= group.total) {
+        return native_game_xefg::Evaluate(list,handle,parameters,prepared,group.group_output);
+      }
+      return {};
+    }
+  }
   auto output = owner;
+  // Streamline can pass an internal alias of the physical backbuffer to NGX.
+  // Its current physical Present is stronger evidence than resource shape.
+  const auto presenting = fg::native_options::ActivePresentOutput();
+  if (presenting && output && output != presenting) {
+    native_game_xefg::ExplainAdmission("conflicting feature and Streamline Present outputs");
+    return {};
+  }
+  if (!output) output = presenting;
   if (!output) output = output_framerate::NativeFeatureOutput(reinterpret_cast<uintptr_t>(handle));
   if (!output) {
     native_game_xefg::ExplainAdmission("unbound game DLSS-G feature and backbuffer");

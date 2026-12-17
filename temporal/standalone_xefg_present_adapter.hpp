@@ -881,7 +881,9 @@ inline WindowResult Create(const CreateWindowDx12* info, const Options& options,
         || ((options.pace_output || nvidia_hardware || software_pacing) && (requested == 1 || staged_multiframe)))) {
       ComPtr<ID3D12Device> device;
       if (SUCCEEDED(application_queue->GetDevice(IID_PPV_ARGS(&device)))) {
-        auto* native_queue = (options.native_application_queue != nullptr
+        const bool bind_native_output = !options.managed_dx11_bridge && (nvidia_hardware || software_pacing)
+            && options.bridge_copy_order == nullptr;
+        auto* native_queue = ((options.queue_after_game_render || bind_native_output) && options.native_application_queue != nullptr
             ? options.native_application_queue(info->queue) : nullptr);
         if (native_queue != nullptr && native_queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT) {
           native_queue = nullptr;
@@ -898,8 +900,7 @@ inline WindowResult Create(const CreateWindowDx12* info, const Options& options,
         if (fg_queue != nullptr) {
           owner->handoff = std::make_unique<Handoff>();
           owner->handoff->reload_compatibility = nvidia_hardware;
-          if (!options.managed_dx11_bridge && (nvidia_hardware || software_pacing)
-              && options.bridge_copy_order == nullptr && native_queue != nullptr) {
+          if (bind_native_output && native_queue != nullptr) {
             owner->handoff->native_application_queue = native_queue;
           }
         }

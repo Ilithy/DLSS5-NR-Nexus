@@ -2034,10 +2034,6 @@ inline int RunNativeFactoryOwnershipCase() {
     DXGI_COLOR_SPACE_TYPE prepared_color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
     std::array<backend::WindowReceiptDx12, 5> accepted{};
     size_t accepted_count = 0;
-    ID3D12Fence* publish_color = nullptr;
-    bool color_fence_only = false, host_base = false;
-    bool withdraw_edit = false, fresh_after_withdrawal = false;
-    ComPtr<ID3D12Resource> withdrawn_color;
   } bound{fixture, *physical, base_writer, &old_sdk_writer};
 
   // The test supplies the bound SDK without running Controller::Bind or
@@ -2049,7 +2045,7 @@ inline int RunNativeFactoryOwnershipCase() {
           .create = +[](const backend::CreateWindowDx12* info, void** owner, IDXGISwapChain4** output) noexcept {
             auto* state = static_cast<BoundSdk*>(info->observer_context);
             const backend::XeFGHandoffDx12 handoff{
-                .select_base = +[](void* owner) noexcept { return static_cast<BoundSdk*>(owner)->host_base; }};
+                .select_base = +[](void*) noexcept { return false; }};
             const staged::ResizeBuffersRouteDx12 route{
                 .begin = +[](void* context) noexcept {
                   auto& sdk = *static_cast<BoundSdk*>(context);
@@ -2111,7 +2107,6 @@ inline int RunNativeFactoryOwnershipCase() {
           .present = +[](void* context, UINT interval, UINT flags, backend::WindowReceiptDx12* receipt) noexcept {
             auto& sdk = *static_cast<BoundSdk*>(context);
             if (!sdk.physical.CanPresent(sdk.writer)) return DXGI_ERROR_INVALID_CALL;
-            if (sdk.color_fence_only) return S_OK;
             if (const auto result = std::exchange(sdk.next_present_result, S_OK); FAILED(result)) return result;
             if (sdk.seeded) {
               for (unsigned index = 0; index < 3; ++index) {
@@ -2132,19 +2127,6 @@ inline int RunNativeFactoryOwnershipCase() {
             frame->enabled = true;
             frame->source_epoch = source->buffer_generation;
             frame->source_sequence = ++sdk.source;
-            if (std::exchange(sdk.withdraw_edit, false)) {
-              sdk.withdrawn_color = source->closed_color;
-              frame->producer_fence = nullptr;
-              frame->producer_value = dxgi::UNPUBLISHED_EDIT_DX12;
-              return false;
-            }
-            if (sdk.withdrawn_color != nullptr) {
-              sdk.fresh_after_withdrawal = source->closed_color != sdk.withdrawn_color.Get();
-            }
-            if (sdk.publish_color != nullptr) {
-              frame->producer_fence = std::exchange(sdk.publish_color, nullptr);
-              frame->producer_value = 1;
-            }
             return true;
           },
           .submitted = +[](const dxgi::Dx12SourceFrame* source, const backend::WindowReceiptDx12* receipt,
@@ -2327,90 +2309,6 @@ inline int RunNativeFactoryOwnershipCase() {
                "after a failed resize only the recovered SDK writer submits the seed B")) return 1;
     if (!resize(40, DXGI_FORMAT_UNKNOWN, "changed-size resize also reaches the SDK proxy and original chain once")) return 1;
     if (!present_resized_group(false)) return 1;
-
-    ComPtr<ID3D12Fence> edited_color, graphics_end;
-    if (!check(SUCCEEDED(fixture.graphics_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&edited_color)))
-                   && SUCCEEDED(fixture.graphics_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&graphics_end))),
-               "use separate ownership fences for edited color and frontend copy")) return 1;
-    if (!check(frontend.Drain() == S_OK, "retire unrelated full-frame fixture work before holding the edit")) return 1;
-    bound.publish_color = edited_color.Get();
-    bound.color_fence_only = true;
-    if (!check(frontend.Present(0, 0) == S_OK && bound.publish_color == nullptr,
-               "a full application present adopts one edited color producer")) return 1;
-    RECT region{1, 1, 2, 2};
-    const DXGI_PRESENT_PARAMETERS dirty{.DirtyRectsCount = 1, .pDirtyRects = &region};
-    const bool submitted = frontend.Present1(0, 0, &dirty) == S_OK
-        && SUCCEEDED(fixture.application_queue->Signal(graphics_end.Get(), 1));
-    const std::unique_ptr<std::remove_pointer_t<HANDLE>, decltype(&CloseHandle)>
-        graphics_event(CreateEventW(nullptr, FALSE, FALSE, nullptr), &CloseHandle);
-    const bool watching = submitted && graphics_event != nullptr
-        && SUCCEEDED(graphics_end->SetEventOnCompletion(1, graphics_event.get()));
-    const auto before_edit = (watching ? WaitForSingleObject(graphics_event.get(), 25) : WAIT_FAILED);
-    const auto release_edit = edited_color->Signal(1);
-    const auto after_edit = (watching ? WaitForSingleObject(graphics_event.get(), 10000) : WAIT_FAILED);
-    bound.color_fence_only = false;
-    if (!check(before_edit == WAIT_TIMEOUT && SUCCEEDED(release_edit) && after_edit == WAIT_OBJECT_0,
-               "a partial Present1 queues behind the previous accepted edited color, without blocking the application CPU")) return 1;
-    std::cout << "PASS Present1 reads the previously edited color only after its producer fence evidence=WARP+MOCK\n";
-
-    RECT scroll{1, 1, 4, 4};
-    POINT offset{2, 3};
-    const DXGI_PRESENT_PARAMETERS scroll_only{.pScrollRect = &scroll, .pScrollOffset = &offset};
-    RECT full_rect{0, 0, 40, 40};
-    const DXGI_PRESENT_PARAMETERS full_dirty{.DirtyRectsCount = 1, .pDirtyRects = &full_rect};
-    if (!check(!dxgi::IsFullPresentUpdate(&scroll_only, 40, 40)
-                   && !dxgi::IsFullPresentUpdate(&dirty, 40, 40)
-                   && dxgi::IsFullPresentUpdate(&full_dirty, 40, 40),
-               "scroll-only with zero dirty regions and partial dirty do not admit whole-image edits")) return 1;
-    bound.color_fence_only = true;
-    bound.withdraw_edit = true;
-    const auto accepted_before_failure = bound.accepted_count;
-    if (!check(frontend.Present(0, 0) == E_FAIL && bound.withdrawn_color != nullptr
-                   && bound.accepted_count == accepted_before_failure,
-               "an unfenced edit stops before the display owner can see that color slot")) return 1;
-    if (!check(frontend.Present(0, 0) == S_OK && bound.fresh_after_withdrawal
-                   && bound.accepted_count == accepted_before_failure + 1,
-               "retry uses fresh color storage even while the failed editor could still hold the old slot")) return 1;
-    std::cout << "PASS edited Present1 scroll and unpublished color isolation evidence=WARP+MOCK\n";
-
-    bound.host_base = true;
-    ComPtr<ID3D12Fence> fallback_edit;
-    if (!check(SUCCEEDED(fixture.graphics_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fallback_edit))),
-               "use a distinct editor point for the host physical B")) return 1;
-    bound.publish_color = fallback_edit.Get();
-    const bool fallback_submitted = frontend.Present(0, 0) == S_OK && bound.publish_color == nullptr
-        && SUCCEEDED(fixture.application_queue->Signal(graphics_end.Get(), 2));
-    const bool fallback_observed = fallback_submitted
-        && SUCCEEDED(graphics_end->SetEventOnCompletion(2, graphics_event.get()));
-    const auto before_fallback = (fallback_observed ? WaitForSingleObject(graphics_event.get(), 25) : WAIT_FAILED);
-    const auto release_fallback = fallback_edit->Signal(1);
-    const auto after_fallback = (fallback_observed ? WaitForSingleObject(graphics_event.get(), 10000) : WAIT_FAILED);
-    if (!check(before_fallback == WAIT_TIMEOUT && release_fallback == S_OK && after_fallback == WAIT_OBJECT_0
-                   && SUCCEEDED(fixture.graphics_device->GetDeviceRemovedReason()),
-               "host fallback queues the same edited B onto its physical producer before the base present")) return 1;
-    bound.color_fence_only = bound.host_base = false;
-
-    static unsigned adopted_reads = 0;
-    static ID3D12Resource* adopted_surface = nullptr;
-    adopted_reads = 0;
-    adopted_surface = nullptr;
-    const dxgi::MaterializeBufferDx12 materialize =
-        +[](IDXGISwapChain4*, ID3D12CommandQueue*, ID3D12Resource* source, UINT) noexcept {
-          ++adopted_reads;
-          adopted_surface = source;
-        };
-    UINT mode_size = sizeof(uint32_t);
-    uint32_t mode = UINT32_MAX;
-    const UINT current_index = frontend.GetCurrentBackBufferIndex();
-    ComPtr<ID3D12Resource> other, current;
-    if (!check(frontend.GetPrivateData(dxgi::MATERIALIZE_EXPOSED_DX12_BUFFER, &mode_size, &mode) == S_OK && mode == 0
-                   && frontend.SetPrivateData(dxgi::MATERIALIZE_EXPOSED_DX12_BUFFER, sizeof(materialize), &materialize) == S_OK
-                   && frontend.GetPrivateData(dxgi::MATERIALIZE_EXPOSED_DX12_BUFFER, &mode_size, &mode) == S_OK && mode == 1
-                   && frontend.GetBuffer((current_index + 1) % description.BufferCount, IID_PPV_ARGS(&other)) == S_OK
-                   && adopted_reads == 0 && frontend.GetBuffer(current_index, IID_PPV_ARGS(&current)) == S_OK
-                   && adopted_reads == 1 && adopted_surface == current.Get(),
-               "only an already bound current application buffer is offered to materialization before GetBuffer returns")) return 1;
-    std::cout << "PASS edited host B and late GetBuffer ownership evidence=WARP+MOCK\n";
   }
   if (!check(physical->ChangeWriter(&old_sdk_writer, nullptr), "release the retired SDK writer")) return 1;
   sdk_chain.Reset();

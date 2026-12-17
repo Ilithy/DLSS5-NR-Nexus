@@ -68,22 +68,6 @@ struct Dx12SourceFrame {
   DXGI_COLOR_SPACE_TYPE color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
   const DXGI_PRESENT_PARAMETERS* presentation_parameters = nullptr;
 };
-// A callback may withdraw a color slot after submitting work that has no
-// valid completion signal. No DXGI/SDK reader may use that slot as a B.
-inline constexpr uint64_t UNPUBLISHED_EDIT_DX12 = UINT64_MAX;
-inline constexpr GUID MATERIALIZE_EXPOSED_DX12_BUFFER{0x0d0b0d3b, 0x0386, 0x4b54, {0xb5, 0xc1, 0x3d, 0x20, 0x8e, 0x69, 0xcc, 0xa2}};
-using MaterializeBufferDx12 = void (*)(IDXGISwapChain4*, ID3D12CommandQueue*, ID3D12Resource*, UINT) noexcept;
-
-inline bool IsFullPresentUpdate(const DXGI_PRESENT_PARAMETERS* regions, UINT width, UINT height) {
-  if (regions == nullptr) return true;
-  if (regions->pScrollRect != nullptr || regions->pScrollOffset != nullptr) return false;
-  if (regions->DirtyRectsCount == 0) return true;
-  if (regions->DirtyRectsCount != 1 || regions->pDirtyRects == nullptr) return false;
-  const auto& rect = regions->pDirtyRects[0];
-  return rect.left == 0 && rect.top == 0 && rect.right == static_cast<LONG>(width)
-      && rect.bottom == static_cast<LONG>(height);
-}
-
 using PrepareDx12Frame = bool (*)(const Dx12SourceFrame*, backend::WindowFrameDx12*, void*) noexcept;
 using SubmittedDx12Frame = void (*)(const Dx12SourceFrame*, const backend::WindowReceiptDx12*, HRESULT, void*) noexcept;
 struct Dx12Callbacks {
@@ -344,8 +328,8 @@ struct FrontendSlot {
   ComPtr<ID3D12GraphicsCommandList> commands;
   ComPtr<ID3D12Resource> closed_color, converted_color;
   ComPtr<ID3D12DescriptorHeap> conversion_descriptors;
-  ComPtr<ID3D12Fence> reader_fence, edit_fence;
-  uint64_t value = 0, reader_value = 0, edit_value = 0;
+  ComPtr<ID3D12Fence> reader_fence;
+  uint64_t value = 0, reader_value = 0;
   HostGuiLeaseDx12 host_gui;
 };
 
@@ -371,8 +355,6 @@ class FrontendDx12 final : public IDXGISwapChain4 {
   void* window_owner = nullptr;
   ComPtr<ID3D12Fence> fence;
   ComPtr<ID3D12Resource> accepted_color;
-  ComPtr<ID3D12Fence> accepted_edit;
-  uint64_t accepted_edit_value = 0;
   ComPtr<ID3D12RootSignature> conversion_root;
   ComPtr<ID3D12PipelineState> conversion_pipeline;
   std::vector<ComPtr<ID3D12Resource>> application_buffers;
@@ -391,7 +373,6 @@ class FrontendDx12 final : public IDXGISwapChain4 {
   bool counted = false, pending = false;
   bool nvidia_vfg_output = false;
   std::atomic_bool nvidia_vfg_retry{false};
-  std::atomic<MaterializeBufferDx12> materialize_exposed_buffer{nullptr};
 #if defined(NR_NEXUS_DEV_CONTROL)
   // Resize can precede the trace window. Keep the last explicit DXGI request.
   std::atomic_uint32_t explicit_count{0}, explicit_node{UINT_MAX};
@@ -521,8 +502,6 @@ class FrontendDx12 final : public IDXGISwapChain4 {
     }
     pending_application_color.Reset();
     accepted_color.Reset();
-    accepted_edit.Reset();
-    accepted_edit_value = 0;
     slots.clear();
     application_buffers.clear();
     // The SDK context retains its own COM reference. Release the host's
@@ -597,15 +576,8 @@ class FrontendDx12 final : public IDXGISwapChain4 {
     if (fence == nullptr || fence->GetCompletedValue() == UINT64_MAX) return S_OK;
     const auto result = SealCopy();
     if (FAILED(result)) return result;
-    if (fence->GetCompletedValue() < submitted_value) {
-      if (const auto wait = fence->SetEventOnCompletion(submitted_value, nullptr); FAILED(wait)) return wait;
-    }
-    for (const auto& slot : slots) {
-      if (slot.edit_fence != nullptr && slot.edit_fence->GetCompletedValue() < slot.edit_value) {
-        if (const auto wait = slot.edit_fence->SetEventOnCompletion(slot.edit_value, nullptr); FAILED(wait)) return wait;
-      }
-    }
-    return S_OK;
+    if (fence->GetCompletedValue() >= submitted_value) return S_OK;
+    return fence->SetEventOnCompletion(submitted_value, nullptr);
   }
 
   HRESULT CompleteHostGui(HostGuiLeaseDx12* capture, bool gpu_read) noexcept {
@@ -771,8 +743,6 @@ class FrontendDx12 final : public IDXGISwapChain4 {
     }
     if (xefg_application_buffers != 0) description.BufferCount = xefg_application_buffers;
     accepted_color.Reset();
-    accepted_edit.Reset();
-    accepted_edit_value = 0;
     slots.clear();
     fg_slot_count = std::max(3u, description.BufferCount + 1u);
     const bool has_independent_base = xefg_handoff.select_base != nullptr;
@@ -979,15 +949,13 @@ class FrontendDx12 final : public IDXGISwapChain4 {
         next_slot = first_slot;
       }
       auto& slot = slots[next_slot];
-      if (slot.closed_color == nullptr) return E_FAIL;
 #if defined(NR_NEXUS_DEV_CONTROL)
       if (trace_entry != 0) {
         trace_slot_begin = trace::Qpc();
       }
 #endif
       CompleteHostGui(&slot.host_gui, true);
-      for (const auto& wait : std::array{std::pair{fence.Get(), slot.value}, std::pair{slot.reader_fence.Get(), slot.reader_value},
-                                        std::pair{slot.edit_fence.Get(), slot.edit_value}}) {
+      for (const auto& wait : std::array{std::pair{fence.Get(), slot.value}, std::pair{slot.reader_fence.Get(), slot.reader_value}}) {
         if (wait.first == nullptr || wait.first->GetCompletedValue() >= wait.second) continue;
         if ((flags & DXGI_PRESENT_DO_NOT_WAIT) != 0) {
           consume_attempt = false;
@@ -1001,13 +969,6 @@ class FrontendDx12 final : public IDXGISwapChain4 {
         trace_slot_end = trace::Qpc();
       }
 #endif
-      slot.edit_fence.Reset();
-      slot.edit_value = 0;
-      const bool partial = accepted_color != nullptr && parameters != nullptr
-                           && (parameters->DirtyRectsCount != 0 || parameters->pScrollRect != nullptr);
-      if (partial && accepted_edit != nullptr && accepted_edit->GetCompletedValue() < accepted_edit_value) {
-        if (const auto wait = queue->Wait(accepted_edit.Get(), accepted_edit_value); FAILED(wait)) return wait;
-      }
       unfenced_application.Reset();
       unfenced_physical.Reset();
       parameters_supplied = parameters != nullptr;
@@ -1056,6 +1017,8 @@ class FrontendDx12 final : public IDXGISwapChain4 {
       };
       transition(application.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE);
       transition(slot.closed_color.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+      const bool partial = accepted_color != nullptr && parameters != nullptr
+                           && (parameters->DirtyRectsCount != 0 || parameters->pScrollRect != nullptr);
       if (partial) {
         transition(accepted_color.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
         slot.commands->CopyResource(slot.closed_color.Get(), accepted_color.Get());
@@ -1151,51 +1114,6 @@ class FrontendDx12 final : public IDXGISwapChain4 {
         trace_resolved = trace::Qpc();
       }
 #endif
-      if (frame.producer_fence == nullptr && frame.producer_value == UNPUBLISHED_EDIT_DX12) {
-        // The editor withdrew this result without a valid completion. It
-        // still owns its destination; do not copy, retain, or present it.
-        const auto desc = slot.closed_color->GetDesc();
-        if (accepted_color == slot.closed_color) {
-          accepted_color.Reset();
-          accepted_edit.Reset();
-          accepted_edit_value = 0;
-        }
-        slot.closed_color.Reset();
-        pending_source = {};
-        pending_application_color.Reset();
-        const auto removed = device->GetDeviceRemovedReason();
-        if (FAILED(removed)) return removed;
-        const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
-        device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON,
-                                        nullptr, IID_PPV_ARGS(&slot.closed_color));
-        return E_FAIL;
-      }
-      if ((frame.complete_base == slot.closed_color.Get() || (host_base && frame.complete_base == physical_buffer.Get()))
-          && frame.producer_fence != nullptr && frame.producer_fence != fence.Get() && frame.producer_value != 0) {
-        slot.edit_fence = frame.producer_fence;
-        slot.edit_value = frame.producer_value;
-        if (host_base && physical_buffer != nullptr) {
-          // The host fallback presents the actual physical buffer instead of
-          // importing WindowFrameDx12. Materialize this accepted B there.
-          if (const auto result = queue->Wait(slot.edit_fence.Get(), slot.edit_value); FAILED(result)) return result;
-          if (const auto result = slot.commands->Reset(slot.allocator.Get(), nullptr); FAILED(result)) return result;
-          transition(slot.closed_color.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
-          transition(physical_buffer.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST);
-          slot.commands->CopyResource(physical_buffer.Get(), slot.closed_color.Get());
-          transition(physical_buffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT);
-          transition(slot.closed_color.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
-          if (const auto result = slot.commands->Close(); FAILED(result)) return result;
-          ID3D12CommandList* edits[]{slot.commands.Get()};
-          queue->ExecuteCommandLists(1, edits);
-          unfenced_slot = &slot;
-          if (const auto result = SealCopy(); FAILED(result)) {
-            unfenced_physical = physical_buffer;
-            return result;
-          }
-          frame.producer_fence = fence.Get();
-          frame.producer_value = slot.value;
-        }
-      }
       if (nvidia_vfg_output) {
         frame.complete_base = complete_base;
         frame.final_color = complete_base;
@@ -1221,7 +1139,12 @@ class FrontendDx12 final : public IDXGISwapChain4 {
         const bool gui_drawn = gui.source.buffer_generation == pending_source.buffer_generation
             && gui.source.application_attempt == pending_source.application_attempt
             && gui.buffer_index == application_index;
-        const bool full_source = IsFullPresentUpdate(parameters, description.Width, description.Height);
+        const bool full_source = parameters == nullptr
+            || (parameters->pScrollRect == nullptr && (parameters->DirtyRectsCount == 0
+                || (parameters->DirtyRectsCount == 1 && parameters->pDirtyRects[0].left == 0
+                    && parameters->pDirtyRects[0].top == 0
+                    && parameters->pDirtyRects[0].right == static_cast<LONG>(description.Width)
+                    && parameters->pDirtyRects[0].bottom == static_cast<LONG>(description.Height))));
         const bool vfg_media = nvidia_vfg_output && frame.media.identified;
         // The host GUI observation describes this B. The source callback owns media timing and midpoint layers.
         if (!gui_drawn || vfg_media) {
@@ -1327,8 +1250,6 @@ class FrontendDx12 final : public IDXGISwapChain4 {
       // earlier base for reconstruction of the next dirty/scrolled frame.
       if (result == S_OK) {
         accepted_color = slots[next_slot].closed_color;
-        accepted_edit = slots[next_slot].edit_fence;
-        accepted_edit_value = slots[next_slot].edit_value;
       }
       ClearPending();
       if (result == S_OK) {
@@ -1400,20 +1321,11 @@ class FrontendDx12 final : public IDXGISwapChain4 {
     if (value == nullptr) return E_POINTER;
     *value = nullptr;
     if (!initialized || index >= description.BufferCount) return DXGI_ERROR_INVALID_CALL;
-    if (application_buffers.empty()) {
-      ComPtr<ID3D12Resource> texture;
-      const auto result = swapchain->GetBuffer(index, IID_PPV_ARGS(&texture));
-      return FAILED(result) ? result : texture->QueryInterface(iid, value);
-    }
-    auto* const texture = application_buffers[index].Get();
-    const auto result = texture->QueryInterface(iid, value);
-    if (SUCCEEDED(result)) {
-      if (const auto materialize = materialize_exposed_buffer.load(std::memory_order_acquire); materialize != nullptr
-          && index == GetCurrentBackBufferIndex()) {
-        materialize(this, queue.Get(), texture, index);
-      }
-    }
-    return result;
+    if (!application_buffers.empty()) return application_buffers[index]->QueryInterface(iid, value);
+    ComPtr<ID3D12Resource> texture;
+    const auto result = swapchain->GetBuffer(index, IID_PPV_ARGS(&texture));
+    if (FAILED(result)) return result;
+    return texture->QueryInterface(iid, value);
   }
   HRESULT STDMETHODCALLTYPE GetDevice(REFIID iid, void** value) override { return device->QueryInterface(iid, value); }
   HRESULT STDMETHODCALLTYPE ResizeBuffers(UINT count, UINT width, UINT height, DXGI_FORMAT format, UINT flags) override {
@@ -1530,34 +1442,13 @@ class FrontendDx12 final : public IDXGISwapChain4 {
         ++generation;
       }
       accepted_color.Reset();
-      accepted_edit.Reset();
-      accepted_edit_value = 0;
     }
     const auto recovery = RecoverWindow();
     return FAILED(result) ? result : FAILED(recovery) ? recovery : result;
   }
-  HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID name, UINT size, const void* data) override {
-    if (name == MATERIALIZE_EXPOSED_DX12_BUFFER) {
-      MaterializeBufferDx12 callback = nullptr;
-      if (size != sizeof(callback) || data == nullptr) return E_INVALIDARG;
-      std::memcpy(&callback, data, sizeof(callback));
-      materialize_exposed_buffer.store(callback, std::memory_order_release);
-      return S_OK;
-    }
-    return swapchain->SetPrivateData(name, size, data);
-  }
+  HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID name, UINT size, const void* data) override { return swapchain->SetPrivateData(name, size, data); }
   HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID name, const IUnknown* value) override { return swapchain->SetPrivateDataInterface(name, value); }
   HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID name, UINT* size, void* data) override {
-    if (name == MATERIALIZE_EXPOSED_DX12_BUFFER) {
-      if (size == nullptr) return E_INVALIDARG;
-      const auto capacity = *size;
-      *size = sizeof(uint32_t);
-      if (data == nullptr) return S_OK;
-      if (capacity < *size) return DXGI_ERROR_MORE_DATA;
-      const uint32_t bound = (materialize_exposed_buffer.load(std::memory_order_acquire) != nullptr ? 1u : 0u);
-      std::memcpy(data, &bound, sizeof(bound));
-      return S_OK;
-    }
     if (name == backend::NVIDIA_VFG_RETRY_DXGI) {
       if (!nvidia_vfg_retry.load(std::memory_order_acquire)) return DXGI_ERROR_NOT_FOUND;
     } else if (name != backend::APPLICATION_FRAME_IDENTITY_DXGI) {
@@ -1611,8 +1502,6 @@ class FrontendDx12 final : public IDXGISwapChain4 {
     if (SUCCEEDED(result)) {
       if (nvidia_vfg_output) {
         accepted_color.Reset();
-        accepted_edit.Reset();
-        accepted_edit_value = 0;
       }
       std::unique_lock identity_lock(identity_mutex);
       ++generation;
@@ -1683,8 +1572,6 @@ class FrontendDx12 final : public IDXGISwapChain4 {
       ClearPending();
       if (nvidia_vfg_output) {
         accepted_color.Reset();
-        accepted_edit.Reset();
-        accepted_edit_value = 0;
         std::unique_lock identity_lock(identity_mutex);
         ++generation;
       }

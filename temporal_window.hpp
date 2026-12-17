@@ -689,12 +689,6 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     startup = {};
   }
   const bool shared_dlss_mfg = startup.outcome == temporal_dxgi::StartupOutcome::GAME_DLSS_MFG;
-  uint32_t private_edit_bound = 0;
-  UINT edit_bytes = sizeof(private_edit_bound);
-  const bool private_edit_armed = own_window && installed_engine == kDlssMfgEngine
-      && api == reshade::api::device_api::d3d12 && dlss_mfg_async_nr_startup.load(std::memory_order_acquire)
-      && SUCCEEDED(frontend->GetPrivateData(temporal_dxgi::MATERIALIZE_EXPOSED_DX12_BUFFER, &edit_bytes, &private_edit_bound))
-      && edit_bytes == sizeof(private_edit_bound) && private_edit_bound == 1;
   temporal_backend::ApplicationFrameIdentityDxgi application_identity;
   UINT identity_size = sizeof(application_identity);
   if (!own_window || FAILED(frontend->GetPrivateData(temporal_backend::APPLICATION_FRAME_IDENTITY_DXGI,
@@ -1074,13 +1068,6 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
           .application_attempt = application_identity.application_attempt,
           .source_epoch = stream.temporal_epoch, .source_sequence = sequence, .complete_scene = complete};
     }
-    stream.private_edit_armed = private_edit_armed;
-    if (stream.private_edit != nullptr
-        && !stream.private_edit->source.Matches(reinterpret_cast<uintptr_t>(frontend),
-             reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(reinterpret_cast<IUnknown*>(color.handle))),
-             application_identity.buffer_generation, application_identity.application_attempt, stream.temporal_epoch, sequence)) {
-      stream.private_edit = nullptr;
-    }
     if (stream.standalone_dx12_guide_frontend) {
       ObserveStandaloneView(stream, reinterpret_cast<ID3D12Resource*>(color.handle), space);
     }
@@ -1301,73 +1288,6 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
   }
 }
 
-inline void MaterializePrivatePresentColor(const host_gui_dx12::Draw& draw) {
-  RuntimeLock lock(runtime_mutex);
-  const auto stream = std::ranges::find_if(present_streams, [&](const auto& entry) {
-    return entry.second.temporal_frontend == reinterpret_cast<uintptr_t>(draw.frontend);
-  });
-  if (stream == present_streams.end() || stream->second.private_edit == nullptr) return;
-  auto* const edit = stream->second.private_edit;
-  const auto identity = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(draw.complete_base));
-  temporal_backend::ApplicationFrameIdentityDxgi application;
-  UINT application_size = sizeof(application);
-  if (draw.queue != present_ring.queue || draw.complete_base == nullptr || present_ring.editor_fence == nullptr
-      || FAILED(draw.frontend->GetPrivateData(temporal_backend::APPLICATION_FRAME_IDENTITY_DXGI, &application_size, &application))
-      || application_size != sizeof(application)
-      || !edit->source.Matches(reinterpret_cast<uintptr_t>(draw.frontend), identity,
-            application.buffer_generation, application.application_attempt, stream->second.temporal_epoch,
-            stream->second.temporal_source.pair.current.source.sequence)) return;
-  // A real GUI draw owns the original target. If materialization fails,
-  // present that target with its GUI rather than replacing it after the draw.
-  stream->second.private_edit = nullptr;
-  stream->second.temporal_delivery.edited = false;
-  const auto access = fg::xefg::QueryOrdinaryPresent(reinterpret_cast<uintptr_t>(draw.frontend), identity,
-                                                     stream->second.application_output);
-  if (!access.allowed || access.requires_off_turn) return;
-  const auto slot = std::ranges::find_if(present_ring.slots, [edit](const PresentSlot& entry) {
-    return &entry.private_edit == edit;
-  });
-  if (slot == std::end(present_ring.slots)) return;
-  if (edit->materialize != nullptr) {
-    if (FAILED(edit->materialize->Reset(slot->allocator, nullptr))) return;
-  } else {
-    if (FAILED(present_ring.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT,
-            slot->allocator, nullptr, IID_PPV_ARGS(&edit->materialize)))) return;
-    temporal_backend::MarkCameraNeutralCommandsDx12(edit->materialize.Get());
-  }
-  auto* const copy = edit->materialize.Get();
-  const InjectedCommandScope injected;
-  Transition(copy, edit->color.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
-  Transition(copy, draw.complete_base, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST);
-  copy->CopyResource(draw.complete_base, edit->color.Get());
-  Transition(copy, draw.complete_base, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT);
-  Transition(copy, edit->color.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
-  if (FAILED(copy->Close())) return;
-  const auto order = present_queue_order.load(std::memory_order_acquire);
-  std::unique_lock<std::shared_mutex> gpu_order;
-  if (order != nullptr && order->queue == draw.queue) {
-    gpu_order = std::unique_lock(order->submit_mutex, std::try_to_lock);
-    if (!gpu_order) return;
-  }
-  fg::xefg::WithOrdinaryPresentCommit(access, [&] {
-    if (FAILED(draw.queue->Wait(present_ring.editor_fence.Get(), edit->producer_value))) return false;
-    struct CommitScope {
-      PresentQueueOrder* previous;
-      ~CommitScope() { committing_present_queue = previous; }
-    };
-    const CommitScope commit{std::exchange(committing_present_queue, order.get())};
-    ID3D12CommandList* lists[]{copy};
-    draw.queue->ExecuteCommandLists(1, lists);
-    edit->consumer_fence = FenceRef(present_ring.fence);
-    edit->consumer_value = slot->value = ++present_ring.submitted;
-    stream->second.temporal_delivery.edited = SUCCEEDED(draw.queue->Signal(present_ring.fence, slot->value));
-    if (stream->second.temporal_delivery.edited && !std::exchange(stream->second.private_materialize_logged, true)) {
-      LogPresent(reshade::log::level::info, "Present NR: published the private edit before an application buffer reader");
-    }
-    return stream->second.temporal_delivery.edited;
-  });
-}
-
 inline void OnHostGuiOverlay(reshade::api::effect_runtime* runtime) {
   if (runtime == nullptr || !temporal_callbacks_active.load(std::memory_order_acquire)
       || shutting_down.load(std::memory_order_acquire) || independent_fg_enabled.load(std::memory_order_relaxed) == 0
@@ -1402,7 +1322,6 @@ inline void OnHostGuiOverlay(reshade::api::effect_runtime* runtime) {
     }
     host_gui_dx12::Overlay(runtime,
         {.observe = +[](const host_gui_dx12::Draw& draw, void* context) noexcept -> uint64_t {
-           GuardHook([&] { MaterializePrivatePresentColor(draw); });
            auto* owner = static_cast<temporal_backend::client::Module*>(context);
            const temporal_backend::HostGuiDrawDx12 source{.frontend = draw.frontend, .queue = draw.queue,
                .complete_base = draw.complete_base, .buffer_index = draw.buffer_index};
@@ -1421,23 +1340,6 @@ inline void OnHostGuiOverlay(reshade::api::effect_runtime* runtime) {
                .producer_fence = frame.producer_fence,
                .reader_fence = frame.reader_fence, .value = frame.value};
            return owner->publish_host_gui12(observation, &source);
-         },
-         .no_draw = +[](IDXGISwapChain4* window, void*) noexcept {
-           GuardHook([&] {
-             temporal_backend::ApplicationFrameIdentityDxgi application;
-             UINT bytes = sizeof(application);
-             if (window == nullptr || FAILED(window->GetPrivateData(temporal_backend::APPLICATION_FRAME_IDENTITY_DXGI,
-                       &bytes, &application)) || bytes != sizeof(application)) return;
-             RuntimeLock lock(runtime_mutex);
-             const auto entry = std::ranges::find_if(present_streams, [window](const auto& item) {
-               return item.second.temporal_frontend == reinterpret_cast<uintptr_t>(window);
-             });
-             if (entry == present_streams.end() || entry->second.private_edit == nullptr) return;
-             auto& edit = *entry->second.private_edit;
-             edit.host_ui_absent = edit.source.frontend == reinterpret_cast<uintptr_t>(window)
-                 && edit.source.buffer_generation == application.buffer_generation
-                 && edit.source.application_attempt == application.application_attempt;
-           });
          }, .context = module.get(), .lifetime = module}, queue_tracking_active.load(std::memory_order_acquire));
     return;
   }
@@ -2309,67 +2211,6 @@ inline bool PrepareIndependentWindow(
     }
     frame->enabled = true;
     return true;
-  }
-  if (source_frame != nullptr && stream.private_edit != nullptr) {
-    auto* edit = stream.private_edit;
-    const auto color = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(source_frame->application_color));
-    if (edit->source.Matches(reinterpret_cast<uintptr_t>(source_frame->application), color,
-            source_frame->buffer_generation, source_frame->application_attempt, stream.temporal_epoch,
-            stream.temporal_source.pair.current.source.sequence)) {
-      stream.private_edit = nullptr;
-      // Write the exact edited B into the frontend's own sealed slot; it
-      // owns future partial updates as well as the first receiver read.
-      const auto desc = (source_frame->closed_color != nullptr ? source_frame->closed_color->GetDesc() : D3D12_RESOURCE_DESC{});
-      const bool full_frame = temporal_dxgi::IsFullPresentUpdate(source_frame->presentation_parameters,
-          static_cast<UINT>(desc.Width), desc.Height);
-      stream.temporal_delivery.edited = false;
-      if (full_frame && edit->host_ui_absent && source_frame->closed_color != nullptr && frame->complete_base != nullptr
-          && source_frame->producer_fence != nullptr && source_frame->producer_value != 0) {
-        HRESULT opened;
-        if (edit->export_color != nullptr) {
-          opened = edit->export_color->Reset(edit->allocator.Get(), nullptr);
-        } else {
-          opened = present_ring.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE,
-              edit->allocator.Get(), nullptr, IID_PPV_ARGS(&edit->export_color));
-          if (SUCCEEDED(opened)) {
-            temporal_backend::MarkCameraNeutralCommandsDx12(edit->export_color.Get());
-          }
-        }
-        if (SUCCEEDED(opened)) {
-          auto* const copy = edit->export_color.Get();
-          const InjectedCommandScope injected;
-          Transition(copy, edit->color.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
-          Transition(copy, source_frame->closed_color, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
-          copy->CopyResource(source_frame->closed_color, edit->color.Get());
-          Transition(copy, source_frame->closed_color, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
-          Transition(copy, edit->color.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
-          if (SUCCEEDED(copy->Close()) && SUCCEEDED(present_ring.editor->Wait(
-                  source_frame->producer_fence, source_frame->producer_value))) {
-            ID3D12CommandList* work[]{copy};
-            present_ring.editor->ExecuteCommandLists(1, work);
-            edit->consumer_fence = FenceRef(present_ring.editor_fence.Get());
-            edit->consumer_value = ++present_ring.editor_submitted;
-            if (FAILED(present_ring.editor->Signal(present_ring.editor_fence.Get(), edit->consumer_value))) {
-              // The copy may execute, but its fence is not publishable. Own
-              // the failed destination until the editor can seal its real tail.
-              edit->unpublished_destination = source_frame->closed_color;
-              present_ring.unfenced_editor = edit->consumer_value;
-              frame->final_color = frame->complete_base = nullptr;
-              frame->producer_fence = nullptr;
-              frame->producer_value = temporal_dxgi::UNPUBLISHED_EDIT_DX12;
-              return false;
-            }
-            frame->producer_fence = present_ring.editor_fence.Get();
-            frame->producer_value = edit->consumer_value;
-            frame->nr_edited = true;
-            stream.temporal_delivery.edited = true;
-            if (!std::exchange(stream.private_export_logged, true)) {
-              LogPresent(reshade::log::level::info, "Present NR: published the private edit to the physical B consumer");
-            }
-          }
-        }
-      }
-    }
   }
   if (!EffectiveIndependentFgEnabled()) return false;
   const auto& pair = stream.temporal_source.pair;
@@ -4097,8 +3938,7 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
           .streamline_presentation = dlss_mfg || (fg::input::route.Selected() != fg::input::Source::DLSS_G
               && standalone_xefg_streamline.load(std::memory_order_relaxed)),
           .require_streamline = dlss_mfg,
-          .queue_after_game_render = dlss_mfg && native_render_queue
-              && !dlss_mfg_async_nr_startup.load(std::memory_order_acquire)};
+          .queue_after_game_render = dlss_mfg && native_render_queue};
     if (dlss_mfg) {
       if (!managed_handoff || !bind_application_latency) return WindowResult::INVALID_INPUT;
       options.read_output_fps = nullptr;
@@ -4586,22 +4426,6 @@ inline HRESULT CreateIndependentDxgi(
       return decline(result == WindowResult::INVALID_INPUT ? Startup::UNSUPPORTED : Startup::FAILED);
     }
     const HRESULT registered = (*output)->SetPrivateData(kIndependentFrontendEngine, sizeof(engine), &engine);
-    uint32_t edit_capability = 0;
-    UINT edit_bytes = sizeof(edit_capability);
-    if (SUCCEEDED(registered) && dx12 && dlss_mfg && use_xefg
-        && dlss_mfg_async_nr_startup.load(std::memory_order_acquire)
-        && SUCCEEDED((*output)->GetPrivateData(temporal_dxgi::MATERIALIZE_EXPOSED_DX12_BUFFER, &edit_bytes, &edit_capability))
-        && edit_bytes == sizeof(edit_capability) && fg::PinRuntimeCallback()) {
-      const temporal_dxgi::MaterializeBufferDx12 materialize =
-          +[](IDXGISwapChain4* front, ID3D12CommandQueue* queue, ID3D12Resource* image, UINT index) noexcept {
-        if (runtime_lock::State::HeldByThisThread()) return;
-        renodx::utils::directx::NativeFromReShadeProxy(&queue);
-        GuardHook([&] {
-          MaterializePrivatePresentColor({.frontend = front, .queue = queue, .complete_base = image, .buffer_index = index});
-        });
-      };
-      (*output)->SetPrivateData(temporal_dxgi::MATERIALIZE_EXPOSED_DX12_BUFFER, sizeof(materialize), &materialize);
-    }
     if (SUCCEEDED(registered) && dx12 && guided) {
       fg::input::route.Attach(reinterpret_cast<uintptr_t>(*output), reinterpret_cast<uintptr_t>(request->window));
     }

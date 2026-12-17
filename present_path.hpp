@@ -716,52 +716,7 @@ struct PresentGuideSet {
   std::vector<std::pair<Microsoft::WRL::ComPtr<ID3D12Fence>, uint64_t>> standalone_readers;
 };
 
-struct PrivatePresentEdit {
-  Microsoft::WRL::ComPtr<ID3D12Resource> color;
-  Microsoft::WRL::ComPtr<ID3D12Resource> motion;
-  Microsoft::WRL::ComPtr<ID3D12Resource> depth;
-  Microsoft::WRL::ComPtr<ID3D12Resource> confidence;
-  Microsoft::WRL::ComPtr<ID3D12Resource> unpublished_destination;
-  Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocator;
-  Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> materialize;
-  Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> export_color;
-  Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> commands;
-  FenceRef consumer_fence;
-  uint64_t consumer_value = 0;
-  uint64_t producer_value = 0;
-  temporal_backend::StandaloneSourceFrame source;
-  bool host_ui_absent = false;
-
-  bool Reusable(ID3D12Fence* completed_edits) const {
-    return (producer_value == 0 || (completed_edits != nullptr && completed_edits->GetCompletedValue() >= producer_value))
-        && (consumer_value == 0 || (!consumer_fence.empty() && consumer_fence->GetCompletedValue() >= consumer_value));
-  }
-
-  bool ReserveImages(ID3D12Device* device, ID3D12Resource* output, ID3D12Resource* mv, ID3D12Resource* z,
-                     ID3D12Resource* guide_confidence) {
-    const auto reserve = [device](Microsoft::WRL::ComPtr<ID3D12Resource>* image, ID3D12Resource* input) {
-      if (input == nullptr) return true;
-      auto desc = input->GetDesc();
-      if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.DepthOrArraySize != 1
-          || desc.MipLevels != 1 || desc.SampleDesc.Count != 1
-          || (desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0) return false;
-      if (*image != nullptr) {
-        const auto existing = (*image)->GetDesc();
-        if (existing.Width == desc.Width && existing.Height == desc.Height && existing.Format == desc.Format) return true;
-        image->Reset();
-      }
-      const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
-      desc.Flags = D3D12_RESOURCE_FLAG_NONE;
-      return SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
-          D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(image->ReleaseAndGetAddressOf())));
-    };
-    return reserve(&color, output) && reserve(&motion, mv) && reserve(&depth, z)
-        && reserve(&confidence, guide_confidence);
-  }
-};
-
 struct PresentSlot {
-  PrivatePresentEdit private_edit;
   std::shared_ptr<temporal_backend::client::Dx12Context> temporal;
   temporal_backend::OutputDx12 temporal_output;
 
@@ -781,11 +736,6 @@ struct PresentRing {
   ID3D12Fence* fence = nullptr;
   uint64_t submitted = 0;
   bool handoff_wait_timed_out = false;
-  Microsoft::WRL::ComPtr<ID3D12CommandQueue> editor;
-  Microsoft::WRL::ComPtr<ID3D12Fence> editor_fence;
-  uint64_t editor_submitted = 0;
-  uint64_t unfenced_editor = 0;
-  uint64_t recovered_editor = 0;
   PresentSlot slots[kPresentRing];
 };
 
@@ -876,12 +826,6 @@ struct PresentStream {
   Microsoft::WRL::ComPtr<ID3D12CommandQueue> standalone_dx12_queue;
   uint64_t standalone_dx12_buffer_generation = 0;
   std::shared_ptr<native_guide_queue::GuideFrontend> standalone_dx12_guide_frontend;
-  PrivatePresentEdit* private_edit = nullptr;
-  uint64_t last_private_edit_value = 0;
-  bool private_edit_logged = false;
-  bool private_export_logged = false;
-  bool private_materialize_logged = false;
-  bool private_edit_armed = false;
   native_view::Window dx12_view;
   void RetireDx12GuideFrontend() {
     dx12_view.Reset();
@@ -1738,31 +1682,10 @@ inline void DrainPresentRetired() {
 // Our own queue signal follows every submission, including any guide waits.
 // A removed device cannot execute the recording again. Caller holds
 // runtime_mutex, which keeps the ring and its submitted value together.
-inline bool SealPresentEditor() {
-  if (present_ring.editor_fence == nullptr) return present_ring.unfenced_editor == 0;
-  const auto completed = present_ring.editor_fence->GetCompletedValue();
-  if (completed >= present_ring.recovered_editor) {
-    present_ring.recovered_editor = 0;
-  }
-  if (present_ring.unfenced_editor == 0) return true;
-  if (completed < present_ring.unfenced_editor) {
-    if (FAILED(present_ring.editor->Signal(present_ring.editor_fence.Get(), present_ring.unfenced_editor))) return false;
-    // A real queued signal can be consumed now, but does not retire the
-    // old ownership or the shared workset until it actually completes.
-    present_ring.recovered_editor = present_ring.unfenced_editor;
-  }
-  present_ring.unfenced_editor = 0;
-  return true;
-}
-
 inline bool PresentRingComplete() {
-  if (!SealPresentEditor()) return false;
-  if (present_ring.fence == nullptr ? present_ring.submitted != 0
-                                   : present_ring.fence->GetCompletedValue() < present_ring.submitted) return false;
-  if (present_ring.editor_fence == nullptr) return true;
-  return std::ranges::all_of(present_ring.slots, [](const PresentSlot& slot) {
-    return slot.private_edit.Reusable(present_ring.editor_fence.Get());
-  });
+  return present_ring.fence == nullptr
+      ? present_ring.submitted == 0
+      : present_ring.fence->GetCompletedValue() >= present_ring.submitted;
 }
 
 // Default retirement polls. An explicit Provider handoff may wait once for
@@ -1815,10 +1738,6 @@ inline bool ReleasePresentRing(bool wait_for_handoff = false) {
     slot.temporal.reset();
     slot.temporal_guide_read.reset();
     slot.temporal_output = {};
-  }
-  for (auto& [_, stream] : present_streams) {
-    stream.private_edit = nullptr;
-    stream.last_private_edit_value = 0;
   }
   ReleaseCom(present_ring.fence);
   ReleaseCom(present_ring.queue);
@@ -5244,7 +5163,7 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
     reshade::api::command_queue* queue, PresentSlot* slot, PresentStream& stream,
     bridge::OwnedParameters& block, PresentGuideSet* guides, PresentTarget& target,
     bool neutral_model, const std::vector<std::pair<FenceRef, uint64_t>>& waits,
-    PresentQueueOrder* base_order = nullptr, bool host_color_turn = false) {
+    PresentQueueOrder* base_order = nullptr) {
   bool terminal_named = false;
   auto* const backbuffer = GetD3D12Resource(&block, NVSDK_NGX_Parameter_Output);
   const auto backbuffer_identity = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(backbuffer));
@@ -5252,11 +5171,6 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
   if (!write_access.allowed) {
     fg::xefg::ObserveOrdinaryPresentSubmission(write_access, {.reason = "output_write_permission_unavailable"});
     return false;
-  }
-  if (stream.private_edit != nullptr && stream.private_edit->source.application_color == backbuffer_identity
-      && stream.private_edit->source.application_attempt == stream.standalone_source.application_attempt
-      && stream.private_edit->source.buffer_generation == stream.standalone_source.buffer_generation) {
-    return true;
   }
   const bool mixed = target.stage_execution_plan != nullptr;
   fg::xefg::OrdinaryPresentAttempt off_attempt;
@@ -5374,16 +5288,6 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
     const CommitScope commit{std::exchange(committing_present_queue, base_order)};
     native_queue->ExecuteCommandLists(1, &list);
   };
-  const auto order_previous_editor = [&] {
-    if (!SealPresentEditor()) return false;
-    const auto previous = std::max(stream.last_private_edit_value, present_ring.recovered_editor);
-    if (previous == 0) return true;
-    if (!present_ring.editor_fence
-        || (present_ring.editor_fence->GetCompletedValue() < previous
-            && FAILED(native_queue->Wait(present_ring.editor_fence.Get(), previous)))) return false;
-    stream.last_private_edit_value = 0;
-    return true;
-  };
   const auto cancel = [&](int*) {
     if (!terminal_named) {
       CountNrDecline(preparation.decline != NrDeclineReason::kCount ? preparation.decline
@@ -5445,7 +5349,6 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
   if (preparation.state == NrModelPreparationState::RECORDED) {
     if (FAILED(slot->list->Close())) return false;
     recording_closed = true;
-    if (!order_previous_editor()) return false;
     ID3D12CommandList* prepared_list = slot->list;
     renodx::utils::directx::NativeFromReShadeProxy(&prepared_list);
     execute_owned(prepared_list);
@@ -5771,91 +5674,6 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
           | (!bound_depth && guides != nullptr && guides->depth != nullptr ? 2u : 0u)
           | (bound_motion ? 4u : 0u) | (bound_depth ? 8u : 0u)
           | (bound_depth && recorded_depth_policy ? (static_cast<uint8_t>(*recorded_depth_policy) + 1u) << 4 : 0u)));
-  const auto& source_frame = stream.standalone_source;
-  const auto& installed = stream.temporal_fg_ui;
-  const auto order = ordinary_present_attempts.find(reinterpret_cast<const void*>(target.ordinary_attempt.owner));
-  auto* edit = &slot->private_edit;
-  const bool native_layers = converted && shared_guides && stream.native_input.hudless.texture
-      && !target.source_color;
-  const bool private_color = stream.private_edit_armed && host_color_turn && !mixed && !base_frame && shared_guides && bound_motion && bound_depth
-      && installed.dlss && installed.dlss->model == 1
-      && target.domain == present_restore_scope::Domain::FINAL_PRESENT && target.temporal_xefg_camera
-      && target.ordinary_attempt && order != ordinary_present_attempts.end()
-      && order->second.attempt == target.ordinary_attempt && order->second.pre_effects_full_color
-      && order->second.queue == reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(native_queue))
-      && early_source_matches && !native_layers && !target.source_color && !target.adaptive_frame
-      && !target.control_mask_depth_proof && !screenshot::HasPending()
-      && target.swapchain_format == temporal_dxgi::PresentationFormat(target.swapchain_format)
-      && target.output_state == D3D12_RESOURCE_STATE_PRESENT && source_frame.application_attempt != 0
-      && source_frame.buffer_generation != 0 && stream.private_edit == nullptr
-      && present_ring.unfenced_editor == 0 && edit->Reusable(present_ring.editor_fence.Get());
-  if (private_color && !present_ring.editor) {
-    const D3D12_COMMAND_QUEUE_DESC desc{.Type = D3D12_COMMAND_LIST_TYPE_COMPUTE};
-    if (FAILED(present_ring.device->CreateCommandQueue(&desc, IID_PPV_ARGS(&present_ring.editor)))
-        || FAILED(present_ring.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&present_ring.editor_fence)))) {
-      present_ring.editor.Reset();
-      present_ring.editor_fence.Reset();
-    }
-  }
-  if (!private_color || !present_ring.editor || !edit->ReserveImages(present_ring.device, backbuffer, motion, depth,
-                                                                    target.temporal_confidence)) {
-    edit = nullptr;
-  }
-  if (edit != nullptr && edit->allocator == nullptr
-      && FAILED(present_ring.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE, IID_PPV_ARGS(&edit->allocator)))) {
-    edit = nullptr;
-  }
-  if (edit != nullptr) {
-    edit->unpublished_destination.Reset();
-    bool open = SUCCEEDED(edit->allocator->Reset());
-    if (open) {
-      if (edit->commands != nullptr) {
-        open = SUCCEEDED(edit->commands->Reset(edit->allocator.Get(), nullptr));
-      } else {
-        open = SUCCEEDED(present_ring.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE,
-            edit->allocator.Get(), nullptr, IID_PPV_ARGS(&edit->commands)));
-        if (open) {
-          temporal_backend::MarkCameraNeutralCommandsDx12(edit->commands.Get());
-        }
-      }
-    }
-    if (!open) edit = nullptr;
-  }
-  // Direct reuses the same NGX history only after the last private editor.
-  if (edit == nullptr && !order_previous_editor()) return false;
-  auto* const edit_list = (edit != nullptr ? edit->commands.Get() : slot->list);
-  bool edited_list_closed = false;
-  const auto close_edit = [&](int*) {
-    if (edit != nullptr) {
-      if (!edited_list_closed) {
-        edit_list->Close();
-      }
-      submission::DiscardOwnedRecording(edit_list, submission::RecordingOwner::kOrdinaryPresent);
-    }
-  };
-  int edit_key = 0;
-  const std::unique_ptr<int, decltype(close_edit)> edit_cleanup(&edit_key, close_edit);
-  if (edit != nullptr) {
-    submission::OnCommandListReset(edit_list);
-    submission::SetRecordingOwner(edit_list, submission::RecordingOwner::kOrdinaryPresent);
-    const auto seal = [&](ID3D12Resource* original, ID3D12Resource* owned, D3D12_RESOURCE_STATES source_state,
-                          D3D12_RESOURCE_STATES read_state) {
-      Transition(slot->list, original, source_state, D3D12_RESOURCE_STATE_COPY_SOURCE);
-      Transition(slot->list, owned, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
-      slot->list->CopyResource(owned, original);
-      Transition(slot->list, owned, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
-      Transition(slot->list, original, D3D12_RESOURCE_STATE_COPY_SOURCE, source_state);
-      Transition(edit_list, owned, D3D12_RESOURCE_STATE_COMMON, read_state);
-    };
-    const auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-    seal(backbuffer, edit->color.Get(), target.output_state, D3D12_RESOURCE_STATE_COMMON);
-    submission::TrackUse(slot->list, backbuffer);
-    seal(motion, edit->motion.Get(), read, read);
-    seal(depth, edit->depth.Get(), read, read);
-    if (target.temporal_confidence != nullptr) {
-      seal(target.temporal_confidence, edit->confidence.Get(), read, read);
-    }
-  }
   // Our own list has no host state for the restore-target gate to wait on.
   gate_ever_opened.store(true, std::memory_order_relaxed);
   bool touched = false;
@@ -5905,41 +5723,7 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
       recording_target.native_layers = &stream.native_input;
     }
     if (bound_motion || bound_depth) recording_target.spatial_frame = {};
-    if (edit != nullptr) {
-      recording_target.output_state = D3D12_RESOURCE_STATE_COMMON;
-      recording_target.capture_display = false;
-      if (recording_target.look_bound_motion == motion) {
-        recording_target.look_bound_motion = edit->motion.Get();
-      }
-      if (recording_target.control_mask_present_estimated_depth == depth) {
-        recording_target.control_mask_present_estimated_depth = edit->depth.Get();
-      }
-      if (recording_target.temporal_confidence != nullptr) {
-        recording_target.temporal_confidence = edit->confidence.Get();
-      }
-      block.Set(NVSDK_NGX_Parameter_Color, edit->color.Get());
-      block.Set(NVSDK_NGX_Parameter_Output, edit->color.Get());
-      block.Set(NVSDK_NGX_Parameter_MotionVectors, edit->motion.Get());
-      block.Set(NVSDK_NGX_Parameter_Depth, edit->depth.Get());
-    }
-    const bool accepted = ProcessInline(edit_list, handle, &block, &touched, &recording_target, &recording);
-    if (edit != nullptr) {
-      block.Set(NVSDK_NGX_Parameter_Color, backbuffer);
-      block.Set(NVSDK_NGX_Parameter_Output, backbuffer);
-      block.Set(NVSDK_NGX_Parameter_MotionVectors, motion);
-      block.Set(NVSDK_NGX_Parameter_Depth, depth);
-      const auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-      Transition(edit_list, edit->motion.Get(), read, D3D12_RESOURCE_STATE_COMMON);
-      Transition(edit_list, edit->depth.Get(), read, D3D12_RESOURCE_STATE_COMMON);
-      if (target.temporal_confidence != nullptr) {
-        Transition(edit_list, edit->confidence.Get(), read, D3D12_RESOURCE_STATE_COMMON);
-      }
-      submission::TrackUse(edit_list, edit->color.Get());
-      submission::TrackUse(edit_list, edit->motion.Get());
-      submission::TrackUse(edit_list, edit->depth.Get());
-      edited_list_closed = SUCCEEDED(edit_list->Close());
-      if (!edited_list_closed) return false;
-    }
+    const bool accepted = ProcessInline(slot->list, handle, &block, &touched, &recording_target, &recording);
     if (!mixed && !base_frame && !identified_frame && recording.output_ready) {
       PublishPresentRestoreOwner(target.domain, target.restore_decision.reason, target.restore_contract_compatible,
           target.service_serial, target.restore_config_epoch, "nr_recorded");
@@ -5984,7 +5768,7 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
 #endif
   submission::TrackUse(slot->list, motion);
   submission::TrackUse(slot->list, depth);
-  if (recording.output_ready && edit == nullptr) {
+  if (recording.output_ready) {
     submission::TrackUse(slot->list, backbuffer, submission::UseKind::kOutputColor,
         {.resource = renodx::utils::directx::NativeIdentity(backbuffer), .subresource = 0,
          .version = target.base_frame.sequence});
@@ -6082,30 +5866,6 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
   submitted = true;
   slot->value = ++present_ring.submitted;
   const bool signaled = SUCCEEDED(native_queue->Signal(present_ring.fence, slot->value));
-  bool edit_signaled = false;
-  if (edit != nullptr && signaled && SUCCEEDED(present_ring.editor->Wait(present_ring.fence, slot->value))) {
-    const InjectedCommandScope injected;
-    ID3D12CommandList* commands[]{edit_list};
-    present_ring.editor->ExecuteCommandLists(1, commands);
-    edit->producer_value = ++present_ring.editor_submitted;
-    edit_signaled = SUCCEEDED(present_ring.editor->Signal(present_ring.editor_fence.Get(), edit->producer_value));
-    if (edit_signaled) {
-      stream.last_private_edit_value = edit->producer_value;
-    } else {
-      present_ring.unfenced_editor = edit->producer_value;
-    }
-    if (edit_signaled && frame_ordered && recording.output_ready && recording.group_complete) {
-      edit->source = source_frame;
-      edit->host_ui_absent = false;
-      edit->consumer_fence = {};
-      edit->consumer_value = 0;
-      stream.private_edit = edit;
-      if (!std::exchange(stream.private_edit_logged, true)) {
-        LogPresent(reshade::log::level::info,
-                   "Present NR: sealed the same application color and guides for the independent DX12 compute editor");
-      }
-    }
-  }
   if (signaled && guide_delivery == nullptr && slot->temporal != nullptr && slot->temporal->native != nullptr
       && slot->temporal_output.source_sequence != 0) {
     const temporal_backend::SubmittedDx12 temporal_submission{.fence = present_ring.fence, .value = slot->value,
@@ -6134,8 +5894,7 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
       published.value = slot->value;
       published.depth_policy = recorded_depth_policy;
     }
-    published.edited = frame_ordered && written_color.pass_count != 0
-        && (edit == nullptr || stream.private_edit == edit);
+    published.edited = frame_ordered && written_color.pass_count != 0;
     published.nr_workload = published.edited ? written_color.workload : 0;
     if (slot->temporal != nullptr && slot->temporal_output.source_sequence != 0) {
       published.nr_used_estimated_guides = !converted && (bound_motion || bound_depth);
@@ -6159,16 +5918,11 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
       .completed_value = present_ring.fence->GetCompletedValue(), .signaled = signaled};
   const bool reset_observed = DeriveFeatureState(&block).frame_reset != 0 && (target.game_frame_observed
       || history_reset_counts[static_cast<size_t>(HistoryResetSource::kGameReset)].load() != game_resets_before);
-  if (edit == nullptr) {
-    PublishOrdinaryPresentColour(write_access, &stream, frame_ordered, backbuffer, target, recording,
-                                  submission_fact, reset_observed, color_order, slot->list, handle);
-  }
+  PublishOrdinaryPresentColour(write_access, &stream, frame_ordered, backbuffer, target, recording,
+                                submission_fact, reset_observed, color_order, slot->list, handle);
 #if defined(NR_NEXUS_DEV_CONTROL)
   namespace trace = temporal_backend::xefg_stage_timing;
   if (target.temporal_xefg_camera && observed_application_source && trace::Enabled()) {
-    const auto nr_queue = (edit != nullptr ? reinterpret_cast<uintptr_t>(present_ring.editor.Get()) : submission_fact.queue);
-    auto* const nr_fence = (edit != nullptr ? present_ring.editor_fence.Get() : present_ring.fence);
-    const auto nr_value = (edit != nullptr ? edit->producer_value : submission_fact.fence_value);
     TraceLoggingWrite(trace::Provider(), "StandaloneXeFGDx12NrWrite", TraceLoggingLevel(5),
         TraceLoggingUInt64(stream.temporal_frontend, "Frontend"),
         TraceLoggingUInt64(target.temporal_source_generation, "Epoch"),
@@ -6177,21 +5931,20 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
         TraceLoggingUInt64(reinterpret_cast<uintptr_t>(motion), "NrMotion"),
         TraceLoggingUInt32(static_cast<uint32_t>(written_color.motion_source.value_or(
             temporal_backend::MotionSourceDx12::UNAVAILABLE)), "NrMotionSource"),
-        TraceLoggingUInt64(nr_queue, "Queue"),
-        TraceLoggingUInt64(reinterpret_cast<uintptr_t>(nr_fence), "Fence"),
-        TraceLoggingUInt64(nr_value, "FenceValue"),
-        TraceLoggingUInt64(nr_fence->GetCompletedValue(), "CompletedValue"),
+        TraceLoggingUInt64(submission_fact.queue, "Queue"),
+        TraceLoggingUInt64(submission_fact.fence, "Fence"),
+        TraceLoggingUInt64(submission_fact.fence_value, "FenceValue"),
+        TraceLoggingUInt64(submission_fact.completed_value, "CompletedValue"),
         TraceLoggingUInt32(written_color.pass_begin, "PassBegin"),
         TraceLoggingUInt32(written_color.pass_count, "PassCount"),
         TraceLoggingUInt32(recording.model_pass_mask, "ModelPassMask"),
         TraceLoggingUInt32(recording.model_evaluate_mask, "ModelEvaluateMask"),
-        TraceLoggingBool(frame_ordered, "FrameOrdered"),
-        TraceLoggingBool(edit != nullptr ? edit_signaled : signaled, "Signaled"),
+        TraceLoggingBool(frame_ordered, "FrameOrdered"), TraceLoggingBool(signaled, "Signaled"),
         TraceLoggingBool(recording.output_ready, "FinalColorRecorded"),
         TraceLoggingBool(recording.group_complete, "GroupComplete"));
   }
 #endif
-  if (edit == nullptr && track_warm_color && WarmPresentColorEligible(target) && signaled && recording.output_ready
+  if (track_warm_color && WarmPresentColorEligible(target) && signaled && recording.output_ready
       && recording.group_complete && recording.model_pass_mask == 3u && recording.model_evaluate_mask == 3u) {
     const auto footprint = backbuffer->GetDesc();
     const auto guide = DeriveFeatureState(&block);
@@ -6205,11 +5958,9 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
 #if defined(NR_NEXUS_DEV_CONTROL)
   handoff_capture.Submitted(native_queue, present_ring.fence, slot->value, signaled);
 #endif
-  if (edit == nullptr) {
-    fg::xefg::ObserveOrdinaryPresentSubmission(write_access, submission_fact);
-  }
+  fg::xefg::ObserveOrdinaryPresentSubmission(write_access, submission_fact);
   if (recording.look_delivery != nullptr) {
-    recording.look_delivery->Resolve(signaled && frame_ordered && (edit == nullptr || edit_signaled)
+    recording.look_delivery->Resolve(signaled && frame_ordered
         && recording.output_ready && recording.group_complete);
   }
   if (target.adaptive_output && signaled && (!identified_frame || frame_ordered)
@@ -6273,7 +6024,7 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
       ObserveEditReuse(recording.reused_edit, target.swapchain_format, target.hdr_mode, recording.edit_reuse_encoding);
     }
   }
-  if (edit == nullptr && signaled && recording.output_ready && recording.group_complete && !mixed
+  if (signaled && recording.output_ready && recording.group_complete && !mixed
       && target.domain == present_restore_scope::Domain::FINAL_PRESENT) {
     RememberOrdinaryMonitorColor(target.ordinary_attempt, target.adaptive_output, written_color, amd_analysis);
   }
@@ -7633,7 +7384,6 @@ enum class OrdinaryPresentColorTurn : uint8_t {
   PRESENT,
   AFTER_PRODUCERS,
   PRE_OVERLAY,
-  DX12_HOST_OVERLAY,
   SDK_FORWARD,
   SDK_OUTPUT,
 };
@@ -9167,8 +8917,8 @@ inline void RunPresentPath(
     return;
   }
 
-  gap.ran = SubmitPresentGroup(native_queue, queue, slot, stream, block, guides, target,
-      neutral_model, waits, identified.order.get(), color_turn == OrdinaryPresentColorTurn::DX12_HOST_OVERLAY);
+  gap.ran = SubmitPresentGroup(native_queue, queue, slot, stream, block,
+                               guides, target, neutral_model, waits, identified.order.get());
 }
 
 inline void OnLateBridgeOverlay(reshade::api::effect_runtime* runtime) {

@@ -23303,7 +23303,7 @@ inline void ReleaseNativeGameXeFG(const NVSDK_NGX_Handle* handle);
 // Game-owned DX12 FG sits after native NR recording and before the original NGX call.
 inline std::optional<NVSDK_NGX_Result> TryNativeGameXeFG(ID3D12GraphicsCommandList* list,
     const NVSDK_NGX_Handle* handle, const NVSDK_NGX_Parameter* parameters, const NativePreFgBindings& prepared,
-    const output_framerate::OutputIdentity& owner);
+    const void* source_identity, const output_framerate::OutputIdentity& owner);
 namespace native_game_xefg {
 inline void Release(const NVSDK_NGX_Handle* handle);
 }
@@ -26667,6 +26667,7 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureSlot(
   bool prefg_owner = false;
   bool frame_generation = false;
   output_framerate::OutputIdentity native_output;
+  const void* native_source_identity = nullptr;
   std::optional<uint64_t> native_binding_generation;
 #if defined(NR_NEXUS_DEV_CONTROL)
   uint64_t edit_fg_sr_sequence = 0;
@@ -26712,9 +26713,9 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureSlot(
 #endif
       // Streamline applies options at a later application Present. A valid
       // FG evaluate still consumes this image even after an Off request.
-      native_output = output_framerate::FindPresentOutput(0,
-          reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(
-              PreFgResource(parameters, NVSDK_NGX_DLSSG_Parameter_Backbuffer))));
+      native_source_identity = renodx::utils::directx::NativeIdentity(
+          PreFgResource(parameters, NVSDK_NGX_DLSSG_Parameter_Backbuffer));
+      native_output = output_framerate::FindPresentOutput(0,reinterpret_cast<uintptr_t>(native_source_identity));
       native_binding_generation = output_framerate::BeginNativeEvaluation(native_output,
           reinterpret_cast<uintptr_t>(handle), fg::native_options::ObservesPresentDecisions());
       if (!native_output || native_binding_generation.has_value()) {
@@ -26802,7 +26803,7 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureSlot(
     ObserveSrBenchmarkRenderInput(parameters, pre_sr);
 #endif
     const auto direct = (frame_generation && source_scope.owner && !InsideDirectCall()
-        ? TryNativeGameXeFG(command_list, handle, parameters, prefg_bindings, native_output) : std::nullopt);
+        ? TryNativeGameXeFG(command_list, handle, parameters, prefg_bindings, native_source_identity, native_output) : std::nullopt);
     const auto result = (direct ? *direct : real(command_list, handle, parameters, callback));
     sr_observation.Finish(result);
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -27075,6 +27076,7 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureCSlot(
   bool prefg_owner = false;
   bool frame_generation = false;
   output_framerate::OutputIdentity native_output;
+  const void* native_source_identity = nullptr;
   std::optional<uint64_t> native_binding_generation;
 #if defined(NR_NEXUS_DEV_CONTROL)
   uint64_t edit_fg_sr_sequence = 0;
@@ -27113,9 +27115,9 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureCSlot(
 #endif
       // Streamline applies options at a later application Present. A valid
       // FG evaluate still consumes this image even after an Off request.
-      native_output = output_framerate::FindPresentOutput(0,
-          reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(
-              PreFgResource(parameters, NVSDK_NGX_DLSSG_Parameter_Backbuffer))));
+      native_source_identity = renodx::utils::directx::NativeIdentity(
+          PreFgResource(parameters, NVSDK_NGX_DLSSG_Parameter_Backbuffer));
+      native_output = output_framerate::FindPresentOutput(0,reinterpret_cast<uintptr_t>(native_source_identity));
       native_binding_generation = output_framerate::BeginNativeEvaluation(native_output,
           reinterpret_cast<uintptr_t>(handle), fg::native_options::ObservesPresentDecisions());
       if (!native_output || native_binding_generation.has_value()) {
@@ -27188,7 +27190,7 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureCSlot(
     ObserveSrBenchmarkRenderInput(parameters, pre_sr);
 #endif
     const auto direct = (frame_generation && source_scope.owner && !InsideDirectCall()
-        ? TryNativeGameXeFG(command_list, handle, parameters, prefg_bindings, native_output) : std::nullopt);
+        ? TryNativeGameXeFG(command_list, handle, parameters, prefg_bindings, native_source_identity, native_output) : std::nullopt);
     const auto result = (direct ? *direct : real(command_list, handle, parameters, callback));
     sr_observation.Finish(result);
 #if defined(NR_NEXUS_DEV_CONTROL)

@@ -198,7 +198,7 @@ inline void ExplainAdmission(const char* reason) {
 
 inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Handle* handle,
     const NVSDK_NGX_Parameter* parameters, const NativePreFgBindings& prepared,
-    const output_framerate::OutputIdentity& owner) {
+    const void* source_identity, const output_framerate::OutputIdentity& owner) {
   if (!active || !owner || !list || !handle || !parameters) return {};
   auto found = sessions.find(handle);
   uint32_t count = 1, phase = 1;
@@ -206,6 +206,10 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
   GetUIntIfPresent(parameters, NVSDK_NGX_DLSSG_Parameter_MultiFrameIndex, &phase);
   if (count == 0 || count > capacity || phase == 0 || phase > count) {
     ExplainAdmission("phase count or index");
+    if (found != sessions.end() && !found->second->bypass && found->second->expected > 1
+        && found->second->expected <= found->second->total) {
+      return NVSDK_NGX_Result_FAIL_InvalidParameter;
+    }
     return {};
   }
   if (phase == 1 && (!IndependentFgEnabledForEngine(kDlssMfgEngine)
@@ -222,10 +226,20 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
   auto* real = PreFgResource(parameters,NVSDK_NGX_DLSSG_Parameter_OutputReal);
   auto* flags = PreFgResource(parameters,NVSDK_NGX_DLSSG_Parameter_OutputDisableInterpolation);
   const auto list_recording = submission::RecordingIdentity(list);
-  const auto* base_identity = renodx::utils::directx::NativeIdentity(base);
+  // Present NR may substitute the enhanced colour for only the first phase.
+  // Use the application's unchanged parameter to recognize later phases.
+  const auto* base_identity = source_identity;
   const auto* list_identity = renodx::utils::directx::NativeIdentity(list);
   const auto failed = [] { return std::optional<NVSDK_NGX_Result>(NVSDK_NGX_Result_FAIL_InvalidParameter); };
   if (phase != 1 && s.bypass) return {};
+  ComPtr<ID3D12Device> caller_device;
+  if (FAILED(list->GetDevice(IID_PPV_ARGS(&caller_device)))
+      || renodx::utils::directx::NativeIdentity(s.device.Get()) != renodx::utils::directx::NativeIdentity(caller_device.Get())
+      || owner.device != reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(caller_device.Get()))) {
+    ExplainAdmission("NGX command list device does not own the admitted game output");
+    if (phase == 1) { s.bypass = true; s.paired = false; return {}; }
+    return failed();
+  }
   unsigned long long frame_id = 0;
   parameters->Get(NVSDK_NGX_DLSSG_Parameter_BackbufferFrameID, &frame_id);
   int enable = 1;
@@ -376,7 +390,14 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
   }
   if (phase != s.expected || count != s.total || s.base_identity != base_identity || s.list_identity != list_identity
       || s.group_recording != list_recording || s.group_output != owner || (s.frame_id && frame_id && s.frame_id != frame_id)) {
-    ExplainAdmission("phase changed source identity or command recording");
+    if (phase != s.expected || count != s.total) ExplainAdmission("nonsequential phase index or count");
+    if (s.base_identity != base_identity) ExplainAdmission("phase changed original backbuffer identity");
+    if (s.list_identity != list_identity || s.group_recording != list_recording) {
+      ExplainAdmission("phase changed the caller command recording");
+    }
+    if (s.group_output != owner || (s.frame_id && frame_id && s.frame_id != frame_id)) {
+      ExplainAdmission("phase changed game output or source frame number");
+    }
     return failed();
   }
   if (!enable) s.skip_generation = true;

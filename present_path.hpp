@@ -4881,17 +4881,17 @@ inline void ReleaseNativeGameXeFG(const NVSDK_NGX_Handle* handle) {
 
 inline std::optional<NVSDK_NGX_Result> TryNativeGameXeFG(ID3D12GraphicsCommandList* list,
     const NVSDK_NGX_Handle* handle, const NVSDK_NGX_Parameter* parameters, const NativePreFgBindings& prepared,
-    const output_framerate::OutputIdentity& owner) {
+    const void* source_identity, const output_framerate::OutputIdentity& owner) {
   if (dlss_mfg_startup.load(std::memory_order_acquire).model != 1) return {};
   RuntimeLock lock(runtime_mutex);
   uint32_t phase = 1;
   GetUIntIfPresent(parameters, NVSDK_NGX_DLSSG_Parameter_MultiFrameIndex, &phase);
-  if (phase > 1) {
+  if (phase != 1) {
     const auto previous = native_game_xefg::sessions.find(handle);
     if (previous != native_game_xefg::sessions.end()) {
       const auto& group = *previous->second;
       if (!group.bypass && group.expected > 1 && group.expected <= group.total) {
-        return native_game_xefg::Evaluate(list,handle,parameters,prepared,group.group_output);
+        return native_game_xefg::Evaluate(list,handle,parameters,prepared,source_identity,group.group_output);
       }
       return {};
     }
@@ -4909,8 +4909,9 @@ inline std::optional<NVSDK_NGX_Result> TryNativeGameXeFG(ID3D12GraphicsCommandLi
   if (const auto feature = native_game_xefg::created_features.find(handle);
       feature != native_game_xefg::created_features.end()) {
     const auto device = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(feature->second.device.Get()));
-    const auto bound = feature->second.output;
-    if (!output && bound && output_framerate::NativeSwapchain(bound)) output = bound;
+    auto bound = feature->second.output;
+    if (bound && !output_framerate::NativeSwapchain(bound)) bound = {};
+    if (!output && bound) output = bound;
     if (!output) output = fg::native_options::UniqueControlledGameMfgOutput(device);
     if (output && (output.device != device || (bound && bound != output))) output = {};
     if (output) feature->second.output = output;
@@ -4924,7 +4925,7 @@ inline std::optional<NVSDK_NGX_Result> TryNativeGameXeFG(ID3D12GraphicsCommandLi
     native_game_xefg::ExplainAdmission("original game options did not authorize generation or list tracking is unavailable");
     return {};
   }
-  return native_game_xefg::Evaluate(list,handle,parameters,prepared,output);
+  return native_game_xefg::Evaluate(list,handle,parameters,prepared,source_identity,output);
 }
 
 // Transfer the final base edit while the unmodified B is still available.

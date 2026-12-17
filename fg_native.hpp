@@ -3204,6 +3204,8 @@ inline ID3D12Resource* RunNativePreFg(ID3D12GraphicsCommandList* list,
       .ui = ui,
       .alpha = PreFgResource(parameters, NVSDK_NGX_DLSSG_Parameter_UIAlpha),
   };
+  auto proved_output = output_framerate::FindPresentOutput(0,
+      reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(backbuffer)));
   fg::native_options::frame_source::Frame tag_input_frame{.reason = "input_not_observed"};
   bool tag_input_claimed = false;
   uint32_t input_index = 0, input_no_game = 0;
@@ -3221,9 +3223,9 @@ inline ID3D12Resource* RunNativePreFg(ID3D12GraphicsCommandList* list,
     if (tracked_recording) {
       // This is the actual FG input even if NR has no Present owner or is
       // still warming. Claim identity only; all NR admission stays below.
-      tag_input_frame = native_tag_source::CurrentFrame(hudless, list, 0, &tagged_roles);
+      tag_input_frame = native_tag_source::CurrentFrame(hudless, list, 0, &tagged_roles, proved_output);
       if (tag_input_frame.available) {
-        tag_input_claimed = native_tag_source::ClaimFrame(tag_input_frame, hudless, list, tagged_roles);
+        tag_input_claimed = native_tag_source::ClaimFrame(tag_input_frame, hudless, list, tagged_roles, proved_output);
       }
     }
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -3235,8 +3237,6 @@ inline ID3D12Resource* RunNativePreFg(ID3D12GraphicsCommandList* list,
     }
 #endif
   }
-  auto proved_output = output_framerate::FindPresentOutput(0,
-      reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(backbuffer)));
   if (tag_input_claimed) {
     const auto tagged = output_framerate::NativeViewportOutput(tag_input_frame.viewport);
     if (proved_output && tagged && proved_output != tagged) return nullptr;
@@ -3349,7 +3349,7 @@ inline ID3D12Resource* RunNativePreFg(ID3D12GraphicsCommandList* list,
       claimed_tag_epoch = previous->second.native_edit_source_epoch;
     }
   }
-  const auto tagged_frame = native_tag_source::CurrentFrame(hudless, list, claimed_tag_epoch, &tagged_roles);
+  const auto tagged_frame = native_tag_source::CurrentFrame(hudless, list, claimed_tag_epoch, &tagged_roles, owner->output);
   const auto tagged_output = (tagged_frame.available
       ? output_framerate::NativeViewportOutput(tagged_frame.viewport) : output_framerate::OutputIdentity{});
   const bool native_tag_frame = tagged_output && tagged_output.device == reinterpret_cast<uintptr_t>(identity)
@@ -4091,7 +4091,7 @@ inline ID3D12Resource* RunNativePreFg(ID3D12GraphicsCommandList* list,
     }
     if (native_edit_source || look_frame_proved) {
       const auto current_frame = (native_tag_frame
-          ? native_tag_source::CurrentFrame(hudless, list, native_frame.epoch, &tagged_roles)
+          ? native_tag_source::CurrentFrame(hudless, list, native_frame.epoch, &tagged_roles, owner->output)
           : fg::native_options::CurrentPresentFrame(owner->native_output_identity, backbuffer));
       if (!current_frame.available || current_frame.epoch != native_frame.epoch
           || current_frame.generation != native_frame.generation || current_frame.frame != native_frame.frame

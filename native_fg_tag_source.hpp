@@ -1000,7 +1000,7 @@ inline void PreserveProof(const void* marker,
 // Caller holds runtime_mutex. No waits and no global-latest-frame fallback.
 inline fg::native_options::frame_source::Frame CurrentFrame(
     ID3D12Resource* hudless, ID3D12GraphicsCommandList* list, uint64_t claimed_epoch = 0,
-    const FrameRoles* roles = nullptr) {
+    const FrameRoles* roles = nullptr, output_framerate::OutputIdentity output = {}) {
 #if defined(NR_NEXUS_DEV_CONTROL)
   auto& observation = state.observation;
   observation.query_sequence = ++observation.sequence;
@@ -1018,7 +1018,10 @@ inline fg::native_options::frame_source::Frame CurrentFrame(
   auto version = state.versions.end();
   size_t matching = 0;
   for (auto candidate = state.versions.begin(); candidate != state.versions.end(); ++candidate) {
-    if (candidate->identity != identity) continue;
+    // A HUDLess texture can be tagged independently of the physical
+    // output. Unbound tags and tags for another swapchain do not identify
+    // this consumer's frame, even when the texture address is reused.
+    if (candidate->identity != identity || (output && candidate->output != output)) continue;
     ++matching;
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (candidate->direct && !candidate->claimed) {
@@ -1035,7 +1038,7 @@ inline fg::native_options::frame_source::Frame CurrentFrame(
     if (TraceLoggingProviderEnabled(trace::Provider(), 5, 0)) {
       const auto expected_roles = roles != nullptr ? roles->Identities() : std::array<const void*, 5>{};
       for (const auto& item : state.versions) {
-        if (item.identity != identity) continue;
+        if (item.identity != identity || (output && item.output != output)) continue;
         TraceLoggingWrite(trace::Provider(), "NativeFgTagConflict", TraceLoggingLevel(5),
             TraceLoggingUInt32(item.frame, "Frame"), TraceLoggingUInt32(item.viewport, "Viewport"),
             TraceLoggingUInt64(item.epoch, "Epoch"), TraceLoggingUInt64(claimed_epoch, "ClaimedEpoch"),
@@ -1148,7 +1151,8 @@ inline fg::native_options::frame_source::Frame CurrentFrame(
 // Caller holds runtime_mutex. Freeze only the exact ticket just inspected;
 // a second pending token on the same resource cannot be consumed by guessing.
 inline bool ClaimFrame(const fg::native_options::frame_source::Frame& frame,
-    ID3D12Resource* hudless, ID3D12GraphicsCommandList* list, const FrameRoles& roles) {
+    ID3D12Resource* hudless, ID3D12GraphicsCommandList* list, const FrameRoles& roles,
+    output_framerate::OutputIdentity output = {}) {
 #if defined(NR_NEXUS_DEV_CONTROL)
   auto& observation = state.observation;
   observation.claim_sequence = ++observation.sequence;
@@ -1159,7 +1163,7 @@ inline bool ClaimFrame(const fg::native_options::frame_source::Frame& frame,
   const auto version = std::ranges::find(state.versions, frame.epoch, &Version::epoch);
   if (version == state.versions.end()) return false;
   const uint64_t preferred = (version->direct && !version->claimed ? 0 : frame.epoch);
-  const auto current = CurrentFrame(hudless, list, preferred, &roles);
+  const auto current = CurrentFrame(hudless, list, preferred, &roles, output);
   if (!current.available || current.epoch != frame.epoch || current.frame != frame.frame
       || current.generation != frame.generation) {
 #if defined(NR_NEXUS_DEV_CONTROL)

@@ -1082,6 +1082,20 @@ int Run(bool spatial_case = false) {
                 Check(std::strcmp(tagged.reason, "tagged_resource_tokens_ambiguous") == 0,
                     "two direct tokens are refused specifically for ambiguity rather than a missing source");
               }
+              if (expected && request.tag_copy == TagCopy::DIRECT && claimed_epoch == 0) {
+                tag_source::state.versions.push_back({
+                    .frame = request.token + 1,
+                    .epoch = ++tag_source::state.next_epoch,
+                    .identity = renodx::utils::directx::NativeIdentity(input_hudless),
+                    .published = true, .valid = false, .direct = true,
+                    .reason = "tagged_resource_group_retagged",
+                });
+                const auto unscoped = tag_source::CurrentFrame(input_hudless, gpu.list.Get(), 0, &roles);
+                const auto scoped = tag_source::CurrentFrame(input_hudless, gpu.list.Get(), 0, &roles, owner.output);
+                tag_source::state.versions.pop_back();
+                Check(unscoped.conflicting && !unscoped.available && scoped.available && scoped.epoch == tagged.epoch,
+                    "an unbound stale tag cannot veto the exact input registered to the active output");
+              }
               if (request.omit_alpha_tag) {
                 Check(std::strcmp(tagged.reason, "tagged_resource_group_mismatch") == 0,
                     "a tagged HUDLess version cannot substitute for an untagged required alpha version");

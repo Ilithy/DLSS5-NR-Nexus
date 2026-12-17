@@ -40,8 +40,9 @@ class PacingPolicy {
 
   void Reset() noexcept { *this = {}; }
 
-  // Entry is the application's CPU stamp. The caller resets on generation changes.
-  void ObserveSource(std::int64_t entry, bool interpolating) noexcept {
+  // Entry stays in the application's QPC domain. A measured wait for our
+  // own output snapshots is backpressure, not game render time.
+  void ObserveSource(std::int64_t entry, bool interpolating, std::int64_t output_wait = 0) noexcept {
     if (!interpolating) {
       Reset();
       return;
@@ -50,7 +51,8 @@ class PacingPolicy {
 
     std::int64_t step = 0;
     if (last_source_entry_ != 0) {
-      const auto period = entry - last_source_entry_;
+      const auto elapsed = entry - last_source_entry_;
+      const auto period = (output_wait > 0 && output_wait < elapsed ? elapsed - output_wait : elapsed);
       const auto agrees_with = [period](std::int64_t reference) {
         const auto difference = period - reference;
         return reference > 0 && difference >= -(reference / 4) && difference <= reference / 4;

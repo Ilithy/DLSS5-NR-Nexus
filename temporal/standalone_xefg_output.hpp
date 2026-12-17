@@ -207,6 +207,11 @@ class Timing : public std::enable_shared_from_this<Timing> {
     software_queue_ = queue;
   }
 
+  void RecordSourceBackpressure(int64_t elapsed) noexcept {
+    std::unique_lock lock(mutex_);
+    source_backpressure_ += elapsed;
+  }
+
   void BeginApplication(bool eligible, uint32_t source_id) noexcept {
     std::unique_lock lock(mutex_);
     application_thread_ = GetCurrentThreadId();
@@ -218,7 +223,7 @@ class Timing : public std::enable_shared_from_this<Timing> {
     }
     eligible_ = true;
     application_entry_ = OutputQpc();
-    policy_.ObserveSource(application_entry_, true);
+    policy_.ObserveSource(application_entry_, true, std::exchange(source_backpressure_, 0));
     auto& stamp = sources_[source_index_++ % sources_.size()];
     stamp = {.entry = application_entry_, .source_id = source_id, .generation = generation_,
              .period = policy_.Period(application_entry_)};
@@ -460,6 +465,7 @@ class Timing : public std::enable_shared_from_this<Timing> {
     }
     eligible_ = false;
     policy_.Reset();
+    source_backpressure_ = 0;
     Expedite();
   }
 
@@ -502,6 +508,7 @@ class Timing : public std::enable_shared_from_this<Timing> {
   const ComPtr<ID3D12CommandQueue> source_queue_;
   ComPtr<ID3D12Fence> source_fence_;
   std::array<Stamp, 16> sources_{};
+  int64_t source_backpressure_ = 0;
   uint64_t source_index_ = 0;
   uint64_t next_source_signal_ = 0;
   uint64_t generation_ = 1;
@@ -1024,10 +1031,13 @@ class SwapChain final : public IDXGISwapChain4 {
       // A confirmed backlog can temporarily fill the snapshot ring when the
       // game renders faster than the software-paced display. These pictures
       // already belong to this writer and can retire without another source.
+      const auto wait_begin = OutputQpc();
       const auto ready = work_changed_.wait_for(lock, std::chrono::nanoseconds(SoftwareFlipQueue::STALL_NS), [&] {
         return !usable() || sequence_ != confirmed || staged_.SnapshotWritable(outputs);
       });
-      return (ready && usable() && sequence_ == confirmed) || unavailable("snapshot-drain");
+      if (!ready || !usable() || sequence_ != confirmed) return unavailable("snapshot-drain");
+      timing_->RecordSourceBackpressure(OutputQpc() - wait_begin);
+      return true;
     }
     if (sequence_ == confirmed) return true;
     if (confirmed_tail_wait.count() <= 0 || sequence_ > confirmed

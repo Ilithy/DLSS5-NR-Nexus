@@ -24,6 +24,14 @@ void Run(Check check) {
   check(warming.source_entry == 200 && warming.step == 0 && policy.Schedule(warming, 0, 201, true) == 201,
         "pacing passes through while cadence settles");
 
+  policy.Reset();
+  policy.ObserveSource(100, true);
+  policy.ObserveSource(300, true, 100);
+  policy.ObserveSource(550, true, 150);
+  const auto pressured = policy.Assign(555);
+  check(policy.Period(550) == 100 && pressured.source_entry == 550 && pressured.step == 50,
+        "known snapshot waits preserve the measured render cadence and the true application stamp");
+
   start_stable();
   const auto first = policy.Assign(330);
   policy.ObserveSource(300, true);

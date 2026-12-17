@@ -2292,8 +2292,11 @@ inline bool PrepareIndependentWindow(
       stream.private_edit = nullptr;
       // Write the exact edited B into the frontend's own sealed slot; it
       // owns future partial updates as well as the first receiver read.
+      const auto desc = (source_frame->closed_color != nullptr ? source_frame->closed_color->GetDesc() : D3D12_RESOURCE_DESC{});
+      const bool full_frame = temporal_dxgi::IsFullPresentUpdate(source_frame->presentation_parameters,
+          static_cast<UINT>(desc.Width), desc.Height);
       stream.temporal_delivery.edited = false;
-      if (source_frame->closed_color != nullptr && source_frame->closed_color == frame->complete_base
+      if (full_frame && source_frame->closed_color != nullptr && source_frame->closed_color == frame->complete_base
           && source_frame->producer_fence != nullptr && source_frame->producer_value != 0) {
         HRESULT opened;
         if (edit->export_color != nullptr) {

@@ -72,6 +72,16 @@ struct Dx12SourceFrame {
 // valid completion signal. No DXGI/SDK reader may use that slot as a B.
 inline constexpr uint64_t UNPUBLISHED_EDIT_DX12 = UINT64_MAX;
 
+inline bool IsFullPresentUpdate(const DXGI_PRESENT_PARAMETERS* regions, UINT width, UINT height) {
+  if (regions == nullptr) return true;
+  if (regions->pScrollRect != nullptr || regions->pScrollOffset != nullptr) return false;
+  if (regions->DirtyRectsCount == 0) return true;
+  if (regions->DirtyRectsCount != 1 || regions->pDirtyRects == nullptr) return false;
+  const auto& rect = regions->pDirtyRects[0];
+  return rect.left == 0 && rect.top == 0 && rect.right == static_cast<LONG>(width)
+      && rect.bottom == static_cast<LONG>(height);
+}
+
 using PrepareDx12Frame = bool (*)(const Dx12SourceFrame*, backend::WindowFrameDx12*, void*) noexcept;
 using SubmittedDx12Frame = void (*)(const Dx12SourceFrame*, const backend::WindowReceiptDx12*, HRESULT, void*) noexcept;
 struct Dx12Callbacks {
@@ -1187,12 +1197,7 @@ class FrontendDx12 final : public IDXGISwapChain4 {
         const bool gui_drawn = gui.source.buffer_generation == pending_source.buffer_generation
             && gui.source.application_attempt == pending_source.application_attempt
             && gui.buffer_index == application_index;
-        const bool full_source = parameters == nullptr
-            || (parameters->pScrollRect == nullptr && (parameters->DirtyRectsCount == 0
-                || (parameters->DirtyRectsCount == 1 && parameters->pDirtyRects[0].left == 0
-                    && parameters->pDirtyRects[0].top == 0
-                    && parameters->pDirtyRects[0].right == static_cast<LONG>(description.Width)
-                    && parameters->pDirtyRects[0].bottom == static_cast<LONG>(description.Height))));
+        const bool full_source = IsFullPresentUpdate(parameters, description.Width, description.Height);
         const bool vfg_media = nvidia_vfg_output && frame.media.identified;
         // The host GUI observation describes this B. The source callback owns media timing and midpoint layers.
         if (!gui_drawn || vfg_media) {

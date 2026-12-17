@@ -2353,6 +2353,15 @@ inline int RunNativeFactoryOwnershipCase() {
                "a partial Present1 queues behind the previous accepted edited color, without blocking the application CPU")) return 1;
     std::cout << "PASS Present1 reads the previously edited color only after its producer fence evidence=WARP+MOCK\n";
 
+    RECT scroll{1, 1, 4, 4};
+    POINT offset{2, 3};
+    const DXGI_PRESENT_PARAMETERS scroll_only{.pScrollRect = &scroll, .pScrollOffset = &offset};
+    RECT full_rect{0, 0, 40, 40};
+    const DXGI_PRESENT_PARAMETERS full_dirty{.DirtyRectsCount = 1, .pDirtyRects = &full_rect};
+    if (!check(!dxgi::IsFullPresentUpdate(&scroll_only, 40, 40)
+                   && !dxgi::IsFullPresentUpdate(&dirty, 40, 40)
+                   && dxgi::IsFullPresentUpdate(&full_dirty, 40, 40),
+               "scroll-only with zero dirty regions and partial dirty do not admit whole-image edits")) return 1;
     bound.color_fence_only = true;
     bound.withdraw_edit = true;
     const auto accepted_before_failure = bound.accepted_count;
@@ -2363,7 +2372,7 @@ inline int RunNativeFactoryOwnershipCase() {
                    && bound.accepted_count == accepted_before_failure + 1,
                "retry uses fresh color storage even while the failed editor could still hold the old slot")) return 1;
     bound.color_fence_only = false;
-    std::cout << "PASS unpublished edited color isolation evidence=WARP+MOCK\n";
+    std::cout << "PASS edited Present1 scroll and unpublished color isolation evidence=WARP+MOCK\n";
   }
   if (!check(physical->ChangeWriter(&old_sdk_writer, nullptr), "release the retired SDK writer")) return 1;
   sdk_chain.Reset();

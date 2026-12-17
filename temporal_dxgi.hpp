@@ -11,12 +11,15 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -70,6 +73,7 @@ struct Dx12SourceFrame {
 };
 using PrepareDx12Frame = bool (*)(const Dx12SourceFrame*, backend::WindowFrameDx12*, void*) noexcept;
 using SubmittedDx12Frame = void (*)(const Dx12SourceFrame*, const backend::WindowReceiptDx12*, HRESULT, void*) noexcept;
+using SealDeferredDx12Frame = bool (*)(const Dx12SourceFrame*, const backend::WindowReceiptDx12*) noexcept;
 struct Dx12Callbacks {
   PrepareDx12Frame prepare = nullptr;
   SubmittedDx12Frame submitted = nullptr;
@@ -391,6 +395,26 @@ class FrontendDx12 final : public IDXGISwapChain4 {
   ComPtr<ID3D12Resource> pending_application_color;
   FrontendSlot* unfenced_slot = nullptr;
   ComPtr<ID3D12Resource> unfenced_application, unfenced_physical;
+
+  struct SubmittedFrame {
+    Dx12SourceFrame source;
+    backend::WindowReceiptDx12 receipt;
+    UINT slot = 0, sync = 0, flags = 0;
+    uint64_t callback_generation = 0;
+    HRESULT result = E_PENDING;
+  };
+
+  struct PresentWorker {
+    std::mutex mutex;  // std::condition_variable requires the matching std::mutex.
+    std::condition_variable changed;
+    std::optional<SubmittedFrame> frame;
+    bool completed = false;
+    bool stopping = false;
+    std::thread thread;
+  };
+  std::unique_ptr<PresentWorker> present_worker;
+  SealDeferredDx12Frame seal_deferred_source = nullptr;
+
   HostGuiObservationDx12 host_gui_observation;
   HostGuiLeaseDx12 host_gui_capture;
 
@@ -477,6 +501,16 @@ class FrontendDx12 final : public IDXGISwapChain4 {
     }
     display_cadence.Stop();
     ClearCallbacks();
+    if (present_worker != nullptr) {
+      SettlePresentWorker(true, false);
+      {
+        std::lock_guard lock(present_worker->mutex);
+        present_worker->stopping = true;
+      }
+      present_worker->changed.notify_all();
+      present_worker->thread.join();
+      present_worker.reset();
+    }
     const auto drained = (window_owner != nullptr ? BeginWindowChange() : Drain());
     if (FAILED(drained) && device != nullptr && SUCCEEDED(device->GetDeviceRemovedReason())) {
       // Keep live GPU operands owned if even teardown cannot establish a queue tail.
@@ -545,6 +579,90 @@ class FrontendDx12 final : public IDXGISwapChain4 {
     return backend::fg_dx12::ApplyOwnedPacing(functions, window_owner, application_generation, settings, receipt);
   }
 #endif
+
+  // Only an owner that keeps the game-facing ring separate from the output
+  // may accept an application source before the paired physical receipt.
+  bool InstallPresentWorker(SealDeferredDx12Frame seal = nullptr) noexcept {
+    if (present_worker != nullptr) return true;
+    if (nvidia_vfg_output || xefg_handoff.select_base == nullptr || functions.present == nullptr) return false;
+    try {
+      auto worker = std::make_unique<PresentWorker>();
+      worker->thread = std::thread([this, active = worker.get()] {
+        std::unique_lock lock(active->mutex);
+        for (;;) {
+          active->changed.wait(lock, [&] { return active->stopping || (active->frame && !active->completed); });
+          if (active->stopping) return;
+          auto packet = *active->frame;
+          lock.unlock();
+          packet.result = functions.present(window_owner, packet.sync, packet.flags, &packet.receipt);
+          lock.lock();
+          active->frame = packet;
+          active->completed = true;
+          active->changed.notify_all();
+        }
+      });
+      present_worker = std::move(worker);
+      seal_deferred_source = seal;
+      return true;
+    } catch (...) {
+      return false;
+    }
+  }
+
+  CallbackLease LeaseCallbacks(uint64_t* revision) noexcept {
+    CallbackLease lease;
+    uint64_t registered = 0;
+    {
+      std::shared_lock lock(callback_mutex);
+      lease.callbacks = callbacks;
+      registered = callback_generation;
+    }
+    // Never acquire a loader reference while holding callback_mutex: an
+    // add-on's DllMain may be publishing Clear at the same time. The module
+    // lease keeps its static callback context alive through the actual call.
+    if (lease.callbacks.prepare != nullptr && !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(lease.callbacks.prepare), &lease.prepare_module)) lease.callbacks.prepare = nullptr;
+    if (lease.callbacks.submitted != nullptr && !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(lease.callbacks.submitted), &lease.submitted_module)) lease.callbacks.submitted = nullptr;
+    {
+      std::shared_lock lock(callback_mutex);
+      if (registered != callback_generation) lease.callbacks = {};
+    }
+    *revision = registered;
+    return lease;
+  }
+
+  // This does not read or replace pending_source. It may finish an older
+  // accepted application slot, while a different slot is being drawn.
+  HRESULT SettlePresentWorker(bool wait, bool publish = true) noexcept {
+    if (present_worker == nullptr) return S_OK;
+    auto& worker = *present_worker;
+    SubmittedFrame packet;
+    {
+      std::unique_lock lock(worker.mutex);
+      if (!worker.frame.has_value()) return S_OK;
+      if (!wait && !worker.completed) return DXGI_ERROR_WAS_STILL_DRAWING;
+      worker.changed.wait(lock, [&] { return worker.completed; });
+      packet = *worker.frame;
+      worker.frame.reset();
+      worker.completed = false;
+    }
+    auto& slot = slots[packet.slot];
+    if (packet.receipt.first_read_fence != nullptr && packet.receipt.first_read_value != 0) {
+      slot.reader_fence = packet.receipt.first_read_fence;
+      slot.reader_value = packet.receipt.first_read_value;
+    }
+    if (packet.result == S_OK) {
+      accepted_color = slot.closed_color;
+    }
+    functions.observe_present(window_owner, packet.result);
+    if (publish) {
+      uint64_t revision = 0;
+      auto lease = LeaseCallbacks(&revision);
+      if (revision == packet.callback_generation && lease.callbacks.submitted != nullptr) {
+        lease.callbacks.submitted(&packet.source, &packet.receipt, packet.result, lease.callbacks.context);
+      }
+    }
+    return packet.result;
+  }
 
   void Configure(const Dx12Callbacks* value) noexcept {
     std::unique_lock lock(callback_mutex);
@@ -680,6 +798,7 @@ class FrontendDx12 final : public IDXGISwapChain4 {
   }
 
   HRESULT BeginWindowChange(bool preserve_native_output = false) noexcept {
+    if (const auto settled = SettlePresentWorker(true); FAILED(settled)) return settled;
     const auto result = Drain();
     if (FAILED(result)) return result;
     if (const auto removed = device->GetDeviceRemovedReason(); FAILED(removed)) return removed;
@@ -844,6 +963,9 @@ class FrontendDx12 final : public IDXGISwapChain4 {
     } else {
       present_lock.lock();
     }
+    if (const auto settled = SettlePresentWorker((flags & DXGI_PRESENT_DO_NOT_WAIT) == 0); FAILED(settled)) {
+      return settled;
+    }
     if (nvidia_vfg_output && (flags & DXGI_PRESENT_ALLOW_TEARING) != 0) {
       if ((description.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) == 0 || sync != 0) {
         return DXGI_ERROR_INVALID_CALL;
@@ -918,26 +1040,6 @@ class FrontendDx12 final : public IDXGISwapChain4 {
         pending_flags = flags;
       }
     }
-    auto lease_callbacks = [this](uint64_t* revision) {
-      CallbackLease lease;
-      uint64_t registered = 0;
-      {
-        std::shared_lock lock(callback_mutex);
-        lease.callbacks = callbacks;
-        registered = callback_generation;
-      }
-      // Never acquire a loader reference while holding callback_mutex: an
-      // add-on's DllMain may be publishing Clear at the same time. The module
-      // lease keeps its static callback context alive through the actual call.
-      if (lease.callbacks.prepare != nullptr && !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(lease.callbacks.prepare), &lease.prepare_module)) lease.callbacks.prepare = nullptr;
-      if (lease.callbacks.submitted != nullptr && !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(lease.callbacks.submitted), &lease.submitted_module)) lease.callbacks.submitted = nullptr;
-      {
-        std::shared_lock lock(callback_mutex);
-        if (registered != callback_generation) lease.callbacks = {};
-      }
-      *revision = registered;
-      return lease;
-    };
     if (!pending) {
       if (const auto result = SealCopy(); FAILED(result)) return result;
       // On a live FG replacement, base frames use an independent set of
@@ -1104,7 +1206,7 @@ class FrontendDx12 final : public IDXGISwapChain4 {
 #endif
       bool ready = false;
       {
-        auto lease = lease_callbacks(&pending_callback_generation);
+        auto lease = LeaseCallbacks(&pending_callback_generation);
         if ((!exclusive || nvidia_vfg_output) && lease.callbacks.prepare != nullptr) {
           ready = lease.callbacks.prepare(&pending_source, &frame, lease.callbacks.context);
         }
@@ -1213,6 +1315,26 @@ class FrontendDx12 final : public IDXGISwapChain4 {
     // Present1 regions are already applied to the complete input above;
     // the application's exact flags still reach its one presenting owner.
     const bool host_gui_failed = pending_receipt.result == backend::WindowResult::HOST_GUI_FAILED;
+    // This opt-in independent ring prototype uses the existing synchronous
+    // path for flags with caller-visible retry and partial-present contracts.
+    if (present_worker != nullptr && parameters == nullptr && !exclusive && !host_gui_failed
+        && (flags & ~DXGI_PRESENT_ALLOW_TEARING) == 0
+        && pending_receipt.result == backend::WindowResult::READY
+        && pending_receipt.first_read_fence != nullptr && pending_receipt.first_read_value != 0
+        && (seal_deferred_source == nullptr || seal_deferred_source(&pending_source, &pending_receipt))) {
+      std::lock_guard lock(present_worker->mutex);
+      present_worker->frame = SubmittedFrame{.source = pending_source, .receipt = pending_receipt, .slot = next_slot,
+          .sync = pending_sync, .flags = pending_flags, .callback_generation = pending_callback_generation};
+      const auto range_start = (next_slot >= fg_slot_count ? fg_slot_count : 0);
+      // ClearPending retires the old application's attempt and GUI lease
+      // before advancing the slot. No additional increment is owed.
+      ClearPending();
+      consume_attempt = false;
+      next_slot = range_start + (next_slot - range_start + 1u) % fg_slot_count;
+      application_index_ = (application_index + 1u) % description.BufferCount;
+      present_worker->changed.notify_all();
+      return S_OK;
+    }
     HRESULT result = E_FAIL;
 #if defined(NR_NEXUS_DEV_CONTROL)
     const auto trace_owner_enter = (trace_entry != 0 ? trace::Qpc() : 0);
@@ -1240,7 +1362,7 @@ class FrontendDx12 final : public IDXGISwapChain4 {
     functions.observe_present(window_owner, result);
     {
       uint64_t revision = 0;
-      auto lease = lease_callbacks(&revision);
+      auto lease = LeaseCallbacks(&revision);
       if (revision == pending_callback_generation && lease.callbacks.submitted != nullptr) {
         lease.callbacks.submitted(&pending_source, &pending_receipt, result, lease.callbacks.context);
       }
@@ -1617,6 +1739,7 @@ class FrontendDx12 final : public IDXGISwapChain4 {
     }
     if (xefg_handoff.output_control == nullptr) return swapchain->SetHDRMetaData(type, size, value);
     std::unique_lock lock(present_mutex);
+    if (const auto settled = SettlePresentWorker(true); FAILED(settled)) return settled;
     return OutputControl()->SetHDRMetaData(type, size, value);
   }
 };
@@ -1652,6 +1775,13 @@ extern "C" __declspec(dllexport) HRESULT NexusTemporalBindXeFGApplicationLatency
 }
 
 extern "C" __declspec(dllexport) void NexusTemporalSupportsXeFGHandoffDx12() noexcept {}
+
+extern "C" __declspec(dllexport) bool NexusTemporalConfigureXeFGPresentWorkerDx12(
+    IDXGISwapChain4* application, renodx::addons::dlss5::temporal_dxgi::SealDeferredDx12Frame seal) noexcept {
+  using namespace renodx::addons::dlss5::temporal_dxgi;
+  const auto frontend = FindHostGuiFrontend(application);
+  return frontend != nullptr && seal != nullptr && frontend->InstallPresentWorker(seal);
+}
 
 namespace renodx::addons::dlss5::temporal_dxgi::internal {
 inline backend::WindowResult CreateFrontend(const CreateFrontendDx12* info, void** owner, IDXGISwapChain4** output,

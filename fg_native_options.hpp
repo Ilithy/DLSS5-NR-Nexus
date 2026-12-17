@@ -321,12 +321,17 @@ static sl::Result HookedGameReflexSleep(const sl::FrameToken& frame) {
   if (wait == WaitResult::ORIGINAL) RestoreReflexSleep();
   // SL still receives Sleep and the original PCL markers for statistics.
   // If Intel was called, never perform a second wait for this token.
+#if defined(NR_NEXUS_DEV_CONTROL)
+  namespace trace = temporal_backend::xefg_stage_timing;
+  const auto sleep_entry = trace::Enabled() ? trace::Qpc() : 0;
+#endif
   const auto result = reflex_sleep.sleep(frame);
   if (wait == WaitResult::FAILED_AFTER_TRANSFER) RestoreReflexSleep();
 #if defined(NR_NEXUS_DEV_CONTROL)
   namespace trace = temporal_backend::xefg_stage_timing;
   if (trace::Enabled()) {
     TraceLoggingWrite(trace::Provider(), "NativeFgReflexGameSleep", TraceLoggingLevel(5),
+        TraceLoggingInt64(sleep_entry, "SleepEntryQpc"), TraceLoggingInt64(trace::Qpc(), "SleepExitQpc"),
         TraceLoggingUInt32(token, "FrameToken"), TraceLoggingBool(reflex_sleep.requested.has_value(), "OptionsKnown"),
         TraceLoggingBool(reflex_sleep.yielded, "NativeYielded"), TraceLoggingUInt8(static_cast<uint8_t>(wait), "Owner"),
         TraceLoggingInt32(static_cast<int32_t>(result), "ReflexResult"));
@@ -1269,7 +1274,15 @@ inline void Poll(ActiveOptions (*active_options_lookup)() noexcept = nullptr) {
   ActiveOptions sdk;
   std::unique_lock lock(internal::state.mutex, std::try_to_lock);
   if (!lock.owns_lock() || internal::stopped.load(std::memory_order_acquire)) return;
-  internal::PollReflexTranslation();
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (internal::game_mfg_begin.load(std::memory_order_acquire) != nullptr
+      && temporal_backend::xefg_stage_timing::Enabled()) {
+    internal::PollReflexTranslation(true);
+  } else
+#endif
+  {
+    internal::PollReflexTranslation();
+  }
   if (internal::state.installed && internal::reflex_marker.installed) return;
 
   if (!internal::state.installed && active_options_lookup != nullptr) {

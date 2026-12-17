@@ -304,6 +304,79 @@ void Run(const Check& check) {
                               PairCase::RETAINED_BASE}) {
     if (!RunStreamlinePairs(require, description, scenario)) return;
   }
+  {
+    namespace sdk = standalone_xefg_handoff_cases::backend::standalone_xefg;
+    namespace sl_fg = sdk::streamline;
+    struct HeldStreamline final : sl_fg::Session {
+      Fixture* fixture = nullptr;
+      std::atomic_bool entered = false;
+      HRESULT Create(IDXGIFactory2*, IUnknown*, HWND window, const DXGI_SWAP_CHAIN_DESC1*,
+                     const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*, IDXGIOutput*, IDXGISwapChain1** out) noexcept override {
+        fixture = reinterpret_cast<Fixture*>(window);
+        return fixture->proxy.Give(reinterpret_cast<void**>(out));
+      }
+      HRESULT Present(IDXGISwapChain4* chain, UINT interval, UINT flags, const sl_fg::Inputs* inputs,
+                      std::span<ID3D12Resource* const> images, sl_fg::Submission*) noexcept override {
+        if (inputs == nullptr || inputs->frame.source_sequence != fixture->presented + 1
+            || images.size() != 3 || !images[0] || !images[1] || !images[2]) return E_UNEXPECTED;
+        entered = true;
+        if (FAILED(fixture->block_old->SetEventOnCompletion(1, nullptr))) return E_FAIL;
+        return chain->Present(interval, flags);
+      }
+    };
+    Fixture state;
+    if (!require(SUCCEEDED(state.InitializeFixture(description))
+                     && SUCCEEDED(state.graphics_device->CreateCommandQueue(&queue, IID_PPV_ARGS(&state.generation_queue))),
+                 "an independent producer can stage two full Streamline groups")) return;
+    const auto session = std::make_shared<HeldStreamline>();
+    const auto physical = std::make_shared<staged::PhysicalOutput>(true, session, description.Flags);
+    const auto timing = std::make_shared<staged::Timing>(state.application_queue.Get(), physical, true, 3, nullptr,
+        false, nullptr, false, false, nullptr, session);
+    const auto window = reinterpret_cast<HWND>(&state);
+    sdk::ComPtr<staged::Factory> factory;
+    factory.Attach(new staged::Factory(window, state.factory.Get(), nullptr, state.graphics_device.Get(),
+        &Fixture::CreatePhysical, &staged::SwapChain::Wrap, timing, nullptr, false, physical));
+    sdk::ComPtr<IDXGISwapChain1> proxy;
+    const auto release = [](Fixture* target) { target->block_old->Signal(1); };
+    const std::unique_ptr<Fixture, decltype(release)> gate(&state, release);
+    if (!require(factory->CreateSwapChainForHwnd(state.generation_queue.Get(), window, &description, nullptr, nullptr, &proxy) == S_OK
+                     && timing->presenter,
+                 "four-output Streamline test creates a staged physical receiver")) return;
+    auto* receiver = timing->presenter;
+    const auto first = receiver->BeginConfirmingOutputs();
+    std::array<staged::BaseFrame, 2> bases{};
+    const auto receive = [&](UINT source) {
+      auto inputs = std::make_shared<sl_fg::Inputs>();
+      inputs->frame = {.source_epoch = 1, .source_sequence = source, .color_version = source,
+                       .present_id = source, .interpolations = 3, .enabled = true};
+      auto& base = bases[source - 1];
+      base.source_sequence = source;
+      base.delivery = staged::BaseDelivery::SDK;
+      for (UINT i = 0; i < 4; ++i) {
+        if (receiver->Present(0, 0) != S_OK) return false;
+      }
+      return receiver->ConfirmOutputs(first + source * 4, 4, source, &base, std::move(inputs));
+    };
+    if (!require(receive(1) && Await([&] { return session->entered.load(); }),
+                 "the first complete group reaches the deliberately blocked Streamline writer")) return;
+    auto next = std::async(std::launch::async, [&] {
+      return receiver->ReadyForNextStagedSource(4, std::chrono::milliseconds(1));
+    });
+    constexpr auto check_window = std::chrono::milliseconds(100);
+    const bool next_ready = next.wait_for(check_window) == std::future_status::ready;
+    if (!next_ready) state.block_old->Signal(1);
+    if (!require(next.get() && next_ready && !bases[0].PhysicallyAccepted() && receive(2),
+                 "a complete writable 4x group advances before the prior group's physical Present returns")) return;
+    auto third = std::async(std::launch::async, [&] {
+      return receiver->ReadyForNextStagedSource(4, std::chrono::milliseconds(1));
+    });
+    const bool third_waited = third.wait_for(check_window) == std::future_status::timeout;
+    const auto released = state.block_old->Signal(1);
+    if (!require(SUCCEEDED(released) && third_waited && third.get()
+                     && Await([&] { return bases[0].PhysicallyAccepted() && bases[1].PhysicallyAccepted(); })
+                     && state.presented == 2 && receiver->SubmittedSequence() == first + 8,
+                 "the producer cannot queue a second next group, and both bases present once in order")) return;
+  }
   auto* chain = fixture.proxy.As<IDXGISwapChain4>();
   if (!require(SUCCEEDED(fixture.InitializeFixture(description))
                    && SUCCEEDED(fixture.graphics_device->CreateCommandQueue(&queue, IID_PPV_ARGS(&fixture.display_queue))),

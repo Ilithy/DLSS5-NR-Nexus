@@ -1015,10 +1015,17 @@ class SwapChain final : public IDXGISwapChain4 {
         return WaitingForPairBaseLocked(confirmed) && SubmittedSequence() == confirmed - 2
             && staged_.SnapshotWritable(3);
       };
-      // A first activation can outlast an entire snapshot ring.
+      // The display worker already owns a complete, confirmed I...B
+      // range. With independent writable snapshots we can admit one next
+      // source while that worker presents the previous group. Do not
+      // borrow an unidentified tail or queue behind a second group.
+      const auto can_prepare_next_group = [&] {
+        if (sequence_ != confirmed || pending_ != 0) return false;
+        if (!presenting_) return true;
+        return outputs >= 3 && !late_sdk_base_ && confirmation_count_ == 0 && staged_.SnapshotWritable(outputs);
+      };
       const auto settled = work_changed_.wait_for(lock, std::chrono::seconds(1), [&] {
-        return !usable() || sequence_ > confirmed
-            || (sequence_ == confirmed && pending_ == 0 && !presenting_) || can_overlap();
+        return !usable() || sequence_ > confirmed || can_prepare_next_group() || can_overlap();
       });
       return (settled && usable() && sequence_ <= confirmed
                   && (sequence_ < confirmed || staged_.SnapshotWritable(outputs)))
@@ -2144,6 +2151,12 @@ class SwapChain final : public IDXGISwapChain4 {
                 confirmed_position = count;
                 if (base_receipt.accepted == nullptr) result = E_UNEXPECTED;
               }
+            }
+            // The worker owns the complete range even though its sampled
+            // images are not ready to present yet. The next producer can
+            // now use other snapshots without blocking on the display.
+            if (result == S_OK && confirmed_batch.outputs >= 3 && pending_ == 0) {
+              work_changed_.notify_all();
             }
           }
         }

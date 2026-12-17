@@ -113,4 +113,3 @@ class FrameIds {
 };
 
 }  // namespace renodx::addons::dlss5::fg::native_reflex
-

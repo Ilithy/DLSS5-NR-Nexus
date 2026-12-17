@@ -688,6 +688,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
       || startup_size != sizeof(startup))) {
     startup = {};
   }
+  const bool shared_dlss_mfg = startup.outcome == temporal_dxgi::StartupOutcome::GAME_DLSS_MFG;
   temporal_backend::ApplicationFrameIdentityDxgi application_identity;
   UINT identity_size = sizeof(application_identity);
   if (!own_window || FAILED(frontend->GetPrivateData(temporal_backend::APPLICATION_FRAME_IDENTITY_DXGI,
@@ -805,6 +806,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     const bool provider_active = external_xefg != fg::xefg::ObservedOwner::NONE;
     actual.owner = (external_xefg == fg::xefg::ObservedOwner::OPTI ? panel::Owner::OPTI_XEFG
         : provider_active ? panel::Owner::EXTERNAL_XEFG
+        : shared_dlss_mfg ? panel::Owner::NEXUS_DLSS_MFG
         : foreign ? (external_native ? panel::Owner::GAME : panel::Owner::UNKNOWN)
         : own_window ? (vfg_window ? panel::Owner::NEXUS_VFG
             : installed_engine == kDlssMfgEngine ? panel::Owner::NEXUS_DLSS_MFG
@@ -819,7 +821,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     using Startup = temporal_dxgi::StartupOutcome;
     actual.availability = panel::Availability::UNKNOWN;
     actual.attach_requires_restart = false;
-    if (own_window || foreign || provider_active) {
+    if (own_window || shared_dlss_mfg || foreign || provider_active) {
       actual.availability = panel::Availability::ATTACHED;
     } else if (startup.outcome == Startup::MISSING_COMPONENTS || companion == CompanionStatus::MISSING_OR_INCOMPATIBLE) {
       actual.availability = panel::Availability::MISSING_COMPONENTS;
@@ -832,8 +834,8 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
       actual.availability = panel::Availability::NOT_ATTACHED;
       actual.attach_requires_restart = true;
     }
-    actual.installed_engine = (installed_engine <= kDlssMfgEngine
-        ? std::optional(static_cast<panel::Engine>(installed_engine)) : std::nullopt);
+    actual.installed_engine = (shared_dlss_mfg ? std::optional(panel::Engine::NVIDIA_DLSS_MFG)
+        : installed_engine <= kDlssMfgEngine ? std::optional(static_cast<panel::Engine>(installed_engine)) : std::nullopt);
     actual.dlss = installed_engine == kDlssMfgEngine
         ? std::optional(dlss_mfg_startup.load(std::memory_order_acquire)) : std::nullopt;
     actual.external_input_registered = static_cast<bool>(provider_feed);
@@ -847,6 +849,18 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     if (!own_window) {
       actual.enabled.reset();
       if (!foreign && !requested && actual.attach_requires_restart) actual.enabled = false;
+      if (shared_dlss_mfg) {
+        const auto accepted = fg::native_options::GameMfgAppliedMultiplier(output);
+        const auto schedule = output_framerate::Read(output, now);
+        actual.enabled = (accepted ? std::optional(*accepted > 1) : std::nullopt);
+        actual.generated_submitted = accepted && *accepted > 1 && schedule.source == output_framerate::Source::NATIVE_STATE
+            && schedule.observed_multiplier >= 2.;
+        actual.generated_displayed = false;
+        actual.consumed_input = (actual.generated_submitted ? std::optional(fg::input::Source::DLSS_G) : std::nullopt);
+        if (accepted && *accepted > 1) {
+          actual.dlss = panel::DlssMfgChoice{.model = 0, .multiplier = *accepted};
+        }
+      }
     }
     const auto registered_frontend = (own_window ? reinterpret_cast<uintptr_t>(frontend) : 0);
     if (registered_frontend != stream.temporal_registered_frontend || !requested || foreign) {
@@ -4155,6 +4169,8 @@ inline HRESULT CreateIndependentDxgi(
   const auto engine = independent_dxgi_backend.load(std::memory_order_relaxed);
   const bool dlss_mfg = engine == kDlssMfgEngine;
   const bool native_dlss = dlss_mfg && dlss_mfg_startup.load(std::memory_order_acquire).model == 0;
+  const auto game_sl = (native_dlss && fg::input::route.Selected() == fg::input::Source::DLSS_G
+      ? sl_game::Lookup(sl_game::INTERPOSER) : nullptr);
   const bool use_xefg = engine == 1 || (dlss_mfg && !native_dlss);
   const bool guided = use_xefg || native_dlss;
   const bool use_vfg = engine == kNvidiaVfgEngine;
@@ -4178,6 +4194,7 @@ inline HRESULT CreateIndependentDxgi(
       case Startup::FAILED: report("failed"); break;
       case Startup::EXTERNAL_PENDING: report("external_path_pending", provider, match); break;
       case Startup::NOT_REQUESTED: report("not_requested"); break;
+      case Startup::GAME_DLSS_MFG: report("game_streamline_owner"); break;
       default: break;
     }
     return S_FALSE;
@@ -4246,6 +4263,28 @@ inline HRESULT CreateIndependentDxgi(
     namespace panel = ui::independent_fg_panel;
     if (!panel::SupportsInputRoute(fg::input::route.Selected(), dx12, static_cast<panel::Engine>(engine))) {
       return decline(Startup::UNSUPPORTED);
+    }
+    if (dx12 && game_sl && GetProcAddress(game_sl, "slGetNewFrameToken") && GetProcAddress(game_sl, "slGetFeatureFunction")) {
+      const auto from_streamline = [game_sl](const void* address) {
+        MEMORY_BASIC_INFORMATION mapping{};
+        return address && VirtualQuery(address, &mapping, sizeof(mapping)) != 0 && mapping.AllocationBase == game_sl;
+      };
+      if ((from_streamline(request->call_origin)
+              || std::any_of(stack.begin(), stack.begin() + depth, from_streamline))
+          && fg::native_options::GameHasMfgProvider()) {
+        // Native DLSS-G is already the requested model. Only change its
+        // fixed multiplier on this output; leave the game's queue, token,
+        // resource ownership, Reflex and physical swap chain untouched.
+        fg::native_options::ConfigureGameMfg(+[](IDXGISwapChain* chain) noexcept -> std::optional<uint32_t> {
+          temporal_dxgi::StartupReceipt receipt;
+          UINT size = sizeof(receipt);
+          if (!chain || FAILED(chain->GetPrivateData(temporal_dxgi::INDEPENDENT_STARTUP_INFO, &size, &receipt))
+              || size != sizeof(receipt) || receipt.outcome != Startup::GAME_DLSS_MFG) return std::nullopt;
+          return IndependentFgEnabledForEngine(kDlssMfgEngine)
+              ? dlss_mfg_startup.load(std::memory_order_acquire).multiplier : 0u;
+        });
+        return decline(Startup::GAME_DLSS_MFG);
+      }
     }
     auto create_frontend12 = module->create_frontend12;
     CreateConfiguredFrontendWithReceiptDx11Fn create_vfg_frontend11 = nullptr;

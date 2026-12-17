@@ -20,6 +20,7 @@
 #include <optional>
 #include <shared_mutex>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 
 #include <sl_dlss_g.h>
@@ -46,6 +47,9 @@ namespace renodx::addons::dlss5::fg::native_options {
 
 // These phases describe the SDK's routing decision, not COM completion.
 enum class PresentPhase { SDK_BEGIN, SDK_FORWARD, SDK_HANDLED, SDK_FAILED };
+// nullopt leaves this swap chain to the game; zero turns an adopted output
+// off; any other value is the requested number of physical frames per base.
+using GameMfgMultiplier = std::optional<uint32_t> (*)(IDXGISwapChain*) noexcept;
 
 namespace internal {
 using OptionsChanged = void (*)(bool enabled) noexcept;
@@ -54,6 +58,20 @@ using Present = HRESULT (*)(IDXGISwapChain*, UINT, UINT, bool&);
 using Present1 = HRESULT (*)(IDXGISwapChain*, UINT, UINT, const DXGI_PRESENT_PARAMETERS*, bool&);
 static std::atomic<OptionsChanged> options_changed{nullptr};
 static std::atomic<PresentObserved> present_observed{nullptr};
+static std::atomic<GameMfgMultiplier> game_mfg_multiplier{nullptr};
+
+struct GameMfgViewport {
+  sl::DLSSGOptions requested;
+  output_framerate::OutputIdentity output;
+  uint32_t forwarded_mode = 0, forwarded_frames = 0;
+  std::optional<uint32_t> controlled;
+  bool submitted = false;
+};
+struct GameMfgOptions {
+  std::shared_mutex mutex;
+  std::unordered_map<uint32_t, GameMfgViewport> viewports;
+};
+static GameMfgOptions game_mfg_options;
 static std::atomic_bool stopped{false};
 static std::atomic_bool decisions_ready{false};
 static std::atomic_uint64_t native_create_generation{0};
@@ -511,29 +529,83 @@ struct OptionObservation {
 static OptionObservation sl_options;
 #endif
 
+inline sl::DLSSGOptions ControlledGameMfgOptions(const sl::DLSSGOptions& original, uint32_t multiplier) noexcept {
+  auto options = original;
+  if (multiplier == 0 || original.mode == sl::DLSSGMode::eOff) {
+    options.mode = sl::DLSSGMode::eOff;
+  } else {
+    options.mode = sl::DLSSGMode::eOn;
+    options.numFramesToGenerate = multiplier - 1;
+  }
+  return options;
+}
+
+inline void PublishNativeMfgOptions(uint32_t view, const sl::DLSSGOptions& options,
+                                    const output_framerate::OutputIdentity& entered_output) {
+  output_framerate::ObserveNativeOptions(view, options.structVersion, static_cast<uint32_t>(options.mode),
+      options.numFramesToGenerate < UINT32_MAX ? options.numFramesToGenerate + 1 : 0, entered_output);
+  if (const auto callback = options_changed.load(std::memory_order_acquire);
+      callback != nullptr && output_framerate::NativeViewportOutput(view) == entered_output) {
+    const auto previous_output = std::exchange(options_output, entered_output);
+    callback(options.mode != sl::DLSSGMode::eOff);
+    options_output = previous_output;
+  }
+}
+
 static sl::Result HookedSetOptions(const sl::ViewportHandle& viewport, const sl::DLSSGOptions& options) {
-  if (!stopped.load(std::memory_order_acquire)) PinRuntimeCallback();
+  const bool observing = !stopped.load(std::memory_order_acquire);
+  if (observing) PinRuntimeCallback();
   const auto view = static_cast<uint32_t>(viewport);
   uintptr_t native_output = 0;
   const auto entered_output = output_framerate::NativeViewportOutput(view, &native_output);
-  // A known viewport is associated with the registered native swap chain,
-  // not its ReShade handle, viewport index or HWND. An unresolved binding
-  // must not take another window's first handover.
-  const auto ticket = stopped.load(std::memory_order_acquire) || (entered_output && !native_output)
+  // Known viewports are associated with their own registered native output.
+  const auto ticket = !observing || (entered_output && !native_output)
                           ? input::Lease{}
                           : input::route.Begin(input::Source::DLSS_G, view, 0, native_output);
-  const auto bytes = ticket ? ProbeOptionsBytes(options.structVersion) : 0;
+  const auto control = (observing ? game_mfg_multiplier.load(std::memory_order_acquire) : nullptr);
+  Microsoft::WRL::ComPtr<IDXGISwapChain> native_chain;
+  const auto requested = (control && native_output != 0
+      && SUCCEEDED(reinterpret_cast<IUnknown*>(native_output)->QueryInterface(IID_PPV_ARGS(&native_chain)))
+          ? control(native_chain.Get()) : std::nullopt);
+  const auto bytes = (ticket || control ? ProbeOptionsBytes(options.structVersion) : 0);
+  const bool cacheable = control && !ticket && bytes != 0 && options.next == nullptr;
   sl::DLSSGOptions copy;
   if (bytes != 0) {
     std::memcpy(&copy, &options, bytes);
-    copy.mode = sl::DLSSGMode::eOff;
   }
-  const auto& forwarded = bytes != 0 ? copy : options;
+  auto* forwarded = &options;
+  if (ticket && bytes != 0) {
+    copy.mode = sl::DLSSGMode::eOff;
+    forwarded = &copy;
+  }
+  std::unique_lock cache(game_mfg_options.mutex, std::defer_lock);
+  if (control) cache.lock();
+  if (requested && cacheable) {
+    copy = ControlledGameMfgOptions(copy, *requested);
+    forwarded = &copy;
+  }
 #if defined(NR_NEXUS_DEV_CONTROL) && defined(NR_NEXUS_TEST_FG_OUTPUT_PROBE)
-  const auto result = ProbeSetOptions(state.real, viewport, forwarded, stopped.load(std::memory_order_acquire));
+  auto result = ProbeSetOptions(state.real, viewport, *forwarded, !observing);
 #else
-  const auto result = state.real(viewport, forwarded);
+  auto result = state.real(viewport, *forwarded);
 #endif
+  if (requested && cacheable && result != sl::Result::eOk) {
+    // Unsupported requests must not disable the game's existing feature.
+    result = state.real(viewport, options);
+    forwarded = &options;
+  }
+  if (cacheable && result == sl::Result::eOk) {
+    auto& saved = game_mfg_options.viewports[view];
+    std::memcpy(&saved.requested, &options, bytes);
+    saved.output = entered_output;
+    saved.controlled = (forwarded != &options ? requested : std::nullopt);
+    saved.forwarded_mode = static_cast<uint32_t>(forwarded->mode);
+    saved.forwarded_frames = forwarded->numFramesToGenerate;
+    saved.submitted = true;
+  } else if (cache.owns_lock()) {
+    game_mfg_options.viewports.erase(view);
+  }
+  if (cache.owns_lock()) cache.unlock();
   input::route.Complete(ticket, bytes != 0 && options.mode != sl::DLSSGMode::eOff,
                         bytes != 0 && result == sl::Result::eOk);
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -541,27 +613,46 @@ static sl::Result HookedSetOptions(const sl::ViewportHandle& viewport, const sl:
     sl_options.viewport = view;
     sl_options.version = static_cast<uint32_t>(options.structVersion);
     sl_options.requested = static_cast<uint32_t>(options.mode);
-    sl_options.forwarded = static_cast<uint32_t>(forwarded.mode);
+    sl_options.forwarded = static_cast<uint32_t>(forwarded->mode);
     sl_options.result = static_cast<uint32_t>(result);
     sl_options.frontend = ticket.frontend;
     ++sl_options.calls;
   }
 #endif
-  // Enabled modes clear an explicit Off request; actual NGX evaluation
-  // remains the evidence required to acquire native processing ownership.
-  if (result == sl::Result::eOk && !stopped.load(std::memory_order_acquire)
-      && options.structVersion >= sl::kStructVersion1) {
-    output_framerate::ObserveNativeOptions(static_cast<uint32_t>(viewport), options.structVersion,
-        static_cast<uint32_t>(forwarded.mode),
-        options.numFramesToGenerate < UINT32_MAX ? options.numFramesToGenerate + 1 : 0, entered_output);
-    if (const auto callback = options_changed.load(std::memory_order_acquire);
-        callback != nullptr && output_framerate::NativeViewportOutput(static_cast<uint32_t>(viewport)) == entered_output) {
-      const auto previous_output = std::exchange(options_output, entered_output);
-      callback(forwarded.mode != sl::DLSSGMode::eOff);
-      options_output = previous_output;
-    }
+  if (result == sl::Result::eOk && observing && options.structVersion >= sl::kStructVersion1) {
+    PublishNativeMfgOptions(view, *forwarded, entered_output);
   }
   return result;
+}
+
+inline void UpdateGameMfgBeforePresent(IDXGISwapChain* swapchain, UINT flags) noexcept {
+  const auto control = game_mfg_multiplier.load(std::memory_order_acquire);
+  if (!control || stopped.load(std::memory_order_acquire) || (flags & DXGI_PRESENT_TEST) != 0) return;
+  const auto desired = control(swapchain);
+  if (!desired) return;
+  const auto output = output_framerate::MatchNativeSwapchain(
+      reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(swapchain)));
+  const auto view = output_framerate::NativeViewport(output);
+  if (!view) return;
+  sl::DLSSGOptions applied;
+  {
+    std::unique_lock lock(game_mfg_options.mutex);
+    const auto entry = game_mfg_options.viewports.find(*view);
+    if (entry == game_mfg_options.viewports.end()) return;
+    auto& saved = entry->second;
+    if (saved.output && (saved.output.swapchain != output.swapchain || saved.output.device != output.device)) return;
+    // An app may set its mode before the first tag establishes the viewport
+    // binding. Apply that preserved request on its first known Present.
+    if (saved.output == output && saved.controlled == desired && saved.submitted) return;
+    applied = ControlledGameMfgOptions(saved.requested, *desired);
+    if (state.real(sl::ViewportHandle(*view), applied) != sl::Result::eOk) return;
+    saved.output = output;
+    saved.controlled = desired;
+    saved.forwarded_mode = static_cast<uint32_t>(applied.mode);
+    saved.forwarded_frames = applied.numFramesToGenerate;
+    saved.submitted = true;
+  }
+  PublishNativeMfgOptions(*view, applied, output);
 }
 
 static sl::Result HookedGetState(const sl::ViewportHandle& viewport, sl::DLSSGState& output,
@@ -585,6 +676,7 @@ static sl::Result HookedGetState(const sl::ViewportHandle& viewport, sl::DLSSGSt
 
 static HRESULT HookedPresent(IDXGISwapChain* swapchain, UINT interval, UINT flags, bool& skip) {
   if (!stopped.load(std::memory_order_acquire)) PinRuntimeCallback();
+  UpdateGameMfgBeforePresent(swapchain, flags);
   const PresentDecisionScope scope(swapchain, flags);
   const HRESULT result = state.present(swapchain, interval, flags, skip);
   scope.Publish(result, skip);
@@ -594,6 +686,7 @@ static HRESULT HookedPresent(IDXGISwapChain* swapchain, UINT interval, UINT flag
 static HRESULT HookedPresent1(IDXGISwapChain* swapchain, UINT interval, UINT flags,
                               const DXGI_PRESENT_PARAMETERS* parameters, bool& skip) {
   if (!stopped.load(std::memory_order_acquire)) PinRuntimeCallback();
+  UpdateGameMfgBeforePresent(swapchain, flags);
   const PresentDecisionScope scope(swapchain, flags);
   const HRESULT result = state.present1(swapchain, interval, flags, parameters, skip);
   scope.Publish(result, skip);
@@ -607,6 +700,21 @@ static const detour_guard::Hook PRESENT_HOOKS[] = {
         reinterpret_cast<void*>(&HookedPresent1), &state.present1_record},
 };
 }  // namespace internal
+
+inline void ConfigureGameMfg(GameMfgMultiplier control) noexcept {
+  internal::game_mfg_multiplier.store(control, std::memory_order_release);
+}
+
+inline std::optional<uint32_t> GameMfgAppliedMultiplier(const output_framerate::OutputIdentity& output) {
+  const auto view = output_framerate::NativeViewport(output);
+  if (!view) return std::nullopt;
+  std::shared_lock lock(internal::game_mfg_options.mutex);
+  const auto entry = internal::game_mfg_options.viewports.find(*view);
+  if (entry == internal::game_mfg_options.viewports.end() || entry->second.output != output
+      || !entry->second.controlled) return std::nullopt;
+  const auto& saved = entry->second;
+  return (saved.forwarded_mode == static_cast<uint32_t>(sl::DLSSGMode::eOff) ? 0u : saved.forwarded_frames + 1);
+}
 
 inline std::optional<output_framerate::OutputIdentity> ChangedOutput() noexcept {
   return internal::options_output;
@@ -787,6 +895,11 @@ inline void Stop() noexcept {
   frame_source::Stop();
   internal::options_changed.store(nullptr, std::memory_order_release);
   internal::present_observed.store(nullptr, std::memory_order_release);
+  ConfigureGameMfg(nullptr);
+  {
+    std::unique_lock lock(internal::game_mfg_options.mutex);
+    internal::game_mfg_options.viewports.clear();
+  }
   internal::decisions_ready.store(false, std::memory_order_release);
   internal::chi_delivery.ready.store(false, std::memory_order_release);
   for (const auto& hook : internal::CHI_HOOKS) {
@@ -1003,6 +1116,13 @@ inline OptionsImage FindCreateProvider(uint64_t generation) {
   return selected;
 }
 }  // namespace internal
+
+inline bool GameHasMfgProvider() noexcept {
+  HMODULE module = nullptr;
+  if (!temporal_backend::sl_game::Reference(temporal_backend::sl_game::GENERATION, 0, &module)) return false;
+  const auto game = internal::ReadOptionsImage(internal::ImageReference(module, FreeLibrary));
+  return game.options != nullptr && game.HasPresentPair();
+}
 
 inline bool PrepareOutputReflex() {
   if (!temporal_backend::sl_game::Lookup(temporal_backend::sl_game::REFLEX)) return true;

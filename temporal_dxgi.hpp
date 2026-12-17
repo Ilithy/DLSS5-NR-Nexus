@@ -101,7 +101,9 @@ using PublishHostGuiDx12Fn = bool (*)(uint64_t, const backend::HostGuiFrameDx12*
 // The callback is the native factory call's next owner. S_FALSE leaves the
 // untouched call with DXGI; S_OK returns a fully usable frontend in output.
 inline constexpr GUID INDEPENDENT_STARTUP_INFO{0x34daa81d, 0xf5bb, 0x4a53, {0x90, 0x7b, 0x42, 0x25, 0x6e, 0x60, 0x13, 0x73}};
-enum class StartupOutcome : uint8_t { UNKNOWN, NOT_REQUESTED, MISSING_COMPONENTS, UNSUPPORTED, FAILED, EXTERNAL_PENDING };
+enum class StartupOutcome : uint8_t {
+  UNKNOWN, NOT_REQUESTED, MISSING_COMPONENTS, UNSUPPORTED, FAILED, EXTERNAL_PENDING, GAME_DLSS_MFG
+};
 struct StartupReceipt {
   StartupOutcome outcome = StartupOutcome::UNKNOWN;
   uint32_t engine = 0;

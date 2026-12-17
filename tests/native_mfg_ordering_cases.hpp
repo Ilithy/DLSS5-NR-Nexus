@@ -203,6 +203,48 @@ inline int Run() {
       native::Transition(list, backbuffer.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, NATIVE_INPUT_STATE);
       return image;
     };
+    {
+      auto generated = gpu.Texture();
+      auto alpha = gpu.Texture(8,8,DXGI_FORMAT_R8_UNORM);
+      auto copied_output = gpu.Texture();
+      ComPtr<ID3D12Resource> direct_output;
+      Check(native::CreateScratchTexture(gpu.device.Get(),8,8,DXGI_FORMAT_R8G8B8A8_UNORM,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                direct_output.GetAddressOf(),L"native FG test direct colour"),"Create direct output UAV");
+      gpu.Write(generated.Get(),181);
+      gpu.Write(alpha.Get(),97);
+      gpu.Transition(generated.Get(),D3D12_RESOURCE_STATE_COMMON,NATIVE_INPUT_STATE);
+      gpu.Transition(alpha.Get(),D3D12_RESOURCE_STATE_COMMON,NATIVE_INPUT_STATE);
+      const native::NativeFgUiWindow ui{alpha.Get(),{0,0,8,8},true};
+      bool copied_directly = false, written_directly = false;
+      const native::NativeFgCompositeTarget copied{copied_output.Get(),D3D12_RESOURCE_STATE_COMMON,&copied_directly};
+      const native::NativeFgCompositeTarget direct{direct_output.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,&written_directly};
+      for (const auto* output : {&copied,&direct}) {
+        Check(native::ComposePresentPreFg(gpu.list.Get(),&parameters,backbuffer.Get(),hudless.Get(),
+                  backbuffer->GetDesc(),NATIVE_INPUT_STATE,generated.Get(),&ui,output) == 0,
+              "Record exact alpha through scratch and direct SDK output");
+      }
+      Check(written_directly && !copied_directly,"Only the actual compatible SDK UAV removes the copy");
+      const auto read_color = [&](const native::NativeFgCompositeTarget& target) {
+        auto copy = gpu.CreateTextureTransfer(target.image);
+        const D3D12_TEXTURE_COPY_LOCATION source{.pResource=target.image,.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+        const D3D12_TEXTURE_COPY_LOCATION sink{.pResource=copy.readback.Get(),
+            .Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,.PlacedFootprint=copy.footprint};
+        native::Transition(gpu.list.Get(),target.image,target.state,D3D12_RESOURCE_STATE_COPY_SOURCE);
+        gpu.list->CopyTextureRegion(&sink,0,0,0,&source,nullptr);
+        native::Transition(gpu.list.Get(),target.image,D3D12_RESOURCE_STATE_COPY_SOURCE,target.state);
+        return copy;
+      };
+      auto reference = read_color(copied);
+      auto optimized = read_color(direct);
+      Check(SUCCEEDED(gpu.list->Close()),"Close direct composition test with independent results");
+      execute(gpu.list.Get());
+      const auto expected = gpu.ReadTexture(reference);
+      Check(expected == gpu.ReadTexture(optimized) && expected != std::vector<uint8_t>(256,181),
+            "Direct output preserves every pixel of the original exact-alpha composition");
+      recycle(gpu.list.Get(),gpu.allocator.Get());
+      std::cout << "PASS native XeSS direct SDK UAV preserves exact alpha pixel output" << std::endl;
+    }
     Check(SUCCEEDED(gpu.list->Close()), "Legacy MFG input seed closes");
     execute(gpu.list.Get());
     recycle(gpu.list.Get(), gpu.allocator.Get());

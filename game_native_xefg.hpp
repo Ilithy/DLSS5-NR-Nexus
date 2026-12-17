@@ -66,7 +66,7 @@ struct Session {
   size_t source_capacity = 3;
   Slot* current = nullptr;
   Slot* previous = nullptr;
-  uint64_t bases_prepared = 0, groups_recorded = 0, phases_recorded = 0;
+  uint64_t bases_prepared = 0, groups_recorded = 0, phases_recorded = 0, direct_composites = 0;
   uint32_t expected = 1;
   uint32_t total = 0;
   bool paired = false;
@@ -103,6 +103,7 @@ inline void Retire(std::unique_ptr<Session> session) {
     std::ostringstream outcome;
     outcome << "original Streamline XeSS recorder summary: bases_prepared=" << session->bases_prepared
             << " complete_groups_recorded=" << session->groups_recorded << " phases_recorded=" << session->phases_recorded
+            << " direct_hud_composites=" << session->direct_composites
             << " source_slots=" << session->slots.size() << '/' << session->source_capacity;
     LogPresent(reshade::log::level::info,outcome.str());
   }
@@ -470,11 +471,13 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
   if (current.hud) {
     const NativeFgUiWindow layer{current.owned[4].Get(),
         {0,0,static_cast<uint32_t>(base_desc.Width),base_desc.Height},current.alpha_plane};
-    const NativeFgCompositeTarget write{output,output_state};
+    bool composited_in_place = false;
+    const NativeFgCompositeTarget write{output,output_state,&composited_in_place};
     Transition(list,generated,output_state,read);
     const auto ready=ComposePresentPreFg(list,parameters,current.owned[3].Get(),current.owned[5].Get(),
                                        base_desc,read,generated,&layer,&write);
     Transition(list,generated,read,output_state);
+    if (composited_in_place) ++s.direct_composites;
     if (ready != 0) {
       ExplainAdmission("HUD composition failed at an admitted phase");
       s.invalid=true;

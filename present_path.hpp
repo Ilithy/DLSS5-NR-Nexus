@@ -3925,6 +3925,7 @@ struct NativeFgUiWindow {
 struct NativeFgCompositeTarget {
   ID3D12Resource* image;
   D3D12_RESOURCE_STATES state;
+  bool* composited_in_place = nullptr;
 };
 
 // Under runtime_mutex, after NR's pass on the HUD-less stand-in (at rest in
@@ -4323,6 +4324,7 @@ inline uint32_t ComposePresentPreFg(ID3D12GraphicsCommandList* command_list,
     return compose.exceeded ? kPreFgTwoPassHudShare : kPreFgUnmeasured;
   }
   if (dispatch_output != compose.output) {
+    if (generated->composited_in_place) *generated->composited_in_place = true;
     UavBarrier(command_list,dispatch_output);
     return 0;
   }

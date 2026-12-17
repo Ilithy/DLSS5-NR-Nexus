@@ -207,6 +207,9 @@ struct ReflexSleepHook {
   detour_guard::Record options_record, sleep_record;
   std::optional<sl::ReflexOptions> requested;
   bool yielded = false;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  std::atomic_bool observation_only{false};
+#endif
   int64_t next_probe_ns = 0;
 };
 static ReflexSleepHook reflex_sleep;
@@ -233,6 +236,18 @@ inline void RestoreReflexSleep() noexcept {
 
 static sl::Result HookedGameReflexOptions(const sl::ReflexOptions& options) {
   std::lock_guard lock(reflex_sleep.mutex);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (reflex_sleep.observation_only.load(std::memory_order_acquire)) {
+    const auto result = reflex_sleep.options(options);
+    namespace trace = temporal_backend::xefg_stage_timing;
+    if (trace::Enabled()) {
+      TraceLoggingWrite(trace::Provider(), "NativeFgReflexGameOptions", TraceLoggingLevel(5),
+          TraceLoggingUInt32(static_cast<uint32_t>(options.mode), "Mode"), TraceLoggingUInt32(options.frameLimitUs, "CapUs"),
+          TraceLoggingBool(false, "Transferable"), TraceLoggingInt32(static_cast<int32_t>(result), "Result"));
+    }
+    return result;
+  }
+#endif
   const bool transferable = !stopped.load(std::memory_order_acquire) && CanTranslateReflex(options);
   sl::Result result;
   if (transferable && reflex_sleep.yielded) {
@@ -267,6 +282,24 @@ static sl::Result HookedGameReflexSleep(const sl::FrameToken& frame) {
   using native_reflex::WaitResult;
   std::lock_guard lock(reflex_sleep.mutex);
   const auto token = static_cast<uint32_t>(frame);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (reflex_sleep.observation_only.load(std::memory_order_acquire)) {
+    namespace trace = temporal_backend::xefg_stage_timing;
+    const bool observed = trace::Enabled();
+    LARGE_INTEGER begin{}, end{};
+    if (observed) QueryPerformanceCounter(&begin);
+    const auto result = reflex_sleep.sleep(frame);
+    if (observed) {
+      QueryPerformanceCounter(&end);
+      TraceLoggingWrite(trace::Provider(), "NativeFgReflexGameSleep", TraceLoggingLevel(5),
+          TraceLoggingUInt32(token, "FrameToken"), TraceLoggingBool(false, "OptionsKnown"),
+          TraceLoggingBool(false, "NativeYielded"), TraceLoggingUInt8(static_cast<uint8_t>(WaitResult::ORIGINAL), "Owner"),
+          TraceLoggingInt32(static_cast<int32_t>(result), "ReflexResult"),
+          TraceLoggingInt64(begin.QuadPart, "OriginalSleepBeginQpc"), TraceLoggingInt64(end.QuadPart, "OriginalSleepEndQpc"));
+    }
+    return result;
+  }
+#endif
   if (temporal_backend::sl_game::output_reflex.load(std::memory_order_acquire)) {
     // The physical writer starts the next interval before returning from
     // Present. The game's own PCL markers continue to identify its input.
@@ -1029,9 +1062,22 @@ inline void* FindLatencyEntry(HMODULE plugin, const char* name) {
 
 inline void PollReflexTranslation(bool output = false) {
   if (stopped.load(std::memory_order_acquire)) return;
-  if (!output && (!native_reflex::active.load(std::memory_order_acquire)
-                  || input::route.Selected() != input::Source::DLSS_G)) return;
-  if (reflex_sleep.options != nullptr && reflex_sleep.sleep != nullptr && pcl_marker.installed) return;
+  const bool native_translation = native_reflex::active.load(std::memory_order_acquire)
+                                  && input::route.Selected() == input::Source::DLSS_G;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  const bool observe_sleep = temporal_backend::xefg_stage_timing::Enabled()
+                             && input::route.Selected() == input::Source::DLSS_G;
+#else
+  constexpr bool observe_sleep = false;
+#endif
+  if (!output && !native_translation && !observe_sleep) return;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (output || native_translation) {
+    reflex_sleep.observation_only.store(false, std::memory_order_release);
+  }
+#endif
+  if (reflex_sleep.options != nullptr && reflex_sleep.sleep != nullptr
+      && (pcl_marker.installed || (!output && !native_translation))) return;
   const auto now = NowNs();
   if (!output && now < reflex_sleep.next_probe_ns) return;
   reflex_sleep.next_probe_ns = now + 1'000'000'000;
@@ -1043,12 +1089,15 @@ inline void PollReflexTranslation(bool output = false) {
       if (options != nullptr && sleep != nullptr) {
         reflex_sleep.options = reinterpret_cast<PFun_slReflexSetOptions*>(options);
         reflex_sleep.sleep = reinterpret_cast<PFun_slReflexSleep*>(sleep);
+#if defined(NR_NEXUS_DEV_CONTROL)
+        reflex_sleep.observation_only.store(!output && !native_translation, std::memory_order_release);
+#endif
         size_t failed = 0;
         detour_guard::AttachAll(REFLEX_SLEEP_HOOKS, &failed);
       }
     }
   }
-  if (!pcl_marker.installed) {
+  if ((output || native_translation) && !pcl_marker.installed) {
     HMODULE module = nullptr;
     if (temporal_backend::sl_game::Reference(temporal_backend::sl_game::PCL, GET_MODULE_HANDLE_EX_FLAG_PIN, &module)) {
       if (auto* entry = FindLatencyEntry(module, "slPCLSetMarker")) {

@@ -166,6 +166,16 @@ inline ID3D12Resource* ImageForRead(ID3D12GraphicsCommandList* list, uint32_t ph
         || !queue_tracking_active.load(std::memory_order_acquire) || !InstallCommandListStateHooks(list)) return nullptr;
     if (!submission::RegisterIssuedGpuDependency(list, frame.phases->issued.Get(), frame.phases->value)) return nullptr;
     submission::TrackUse(list, frame.phases.get(), submission::UseKind::kProvider);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    namespace trace = temporal_backend::xefg_stage_timing;
+    if (trace::Enabled()) {
+      TraceLoggingWrite(trace::Provider(), "BorrowedGameMfgPhaseRead", TraceLoggingLevel(5),
+          TraceLoggingUInt64(frame.source.present, "ApplicationPresent"), TraceLoggingUInt32(phase_index, "Phase"),
+          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(list), "ConsumingList"),
+          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(frame.phases->issued.Get()), "ProducerFence"),
+          TraceLoggingUInt64(frame.phases->value, "RequestedValue"));
+    }
+#endif
     return frame.phases->images[phase_index - 1].Get();
   } catch (...) {
     return nullptr;

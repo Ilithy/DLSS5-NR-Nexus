@@ -52,6 +52,9 @@
 #include "gpu_lease.hpp"
 #include "module_guid.hpp"
 #include "native_guide_read.hpp"
+#if defined(NR_NEXUS_DEV_CONTROL)
+#include "temporal/dev_xefg_stage_timing.hpp"
+#endif
 
 namespace renodx::addons::dlss5::submission {
 
@@ -421,7 +424,18 @@ inline void OrderIssuedGpuDependencies(ID3D12CommandQueue* queue, UINT count,
     }
   }
   for (const auto& point : dependencies) {
-    if (point.fence->GetCompletedValue() < point.value) queue->Wait(point.fence.fence, point.value);
+    const auto completed = point.fence->GetCompletedValue();
+    [[maybe_unused]] const HRESULT result = completed < point.value ? queue->Wait(point.fence.fence, point.value) : S_FALSE;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    namespace trace = temporal_backend::xefg_stage_timing;
+    if (trace::Enabled()) {
+      TraceLoggingWrite(trace::Provider(), "BorrowedGameMfgExecuteDependency", TraceLoggingLevel(5),
+          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(queue), "ConsumingQueue"),
+          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(point.fence.fence), "ProducerFence"),
+          TraceLoggingUInt64(point.value, "RequestedValue"), TraceLoggingUInt64(completed, "CompletedValue"),
+          TraceLoggingUInt32(count, "ListCount"), TraceLoggingHResult(result, "WaitResult"));
+    }
+#endif
   }
 }
 

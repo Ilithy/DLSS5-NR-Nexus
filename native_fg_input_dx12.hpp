@@ -35,7 +35,7 @@ struct Copy {
   }
 };
 
-enum class Role : uint8_t { MOTION, DEPTH, HUDLESS, UI, EDITED_HUDLESS, EDITED_UI, COUNT };
+enum class Role : uint8_t { MOTION, DEPTH, HUDLESS, UI, UI_ALPHA, EDITED_HUDLESS, EDITED_UI, COUNT };
 struct Image {
   ComPtr<ID3D12Resource> texture;
   D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
@@ -149,7 +149,7 @@ struct Parameters {
 struct Frame {
   std::optional<uint64_t> token;
   uintptr_t backbuffer = 0;
-  Image motion, depth, hudless, ui;
+  Image motion, depth, hudless, ui, ui_alpha;
   std::optional<Parameters> parameters;
   bool prepared = false;
 
@@ -212,6 +212,7 @@ struct Batch {
       if (!match->depth.texture) match->depth = std::move(legacy->depth);
       if (!match->hudless.texture) match->hudless = std::move(legacy->hudless);
       if (!match->ui.texture) match->ui = std::move(legacy->ui);
+      if (!match->ui_alpha.texture) match->ui_alpha = std::move(legacy->ui_alpha);
     }
     if (!match->Complete()) return std::nullopt;
     last = match->token;
@@ -361,6 +362,11 @@ inline void ObserveTags(uint32_t view, std::optional<uint32_t> index, const sl::
       case sl::kBufferTypeDepth: role = Role::DEPTH; dst = &frame.depth; break;
       case sl::kBufferTypeHUDLessColor: role = Role::HUDLESS; dst = &frame.hudless; break;
       case sl::kBufferTypeUIColorAndAlpha: role = Role::UI; dst = &frame.ui; break;
+      case sl::kBufferTypeUIAlpha:
+        if (input_batch != &observed_game_batch || !enabled.load(std::memory_order_relaxed)) continue;
+        role = Role::UI_ALPHA;
+        dst = &frame.ui_alpha;
+        break;
       case sl::kBufferTypeBackbuffer: {
         const auto image = ToStreamlineResourceRef(tag);
         frame.backbuffer = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(image.resource));

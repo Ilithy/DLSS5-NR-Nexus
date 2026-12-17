@@ -338,8 +338,20 @@ inline bool Begin(const fg::native_options::GameMfgSource& source, UINT flags) n
         || !owner->provider->AdoptExisting(handle, slot)) return false;
     NR_BORROWED_PHASE("present_nr_writeback_unavailable");
     uint8_t nr_passes = 0;
+    BorrowedGameMfgLayers layers;
     if (enabled.load(std::memory_order_relaxed) && PresentHookServes(false)) {
-      nr_passes = WriteBorrowedGameMfgPresent(host);
+      const auto pre_fg = present_pre_fg.load(std::memory_order_relaxed);
+      const auto& alpha = guides->ui_alpha;
+      if (pre_fg != kPresentPreFgOff && pre_fg != kPresentPreFgTwoPass && guides->hudless.FitsLayer(source_shape)
+          && alpha.texture != nullptr && alpha.x == 0 && alpha.y == 0
+          && alpha.width == source_shape.Width && alpha.height == source_shape.Height
+          && alpha.texture->GetDesc().Width == alpha.width && alpha.texture->GetDesc().Height == alpha.height
+          && alpha.identity != guides->hudless.identity && guides->hudless.texture.Get() != backbuffer
+          && guides->hudless.Ready(owner->queue.Get(), device.Get()) && alpha.Ready(owner->queue.Get(), device.Get())) {
+        layers.hudless = &guides->hudless;
+        layers.ui_alpha = &alpha;
+      }
+      nr_passes = WriteBorrowedGameMfgPresent(host, &layers);
       // Keep the standard game-owned NR route when early exact writeback
       // missed; do not read or publish unedited FG color as an NR result.
       if (nr_passes == 0) {
@@ -361,7 +373,11 @@ inline bool Begin(const fg::native_options::GameMfgSource& source, UINT flags) n
         .motion = resource(guides->motion), .depth = resource(guides->depth), .camera_valid = true, .nr_edited = nr_passes != 0};
     // A layer with a different image or edit basis must not undo the
     // enhanced base. The original game still owns its display overlays.
-    if (nr_passes == 0 && guides->hudless.FitsLayer(source_shape) && guides->hudless.Ready(owner->queue.Get(), device.Get())) {
+    if (layers.edited_hudless != nullptr) {
+      frame.hudless = {.texture = layers.edited_hudless.Get(), .state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+          .extent = {desc.Width, desc.Height}};
+    } else if (nr_passes == 0 && guides->hudless.FitsLayer(source_shape)
+        && guides->hudless.Ready(owner->queue.Get(), device.Get())) {
       frame.hudless = resource(guides->hudless);
       if (guides->ui.FitsLayer(source_shape) && guides->ui.Ready(owner->queue.Get(), device.Get())) {
         frame.ui = resource(guides->ui);

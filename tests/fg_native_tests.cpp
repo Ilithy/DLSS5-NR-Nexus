@@ -8744,6 +8744,66 @@ int RunNativePresentDecisionTest() {
               "even a handled callback cannot route the worker's physical image to the early writer");
       }
 
+      {
+        namespace input = native::native_fg_input;
+        funnel_accounting_tests::Restore composition_settings;
+        composition_settings.Atomic(&native::present_pre_fg);
+        native::present_pre_fg = 1;
+        const auto logical = gpu.Texture();
+        const auto scene = gpu.Texture();
+        const auto enhanced = gpu.Texture();
+        ComPtr<ID3D12Resource> alpha;
+        Check(native::CreateScratchTexture(gpu.device.Get(), 8, 8, DXGI_FORMAT_R8_UNORM,
+                  D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON, alpha.GetAddressOf(),
+                  L"borrowed FG UI alpha"), "create independently tagged red-channel UI alpha");
+        gpu.Write(logical.Get(), 64);
+        gpu.Write(scene.Get(), 64);
+        gpu.Write(enhanced.Get(), 96);
+        auto alpha_copy = gpu.CreateTextureTransfer(alpha.Get());
+        auto output_copy = gpu.CreateTextureTransfer(logical.Get());
+        auto scene_copy = gpu.CreateTextureTransfer(scene.Get());
+        auto enhanced_copy = gpu.CreateTextureTransfer(enhanced.Get());
+        std::array<uint8_t, 64> alpha_bytes{};
+        for (uint32_t y = 0; y < 8; ++y) {
+          for (uint32_t x = 0; x < 8; ++x) {
+            alpha_bytes[y * 8 + x] = (x < 3 ? 0 : x < 6 ? 128 : 255);
+          }
+        }
+        gpu.Transition(alpha.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+        gpu.UploadTexture(alpha.Get(), alpha_copy, alpha_bytes.data(), alpha_bytes.size(), 8);
+        gpu.Transition(alpha.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+        constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        gpu.Transition(enhanced.Get(), D3D12_RESOURCE_STATE_COMMON, read);
+        input::Image scene_input{.texture = scene, .width = 8, .height = 8};
+        input::Image alpha_input{.texture = alpha, .width = 8, .height = 8};
+        native::BorrowedGameMfgLayers layers{.hudless = &scene_input};
+        Check(!layers.Compose(gpu.list.Get(), logical.Get(), D3D12_RESOURCE_STATE_PRESENT, enhanced.Get()),
+              "an untagged alpha layer cannot trigger differential UI reconstruction");
+        layers.ui_alpha = &alpha_input;
+        Check(layers.Compose(gpu.list.Get(), logical.Get(), D3D12_RESOURCE_STATE_PRESENT, enhanced.Get()),
+              "real red-channel alpha composes enhanced scene into the logical frame");
+        gpu.Transition(logical.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        gpu.Transition(scene.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        gpu.Transition(enhanced.Get(), read, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        gpu.RecordTextureReadback(logical.Get(), output_copy);
+        gpu.RecordTextureReadback(scene.Get(), scene_copy);
+        gpu.RecordTextureReadback(enhanced.Get(), enhanced_copy);
+        gpu.Submit();
+        const auto colors = gpu.ReadTexture(output_copy);
+        for (uint32_t y = 0; y < 8; ++y) {
+          for (uint32_t x = 0; x < 8; ++x) {
+            const auto rgb = (x < 3 ? 96 : x < 6 ? 80 : 64);
+            const auto at = (y * 8 + x) * 4;
+            Check(colors[at] == rgb && colors[at + 1] == rgb && colors[at + 2] == rgb && colors[at + 3] == 64,
+                  "transparent and partial pixels retain the precise edit; opaque HUD retains original color");
+          }
+        }
+        Check(gpu.ReadTexture(scene_copy) == std::vector<uint8_t>(256, 64)
+                  && gpu.ReadTexture(enhanced_copy) == std::vector<uint8_t>(256, 96),
+              "composition leaves both scene inputs unchanged for the interpolation consumer");
+        native::RetirePreFgCompose();
+      }
+
       constexpr uintptr_t feature = 0xA40;
       uint64_t worker_source = 0;
       struct WorkerPresents {

@@ -3786,10 +3786,11 @@ int RunNativeNgx(const char* project_id_path, bool hot_toggle = false,
     const bool render_cache_test = cache_route == "render";
     const auto* probe_queue = (cost ? std::getenv("NR_NEXUS_TEST_NR_COST_QUEUE") : nullptr);
     const std::string_view probe = (probe_queue != nullptr ? probe_queue : "");
-    const bool present_handoff = probe == "present-compute-handoff";
+    const bool final_present_handoff = probe == "final-present-compute-handoff";
+    const bool present_handoff = probe == "present-compute-handoff" || final_present_handoff;
     Check(probe.empty() || probe == "compute" || probe == "present-compute" || probe == "present-direct" || present_handoff,
           "known NR cost queue");
-    const bool present_queue_probe = probe.starts_with("present-");
+    const bool present_queue_probe = probe.starts_with("present-") || final_present_handoff;
     const bool on_compute_queue = probe == "compute" || probe == "present-compute" || present_handoff;
     const bool xefg_cache_test = (cache_test && cache_route == "xefg-record") || present_queue_probe;
     const char* cache_format_environment = (cache_test ? std::getenv("NR_NEXUS_TEST_NR_CACHE_FORMAT") : nullptr);
@@ -4209,6 +4210,22 @@ int RunNativeNgx(const char* project_id_path, bool hot_toggle = false,
           target.units, 200.f, addon::paper_white_scale.load(), addon::pq_calibration.load());
       target.swapchain_format = writeback->GetDesc().Format;
       const renodx::addons::dlss5::EvaluateChainScope chain;
+      if (final_present_handoff) {
+        auto& role = cache_stream.roles[0];
+        auto contract = addon::DeriveFeatureState(&parameters);
+        const auto* model = role.Handle();
+        auto& block = addon::FillPresentBlock(&role, writeback, motion.Get(), depth.Get(),
+            contract, width, height, 1.f, contract.frame_reset, false, nullptr, model);
+        target.domain = renodx::addons::dlss5::present_restore_scope::Domain::FINAL_PRESENT;
+        target.output_state = back_state;
+        target.workset_key = reinterpret_cast<const ID3D12Resource*>(&role);
+        target.original_identity = reinterpret_cast<uintptr_t>(cache_color);
+        target.guide_mode = addon::kPresentGuidesRequired;
+        target.game_frame_observed = true;
+        addon::NrRecording recording;
+        const auto accepted = addon::ProcessInline(gpu.list.Get(), model, &block, nullptr, &target, &recording);
+        return accepted && recording.output_ready && recording.group_complete;
+      }
       bool ready = false;
       std::array<addon::NrRecording, 2> recordings;
       const auto result = addon::fg_service::Record(&cache_stream, &slot, gpu.list.Get(), input, target, &ready, &recordings);

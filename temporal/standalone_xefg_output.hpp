@@ -2374,6 +2374,10 @@ class SwapChain final : public IDXGISwapChain4 {
                 // retirement signal fails. Never replay B on that failure.
                 retirement = staged_.SealPresentation(&transfer, delivered.host.input_fence.Get(),
                     delivered.host.input_value, confirmation.inputs);
+              } else if (streamline != nullptr && streamline->GeneratedPhasesOnly()) {
+                // The composition receiver exists only to satisfy Intel's
+                // swap-chain interface. It never submits a physical flip.
+                result = S_OK;
               } else if (streamline != nullptr && FAILED(streamline->Disable())) {
                 result = E_FAIL;
               } else {

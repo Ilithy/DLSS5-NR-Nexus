@@ -85,17 +85,27 @@ class Session : public standalone_xefg_output::PresentationProxy {
  public:
   explicit Session(bool ordered_snapshot_queue = false) noexcept : ordered_snapshot_queue_(ordered_snapshot_queue) {}
   bool UsesOrderedSnapshotQueue() const noexcept { return ordered_snapshot_queue_; }
+  // Generated phases can have a consumer on a different queue without this
+  // session being the owner of the game's physical Streamline swap chain.
+  virtual bool GeneratedPhasesOnly() const noexcept { return false; }
+  virtual uint32_t MaximumInterpolations() const noexcept { return host.MaximumInterpolations(); }
+  virtual bool Supports(const DXGI_SWAP_CHAIN_DESC1& description, DXGI_COLOR_SPACE_TYPE color_space,
+                        uint32_t interpolations) const noexcept {
+    return host.Supports(description, color_space, interpolations);
+  }
   bool Unavailable() const noexcept { return unavailable_.load(std::memory_order_acquire); }
 
   HRESULT BeginFrame(uint64_t epoch, uint64_t sequence, bool before_input = true) noexcept {
+    if (GeneratedPhasesOnly()) return S_OK;
     return Unavailable() ? S_FALSE : host.BeginFrame(epoch, sequence, before_input);
   }
 
   void BeginSubmit(uint64_t epoch, uint64_t sequence) noexcept {
-    if (!Unavailable()) host.BeginSubmit(epoch, sequence);
+    if (!GeneratedPhasesOnly() && !Unavailable()) host.BeginSubmit(epoch, sequence);
   }
 
   HRESULT Disable() noexcept final {
+    if (GeneratedPhasesOnly()) return S_OK;
     const auto hr = host.Disable();
     if (FAILED(hr)) unavailable_.store(true, std::memory_order_release);
     return hr;

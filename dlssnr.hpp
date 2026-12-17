@@ -151,6 +151,7 @@
 #include "temporal/dynamic_fg_policy.hpp"
 #include "temporal/standalone_vfg_async_window.hpp"
 #include "temporal/standalone_xefg_present_adapter.hpp"
+#include "temporal/xefg_borrowed_output.hpp"
 #include "temporal/standalone_dlss_mfg.hpp"
 #include "temporal/xefg_streamline_provider.hpp"
 #include "temporal/standalone_xefg_virtual_camera.hpp"

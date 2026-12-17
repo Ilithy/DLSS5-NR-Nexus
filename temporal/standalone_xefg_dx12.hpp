@@ -1081,7 +1081,7 @@ class Window {
       auto description = info.description;
       description.Width = width;
       description.Height = height;
-      if (!info.streamline_session->host.Supports(description, info.color_space, info.settings.interpolations)) {
+      if (!info.streamline_session->Supports(description, info.color_space, info.settings.interpolations)) {
         return XEFG_SWAPCHAIN_RESULT_ERROR_UNSUPPORTED;
       }
     }
@@ -1163,7 +1163,7 @@ class Window {
     result = SetEnabledLocked(false);
     if (result < 0) return result;
     const auto output_max = (info.streamline_session != nullptr
-        ? std::min(device_format_max, info.streamline_session->host.MaximumInterpolations()) : device_format_max);
+        ? std::min(device_format_max, info.streamline_session->MaximumInterpolations()) : device_format_max);
     settings_.SetBounds(output_max, initialization_.maxInterpolatedFrames, properties_.maxSupportedInterpolations,
                         (info.sdk_native || software_receiver || info.managed_dx11_bridge) ? capacity.submitted_max : std::nullopt);
     const auto usable_max = settings_.status.initialized_max_interpolations;

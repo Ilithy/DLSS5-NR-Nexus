@@ -3922,6 +3922,11 @@ struct NativeFgUiWindow {
   bool alpha = false;
 };
 
+struct NativeFgCompositeTarget {
+  ID3D12Resource* image;
+  D3D12_RESOURCE_STATES state;
+};
+
 // Under runtime_mutex, after NR's pass on the HUD-less stand-in (at rest in
 // the selected input state, NR(HUDLess)): the one-pass HUD composite
 // (shaders/prefg_compose.cs_5_1.hlsl).  Records the composite and its HUD
@@ -3934,11 +3939,13 @@ inline uint32_t ComposePresentPreFg(ID3D12GraphicsCommandList* command_list,
                                     const D3D12_RESOURCE_DESC& back_desc,
                                     D3D12_RESOURCE_STATES input_state,
                                     ID3D12Resource* enhanced_hudless = nullptr,
-                                    const NativeFgUiWindow* native_ui_window = nullptr) {
+                                    const NativeFgUiWindow* native_ui_window = nullptr,
+                                    const NativeFgCompositeTarget* generated = nullptr) {
   const bool exact_only = enhanced_hudless != nullptr;
+  if (generated != nullptr && (!exact_only || !native_ui_window || !generated->image)) return kPreFgTwoPassUnavailable;
   if (enhanced_hudless == nullptr) enhanced_hudless = present_prefg_hudless;
   const uint32_t pre_fg_mode = present_pre_fg.load(std::memory_order_relaxed);
-  if (pre_fg_mode == kPresentPreFgTwoPass) return kPreFgTwoPassForced;
+  if (pre_fg_mode == kPresentPreFgTwoPass && generated == nullptr) return kPreFgTwoPassForced;
   const bool residual = pre_fg_mode != kPresentPreFgHudTwoPass;
   PreFgCompose& compose = present_prefg_compose;
   // The composite reads the back buffer and HUD-less frame as textures.
@@ -4064,8 +4071,8 @@ inline uint32_t ComposePresentPreFg(ID3D12GraphicsCommandList* command_list,
   uint32_t ui_x = 0, ui_y = 0;
   uint32_t mode = 2;
   for (const bool alpha : {true, false}) {
-    ID3D12Resource* const resource = PreFgResource(
-        parameters, alpha ? NVSDK_NGX_DLSSG_Parameter_UIAlpha : NVSDK_NGX_DLSSG_Parameter_UI);
+    ID3D12Resource* const resource = (generated ? native_ui_window->resource : PreFgResource(
+        parameters, alpha ? NVSDK_NGX_DLSSG_Parameter_UIAlpha : NVSDK_NGX_DLSSG_Parameter_UI));
     if (resource == nullptr
         || (native_ui_window != nullptr
             && (resource != native_ui_window->resource || alpha != native_ui_window->alpha))) continue;
@@ -4092,7 +4099,7 @@ inline uint32_t ComposePresentPreFg(ID3D12GraphicsCommandList* command_list,
   }
   if (exact_only && mode == 2) return kPreFgTwoPassUnavailable;
   static uint32_t said_modes = 0;
-  if ((std::exchange(said_modes, said_modes | (1u << mode)) & (1u << mode)) == 0) {
+  if (!generated && (std::exchange(said_modes, said_modes | (1u << mode)) & (1u << mode)) == 0) {
     LogPresent(reshade::log::level::info,
                std::string("frame generation: the real frame is recomposed from NR's HUD-less"
                            " frame with the game's HUD kept, by ")
@@ -4298,9 +4305,16 @@ inline uint32_t ComposePresentPreFg(ID3D12GraphicsCommandList* command_list,
   }
   Transition(command_list, compose.output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
              D3D12_RESOURCE_STATE_COPY_SOURCE);
-  Transition(command_list, backbuffer, input_state, D3D12_RESOURCE_STATE_COPY_DEST, 0u);
-  CopyMip0(command_list, backbuffer, compose.output);
-  Transition(command_list, backbuffer, D3D12_RESOURCE_STATE_COPY_DEST, input_state, 0u);
+  auto* destination = backbuffer;
+  auto destination_state = input_state;
+  if (generated != nullptr) {
+    destination = generated->image;
+    destination_state = generated->state;
+    submission::TrackUse(command_list, destination);
+  }
+  Transition(command_list, destination, destination_state, D3D12_RESOURCE_STATE_COPY_DEST, 0u);
+  CopyMip0(command_list, destination, compose.output);
+  Transition(command_list, destination, D3D12_RESOURCE_STATE_COPY_DEST, destination_state, 0u);
   Transition(command_list, compose.output, D3D12_RESOURCE_STATE_COPY_SOURCE,
              D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
   return 0;
@@ -4850,6 +4864,16 @@ inline uint64_t PresentColourVersion(PresentStream& stream, const void* backbuff
 
 #include "native_fg_tag_source.hpp"
 #include "fg_native.hpp"
+#include "game_native_xefg.hpp"
+
+inline std::optional<NVSDK_NGX_Result> TryNativeGameXeFG(ID3D12GraphicsCommandList* list,
+    const NVSDK_NGX_Handle* handle, const NVSDK_NGX_Parameter* parameters, const NativePreFgBindings& prepared,
+    const output_framerate::OutputIdentity& owner) {
+  if (dlss_mfg_startup.load(std::memory_order_acquire).model != 1 || !owner) return {};
+  RuntimeLock lock(runtime_mutex);
+  if (!fg::native_options::GameMfgAppliedMultiplier(owner) || !InstallCommandListStateHooks(list)) return {};
+  return native_game_xefg::Evaluate(list,handle,parameters,prepared,owner);
+}
 
 // Transfer the final base edit while the unmodified B is still available.
 // Reusing the game's original H with the enhanced B would classify the NR

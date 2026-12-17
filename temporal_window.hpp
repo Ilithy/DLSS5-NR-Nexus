@@ -860,7 +860,10 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
         actual.consumed_input = (actual.generation_scheduled || actual.generated_submitted
             ? std::optional(fg::input::Source::DLSS_G) : std::nullopt);
         if (accepted && *accepted > 1) {
-          actual.dlss = panel::DlssMfgChoice{.model = 0, .multiplier = *accepted};
+          const bool direct = native_game_xefg::recorded_output == output && native_game_xefg::recorded_ns != 0
+              && now >= native_game_xefg::recorded_ns && now - native_game_xefg::recorded_ns < 750'000'000
+              && native_game_xefg::recorded_multiplier == *accepted;
+          actual.dlss = panel::DlssMfgChoice{.model = direct ? 1u : 0u, .multiplier = *accepted};
         }
       }
     }
@@ -3054,7 +3057,7 @@ inline auto PendingStandaloneXeFGWindowRetirement(HWND window) {
 }
 
 inline void ReleaseRestoredStandaloneXeFGImages() noexcept {
-  if (!temporal_backend::standalone_xefg::compatibility::HasUnrestoredImage()) fg::xefg::ReleaseStandaloneImages();
+  if (!native_game_xefg::active && !temporal_backend::standalone_xefg::compatibility::HasUnrestoredImage()) fg::xefg::ReleaseStandaloneImages();
 }
 
 inline bool RetryStandaloneXeFGRetirements(bool automatic_only) {
@@ -4171,7 +4174,7 @@ inline HRESULT CreateIndependentDxgi(
   const auto engine = independent_dxgi_backend.load(std::memory_order_relaxed);
   const bool dlss_mfg = engine == kDlssMfgEngine;
   const bool native_dlss = dlss_mfg && dlss_mfg_startup.load(std::memory_order_acquire).model == 0;
-  const auto game_sl = (native_dlss && fg::input::route.Selected() == fg::input::Source::DLSS_G
+  const auto game_sl = (dlss_mfg && fg::input::route.Selected() == fg::input::Source::DLSS_G
       ? sl_game::Lookup(sl_game::INTERPOSER) : nullptr);
   const bool use_xefg = engine == 1 || (dlss_mfg && !native_dlss);
   const bool guided = use_xefg || native_dlss;
@@ -4274,9 +4277,15 @@ inline HRESULT CreateIndependentDxgi(
       if ((from_streamline(request->call_origin)
               || std::any_of(stack.begin(), stack.begin() + depth, from_streamline))
           && fg::native_options::GameHasMfgProvider()) {
-        // Native DLSS-G is already the requested model. Only change its
-        // fixed multiplier on this output; leave the game's queue, token,
-        // resource ownership, Reflex and physical swap chain untouched.
+        if (!native_dlss) {
+          const auto request = dlss_mfg_startup.load(std::memory_order_acquire).multiplier;
+          RuntimeLock runtime_lock(runtime_mutex);
+          if (!fg::PinRuntimeCallback() || !native_game_xefg::Prepare(
+                  module->assets / INDEPENDENT_XEFG_DX12_DLL, module->assets / INDEPENDENT_XELL_DX12_DLL, request - 1)) {
+            return decline(Startup::MISSING_COMPONENTS);
+          }
+        }
+        // The physical output, Reflex and frame tokens remain the game's.
         fg::native_options::ConfigureGameMfg(+[](IDXGISwapChain* chain) noexcept -> std::optional<uint32_t> {
           temporal_dxgi::StartupReceipt receipt;
           UINT size = sizeof(receipt);
@@ -4484,6 +4493,10 @@ inline void OnTemporalHostUnload() {
   temporal_backend::opti_ffx::Stop();
   temporal_media::mf::Uninstall();
   RetryStandaloneXeFGRetirements();
+  {
+    RuntimeLock lock(runtime_mutex);
+    native_game_xefg::Shutdown();
+  }
   std::shared_ptr<temporal_backend::client::Module> module;
   {
     std::unique_lock lock(temporal_backend::client::modules.mutex);

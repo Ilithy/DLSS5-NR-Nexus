@@ -153,6 +153,7 @@
 #include "temporal/standalone_xefg_present_adapter.hpp"
 #include "temporal/standalone_dlss_mfg.hpp"
 #include "temporal/xefg_streamline_provider.hpp"
+#include "temporal/game_xefg_recording_dx12.hpp"
 #include "temporal/standalone_xefg_virtual_camera.hpp"
 #include "temporal/standalone_source_frame.hpp"
 #include "temporal/standalone_camera_events.hpp"
@@ -23297,6 +23298,14 @@ inline void RestoreNativePreFg(ID3D12GraphicsCommandList* command_list,
 // Native stream storage follows these wrappers; release must retire its
 // models before a game can reuse the source handle identity.
 inline void OnNativeFgFeatureReleased(const NVSDK_NGX_Handle* handle);
+// Game-owned DX12 FG sits after native NR recording and before the original NGX call.
+inline std::optional<NVSDK_NGX_Result> TryNativeGameXeFG(ID3D12GraphicsCommandList* list,
+    const NVSDK_NGX_Handle* handle, const NVSDK_NGX_Parameter* parameters, const NativePreFgBindings& prepared,
+    const output_framerate::OutputIdentity& owner);
+namespace native_game_xefg {
+inline void Release(const NVSDK_NGX_Handle* handle);
+}
+
 // These callbacks own failed Native parameter borrows beyond one SDK call.
 inline bool RecoverNativePreFgParameters(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Parameter* parameters);
 inline uint64_t NativePreFgParameterBorrowSerial(const NVSDK_NGX_Parameter* parameters);
@@ -26786,7 +26795,9 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureSlot(
 #if defined(NR_NEXUS_DEV_CONTROL)
     ObserveSrBenchmarkRenderInput(parameters, pre_sr);
 #endif
-    const auto result = real(command_list, handle, parameters, callback);
+    const auto direct = (frame_generation && source_scope.owner && !InsideDirectCall()
+        ? TryNativeGameXeFG(command_list, handle, parameters, prefg_bindings, native_output) : std::nullopt);
+    const auto result = (direct ? *direct : real(command_list, handle, parameters, callback));
     sr_observation.Finish(result);
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (source_scope.owner ? sr_benchmark.has_value() : control_mask_capture::benchmark::current_scope != nullptr) {
@@ -27170,7 +27181,9 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureCSlot(
         reinterpret_cast<uintptr_t>(handle), reinterpret_cast<uintptr_t>(command_list));
     ObserveSrBenchmarkRenderInput(parameters, pre_sr);
 #endif
-    const auto result = real(command_list, handle, parameters, callback);
+    const auto direct = (frame_generation && source_scope.owner && !InsideDirectCall()
+        ? TryNativeGameXeFG(command_list, handle, parameters, prefg_bindings, native_output) : std::nullopt);
+    const auto result = (direct ? *direct : real(command_list, handle, parameters, callback));
     sr_observation.Finish(result);
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (source_scope.owner ? sr_benchmark.has_value() : control_mask_capture::benchmark::current_scope != nullptr) {

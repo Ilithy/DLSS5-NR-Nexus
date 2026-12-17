@@ -1,0 +1,370 @@
+/* Copyright (C) 2026. SPDX-License-Identifier: MIT */
+#pragma once
+
+// Native DX12 DLSS-G calls handled by the game's own physical Streamline
+// presenter. No call here submits a list or acquires a presentation queue.
+namespace native_game_xefg {
+namespace recording = temporal_backend::standalone_xefg::game_recording;
+namespace compatibility = temporal_backend::standalone_xefg::compatibility;
+namespace fg_ui_composition = temporal_backend::fg_ui_composition;
+using Microsoft::WRL::ComPtr;
+
+inline HMODULE image = nullptr;
+inline HMODULE low_latency_image = nullptr;
+inline compatibility::Activation activation;
+inline bool active = false;
+inline uint32_t capacity = 0;
+
+inline bool Prepare(const std::filesystem::path& source_fg, const std::filesystem::path& source_ll, uint32_t interpolations) {
+  const auto target = compatibility::CapacityFor(interpolations);
+  if (active) return interpolations <= capacity;
+  if (image || low_latency_image || interpolations == 0) return false;
+  const auto fg_path = source_fg.lexically_normal().make_preferred();
+  const auto ll_path = source_ll.lexically_normal().make_preferred();
+  if (!fg_path.is_absolute() || !ll_path.is_absolute()
+      || GetModuleHandleW(fg_path.c_str()) || GetModuleHandleW(ll_path.c_str())
+      || !fg::xefg::ReserveStandaloneImages(fg_path.c_str(), ll_path.c_str())) return false;
+  constexpr DWORD flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32;
+  low_latency_image = LoadLibraryExW(ll_path.c_str(), nullptr, flags);
+  image = LoadLibraryExW(fg_path.c_str(), nullptr, flags);
+  if (image && low_latency_image && fg::xefg::AdmitStandaloneImages(
+          fg_path.c_str(), ll_path.c_str(), image, low_latency_image, nullptr)) {
+    const bool admitted = (interpolations > 1
+        ? activation.Install(image, low_latency_image, fg_path, ll_path, target) == compatibility::State::ENABLED
+        : compatibility::MatchesImage(image, fg_path, compatibility::XEFG_IMAGE));
+    if (admitted) {
+      capacity = std::max(target, 1u);
+      active = true;
+      return true;
+    }
+  }
+  if (!compatibility::HasUnrestoredImage()) {
+    if (image) FreeLibrary(image);
+    if (low_latency_image) FreeLibrary(low_latency_image);
+    image = nullptr;
+    low_latency_image = nullptr;
+    fg::xefg::ReleaseStandaloneImages();
+  }
+  return false;
+}
+
+struct Slot {
+  recording::Source input;
+  std::array<ComPtr<ID3D12Resource>, 6> owned;
+  bool alpha_plane = false;
+  bool hud = false;
+};
+
+struct Session {
+  recording::Recorder model;
+  ComPtr<ID3D12Device> device;
+  ComPtr<ID3D12Resource> flags;
+  std::array<ComPtr<ID3D12Resource>, 5> generated;
+  std::array<Slot, 3> slots;
+  uint32_t current = 2;
+  uint32_t previous = 2;
+  uint32_t expected = 1;
+  uint32_t total = 0;
+  bool paired = false;
+  bool bypass = false;
+  bool skip_generation = false;
+  bool invalid = false;
+  bool diagnosed_decline = false;
+  const void* base_identity = nullptr;
+  const void* list_identity = nullptr;
+  std::pair<uint64_t, uint64_t> group_recording{};
+};
+
+inline std::unordered_map<const NVSDK_NGX_Handle*, std::unique_ptr<Session>> sessions;
+// A disconnected owner may leave a replayable recording pinned at unload.
+inline auto& retiring = *new std::vector<std::unique_ptr<Session>>;
+inline output_framerate::OutputIdentity recorded_output;
+inline uint64_t recorded_ns = 0;
+inline uint32_t recorded_multiplier = 0;
+
+
+inline void Collect() {
+  std::erase_if(retiring, [](const auto& value) {
+    return submission::ResourceReleasable(value.get()) && value->model.Destroy();
+  });
+}
+
+inline void Release(const NVSDK_NGX_Handle* handle) {
+  auto extracted = sessions.extract(handle);
+  if (!extracted.empty()) {
+    retiring.push_back(std::move(extracted.mapped()));
+  }
+  Collect();
+}
+
+inline void Shutdown() {
+  for (auto& [handle, session] : sessions) {
+    retiring.push_back(std::move(session));
+  }
+  sessions.clear();
+  Collect();
+  if (!retiring.empty() || !active) return;
+  activation.Retire();
+  if (compatibility::HasUnrestoredImage()) return;
+  FreeLibrary(image);
+  FreeLibrary(low_latency_image);
+  low_latency_image = nullptr;
+  image = nullptr;
+  capacity = 0;
+  active = false;
+  fg::xefg::ReleaseStandaloneImages();
+}
+
+inline bool EnsureImages(Session* state, const recording::Configuration& requested) {
+  if (state->model.Ready()) return state->model.Format() == requested;
+  if (!state->model.Setup(image, capacity > 1 ? compatibility::State::ENABLED : compatibility::State::STOCK,
+                          capacity, state->device.Get(), requested)) return false;
+  for (uint32_t i = 0; i < requested.interpolations; ++i) {
+    ID3D12Resource* data = nullptr;
+    if (!CreateScratchTexture(state->device.Get(), requested.width, requested.height, requested.format,
+                              D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                              &data, L"" NR_NEXUS_NAME " direct XeSS output")) return false;
+    state->generated[i].Attach(data);
+  }
+  constexpr D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_UPLOAD};
+  constexpr D3D12_RESOURCE_DESC desc{
+      .Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = 8, .Height = 1, .DepthOrArraySize = 1,
+      .MipLevels = 1, .SampleDesc = {1, 0}, .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+  };
+  if (FAILED(state->device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+      D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&state->flags)))) return false;
+  const D3D12_RANGE interval{0, 0};
+  void* mapped = nullptr;
+  if (FAILED(state->flags->Map(0, &interval, &mapped)) || !mapped) return false;
+  const uint32_t choices[]{0, 1};
+  std::memcpy(mapped, choices, sizeof(choices));
+  state->flags->Unmap(0, nullptr);
+  return true;
+}
+
+inline bool CopyInput(ID3D12GraphicsCommandList* list, ID3D12Device* device, ID3D12Resource* source,
+                      D3D12_RESOURCE_STATES source_state, ComPtr<ID3D12Resource>* target) {
+  if (!source) return false;
+  const auto desc = source->GetDesc();
+  if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.DepthOrArraySize != 1
+      || desc.MipLevels != 1 || desc.SampleDesc.Count != 1 || desc.Width > UINT32_MAX
+      || desc.Format == DXGI_FORMAT_UNKNOWN) return false;
+  constexpr auto state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+  if (*target) {
+    const auto other = (*target)->GetDesc();
+    if (other.Width != desc.Width || other.Height != desc.Height || other.Format != desc.Format) target->Reset();
+  }
+  if (!*target) {
+    ID3D12Resource* image = nullptr;
+    if (!CreateScratchTexture(device, static_cast<uint32_t>(desc.Width), desc.Height, desc.Format,
+                              D3D12_RESOURCE_FLAG_NONE, state, &image, L"" NR_NEXUS_NAME " direct XeSS input")) return false;
+    target->Attach(image);
+  }
+  fg_service::CopyColor(list,target->Get(),state,source,source_state);
+  return true;
+}
+
+inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Handle* handle,
+    const NVSDK_NGX_Parameter* parameters, const NativePreFgBindings& prepared,
+    const output_framerate::OutputIdentity& owner) {
+  if (!active || !owner || !list || !handle || !parameters
+      || dlss_mfg_startup.load(std::memory_order_acquire).model != 1
+      || !IndependentFgEnabledForEngine(kDlssMfgEngine) || fg::input::route.Selected() != fg::input::Source::DLSS_G
+      || fg::xefg::OwnsStream()) return {};
+  auto found = sessions.find(handle);
+  uint32_t count = 1, phase = 1;
+  GetUIntIfPresent(parameters, NVSDK_NGX_DLSSG_Parameter_MultiFrameCount, &count);
+  GetUIntIfPresent(parameters, NVSDK_NGX_DLSSG_Parameter_MultiFrameIndex, &phase);
+  if (count == 0 || count > capacity || phase == 0 || phase > count) return {};
+  if (found == sessions.end()) {
+    if (phase != 1) return {};
+    auto value = std::make_unique<Session>();
+    if (FAILED(list->GetDevice(IID_PPV_ARGS(&value->device)))) return {};
+    found = sessions.emplace(handle,std::move(value)).first;
+  }
+  auto& s = *found->second;
+  auto* base = PreFgResource(parameters,NVSDK_NGX_DLSSG_Parameter_Backbuffer);
+  auto* output = PreFgResource(parameters,NVSDK_NGX_DLSSG_Parameter_OutputInterpolated);
+  auto* real = PreFgResource(parameters,NVSDK_NGX_DLSSG_Parameter_OutputReal);
+  auto* flags = PreFgResource(parameters,NVSDK_NGX_DLSSG_Parameter_OutputDisableInterpolation);
+  const auto list_recording = submission::RecordingIdentity(list);
+  const auto* base_identity = renodx::utils::directx::NativeIdentity(base);
+  const auto* list_identity = renodx::utils::directx::NativeIdentity(list);
+  const auto failed = [] { return std::optional<NVSDK_NGX_Result>(NVSDK_NGX_Result_FAIL_InvalidParameter); };
+  if (phase != 1 && s.bypass) return {};
+  if (phase == 1) Collect();
+  if (!base || !output || output == base || output == real || !list_recording.first || !list_recording.second
+      || (flags && (flags->GetDesc().Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || flags->GetDesc().Width < 4))) {
+    if (phase == 1) { s.bypass = true; s.paired = false; return {}; }
+    return failed();
+  }
+  const auto base_desc = base->GetDesc();
+  const auto dst_desc = output->GetDesc();
+  const auto compatible = [&base_desc](const D3D12_RESOURCE_DESC& desc) {
+    return desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.DepthOrArraySize == 1
+        && desc.MipLevels == 1 && desc.SampleDesc.Count == 1
+        && desc.Width == base_desc.Width && desc.Height == base_desc.Height
+        && fg_ui_composition::FormatFamily(desc.Format) == fg_ui_composition::FormatFamily(base_desc.Format);
+  };
+  if (!compatible(dst_desc) || (real && (phase != 1 || !compatible(real->GetDesc())))) {
+    if (phase == 1) { s.bypass = true; s.paired = false; return {}; }
+    return failed();
+  }
+  constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+  constexpr auto output_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+  constexpr auto producer_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+  if (phase == 1) {
+    // If admission declines this phase, the caller may only use native NGX
+    // for this whole group. Invalidate our pair rather than borrowing a frame
+    // produced under another ownership or resize interval.
+    s.bypass = true;
+    const auto reject = [&s](const char* reason) -> std::optional<NVSDK_NGX_Result> {
+      s.paired = false;
+      if (!std::exchange(s.diagnosed_decline,true)) LogPresent(reshade::log::level::warning,
+          std::string("original Streamline XeSS recording unavailable: ") + reason);
+      return {};
+    };
+    if (s.invalid || base_desc.Width > UINT32_MAX
+        || (dst_desc.Format != DXGI_FORMAT_R10G10B10A2_UNORM && dst_desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM)) {
+      return reject("output format or retired recorder");
+    }
+    const auto whole = [&](const char* x, const char* y, const char* w, const char* h, const D3D12_RESOURCE_DESC& desc) {
+      const auto width = GetUInt(parameters,w), height = GetUInt(parameters,h);
+      return GetUInt(parameters,x) == 0 && GetUInt(parameters,y) == 0
+          && ((width == 0 && height == 0) || (width == desc.Width && height == desc.Height));
+    };
+    if (!whole(NVSDK_NGX_DLSSG_Parameter_InputBackbufferSubrectBaseX,NVSDK_NGX_DLSSG_Parameter_InputBackbufferSubrectBaseY,
+               NVSDK_NGX_DLSSG_Parameter_InputBackbufferSubrectWidth,NVSDK_NGX_DLSSG_Parameter_InputBackbufferSubrectHeight,base_desc)
+        || !whole(NVSDK_NGX_DLSSG_Parameter_OutputInterpolatedSubrectBaseX,NVSDK_NGX_DLSSG_Parameter_OutputInterpolatedSubrectBaseY,
+                  NVSDK_NGX_DLSSG_Parameter_OutputInterpolatedSubrectWidth,NVSDK_NGX_DLSSG_Parameter_OutputInterpolatedSubrectHeight,dst_desc)) return reject("color subrect");
+    auto* motion = PreFgResource(parameters,NVSDK_NGX_DLSSG_Parameter_MVecs);
+    auto* depth = PreFgResource(parameters,NVSDK_NGX_DLSSG_Parameter_Depth);
+    auto* game_hudless = PreFgResource(parameters,NVSDK_NGX_DLSSG_Parameter_HUDLess);
+    auto* alpha = PreFgResource(parameters,NVSDK_NGX_DLSSG_Parameter_UIAlpha);
+    const bool alpha_plane = alpha != nullptr;
+    if (!alpha) alpha = PreFgResource(parameters,NVSDK_NGX_DLSSG_Parameter_UI);
+    const bool hud = game_hudless && renodx::utils::directx::NativeIdentity(game_hudless) != base_identity;
+    if (hud && (!alpha || alpha->GetDesc().Width != base_desc.Width || alpha->GetDesc().Height != base_desc.Height
+        || !compatible(game_hudless->GetDesc()))) return reject("actual HUD alpha geometry");
+    if (!motion || !depth || motion->GetDesc().Width != depth->GetDesc().Width
+        || motion->GetDesc().Height != depth->GetDesc().Height) return reject("motion/depth geometry");
+    float xscale=0, yscale=0;
+    if (!GetFloatIfPresent(parameters,NVSDK_NGX_DLSSG_Parameter_MvecScaleX,xscale)
+        || !GetFloatIfPresent(parameters,NVSDK_NGX_DLSSG_Parameter_MvecScaleY,yscale)
+        || !std::isfinite(xscale) || !std::isfinite(yscale) || !xscale || !yscale) return reject("motion scales");
+    const bool jittered = GetUInt(parameters,NVSDK_NGX_DLSSG_Parameter_MvecJittered) != 0;
+    if (jittered && count > 1) return reject("jittered multi-frame guides");
+    const recording::Configuration requested{
+        .width = static_cast<uint32_t>(base_desc.Width), .height = base_desc.Height, .format = dst_desc.Format,
+        .flags = (GetUInt(parameters,NVSDK_NGX_DLSSG_Parameter_DepthInverted) != 0 ? 1u : 0u) | (jittered ? 16u : 0u),
+        .interpolations = capacity,
+    };
+    if (s.model.Ready() && s.model.Format() != requested) {
+      Release(handle);
+      return {};
+    }
+    if (!EnsureImages(&s,requested)) { s.invalid = true; return reject("Intel context or output images"); }
+    auto next = s.slots.size();
+    for (uint32_t i=0; i<s.slots.size(); ++i) {
+      if (i != s.current && submission::ResourceReleasable(&s.slots[i])) { next=i; break; }
+    }
+    if (next == s.slots.size()) return reject("all source recordings still retained");
+    auto& target = s.slots[next];
+    auto* clean = (hud ? game_hudless : base);
+    const auto clean_state = (prepared.inputs[0].replacement.Get() == clean || !hud ? read : producer_state);
+    // The SDK's exact original clean and composite color are consumed for
+    // alpha residuals. The model sees the NR-edited clean color separately.
+    auto* original_base = (prepared.original_backbuffer ? prepared.original_backbuffer.Get() : base);
+    auto* original_clean = (prepared.inputs[0].original ? prepared.inputs[0].original.Get() : clean);
+    const auto original_clean_state = (original_clean==clean ? clean_state : producer_state);
+    submission::TrackUse(list,&s);
+    submission::TrackUse(list,&target);
+    if (!CopyInput(list,s.device.Get(),clean,clean_state,&target.owned[0])
+        || !CopyInput(list,s.device.Get(),depth,producer_state,&target.owned[1])
+        || !CopyInput(list,s.device.Get(),motion,producer_state,&target.owned[2])
+        || (hud && (!CopyInput(list,s.device.Get(),original_base,read,&target.owned[3])
+                    || !CopyInput(list,s.device.Get(),alpha,producer_state,&target.owned[4])
+                    || !CopyInput(list,s.device.Get(),original_clean,original_clean_state,&target.owned[5])))) return reject("input snapshots");
+    target.hud = hud;
+    target.alpha_plane = alpha_plane;
+    target.input = {};
+    const auto describe=[](ID3D12Resource* value) {
+      const auto desc=value->GetDesc();
+      return recording::Image{value,0,0,static_cast<uint32_t>(desc.Width),desc.Height};
+    };
+    target.input.color=describe(target.owned[0].Get());
+    target.input.depth=describe(target.owned[1].Get());
+    target.input.motion=describe(target.owned[2].Get());
+    target.input.resolution={static_cast<float>(base_desc.Width),static_cast<float>(base_desc.Height)};
+    target.input.motion_scale={xscale,yscale};
+    target.input.jitter={GetFloat(parameters,NVSDK_NGX_DLSSG_Parameter_JitterOffsetX),
+                         GetFloat(parameters,NVSDK_NGX_DLSSG_Parameter_JitterOffsetY)};
+    void* projection=nullptr;
+    if (NVSDK_NGX_SUCCEED(parameters->Get(NVSDK_NGX_DLSSG_Parameter_CameraViewToClip,&projection)) && projection) {
+      std::memcpy(target.input.projection.data(),projection,sizeof(target.input.projection));
+    }
+    const bool reset = GetUInt(parameters,NVSDK_NGX_DLSSG_Parameter_Reset) != 0
+        || GetUInt(parameters,NVSDK_NGX_DLSSG_Parameter_NotRenderingGameFrames) != 0;
+    s.previous=s.current;
+    s.current=static_cast<uint32_t>(next);
+    s.expected=1;
+    s.total=count;
+    s.base_identity=base_identity;
+    s.list_identity=list_identity;
+    s.group_recording=list_recording;
+    s.skip_generation=reset || !s.paired;
+    s.paired=!reset;
+    s.bypass=false;
+  }
+  if (phase != s.expected || count != s.total || s.base_identity != base_identity || s.list_identity != list_identity
+      || s.group_recording != list_recording) return failed();
+  const auto finish = [&]() -> std::optional<NVSDK_NGX_Result> {
+    if (real && real != base) fg_service::CopyColor(list,real,output_state,base,read);
+    if (flags) {
+      submission::TrackUse(list,flags);
+      submission::TrackUse(list,s.flags.Get());
+      list->CopyBufferRegion(flags,0,s.flags.Get(),s.skip_generation ? 4 : 0,4);
+    }
+    ++s.expected;
+    return NVSDK_NGX_Result_Success;
+  };
+  auto* generated=s.generated[phase-1].Get();
+  submission::TrackUse(list,&s);
+  if (s.skip_generation) {
+    fg_service::CopyColor(list,output,output_state,base,read);
+    return finish();
+  }
+  auto& current=s.slots[s.current];
+  auto& previous=s.slots[s.previous];
+  submission::TrackUse(list,&current);
+  submission::TrackUse(list,&previous);
+  std::array<ID3D12Resource*,5> images{};
+  for (uint32_t i=0; i<count; ++i) images[i]=s.generated[i].Get();
+  if (!s.model.Record(list,previous.input,current.input,std::span(images.data(),count),phase-1)) {
+    s.invalid=true;
+    return failed();
+  }
+  if (current.hud) {
+    const NativeFgUiWindow layer{current.owned[4].Get(),
+        {0,0,static_cast<uint32_t>(base_desc.Width),base_desc.Height},current.alpha_plane};
+    const NativeFgCompositeTarget write{output,output_state};
+    Transition(list,generated,output_state,read);
+    const auto ready=ComposePresentPreFg(list,parameters,current.owned[3].Get(),current.owned[5].Get(),
+                                       base_desc,read,generated,&layer,&write);
+    Transition(list,generated,read,output_state);
+    if (ready != 0) { s.invalid=true; return failed(); }
+  } else {
+    fg_service::CopyColor(list,output,output_state,generated,output_state);
+  }
+  if (phase == count) {
+    recorded_output = owner;
+    recorded_ns = SteadyNowNs();
+    recorded_multiplier = count + 1;
+  }
+  static std::atomic_bool seen{false};
+  if (!seen.exchange(true)) LogPresent(reshade::log::level::info,
+      "original Streamline output: Nexus XeSS recorded the actual generated phase on the caller's command list");
+  return finish();
+}
+
+}  // namespace native_game_xefg

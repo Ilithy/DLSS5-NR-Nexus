@@ -2847,6 +2847,7 @@ inline bool OnNativeOutputOptionsChanged(const output_framerate::OutputIdentity&
 
 inline void OnNativeFgFeatureReleased(const NVSDK_NGX_Handle* handle) {
   if (handle == nullptr) return;
+  native_game_xefg::Release(handle);
   auto output = output_framerate::NativeFeatureOutput(reinterpret_cast<uintptr_t>(handle));
   const auto binding = fg_service::native_bindings.find(handle);
   for (auto& [_, owner] : present_streams) {

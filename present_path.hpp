@@ -7403,26 +7403,44 @@ inline void RejectNativeFgFinalComparison() {
                           " disable frame generation for F5");
 }
 
+struct BorrowedGameMfgPresent {
+  ID3D12CommandQueue* application_queue = nullptr;
+  reshade::api::swapchain* swapchain = nullptr;
+  output_framerate::OutputIdentity output;
+  ID3D12Resource* application_color = nullptr;
+  reshade::api::color_space space = reshade::api::color_space::unknown;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  uintptr_t sdk_output_queue = 0;
+#endif
+
+  explicit operator bool() const noexcept {
+    return application_queue != nullptr && swapchain != nullptr && output && application_color != nullptr;
+  }
+};
+
 inline void RunPresentPath(
     reshade::api::command_queue* queue, reshade::api::swapchain* swapchain,
     bool auto_fallback = false, OrdinaryPresentColorTurn color_turn = OrdinaryPresentColorTurn::PRESENT,
     bool* late_gap_named = nullptr, Dx11PreEffectsFallback* dx11_pre_effects = nullptr,
     uint64_t late_bridge_guide_serial = 0, uint8_t* borrowed_passes = nullptr,
-    ID3D12CommandQueue* game_mfg_queue = nullptr) {
+    const BorrowedGameMfgPresent* game_mfg = nullptr) {
   const bool borrowed_mfg = (color_turn == OrdinaryPresentColorTurn::GAME_MFG_BEFORE_PRESENT);
+  if (borrowed_mfg && (game_mfg == nullptr || !*game_mfg || game_mfg->swapchain != swapchain
+      || !output_framerate::IsCurrentOutput(game_mfg->output))) return;
   const bool late_bridge = (color_turn == OrdinaryPresentColorTurn::PRE_OVERLAY);
   const bool deferred = late_bridge || color_turn == OrdinaryPresentColorTurn::SDK_FORWARD;
   const auto monitor_attempt = CurrentOrdinaryPresentAttempt(swapchain);
-  const auto backbuffer = (swapchain != nullptr ? swapchain->get_current_back_buffer() : reshade::api::resource{});
-  const auto output = (swapchain != nullptr
+  const auto backbuffer = (borrowed_mfg ? reshade::api::resource{reinterpret_cast<uintptr_t>(game_mfg->application_color)}
+      : swapchain != nullptr ? swapchain->get_current_back_buffer() : reshade::api::resource{});
+  const auto output = (borrowed_mfg ? game_mfg->output : swapchain != nullptr
       ? output_framerate::MatchPresentOutput(reinterpret_cast<uintptr_t>(swapchain), backbuffer.handle)
       : output_framerate::OutputIdentity{});
   const auto* off_turn = fg::xefg::CurrentOrdinaryOffPresent();
   auto* const api_device = (swapchain != nullptr ? swapchain->get_device() : nullptr);
   const bool d3d12_output = api_device != nullptr && api_device->get_api() == reshade::api::device_api::d3d12;
-  if (borrowed_mfg && (!d3d12_output || game_mfg_queue == nullptr)) return;
+  if (borrowed_mfg && !d3d12_output) return;
   const auto d3d12_queue = [&] {
-    return borrowed_mfg ? game_mfg_queue : reinterpret_cast<ID3D12CommandQueue*>(queue->get_native());
+    return borrowed_mfg ? game_mfg->application_queue : reinterpret_cast<ID3D12CommandQueue*>(queue->get_native());
   };
   const bool has_queue = queue != nullptr || borrowed_mfg;
   const auto owner_attempt = (d3d12_output ? monitor_attempt : fg::xefg::OrdinaryPresentAttempt{});
@@ -7634,10 +7652,10 @@ inline void RunPresentPath(
     auto* native_queue = d3d12_queue();
     renodx::utils::directx::NativeFromReShadeProxy(&native_queue);
     if (const auto stream = present_streams.find(swapchain); stream != present_streams.end()) {
-      const auto backbuffer = swapchain->get_current_back_buffer();
+      const auto color = (borrowed_mfg ? backbuffer : swapchain->get_current_back_buffer());
       BindAdaptivePresentSource(native_queue, &stream->second,
-          renodx::utils::directx::NativeIdentity(reinterpret_cast<IUnknown*>(backbuffer.handle)),
-          output_framerate::MatchPresentOutput(reinterpret_cast<uintptr_t>(swapchain), backbuffer.handle));
+          renodx::utils::directx::NativeIdentity(reinterpret_cast<IUnknown*>(color.handle)),
+          borrowed_mfg ? output : output_framerate::MatchPresentOutput(reinterpret_cast<uintptr_t>(swapchain), color.handle));
     }
   }
   if (!PresentHookServes(false) && !auto_fallback && !mixed) {
@@ -7768,7 +7786,7 @@ inline void RunPresentPath(
   }
   const DXGI_FORMAT format = ConcreteResourceFormat(back_format);
   const bool float_format = format == DXGI_FORMAT_R16G16B16A16_FLOAT;
-  const reshade::api::color_space color_space = swapchain->get_color_space();
+  const auto color_space = (borrowed_mfg ? game_mfg->space : swapchain->get_color_space());
   const uint32_t automatic = color_space == reshade::api::color_space::srgb       ? 1u
                              : color_space == reshade::api::color_space::hdr10_pq ? 2u
                              : color_space == reshade::api::color_space::scrgb    ? 3u
@@ -8942,29 +8960,17 @@ inline void RunPresentPath(
                                guides, target, neutral_model, waits, identified.order.get(), borrowed_passes);
 }
 
-struct BorrowedGameMfgPresent {
-  ID3D12CommandQueue* application_queue = nullptr;
-  reshade::api::swapchain* swapchain = nullptr;
-  reshade::api::color_space space = reshade::api::color_space::unknown;
-#if defined(NR_NEXUS_DEV_CONTROL)
-  uintptr_t sdk_output_queue = 0;
-#endif
-
-  explicit operator bool() const noexcept { return application_queue != nullptr && swapchain != nullptr; }
-};
-
 inline BorrowedGameMfgPresent FindBorrowedGameMfgPresent(const output_framerate::OutputIdentity& output,
-    uintptr_t backbuffer, ID3D12CommandQueue* application_queue) {
+    ID3D12Resource* application_color, ID3D12CommandQueue* application_queue) {
+  if (application_color == nullptr || application_queue == nullptr || !output_framerate::IsCurrentOutput(output)) return {};
   RuntimeLock lock(runtime_mutex);
   const auto found = present_streams.find(reinterpret_cast<void*>(output.swapchain));
-  if (found == present_streams.end() || found->second.output != output || application_queue == nullptr) return {};
+  if (found == present_streams.end() || found->second.output != output) return {};
   auto* swapchain = reinterpret_cast<reshade::api::swapchain*>(output.swapchain);
-  const auto color = swapchain->get_current_back_buffer();
-  if (reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(reinterpret_cast<IUnknown*>(color.handle)))
-      != backbuffer) return {};
-  return {application_queue, swapchain, swapchain->get_color_space(),
+  return {.application_queue = application_queue, .swapchain = swapchain, .output = output,
+      .application_color = application_color, .space = swapchain->get_color_space(),
 #if defined(NR_NEXUS_DEV_CONTROL)
-      found->second.last_sdk_output_queue,
+      .sdk_output_queue = found->second.last_sdk_output_queue,
 #endif
   };
 }
@@ -8983,7 +8989,7 @@ inline uint8_t WriteBorrowedGameMfgPresent(const BorrowedGameMfgPresent& present
   // output callback may belong to a different physical display queue.
   uint8_t passes = 0;
   RunPresentPath(nullptr, present.swapchain, false, OrdinaryPresentColorTurn::GAME_MFG_BEFORE_PRESENT,
-                 nullptr, nullptr, 0, &passes, present.application_queue);
+                 nullptr, nullptr, 0, &passes, &present);
   return passes;
 }
 

@@ -6,6 +6,7 @@
 #pragma once
 
 #include <windows.h>
+#include <d3d12.h>
 #include <dxgi1_4.h>
 #include <wrl/client.h>
 
@@ -54,7 +55,7 @@ struct GameMfgSource {
   IDXGISwapChain* chain = nullptr;
   output_framerate::OutputIdentity output;
   uint64_t present = 0;
-  uintptr_t backbuffer = 0;
+  Microsoft::WRL::ComPtr<ID3D12Resource> application_color;
   uint32_t token = 0;
   input::Lease guides;
 };
@@ -66,6 +67,9 @@ using OptionsChanged = void (*)(bool enabled) noexcept;
 using PresentObserved = void (*)(IDXGISwapChain*, UINT, PresentPhase) noexcept;
 using Present = HRESULT (*)(IDXGISwapChain*, UINT, UINT, bool&);
 using Present1 = HRESULT (*)(IDXGISwapChain*, UINT, UINT, const DXGI_PRESENT_PARAMETERS*, bool&);
+// Same pre-hook ABI as Streamline's DXGI proxy (source/core/sl.api/internal.h).
+using GetApplicationBuffer = HRESULT (*)(IDXGISwapChain*, UINT, REFIID, void**, bool&);
+using GetApplicationIndex = UINT (*)(IDXGISwapChain*, bool&);
 static std::atomic<OptionsChanged> options_changed{nullptr};
 static std::atomic<PresentObserved> present_observed{nullptr};
 static std::atomic<GameMfgMultiplier> game_mfg_multiplier{nullptr};
@@ -133,6 +137,8 @@ struct State {
   detour_guard::Record get_state_record;
   Present present = nullptr;
   Present1 present1 = nullptr;
+  GetApplicationBuffer get_application_buffer = nullptr;
+  GetApplicationIndex get_application_index = nullptr;
   detour_guard::Record present_record;
   detour_guard::Record present1_record;
   uint64_t create_probe_generation = 0;
@@ -437,7 +443,9 @@ struct PresentDecisionScope {
     const auto begin = game_mfg_begin.load(std::memory_order_acquire);
     const auto end = game_mfg_end.load(std::memory_order_acquire);
     if (begin == nullptr || end == nullptr || !output_identity || present_call == 0 || sdk_back_buffer == 0
-        || application_tags_conflicting) return {};
+        || application_tags_conflicting || (flags & DXGI_PRESENT_DO_NOT_WAIT) != 0
+        || !decisions_ready.load(std::memory_order_acquire)
+        || state.get_application_index == nullptr || state.get_application_buffer == nullptr) return {};
     const auto frame = frame_source::CurrentFrame(native_swapchain, NowNs());
     if (!frame.available || (application_frame && application_frame->index != frame.frame)) return {};
     const auto lease = GameGuidesLease(std::nullopt, output_identity);
@@ -452,8 +460,21 @@ struct PresentDecisionScope {
 #endif
       return {};
     }
-    const GameMfgSource source{swapchain, output_identity, present_call, sdk_back_buffer, frame.frame, lease};
-    return begin(source, flags) ? std::pair{source, end} : std::pair<GameMfgSource, GameMfgEnd>{};
+    // The callback's swapchain is the worker-owned physical endpoint. Use
+    // the same provider's overrides, as the application's DXGI proxy does,
+    // and require them to handle both calls. Raw DXGI is not a color fallback.
+    bool handled = false;
+    const auto index = state.get_application_index(swapchain, handled);
+    if (!handled) return {};
+    handled = false;
+    Microsoft::WRL::ComPtr<ID3D12Resource> application_color;
+    if (FAILED(state.get_application_buffer(swapchain, index, IID_PPV_ARGS(&application_color), handled))
+        || !handled || !application_color
+        || reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(application_color.Get()))
+            == sdk_back_buffer) return {};
+    GameMfgSource source{.chain = swapchain, .output = output_identity, .present = present_call,
+        .application_color = std::move(application_color), .token = frame.frame, .guides = lease};
+    return begin(source, flags) ? std::pair{std::move(source), end} : std::pair<GameMfgSource, GameMfgEnd>{};
   }
   void Publish(HRESULT result, bool skip) const {
     active = previous;
@@ -1157,6 +1178,8 @@ struct OptionsImage {
   void* state = nullptr;
   void* present = nullptr;
   void* present1 = nullptr;
+  GetApplicationBuffer get_application_buffer = nullptr;
+  GetApplicationIndex get_application_index = nullptr;
   void* advertised_state = nullptr;
   bool exposes_dlssg_options = false;
 
@@ -1173,11 +1196,17 @@ inline OptionsImage ReadOptionsImage(ImageReference module) {
   const auto get_state = ResolvePluginFunction(gateway, "slDLSSGGetState");
   const auto present = ResolvePluginFunction(gateway, "slHookPresent");
   const auto present1 = ResolvePluginFunction(gateway, "slHookPresent1");
+  const auto get_buffer = ResolvePluginFunction(gateway, "slHookGetBuffer");
+  const auto get_index = ResolvePluginFunction(gateway, "slHookGetCurrentBackBufferIndex");
   OptionsImage image{.module = std::move(module),
       .options = (InPluginImage(plugin, size, options) ? options : nullptr),
       .state = (InPluginImage(plugin, size, get_state) ? get_state : nullptr),
       .present = (InPluginImage(plugin, size, present) ? present : nullptr),
       .present1 = (InPluginImage(plugin, size, present1) ? present1 : nullptr),
+      .get_application_buffer = (InPluginImage(plugin, size, get_buffer)
+          ? reinterpret_cast<GetApplicationBuffer>(get_buffer) : nullptr),
+      .get_application_index = (InPluginImage(plugin, size, get_index)
+          ? reinterpret_cast<GetApplicationIndex>(get_index) : nullptr),
       .advertised_state = get_state,
       .exposes_dlssg_options = options != nullptr && get_state != nullptr};
   // Wrapping options does not change which plug-in owns the active Present
@@ -1374,6 +1403,8 @@ inline void Poll(ActiveOptions (*active_options_lookup)() noexcept = nullptr) {
   }
   internal::state.present = has_decisions ? reinterpret_cast<internal::Present>(active_image.present) : nullptr;
   internal::state.present1 = has_decisions ? reinterpret_cast<internal::Present1>(active_image.present1) : nullptr;
+  internal::state.get_application_buffer = active_image.get_application_buffer;
+  internal::state.get_application_index = active_image.get_application_index;
   const detour_guard::Hook hooks[] = {{
       .name = "slDLSSGSetOptions",
       .real = reinterpret_cast<void**>(&internal::state.real),

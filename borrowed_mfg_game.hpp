@@ -203,12 +203,15 @@ inline bool Begin(const fg::native_options::GameMfgSource& source, UINT flags) n
 #define NR_BORROWED_PHASE(decision_text)
 #endif
   try {
-    if (current.output || !source.output || !source.chain || (flags & DXGI_PRESENT_DO_NOT_WAIT) != 0) return false;
+    if (current.output || !source.output || !source.chain || !source.application_color
+        || (flags & DXGI_PRESENT_DO_NOT_WAIT) != 0) return false;
+    auto* const backbuffer = source.application_color.Get();
     NR_BORROWED_PHASE("game_options_unavailable");
     const auto chosen = fg::native_options::GameMfgAppliedMultiplier(source.output);
     if (!chosen || *chosen < 2 || *chosen > phase::Phases::MAX_INTERPOLATIONS + 1) return false;
     NR_BORROWED_PHASE("exact_game_guides_unavailable");
-    const auto guides = native_fg_input::TakeGameGuides(source.guides, source.backbuffer, source.token);
+    const auto guides = native_fg_input::TakeGameGuides(source.guides,
+        reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(backbuffer)), source.token);
     if (!guides || !guides->parameters->camera) return false;
     NR_BORROWED_PHASE("motion_scale_unavailable");
     const auto& params = *guides->parameters;
@@ -220,10 +223,15 @@ inline bool Begin(const fg::native_options::GameMfgSource& source, UINT flags) n
     DXGI_SWAP_CHAIN_DESC1 desc{};
     if (FAILED(source.chain->QueryInterface(IID_PPV_ARGS(&screen))) || FAILED(screen->GetHwnd(&window)) || window == nullptr
         || FAILED(screen->GetDesc1(&desc)) || desc.Width == 0 || desc.Height == 0 || desc.SampleDesc.Count != 1) return false;
-    NR_BORROWED_PHASE("original_backbuffer_mismatch");
-    ComPtr<ID3D12Resource> backbuffer;
-    if (FAILED(screen->GetBuffer(screen->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&backbuffer)))
-        || reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(backbuffer.Get())) != source.backbuffer) return false;
+    NR_BORROWED_PHASE("application_color_mismatch");
+    const auto source_shape = backbuffer->GetDesc();
+    ComPtr<ID3D12Device> source_device;
+    if (source_shape.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || source_shape.DepthOrArraySize != 1
+        || source_shape.SampleDesc.Count != 1 || source_shape.Width != desc.Width || source_shape.Height != desc.Height
+        || ConcreteResourceFormat(source_shape.Format) != ConcreteResourceFormat(desc.Format)
+        || FAILED(backbuffer->GetDevice(IID_PPV_ARGS(&source_device)))
+        || reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(source_device.Get()))
+            != source.output.device) return false;
     NR_BORROWED_PHASE("application_queue_or_feature_missing");
     std::shared_ptr<Output> owner;
     const NVSDK_NGX_Handle* handle = nullptr;
@@ -257,7 +265,7 @@ inline bool Begin(const fg::native_options::GameMfgSource& source, UINT flags) n
         || !InstallQueueCompletionHooks(owner->queue.Get())
         || !guides->motion.Ready(owner->queue.Get(), device.Get()) || !guides->depth.Ready(owner->queue.Get(), device.Get())) return false;
     NR_BORROWED_PHASE("present_nr_endpoint_not_current");
-    const auto host = FindBorrowedGameMfgPresent(source.output, source.backbuffer, owner->queue.Get());
+    const auto host = FindBorrowedGameMfgPresent(source.output, backbuffer, owner->queue.Get());
     if (!host) return false;
     const auto color_space = (host.space == reshade::api::color_space::hdr10_pq ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
         : host.space == reshade::api::color_space::scrgb ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
@@ -349,13 +357,13 @@ inline bool Begin(const fg::native_options::GameMfgSource& source, UINT flags) n
       return {.texture = value.texture.Get(), .state = value.state,
               .offset = {value.x, value.y}, .extent = {value.width, value.height}};
     };
-    sdk::Frame frame{.base = {.texture = backbuffer.Get(), .state = D3D12_RESOURCE_STATE_PRESENT},
+    sdk::Frame frame{.base = {.texture = backbuffer, .state = D3D12_RESOURCE_STATE_PRESENT},
         .motion = resource(guides->motion), .depth = resource(guides->depth), .camera_valid = true, .nr_edited = nr_passes != 0};
     // A layer with a different image or edit basis must not undo the
     // enhanced base. The original game still owns its display overlays.
-    if (nr_passes == 0 && guides->hudless.FitsLayer(backbuffer->GetDesc()) && guides->hudless.Ready(owner->queue.Get(), device.Get())) {
+    if (nr_passes == 0 && guides->hudless.FitsLayer(source_shape) && guides->hudless.Ready(owner->queue.Get(), device.Get())) {
       frame.hudless = resource(guides->hudless);
-      if (guides->ui.FitsLayer(backbuffer->GetDesc()) && guides->ui.Ready(owner->queue.Get(), device.Get())) {
+      if (guides->ui.FitsLayer(source_shape) && guides->ui.Ready(owner->queue.Get(), device.Get())) {
         frame.ui = resource(guides->ui);
       }
     }

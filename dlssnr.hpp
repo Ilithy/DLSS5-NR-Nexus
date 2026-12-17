@@ -43088,6 +43088,13 @@ inline void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize) 
   if (swapchain != nullptr) {
     RuntimeLock lock(runtime_mutex);
     InvalidateOrdinaryPresentAttemptsLocked(reinterpret_cast<uintptr_t>(swapchain));
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (const auto output = output_framerate::MatchNativeSwapchain(reinterpret_cast<uintptr_t>(
+            renodx::utils::directx::NativeIdentity(reinterpret_cast<IUnknown*>(swapchain->get_native()))));
+        output && native_fg_input::observed_game_batch.lease.frontend == output.swapchain) {
+      native_fg_input::observed_game_batch = {};
+    }
+#endif
     if (auto stream = present_streams.find(swapchain); stream != present_streams.end()) {
       const auto frontend = stream->second.temporal_registered_frontend;
       if (frontend && fg::input::route.Selected() != fg::input::Source::NEXUS) {

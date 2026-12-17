@@ -224,7 +224,8 @@ inline Batch observed_game_batch;
 
 inline void TraceGameGuides(const Lease& owner, uintptr_t backbuffer, uint32_t token) noexcept {
   GuardHook([&] {
-    RuntimeLock lock(runtime_mutex);
+    std::optional<RuntimeLock> lock;
+    if (!HoldingRuntimeLock()) lock.emplace(runtime_mutex);
     observed_game_batch.present_id = token;
     const auto frame = observed_game_batch.Take(owner, backbuffer);
     namespace trace = temporal_backend::xefg_stage_timing;

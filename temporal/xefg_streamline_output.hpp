@@ -10,6 +10,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <utility>
 
@@ -91,8 +92,13 @@ class Session : public standalone_xefg_output::PresentationProxy {
     return Unavailable() ? S_FALSE : host.BeginFrame(epoch, sequence, before_input);
   }
 
-  void BeginSubmit(uint64_t epoch, uint64_t sequence) noexcept {
-    if (!Unavailable()) host.BeginSubmit(epoch, sequence);
+  HRESULT BeginGameInput(uint32_t token) noexcept {
+    return Unavailable() ? S_FALSE : host.BeginGameInput(token);
+  }
+
+  void BeginSubmit(uint64_t epoch, uint64_t sequence,
+                   std::optional<uint32_t> game_token = std::nullopt) noexcept {
+    if (!Unavailable()) host.BeginSubmit(epoch, sequence, game_token);
   }
 
   HRESULT Disable() noexcept final {

@@ -674,7 +674,7 @@
         "NRIndependentFGOutputFps"
       ],
       "commands": [],
-      "producer": "The XeSS-FG menu submits and saves fixed 2x, 3x or 4x, with 2x as the default. The opt-in Auto selector retains the fixed preference and uses the same source handoff with a separate maximum and soft target. The independent frontend maps legacy 5x and 6x preferences to 4x and disables both entries for new requests. The lower-level receiver tests retain their wider synthetic input range.",
+      "producer": "The XeSS-FG menu submits and saves fixed 2x through 6x, with 2x as the default. The opt-in Auto selector retains the fixed preference and uses the same source handoff with a separate maximum and soft target. Managed receivers can rebuild for a higher admitted capacity; the SDK still validates the device and format before a new count is applied.",
       "consumer": "An inherited XeLL-only cap supplies the SDK minimum interval. An explicit FG output cap uses one clock at the owned XeFG source Present, reserving the accepted source range across the Intel, NVIDIA and Nexus pacing modes. Same-source physical acceptances confirm Auto and can close an unresolved reservation without advancing the clock again. Managed DX12 and DX11 Bridge 2x starts request the shared 3x/4x runtime profile while initializing the legacy receiver with one interpolation. The retained physical output keeps presenting base frames while the worker creates the selected context. The managed DX11 Bridge selects the current writer for each source and preserves the physical waitable handle and its accepted queue capacity.",
       "success": "The paired software tests observe engine, count, interval and signed jitter mapping. The staged DX12 frontend keeps base frames ordered through old producer waits, physical backpressure and uncertain SDK status. Managed DX11 validates the cold fallback, Bridge ingress, and retry of a base already accepted by the physical receiver. Native D3D11 startup and resize qualify its waitable handle separately.",
       "refusal": "A saved request does not certify a running Intel owner, SDK acceptance or an actual rate.",
@@ -686,6 +686,8 @@
         ["temporal/standalone_xefg_present_adapter.hpp", "account_accepted(AcceptedGroupReservation(native), entered, native.physical)"],
         ["temporal/standalone_xefg_present_adapter.hpp", "SelectSourceSettings(owner, settings)"],
         ["temporal/standalone_xefg_dynamic.hpp", "dynamic_fg::Evidence::PHYSICAL"],
+        ["temporal_xefg_pacing_api.hpp", "interpolations >= 2 && interpolations <= MAX_OUTPUT_INTERPOLATIONS"],
+        ["temporal/standalone_xefg_present_adapter.hpp", "owner.handoff->compatible_interpolations + 1"],
         ["temporal/standalone_xefg_present_adapter.hpp", "runtime = sdk::Runtime::Load(options.paths, InitialCompatibilityCapacity("],
         ["temporal/standalone_xefg_present_adapter.hpp", "runtime = sdk::Runtime::Load(options->paths, capacity)"],
         [

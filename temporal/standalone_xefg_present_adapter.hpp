@@ -179,6 +179,7 @@ struct Handoff {
   bool waiting_for_resize = false;
   xefg_swapchain_result_t result = XEFG_SWAPCHAIN_RESULT_ERROR_UNINITIALIZED;
   bool reload_compatibility = false;
+  uint32_t compatible_interpolations = 0;
   bool base_active = false;
   bool native_resize = false;
   bool resize_preserves_retry = false;
@@ -487,12 +488,9 @@ inline sdk::Settings SelectSourceSettings(Owner& owner, sdk::Settings requested)
     if (limit != 0) maximum = limit + 1;
   }
   if (owner.handoff != nullptr) {
-    const auto& runtime = owner.handoff->setup.runtime;
-    if (runtime != nullptr) {
-      // The legacy pair's native Init is one. A previous approved managed
-      // profile can legally create a different receiver for a higher request.
-      maximum = (std::max)(maximum, runtime->compatibility_capacity + 1);
-    }
+    // A managed receiver can rebuild on the same output above the currently
+    // allocated count. The next context still has to validate and accept it.
+    maximum = (std::max)(maximum, owner.handoff->compatible_interpolations + 1);
   }
   if (owner.options.streamline_session != nullptr) {
     maximum = (std::min)(maximum, owner.options.streamline_session->host.MaximumInterpolations() + 1);
@@ -900,6 +898,10 @@ inline WindowResult Create(const CreateWindowDx12* info, const Options& options,
         if (fg_queue != nullptr) {
           owner->handoff = std::make_unique<Handoff>();
           owner->handoff->reload_compatibility = nvidia_hardware;
+          if (runtime->SupportsStagedMultiframe(2)) {
+            owner->handoff->compatible_interpolations = (nvidia_hardware ? sdk::compatibility::MAX_INTERPOLATIONS
+                                                                        : runtime->compatibility_capacity);
+          }
           if (bind_native_output && native_queue != nullptr) {
             owner->handoff->native_application_queue = native_queue;
           }

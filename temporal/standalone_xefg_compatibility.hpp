@@ -18,6 +18,8 @@
 #include <string_view>
 #include <vector>
 
+#include "../temporal_xefg_pacing_api.hpp"
+
 #pragma comment(lib, "bcrypt.lib")
 
 namespace renodx::addons::dlss5::temporal_backend::standalone_xefg::compatibility {
@@ -48,7 +50,7 @@ inline constexpr ImageIdentity XEFG_IMAGE{
     "EC5E0C65E075570C6EDE72618BB666D0BE0C2E10B2EA9762C0FE8CB8E375AB27", 0x69CB0F4D, 0x015ED000, 22957432};
 inline constexpr ImageIdentity XELL_IMAGE{
     "D2030DCD694FDA8F2EC7E044B13E6DB8F0B56D4BA9113A5EFAD334E3F3DED8C7", 0x6A561284, 0x0006A000, 415368};
-inline constexpr uint32_t MAX_INTERPOLATIONS = 5;
+inline constexpr uint32_t MAX_INTERPOLATIONS = MAX_OUTPUT_INTERPOLATIONS;
 
 constexpr uint32_t CapacityFor(uint32_t requested) noexcept {
   // Keep the existing image profile for 3x and 4x. The two higher modes

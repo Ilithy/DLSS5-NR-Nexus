@@ -44,7 +44,8 @@ struct Fixture : handoff::Fixture {
     runtime->direct_attached = false;
   }
 
-  bool Initialize(const Selection& cold, handoff::OldCallbacks callbacks = handoff::OldCallbacks::CONFIGURED_GROUP) {
+  bool Initialize(const Selection& cold, handoff::OldCallbacks callbacks = handoff::OldCallbacks::CONFIGURED_GROUP,
+                  uint32_t profile_capacity = 3) {
     auto& fixture = *this;
     handoff::Fixture::active = &fixture;
     fixture.requested = cold.interpolations;
@@ -53,7 +54,7 @@ struct Fixture : handoff::Fixture {
     fixture.simulate_interpolation = true;
     fixture.old_callbacks = callbacks;
     fixture.runtime->image_state = sdk::compatibility::State::ENABLED;
-    fixture.runtime->compatibility_capacity = 3;
+    fixture.runtime->compatibility_capacity = profile_capacity;
 
     const DXGI_SWAP_CHAIN_DESC1 description{
         .Width = 32, .Height = 32, .Format = DXGI_FORMAT_R8G8B8A8_UNORM, .SampleDesc = {1, 0},
@@ -287,6 +288,17 @@ bool Run(const Check& check) {
         "automatic 3x uses Intel after an unavailable strict NVIDIA selection");
   check(run(SELECTIONS[4], {"4x Auto", 3, sdk::PacingMode::DRIVER_PREFERRED, backend::PacingOwner::INTEL_SDK}, false),
         "automatic 4x uses Intel after an unavailable strict NVIDIA selection");
+  using sdk::PacingMode;
+  using backend::PacingOwner;
+  constexpr Selection five{"5x Intel", 4, PacingMode::INTEL_SDK, PacingOwner::INTEL_SDK};
+  constexpr Selection six{"6x Intel", 5, PacingMode::INTEL_SDK, PacingOwner::INTEL_SDK};
+  Fixture higher;
+  const bool cold = higher.Initialize(five, handoff::OldCallbacks::CONFIGURED_GROUP, sdk::MAX_OUTPUT_INTERPOLATIONS);
+  const bool valid = cold && higher.Select(five) && higher.Select(six);
+  check(valid, "Intel 5x to 6x keeps the same physical writer and delivers every requested phase");
+  check(valid && higher.Select({"6x NVIDIA", 5, PacingMode::NVIDIA_DRIVER, PacingOwner::UNCONFIRMED})
+            && higher.Select({"6x Preferred", 5, PacingMode::DRIVER_PREFERRED, PacingOwner::INTEL_SDK}),
+        "strict NVIDIA 6x reports its missing output capability; preferred 6x uses Intel on the same writer");
   return directed_passed;
 }
 
@@ -328,6 +340,8 @@ void RunSoftware(const Check& check) {
   using sdk::PacingMode;
   constexpr Selection software_3{"3x Software", 2, PacingMode::NEXUS_SOFTWARE, PacingOwner::NEXUS, true};
   constexpr Selection software_4{"4x Software", 3, PacingMode::NEXUS_SOFTWARE, PacingOwner::NEXUS, true};
+  constexpr Selection software_5{"5x Software", 4, PacingMode::NEXUS_SOFTWARE, PacingOwner::NEXUS, true};
+  constexpr Selection software_6{"6x Software", 5, PacingMode::NEXUS_SOFTWARE, PacingOwner::NEXUS, true};
   constexpr Selection legacy_with_preference{"2x with saved Software", 1, PacingMode::NEXUS_SOFTWARE, PacingOwner::NEXUS};
   {
     namespace output = backend::standalone_xefg_output;
@@ -502,6 +516,13 @@ void RunSoftware(const Check& check) {
           && adapter::QueryDiagnostics(fixture.managed).settings.requested.pacing_mode == PacingMode::NEXUS_SOFTWARE;
     }
     check(legacy && fixture.Select(software_4), "2x keeps the legacy pair and remembers software for the next high multiplier");
+  }
+  {
+    Fixture fixture;
+    const bool started = fixture.Initialize(software_5, handoff::OldCallbacks::CONFIGURED_GROUP, sdk::MAX_OUTPUT_INTERPOLATIONS)
+        && fixture.Select(software_5);
+    check(started && fixture.Select(software_6) && fixture.Select(software_5),
+          "software 5x and 6x present every interpolated phase and one base in order on the same chain");
   }
   {
     Fixture fixture;

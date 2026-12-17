@@ -7,6 +7,9 @@
 
 namespace renodx::addons::dlss5::temporal_backend::standalone_xefg {
 
+// One source can supply a base plus up to five XeSS-FG interpolation phases.
+inline constexpr uint32_t MAX_OUTPUT_INTERPOLATIONS = 5;
+
 // STREAMLINE describes a proxy created with the window. The saved fallback
 // preference is one of the first four modes and can change independently.
 enum class PacingMode : uint8_t { DRIVER_PREFERRED = 0, INTEL_SDK = 1, NVIDIA_DRIVER = 2, NEXUS_SOFTWARE = 3, STREAMLINE };
@@ -23,7 +26,7 @@ enum class PacingAttempt : uint8_t {
 };
 
 constexpr bool RequestsNexusSoftwarePacing(PacingMode mode, uint32_t interpolations) noexcept {
-  return mode == PacingMode::NEXUS_SOFTWARE && (interpolations == 2 || interpolations == 3);
+  return mode == PacingMode::NEXUS_SOFTWARE && interpolations >= 2 && interpolations <= MAX_OUTPUT_INTERPOLATIONS;
 }
 
 constexpr PacingAdmission ResolvePacingAdmission(PacingMode mode, uint32_t interpolations) noexcept {

@@ -616,20 +616,22 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
         check(xe_mode.Get() == 0.f && xe_max.Get() == 4.f && xe_index
                   && ui::independent_fg_panel::OwnsSetting(xe_mode.key)
                   && !runtime::ParseIndependentTemporalParameterValue(*xe_index, "1")
-                  && !runtime::ParseIndependentTemporalParameterValue(*xe_index, "5"),
-              "old INIs keep fixed XeFG and the separate Auto maximum accepts only its public 2x to 4x range");
+                  && runtime::ParseIndependentTemporalParameterValue(*xe_index, "6") == 6.
+                  && !runtime::ParseIndependentTemporalParameterValue(*xe_index, "7"),
+              "old INIs keep fixed XeFG and the separate Auto maximum accepts 2x to 6x");
         xe_fixed.Commit(2.f);
         xe_mode.Commit(1.f);
-        xe_max.Commit(3.f);
+        xe_max.Commit(6.f);
         runtime::LoadConfiguration();
         const auto xe_dynamic = runtime::preset_ui::Capture(presets::Scope::FULL, runtime::preset_ui::Json::object());
-        check(xe_dynamic.settings.at(xe_mode.key) == 1u && xe_dynamic.settings.at(xe_max.key) == 3u
+        check(xe_dynamic.settings.at(xe_mode.key) == 1u && xe_dynamic.settings.at(xe_max.key) == 6u
+                  && runtime::ConfiguredXeFGDynamic().maximum == 6u
                   && xe_fixed.Get() == 2.f && mode.Get() == 1.f && maximum.Get() == 5.f && goal.Get() == 116.f
                   && runtime::SavedIndependentFgOutputFps() == cap,
               "XeFG changes its own Auto mode and maximum while preserving the saved fixed value, VFG, shared soft goal and cap");
         const presets::Document old_xe{.scope = presets::Scope::FULL, .settings = {{xe_fixed.key, 1u}}};
         check(runtime::preset_ui::Apply(old_xe, true, false, &reason) && xe_fixed.Get() == 1.f && xe_mode.Get() == 0.f
-                  && mode.Get() == 1.f && xe_max.Get() == 3.f,
+                  && mode.Get() == 1.f && xe_max.Get() == 6.f,
               "an old XeFG-only preset selects fixed XeFG without disabling VFG Auto");
         xe_mode.Commit(1.f);
         const presets::Document new_xe{.scope = presets::Scope::FULL, .settings = {{xe_fixed.key, 3u}, {xe_mode.key, 1u}}};
@@ -826,13 +828,13 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
       const auto& multiplier = runtime::kSetXeFGInterpolations;
       const auto* multiplier_rule = renodx::addons::dlss5::presets::FindRule(multiplier.key);
       check(multiplier_rule != nullptr, "the independent XeFG count has a preset and command rule");
-      for (const uint32_t count : {1u, 2u, 3u}) {
+      for (const uint32_t count : {1u, 2u, 3u, 4u, 5u}) {
         multiplier.Commit(static_cast<float>(count));
         check(multiplier.Get() == static_cast<float>(count)
                   && runtime::ReadPresentRestoreRaw(multiplier.key) == std::to_string(count)
                   && runtime::RequestedStandaloneXeFGSettings().interpolations == count
                   && multiplier_rule != nullptr && runtime::preset_ui::ValidateValue(*multiplier_rule, count),
-              "committing an available 2x through 4x multiplier saves and forwards its exact count");
+              "committing an available 2x through 6x multiplier saves and forwards its exact count");
         multiplier.Store(count == 1u ? 3.f : 1.f);
         runtime::LoadConfiguration();
         check(multiplier.Get() == static_cast<float>(count)
@@ -843,24 +845,18 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
         check(WritePrivateProfileStringA(runtime::kConfigSection, multiplier.key, legacy, ".\\ReShade.ini") != FALSE,
               "write an old 5x or 6x choice to the isolated INI");
         runtime::LoadConfiguration();
-        check(multiplier.Get() == 3.f && runtime::RequestedStandaloneXeFGSettings().interpolations == 3u
+        const auto count = static_cast<uint32_t>(*legacy - '0');
+        check(multiplier.Get() == static_cast<float>(count)
+                  && runtime::RequestedStandaloneXeFGSettings().interpolations == count
                   && runtime::ReadPresentRestoreRaw(multiplier.key) == std::string_view(legacy),
-              "old 5x and 6x values load as effective 4x without rewriting the saved preference");
-        const auto blocked = static_cast<uint32_t>(*legacy - '0');
-        multiplier.Store(static_cast<float>(blocked));
-        multiplier.Commit(static_cast<float>(blocked));
-        check(multiplier.Get() == 3.f && runtime::RequestedStandaloneXeFGSettings().interpolations == 3u
-                  && runtime::ReadPresentRestoreRaw(multiplier.key) == std::string_view(legacy)
-                  && multiplier_rule != nullptr && !runtime::preset_ui::ValidateValue(*multiplier_rule, blocked),
-              "reject a new disabled count without changing the live request or the legacy INI");
+              "historical 5x and 6x preferences are restored without rewriting their values");
       }
       multiplier.Commit(2.f);
-      multiplier.Commit(4.f);
-      multiplier.Commit(5.f);
+      multiplier.Commit(6.f);
       multiplier.Commit(2.5f);
       check(multiplier.Get() == 2.f && runtime::RequestedStandaloneXeFGSettings().interpolations == 2u
                 && runtime::ReadPresentRestoreRaw(multiplier.key) == "2",
-            "a deliberate valid change replaces the legacy value while new 5x, 6x and fractional choices are ignored");
+            "counts beyond 6x and fractional choices are ignored without disturbing the saved request");
       for (const char* invalid : {"0", "6", "2.5"}) {
         check(WritePrivateProfileStringA(runtime::kConfigSection, multiplier.key, invalid, ".\\ReShade.ini") != FALSE,
               "write a malformed or out-of-range interpolation count to the isolated INI");

@@ -33665,10 +33665,8 @@ inline std::optional<double> ParseIndependentTemporalParameterValue(size_t index
       && !temporal_backend::ValidFixedAnalysisWidth(number, key == "NRAmdAnalysisWidth")) return {};
   if (key == "NRAmdFlowRefinement" && number > static_cast<uint32_t>(temporal_backend::AmdFlowRefinement::HIGH)) return {};
   if (key == "NRNvofOutputGrid" && !temporal_backend::ValidNvofOutputGrid(number)) return {};
-  // Disk observation also reads historical preferences, before the loader
-  // maps them to the currently available independent XeFG range.
   if (key == "NRIndependentXeFGFrames"
-      && (number == 0 || number > ui::independent_fg_panel::kMaxSavedXeFGInterpolations)) return {};
+      && !ui::independent_fg_panel::IsSelectableXeFGInterpolationCount(number)) return {};
   if ((key == presets::XEFG_PRESENT_PACING_KEY || key == presets::XEFG_DX11_COPY_ORDER_KEY
        || key == ui::independent_fg_panel::kXeFGTensorCoreKey || key == ui::independent_fg_panel::kXeFGStreamlineKey
        || key == presets::XEFG_DISPLAY_QUEUE_PRIORITY_KEY || key == ui::independent_fg_panel::kVfgPreferDriverKey) && number > 1) return {};
@@ -37301,8 +37299,10 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
       ImGui::TextWrapped("%s", ui::Tr("Pending confirmation"));
     }
   } else if (xefg_controls) {
-    constexpr const char* choices[] = {"2x", "3x", "4x", "Dynamic"};
-    constexpr uint32_t maximum_values[] = {2u, 3u, 4u};
+    constexpr const char* choices[] = {"2x", "3x", "4x", "5x", "6x", "Dynamic"};
+    constexpr uint32_t maximum_values[] = {2u, 3u, 4u, 5u, 6u};
+    static_assert(std::size(choices) == panel::kMaxSelectableXeFGInterpolations + 1);
+    static_assert(std::size(maximum_values) == panel::kMaxSelectableXeFGInterpolations);
     constexpr int dynamic_choice = static_cast<int>(std::size(choices)) - 1;
     const bool was_dynamic = kSetIndependentXeFGDynamic.Get() != 0.f;
     const auto fixed = xefg_interpolations.load(std::memory_order_relaxed);
@@ -37338,7 +37338,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
         && intel->settings.requested.pacing_mode == pacing_mode && intel->settings.pacing_unavailable;
     if (wants_dynamic && dynamic_controls) {
       ChoiceSetting(text, kSetIndependentXeFGDynamicMaximum, "Maximum FG multiplier",
-                    std::span(choices).first<3>(), nullptr, {}, maximum_values);
+                    std::span(choices).first<panel::kMaxSelectableXeFGInterpolations>(), nullptr, {}, maximum_values);
       ui::RowLabel("Target output FPS", "0 uses Auto. The target is soft unless you link the Nexus FPS limit.");
       draw_fg_fps("##independent_fg_dynamic_target", kSetIndependentFgDynamicTarget,
                   static_cast<uint32_t>(kSetIndependentFgDynamicTarget.Get()));

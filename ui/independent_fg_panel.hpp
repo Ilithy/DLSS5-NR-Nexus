@@ -14,6 +14,7 @@
 #include "../brand.h"
 #include "../fg_input.hpp"
 #include "../temporal_fg_api.hpp"
+#include "../temporal_xefg_pacing_api.hpp"
 #include "../temporal/vfg_configuration.hpp"
 
 namespace renodx::addons::dlss5::ui::independent_fg_panel {
@@ -94,10 +95,7 @@ constexpr bool OwnsSetting(std::string_view key) {
 }
 
 enum class Engine : uint8_t { AMD_FSR = 0, INTEL_XEFG = 1, NVIDIA_VFG = 2, NVIDIA_DLSS_MFG = 3 };
-// Counts are inserted frames. Keep the displayed choices and legacy file range
-// separate from the counts offered for new independent XeFG requests.
-inline constexpr uint32_t kMaxSavedXeFGInterpolations = 5;
-inline constexpr uint32_t kMaxSelectableXeFGInterpolations = 3;
+inline constexpr uint32_t kMaxSelectableXeFGInterpolations = temporal_backend::standalone_xefg::MAX_OUTPUT_INTERPOLATIONS;
 
 constexpr bool IsSelectableXeFGInterpolationCount(double count) noexcept {
   return count >= 1 && count <= kMaxSelectableXeFGInterpolations
@@ -105,8 +103,7 @@ constexpr bool IsSelectableXeFGInterpolationCount(double count) noexcept {
 }
 
 constexpr uint32_t NormalizeSavedXeFGInterpolationCount(uint32_t count) noexcept {
-  if (count == 0 || count > kMaxSavedXeFGInterpolations) return 1;
-  return (count > kMaxSelectableXeFGInterpolations ? kMaxSelectableXeFGInterpolations : count);
+  return (IsSelectableXeFGInterpolationCount(count) ? count : 1u);
 }
 
 enum class Owner : uint8_t { UNKNOWN, NONE, NEXUS_UNKNOWN, NEXUS_FSR, NEXUS_XEFG, OPTI_XEFG, GAME, EXTERNAL_XEFG, NEXUS_VFG, NEXUS_DLSS_MFG };

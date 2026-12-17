@@ -1768,10 +1768,10 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       check(shows(std::string(ui::Tr("Generated frames reported by SDK")) + ": 1"),
             "the matching Intel receipt still displays its SDK diagnostic");
       check(!items.at(xefg_choice("3x")).disabled && !items.at(xefg_choice("4x")).disabled
-                && !items.contains(xefg_choice("5x")) && !items.contains(xefg_choice("6x")),
+                && !items.at(xefg_choice("5x")).disabled && !items.at(xefg_choice("6x")).disabled,
             "a stock 2x receipt leaves the legal Intel rebuild requests available");
       const auto current_prefix = std::string(ui::Tr("This window")) + ": ";
-      for (const uint32_t count : {3u, 1u, 2u}) {
+      for (const uint32_t count : {4u, 5u, 3u, 1u, 2u}) {
         const auto label = std::to_string(count + 1u) + "x";
         choose_setting(fg_window, multiplier, label.c_str());
         check(multiplier.Get() == static_cast<float>(count)
@@ -3097,7 +3097,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       });
       check(label != rendered_text.end(), "the capture shows the live multiplier label");
       auto bounds = label->rect;
-      for (const char* option : {"2x", "3x", "4x"}) {
+      for (const char* option : {"2x", "3x", "4x", "5x", "6x"}) {
         bounds.Add(items.at(multiplier_option_id(toggle.window, runtime::kSetXeFGInterpolations, option)).rect);
       }
       check(toggle.window->InnerClipRect.Contains(bounds), "the live multiplier control fits in the capture");

@@ -149,16 +149,21 @@ inline void Shutdown() {
 
 inline bool EnsureImages(Session* state, const recording::Configuration& requested) {
   if (state->model.Ready()) return state->model.Format() == requested;
-  auto* model_device = state->device.Get();
-  if (!tensor_asset.empty() && state->tensor_adapter.InitializeDevice(model_device, tensor_asset,
+  const auto prepare_model = [&](ID3D12Device* model_device) {
+    return state->model.Setup(image, capacity > 1 ? compatibility::State::ENABLED : compatibility::State::STOCK,
+                             capacity, model_device, requested);
+  };
+  if (!tensor_asset.empty() && state->tensor_adapter.InitializeDevice(state->device.Get(), tensor_asset,
           +[](IUnknown* object) noexcept {
             renodx::utils::directx::NativeFromReShadeProxy(&object);
             return object;
-          })) {
-    model_device = state->tensor_adapter.Device();
+          }) && !prepare_model(state->tensor_adapter.Device())) {
+    // This context has not recorded any work. Dispose of it before trying the
+    // original device so a rejected accelerator does not change the FG owner.
+    if (!state->model.Destroy()) return false;
+    state->tensor_adapter.Reset();
   }
-  if (!state->model.Setup(image, capacity > 1 ? compatibility::State::ENABLED : compatibility::State::STOCK,
-                          capacity, model_device, requested)) return false;
+  if (!state->model.Ready() && !prepare_model(state->device.Get())) return false;
   for (uint32_t i = 0; i < requested.interpolations; ++i) {
     ID3D12Resource* data = nullptr;
     if (!CreateScratchTexture(state->device.Get(), requested.width, requested.height, requested.format,

@@ -905,7 +905,7 @@
       "consumer": "The D3D12 adapter checks each pipeline and its bound resources. A matching dispatch can launch the corresponding CUDA kernel on the same command list, independently of the output scheduler.",
       "success": "The standalone active indicator requires a closed list with a kernel launch submitted to the actual queue. Borrowed-list statistics record accelerator calls, separate from actual host submission. Native GPU tests separately check completion, generated pictures and queue timings. Software CI covers configuration, unavailability and the original XeFG input and submission path.",
       "refusal": "A missing or unrecognized image, unsupported device, unknown shader or incomplete binding cannot count as accelerated execution.",
-      "fallback": "The original XeFG device and queue remain available on failed accelerator admission. Unmatched or declined dispatches run the original D3D12 shader.",
+      "fallback": "The original XeFG device and queue remain available on failed accelerator admission. The game-owned recorder retries the original device after disposing of a rejected accelerator context. Unmatched or declined dispatches run the original D3D12 shader.",
       "sources": [
         ["dlssnr.hpp", "read_temporal_setting(kSetXeFGTensorCore,"],
         ["temporal_window.hpp", "standalone_xefg_tensor_core.load("],

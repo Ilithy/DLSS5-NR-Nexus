@@ -50,6 +50,7 @@ inline bool Prepare(const std::filesystem::path& source_fg, const std::filesyste
 
 struct Slot {
   recording::Source input;
+  std::shared_ptr<submission::RecordingStatus> capture;
   std::array<ComPtr<ID3D12Resource>, 6> owned;
   bool alpha_plane = false;
   bool hud = false;
@@ -57,6 +58,7 @@ struct Slot {
 
 struct Session {
   recording::Recorder model;
+  std::shared_ptr<submission::RecordingStatus> model_recording;
   ComPtr<ID3D12Device> device;
   ComPtr<ID3D12Resource> flags;
   std::array<ComPtr<ID3D12Resource>, 5> generated;
@@ -73,8 +75,6 @@ struct Session {
   uint64_t frame_id = 0;
   output_framerate::OutputIdentity group_output;
   const void* base_identity = nullptr;
-  const void* list_identity = nullptr;
-  std::pair<uint64_t, uint64_t> group_recording{};
 };
 
 inline std::unordered_map<const NVSDK_NGX_Handle*, std::unique_ptr<Session>> sessions;
@@ -229,7 +229,6 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
   // Present NR may substitute the enhanced colour for only the first phase.
   // Use the application's unchanged parameter to recognize later phases.
   const auto* base_identity = source_identity;
-  const auto* list_identity = renodx::utils::directx::NativeIdentity(list);
   const auto failed = [] { return std::optional<NVSDK_NGX_Result>(NVSDK_NGX_Result_FAIL_InvalidParameter); };
   if (phase != 1 && s.bypass) return {};
   ComPtr<ID3D12Device> caller_device;
@@ -354,6 +353,7 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
         || (hud && (!CopyInput(list,s.device.Get(),original_base,read,&target.owned[3])
                     || !CopyInput(list,s.device.Get(),alpha,producer_state,&target.owned[4])
                     || !CopyInput(list,s.device.Get(),original_clean,original_clean_state,&target.owned[5])))) return reject("input snapshots");
+    target.capture = submission::ObserveRecording(list);
     target.hud = hud;
     target.alpha_plane = alpha_plane;
     target.input = {};
@@ -379,8 +379,6 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
     s.expected=1;
     s.total=count;
     s.base_identity=base_identity;
-    s.list_identity=list_identity;
-    s.group_recording=list_recording;
     s.group_output=owner;
     const bool sequence = !frame_id || !s.frame_id || frame_id == s.frame_id + 1;
     s.skip_generation=reset || !s.source_rendered || !enable || !s.paired || !sequence;
@@ -388,19 +386,25 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
     s.paired=false;
     s.bypass=false;
   }
-  if (phase != s.expected || count != s.total || s.base_identity != base_identity || s.list_identity != list_identity
-      || s.group_recording != list_recording || s.group_output != owner || (s.frame_id && frame_id && s.frame_id != frame_id)) {
+  if (phase != s.expected || count != s.total || s.base_identity != base_identity
+      || s.group_output != owner || (s.frame_id && frame_id && s.frame_id != frame_id)) {
     if (phase != s.expected || count != s.total) ExplainAdmission("nonsequential phase index or count");
     if (s.base_identity != base_identity) ExplainAdmission("phase changed original backbuffer identity");
-    if (s.list_identity != list_identity || s.group_recording != list_recording) {
-      ExplainAdmission("phase changed the caller command recording");
-    }
     if (s.group_output != owner || (s.frame_id && frame_id && s.frame_id != frame_id)) {
       ExplainAdmission("phase changed game output or source frame number");
     }
     return failed();
   }
   if (!enable) s.skip_generation = true;
+  auto& current=s.slots[s.current];
+  auto& previous=s.slots[s.previous];
+  if (!s.skip_generation && (!current.capture || !previous.capture
+      || !submission::DependOnRecorderWrite(list,*current.capture,&current)
+      || !submission::DependOnRecorderWrite(list,*previous.capture,&previous)
+      || (s.model_recording && !submission::DependOnRecorderWrite(list,*s.model_recording,&s)))) {
+    ExplainAdmission("source snapshot not submitted for the consuming command recording");
+    s.skip_generation=true;
+  }
   const auto finish = [&]() -> std::optional<NVSDK_NGX_Result> {
     if (real && real != base) fg_service::CopyColor(list,real,output_state,base,read);
     if (flags) {
@@ -418,8 +422,6 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
     fg_service::CopyColor(list,output,output_state,base,read);
     return finish();
   }
-  auto& current=s.slots[s.current];
-  auto& previous=s.slots[s.previous];
   submission::TrackUse(list,&current);
   submission::TrackUse(list,&previous);
   std::array<ID3D12Resource*,5> images{};
@@ -431,6 +433,7 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
     fg_service::CopyColor(list,output,output_state,base,read);
     return finish();
   }
+  s.model_recording=submission::ObserveRecording(list);
   if (current.hud) {
     const NativeFgUiWindow layer{current.owned[4].Get(),
         {0,0,static_cast<uint32_t>(base_desc.Width),base_desc.Height},current.alpha_plane};

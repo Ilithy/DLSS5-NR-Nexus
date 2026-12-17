@@ -148,6 +148,11 @@ struct RecordingStatus {
 };
 
 // One recording generation of one command list.
+struct RecorderDependency {
+  FenceRef fence;
+  uint64_t value = 0;
+};
+
 struct Generation {
   // False once the recording was discarded (Reset) or the list destroyed:
   // the app can no longer replay it.
@@ -158,6 +163,7 @@ struct Generation {
   std::vector<const void*> uses;
   std::vector<ResourceUse> classified_uses;
   std::vector<GenerationSubmission> submissions;
+  std::vector<RecorderDependency> recorder_dependencies;
   std::shared_ptr<RecordingStatus> status;
   // The first observed Execute has its own reservation. A later Execute may
   // complete its reservation first and cannot supply this one's proof.
@@ -457,6 +463,7 @@ struct PendingSubmission {
   uint64_t generation = 0;
   size_t submission_index = 0;
   std::shared_ptr<native_guide_queue::GuideReadPacket> guide_read;
+  std::vector<RecorderDependency> recorder_dependencies;
 };
 
 #ifdef NR_NEXUS_TEST_SUBMISSION_FAILURE
@@ -520,7 +527,7 @@ inline std::vector<PendingSubmission> BeginSubmission(
     if (reservation_fault != nullptr) reservation_fault(1);
 #endif
     pending.push_back({.list = key, .generation = state.current, .submission_index = submission_index,
-                       .guide_read = generation.guide_read});
+                       .guide_read = generation.guide_read, .recorder_dependencies = generation.recorder_dependencies});
     if (generation.first_execute == execute && generation.first_submission_index == SIZE_MAX) {
       generation.first_submission_index = submission_index;
     }
@@ -954,6 +961,40 @@ inline bool FirstHealthyUse(const RecordingStatus& status, const void* use) {
       || std::ranges::find(data.uses, use) == data.uses.end()) return false;
   const auto first = ReadSubmission(data.submissions[data.first_submission_index]);
   return first.state == SubmissionProofState::kInFlight || first.state == SubmissionProofState::kComplete;
+}
+
+// Attach the exact one-time producer to a dependent SDK recording. No fence
+// is dereferenced later unless its completed submission already queued Signal.
+// Same-recording commands naturally execute in order.
+inline bool DependOnRecorderWrite(ID3D12CommandList* list, const RecordingStatus& producer,
+                                  const void* use) {
+  if (!list || !use) return false;
+  std::lock_guard lock(tracker_mutex);
+  const uint64_t identity = ListIdentity(list, false);
+  auto reader = tracked_lists.find(identity);
+  if (reader == tracked_lists.end()) return false;
+  if (identity == producer.list && reader->second.current == producer.generation) return true;
+  if (producer.completed_healthy && producer.completed_submission_count == 1
+      && std::ranges::find(producer.completed_uses,use) != producer.completed_uses.end()) return true;
+  const auto writer = tracked_lists.find(producer.list);
+  if (writer == tracked_lists.end()) return false;
+  const auto found = writer->second.generations.find(producer.generation);
+  if (found == writer->second.generations.end()) return false;
+  const auto& data = found->second;
+  if (data.unreserved_submissions || data.submissions.size() != 1
+      || std::ranges::find(data.uses,use) == data.uses.end()) return false;
+  const auto proof = ReadSubmission(data.submissions.front());
+  if (proof.state == SubmissionProofState::kComplete) return true;
+  if (proof.state != SubmissionProofState::kInFlight) return false;
+  auto& dependencies = reader->second.generations[reader->second.current].recorder_dependencies;
+  if (const auto same = std::ranges::find_if(dependencies,[&](const auto& candidate) {
+        return candidate.fence.fence == proof.fence.fence;
+      }); same != dependencies.end()) {
+    same->value = std::max(same->value,proof.value);
+  } else {
+    dependencies.push_back({proof.fence,proof.value});
+  }
+  return true;
 }
 
 // This proves the historical recording alone. New work using the same objects

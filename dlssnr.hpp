@@ -25619,6 +25619,21 @@ inline void STDMETHODCALLTYPE HookedQueueExecuteCommandLists(
   }
   const auto edit_fg_execute_entry_ns = (!edit_fg_submissions.empty() ? edit_fg_observation::NowNs() : 0);
 #endif
+  // Recorder producers already queued their signal. Reusing the same queue
+  // needs no wait; a different SDK queue consumes its precise GPU fence.
+  if (std::ranges::any_of(pending_submissions, [](const auto& pending) { return !pending.recorder_dependencies.empty(); })) {
+    std::shared_lock map(queue_completion_mutex, std::defer_lock);
+    const auto* tracker = ResolveSubmitQueueCompletion(queue, &map);
+    for (const auto& pending : pending_submissions) {
+      for (const auto& dependency : pending.recorder_dependencies) {
+        if ((tracker && tracker->fence == dependency.fence.fence)
+            || dependency.fence->GetCompletedValue() >= dependency.value) continue;
+        if (FAILED(queue->Wait(dependency.fence.fence,dependency.value))) {
+          Log(reshade::log::level::error,"The game XeSS recorder's cross-queue dependency failed");
+        }
+      }
+    }
+  }
   control_mask_execution::ExecutionResult ordered;
   std::shared_ptr<native_guide_queue::GuideReadPacket> appended_guide;
   {

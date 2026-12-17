@@ -1412,12 +1412,6 @@ class Window {
     std::unique_lock lock(mutex_);
     Frame frame = source_frame;
     if (output_retiring_) frame.enabled = false;
-    if (UsesStreamlineOutput()) {
-      // The source interval includes the previous physical Present. It is
-      // not a CPU/GPU render-time measurement for the intermediate SDK.
-      // Streamline alone owns display pacing; leave this Intel hint unset.
-      frame.constants.frameRenderTime = 0.f;
-    }
     const auto& selection = settings_.status;
     const auto admission = ResolvePacingAdmission(selection.requested.pacing_mode, selection.requested.interpolations);
     // An already-started SDK batch keeps its writer through B. This

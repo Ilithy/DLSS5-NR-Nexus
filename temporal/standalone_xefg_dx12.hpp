@@ -899,8 +899,11 @@ class Window {
     if (runtime_->xellD3D12CreateContext(device_.Get(), &latency_) != XELL_RESULT_SUCCESS) {
       return XEFG_SWAPCHAIN_RESULT_ERROR_LATENCY_REDUCTION_UNSUPPORTED;
     }
+    const bool phase_only = info.streamline_session != nullptr && info.streamline_session->GeneratedPhasesOnly();
     const auto sleep_mode = SettingsControl::XeLLModeRequest(0);
-    const auto sleep_result = runtime_->xellSetSleepMode(latency_, &sleep_mode);
+    // Intel owns inference, not the game's latency mode. On this same
+    // device the original Streamline session remains the latency owner.
+    const auto sleep_result = phase_only ? XELL_RESULT_SUCCESS : runtime_->xellSetSleepMode(latency_, &sleep_mode);
     if (sleep_result != XELL_RESULT_SUCCESS) {
       return XEFG_SWAPCHAIN_RESULT_ERROR_LATENCY_REDUCTION_UNSUPPORTED;
     }
@@ -1157,7 +1160,7 @@ class Window {
     if (event_ == nullptr) return XEFG_SWAPCHAIN_RESULT_ERROR_HRESULT_FAILURE;
     const auto slot_count = (info.sdk_native ? proxy_description.BufferCount : info.description.BufferCount);
     if (FAILED(CreateSlots(slot_count))) return XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE;
-    if (!settings_.ReadXeLLMode(*runtime_, latency_, 0, sleep_result)) {
+    if (!phase_only && !settings_.ReadXeLLMode(*runtime_, latency_, 0, sleep_result)) {
       return XEFG_SWAPCHAIN_RESULT_ERROR_LATENCY_REDUCTION_UNSUPPORTED;
     }
     result = SetEnabledLocked(false);

@@ -122,6 +122,7 @@ struct Fixture : cases::Mock {
   std::atomic_bool inject_old_wait{true};
   std::atomic_bool old_wait_enqueued{false};
   std::atomic_uint32_t presented{0}, creations{0}, initializations{0}, requested{1};
+  UINT first_held_display_read = UINT_MAX;
   sdk::PacingMode requested_pacing = sdk::PacingMode::DRIVER_PREFERRED;
   backend::dynamic_fg::Options requested_dynamic;
   bool dynamic_guides_available = true;
@@ -234,6 +235,10 @@ struct Fixture : cases::Mock {
       if (retained_present_arguments.size() == 1) return DXGI_ERROR_WAS_STILL_DRAWING;
     }
     if (index >= physical_outputs.size()) return E_UNEXPECTED;
+    if (index >= first_held_display_read && index - first_held_display_read < 2) {
+      if (const auto result = display_queue->Wait(block_old.Get(), 2 + index - first_held_display_read);
+          FAILED(result)) return result;
+    }
     if (simulate_interpolation && (output == Output::BASE || ReadSdkPixels())) {
       if (const auto result = display_marker.Begin(graphics_device.Get()); FAILED(result)) return result;
       auto* buffer = backbuffers[index % backbuffers.size()].Get();
@@ -2492,7 +2497,10 @@ inline int RunNativeFactoryOwnershipCase() {
   return check_fullscreen(true, "recover a transient first fullscreen query at the same application transition") ? 0 : 1;
 }
 
-inline int RunPacedReceptionCase(UINT outputs, UINT physical_buffers, bool pace_output = true, bool software = false) {
+enum class SoftwarePressure { NONE, PRODUCER, DISPLAY_FENCE };
+
+inline int RunPacedReceptionCase(UINT outputs, UINT physical_buffers, bool pace_output = true,
+                                 SoftwarePressure pressure = SoftwarePressure::NONE) {
   namespace staged = backend::standalone_xefg_output;
   const auto check = [=](bool passed, const char* message) {
     std::printf("%s paced %ux/%u buffers: %s\n", passed ? "PASS" : "FAIL", outputs, physical_buffers, message);
@@ -2501,6 +2509,10 @@ inline int RunPacedReceptionCase(UINT outputs, UINT physical_buffers, bool pace_
   };
   Fixture fixture;
   fixture.simulate_interpolation = true;
+  const bool software = pressure != SoftwarePressure::NONE;
+  if (pressure == SoftwarePressure::DISPLAY_FENCE) {
+    fixture.first_held_display_read = outputs - 3;
+  }
   const bool legacy_pair = outputs == 2;
   fixture.backpressure_old_interpolation = !legacy_pair;
   if (legacy_pair) {
@@ -2590,10 +2602,12 @@ inline int RunPacedReceptionCase(UINT outputs, UINT physical_buffers, bool pace_
     return check(receiver->ReadPacingOwner() == backend::PacingOwner::UNCONFIRMED,
                  "an invalidated confirmation cannot republish the retired pair's owner") ? 0 : 1;
   }
-  if (outputs == 6) {
+  if (outputs == 6 || pressure == SoftwarePressure::DISPLAY_FENCE) {
     const UINT queued = 3 * outputs;
-    const auto release_producer = [](ID3D12Fence* fence) { fence->Signal(1); };
-    const std::unique_ptr<ID3D12Fence, decltype(release_producer)> producer_gate(fixture.block_old.Get(), release_producer);
+    const auto release_producer = [pressure](ID3D12Fence* fence) {
+      fence->Signal(pressure == SoftwarePressure::DISPLAY_FENCE ? 3 : 1);
+    };
+    std::unique_ptr<ID3D12Fence, decltype(release_producer)> producer_gate(fixture.block_old.Get(), release_producer);
     if (!check(receiver->HasWholeGroupCapacity(queued)
                    && SUCCEEDED(fixture.generation_queue->Wait(producer_gate.get(), 1)),
                "the full snapshot pool is available before holding the producer")) return 1;
@@ -2627,14 +2641,32 @@ inline int RunPacedReceptionCase(UINT outputs, UINT physical_buffers, bool pace_
     if (!check(admission.load() == (software ? S_OK : DXGI_ERROR_WAS_STILL_DRAWING) && producer_gate->GetCompletedValue() == 0
                    && receiver->AdmittedSequence() == first + queued && receiver->SubmittedSequence() == first
                    && fixture.presented.load() == 0 && !receiver->HasWholeGroupCapacity(1),
-               "18 snapshots are queued while the held producer has not signalled")) {
-      std::printf("6x admission receipt: result=0x%08lx admitted=%llu/%u physical=%u\n",
-                  static_cast<unsigned long>(admission.load()),
+               "the entire snapshot ring is queued while the held producer has not signalled")) {
+      std::printf("%ux admission receipt: result=0x%08lx admitted=%llu/%u physical=%u\n",
+                  outputs, static_cast<unsigned long>(admission.load()),
                   static_cast<unsigned long long>(receiver->AdmittedSequence() - first), queued, fixture.presented.load());
       return 1;
     }
 
-    if (software) {
+    if (pressure == SoftwarePressure::DISPLAY_FENCE) {
+      if (!check(SUCCEEDED(producer_gate->Signal(1))
+                     && Await([&] { return receiver->SubmittedSequence() == first + queued
+                         && receiver->CanResizeHostBaseNow() && receiver->HasWholeGroupCapacity(outputs - 2); })
+                     && !receiver->HasWholeGroupCapacity(outputs - 1),
+                 "the output worker is idle with partial snapshot room and two GPU read gates held")) return 1;
+      auto waiting = std::async(std::launch::async, [&] {
+        return receiver->ReadyForNextStagedSource(outputs, std::chrono::milliseconds(1));
+      });
+      const bool awaiting_group = waiting.wait_for(std::chrono::milliseconds(15)) == std::future_status::timeout;
+      const bool partial = SUCCEEDED(producer_gate->Signal(2))
+          && Await([&] { return receiver->HasWholeGroupCapacity(outputs - 1); }, std::chrono::milliseconds(80))
+          && !receiver->HasWholeGroupCapacity(outputs)
+          && waiting.wait_for(std::chrono::milliseconds(15)) == std::future_status::timeout;
+      const bool gpu_woke = SUCCEEDED(producer_gate->Signal(3))
+          && waiting.wait_for(std::chrono::milliseconds(95)) == std::future_status::ready;
+      if (!check(awaiting_group && partial && gpu_woke && waiting.get() && fixture.creations == 1,
+                 "the last GPU read wakes whole-group admission without another worker notification or a stall timeout")) return 1;
+    } else if (software) {
       constexpr auto blocking = std::chrono::milliseconds(1);
       if (!check(!receiver->ReadyForNextStagedSource(outputs, std::chrono::milliseconds(0)),
                  "a nonblocking source does not wait for a saturated snapshot ring")) return 1;
@@ -2644,11 +2676,12 @@ inline int RunPacedReceptionCase(UINT outputs, UINT physical_buffers, bool pace_
       if (!check(pending && SUCCEEDED(release) && waiting.get() && fixture.creations == 1,
                  "a blocking source waits for room and reuses the same software receiver")) return 1;
     }
-    if (!check(SUCCEEDED(producer_gate->Signal(1)) && drain_display(queued)
+    producer_gate.reset();
+    if (!check(drain_display(queued)
                    && Await([&] { return receiver->SubmittedSequence() == first + queued; })
                    && receiver->Failure() == S_OK && fixture.creations == 1,
-               "all 18 queued outputs drain to the original physical chain")) {
-      std::printf("6x drain receipt: physical=%u/%u submitted=%llu failure=0x%08lx\n", fixture.presented.load(), queued,
+               "all queued outputs drain to the original physical chain")) {
+      std::printf("%ux drain receipt: physical=%u/%u submitted=%llu failure=0x%08lx\n", outputs, fixture.presented.load(), queued,
                   static_cast<unsigned long long>(receiver->SubmittedSequence() - first),
                   static_cast<unsigned long>(receiver->Failure()));
       return 1;
@@ -2657,7 +2690,7 @@ inline int RunPacedReceptionCase(UINT outputs, UINT physical_buffers, bool pace_
     for (UINT index = 0; index < queued; ++index) {
       const auto output = ((index + 1) % outputs == 0 ? Output::NEW_SDK_BASE : Output::NEW_INTERPOLATION);
       if (!output_is(index, output, index + 1)) {
-        std::printf("6x FIFO mismatch at physical output %u of %u\n", index + 1, queued);
+        std::printf("%ux FIFO mismatch at physical output %u of %u\n", outputs, index + 1, queued);
         ordered = false;
       }
     }
@@ -3227,7 +3260,8 @@ inline int Run() {
   const int paced_3x = RunPacedReceptionCase(3, 2);
   const int paced_4x = RunPacedReceptionCase(4, 3);
   const int snapshot_saturation_6x = RunPacedReceptionCase(6, 3);
-  const int software_backpressure_6x = RunPacedReceptionCase(6, 3, true, true);
+  const int software_backpressure_6x = RunPacedReceptionCase(6, 3, true, SoftwarePressure::PRODUCER);
+  const int software_display_fence = RunPacedReceptionCase(4, 10, true, SoftwarePressure::DISPLAY_FENCE);
   const int snapshot_deadline = RunSnapshotDeadlineCase();
   const int early_guides = RunEarlyGuideOwnershipCase();
   const bool dx11_copy_order = RunDx11CopyOrderCase(CopyOrderPreference::OFF) == 0
@@ -3300,7 +3334,7 @@ inline int Run() {
           && capacity == 0 && pending_interpolation == 0 && physical_backpressure == 0
           && unresolved_status && confirmation_capacity == 0 && snapshot_saturation == 0 && staged_retry == 0
           && managed_dx11_retry == 0 && legacy_pair == 0
-          && snapshot_saturation_6x == 0 && software_backpressure_6x == 0 && hot_multiplier == 0
+          && snapshot_saturation_6x == 0 && software_backpressure_6x == 0 && software_display_fence == 0 && hot_multiplier == 0
           && base_acknowledgement == 0 && paced_3x == 0 && paced_4x == 0
           && in_place_multiplier == 0 && shared_cold_capacity == 0 && hot_profile_return == 0 && legacy_profile_first == 0
           && snapshot_deadline == 0

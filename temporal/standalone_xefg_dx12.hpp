@@ -1257,8 +1257,8 @@ class Window {
     const bool wait_for_confirmed_tail = wait_for_tail_at_interpolations != 0
         && wait_for_tail_at_interpolations == settings_.status.applied_interpolations;
     // DX11's SDK can still be handing back an already confirmed software
-    // group when the next blocking source arrives. This waits for callbacks
-    // only. GPU retirement and gate timing remain with the output worker.
+    // group when the next blocking source arrives. The same receiver can wait
+    // for its confirmed callbacks or for enough retired snapshots for the next group.
     constexpr auto dx11_software_tail_wait = std::chrono::milliseconds(4);
     auto tail_wait = std::chrono::milliseconds(0);
     if (wait_for_confirmed_tail) {

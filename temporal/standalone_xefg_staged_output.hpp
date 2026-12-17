@@ -10,6 +10,7 @@
 #include <array>
 #include <atomic>
 #include <climits>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -193,9 +194,7 @@ class StagedOutput {
       snapshot_wait_ = CreateThreadpoolWait(
           +[](PTP_CALLBACK_INSTANCE, void* owner, PTP_WAIT, TP_WAIT_RESULT) {
             auto& output = *static_cast<StagedOutput*>(owner);
-            std::unique_lock lock(output.mutex_);
-            output.snapshot_notification_value_ = 0;
-            output.RefreshCapacity();
+            output.CapacityFenceCompleted(&output.snapshot_notification_value_);
           }, this, nullptr);
       if (snapshot_wait_ == nullptr) return HRESULT_FROM_WIN32(GetLastError());
     }
@@ -210,9 +209,7 @@ class StagedOutput {
     capacity_wait_ = CreateThreadpoolWait(
         +[](PTP_CALLBACK_INSTANCE, void* owner, PTP_WAIT, TP_WAIT_RESULT) {
           auto& output = *static_cast<StagedOutput*>(owner);
-          std::unique_lock lock(output.mutex_);
-          output.notification_value_ = 0;
-          output.RefreshCapacity();
+          output.CapacityFenceCompleted(&output.notification_value_);
         }, this, nullptr);
     if (capacity_wait_ == nullptr) return HRESULT_FROM_WIN32(GetLastError());
     // Device removal must also wake DXGI waiters when the ring is full of
@@ -452,6 +449,17 @@ class StagedOutput {
       lock.unlock();
     }
     return room.available >= needed;
+  }
+
+  // A blocking source can need more slots than the single-slot DXGI waitable.
+  // Its synchronization objects outlive the staged fence callbacks.
+  void WatchSnapshotRoom(UINT needed, std::mutex* admission_mutex = nullptr,
+                         std::condition_variable* admission_changed = nullptr) noexcept {
+    std::unique_lock lock(mutex_);
+    snapshot_room_watch_ = {.needed = needed, .mutex = admission_mutex, .changed = admission_changed};
+    if (needed != 0) {
+      RefreshCapacity();
+    }
   }
 
   HRESULT WaitForSnapshot(UINT index, HANDLE deadline = nullptr) noexcept {
@@ -901,6 +909,12 @@ class StagedOutput {
     uint64_t next_read = UINT64_MAX;
   };
 
+  struct SnapshotRoomWatch {
+    UINT needed = 0;
+    std::mutex* mutex = nullptr;
+    std::condition_variable* changed = nullptr;
+  };
+
   struct Copy {
     ComPtr<ID3D12CommandAllocator> allocator;
     ComPtr<ID3D12Resource> snapshot;
@@ -1048,6 +1062,22 @@ class StagedOutput {
     return room;
   }
 
+  void CapacityFenceCompleted(uint64_t* notification_value) noexcept {
+    SnapshotRoomWatch watch;
+    {
+      std::unique_lock lock(mutex_);
+      *notification_value = 0;
+      RefreshCapacity();
+      watch = snapshot_room_watch_;
+    }
+    if (watch.changed != nullptr) {
+      // Serialize the notification with the receiver's predicate and sleep,
+      // without reversing the receiver-to-stage lock order.
+      std::lock_guard lock(*watch.mutex);
+      watch.changed->notify_all();
+    }
+  }
+
   void RefreshCapacity() noexcept {
     if (stopping_) return;
     const auto arm = [this](ID3D12Fence* fence, uint64_t value, PTP_WAIT wait, HANDLE event, uint64_t* pending) {
@@ -1061,21 +1091,18 @@ class StagedOutput {
       *pending = value;
     };
     if (snapshot_count_ != 0) {
-      // The receiver's waitable tracks snapshots. The physical chain applies
-      // its own maximum frame latency to actual physical submissions.
-      auto room = SnapshotCapacity();
-      if (FAILED(failure_)) return;
-      if (room.index != snapshot_count_) {
-        SetEvent(capacity_);
-        return;
+      // DXGI can accept one snapshot; an advancing source may need a whole batch.
+      const auto needed = (std::max)(1u, snapshot_room_watch_.needed);
+      auto room = SnapshotCapacity(needed);
+      if (room.available == 0 && SUCCEEDED(failure_)) {
+        ResetEvent(capacity_);
+        room = SnapshotCapacity(needed);
       }
-      ResetEvent(capacity_);
-      room = SnapshotCapacity();
       if (FAILED(failure_)) return;
-      if (room.index != snapshot_count_) {
+      if (room.available != 0) {
         SetEvent(capacity_);
-        return;
       }
+      if (room.available >= needed) return;
       // A cancelled write can retire independently of an older display read.
       arm(handoff_fence_.Get(), room.next_write, snapshot_wait_, snapshot_notify_, &snapshot_notification_value_);
       arm(fence_.Get(), room.next_read, capacity_wait_, notify_, &notification_value_);
@@ -1160,6 +1187,7 @@ class StagedOutput {
   uint64_t next_input_retire_ = 0;
   uint64_t handoff_submitted_ = 0;
   std::atomic_uint64_t allocation_bytes_ = 0;
+  SnapshotRoomWatch snapshot_room_watch_;
   uint64_t notification_value_ = 0;
   uint64_t snapshot_notification_value_ = 0;
   bool stopping_ = false;

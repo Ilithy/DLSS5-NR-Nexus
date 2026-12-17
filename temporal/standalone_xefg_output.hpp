@@ -1032,9 +1032,11 @@ class SwapChain final : public IDXGISwapChain4 {
       // game renders faster than the software-paced display. These pictures
       // already belong to this writer and can retire without another source.
       const auto wait_begin = OutputQpc();
+      staged_.WatchSnapshotRoom(outputs, &work_mutex_, &work_changed_);
       const auto ready = work_changed_.wait_for(lock, std::chrono::nanoseconds(SoftwareFlipQueue::STALL_NS), [&] {
         return !usable() || sequence_ != confirmed || staged_.SnapshotWritable(outputs);
       });
+      staged_.WatchSnapshotRoom(0);
       if (!ready || !usable() || sequence_ != confirmed) return unavailable("snapshot-drain");
       timing_->RecordSourceBackpressure(OutputQpc() - wait_begin);
       return true;
@@ -2586,6 +2588,9 @@ class SwapChain final : public IDXGISwapChain4 {
   const ComPtr<IDXGIFactory2> factory_;
   const ComPtr<ID3D12CommandQueue> producer_;
   const ComPtr<ID3D12CommandQueue> display_queue_;
+  // StagedOutput drains the fence callbacks which can wake this admission lock.
+  std::mutex work_mutex_;
+  std::condition_variable work_changed_;
   StagedOutput staged_;
   std::unique_ptr<SoftwareFlipQueue> software_;
   ComPtr<ID3D12CommandQueue> copy_order_ingress_;
@@ -2594,8 +2599,6 @@ class SwapChain final : public IDXGISwapChain4 {
   std::unique_ptr<void, decltype(&CloseHandle)> tail_deadline_{nullptr, &CloseHandle};
   std::unique_ptr<void, decltype(&CloseHandle)> relay_cancelled_{nullptr, &CloseHandle};
   std::shared_mutex present_mutex_;
-  std::mutex work_mutex_;
-  std::condition_variable work_changed_;
   RetainedCopy retained_copy_;  // Protected by the exclusive present lock.
   std::array<Output, std::max<UINT>(DXGI_MAX_SWAP_CHAIN_BUFFERS, StagedOutput::SNAPSHOT_CAPACITY)> jobs_;
   std::array<Timing::ConfirmedOutput, DXGI_MAX_SWAP_CHAIN_BUFFERS> confirmations_{};

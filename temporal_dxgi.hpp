@@ -833,7 +833,8 @@ class FrontendDx12 final : public IDXGISwapChain4 {
   HRESULT PresentFrame(UINT sync, UINT flags, const DXGI_PRESENT_PARAMETERS* parameters) {
 #if defined(NR_NEXUS_DEV_CONTROL)
     namespace trace = backend::xefg_stage_timing;
-    const auto trace_entry = (nvidia_vfg_output && trace::Enabled() ? trace::Qpc() : 0);
+    const auto trace_entry = (trace::Enabled() ? trace::Qpc() : 0);
+    uint64_t trace_slot_begin = 0, trace_slot_end = 0, trace_closed = 0, trace_resolved = 0;
 #endif
     std::unique_lock present_lock(present_mutex, std::defer_lock);
     if ((flags & DXGI_PRESENT_DO_NOT_WAIT) != 0) {
@@ -946,6 +947,11 @@ class FrontendDx12 final : public IDXGISwapChain4 {
         next_slot = first_slot;
       }
       auto& slot = slots[next_slot];
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (trace_entry != 0) {
+        trace_slot_begin = trace::Qpc();
+      }
+#endif
       CompleteHostGui(&slot.host_gui, true);
       for (const auto& wait : std::array{std::pair{fence.Get(), slot.value}, std::pair{slot.reader_fence.Get(), slot.reader_value}}) {
         if (wait.first == nullptr || wait.first->GetCompletedValue() >= wait.second) continue;
@@ -956,6 +962,11 @@ class FrontendDx12 final : public IDXGISwapChain4 {
         const auto wait_result = wait.first->SetEventOnCompletion(wait.second, nullptr);
         if (FAILED(wait_result)) return wait_result;
       }
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (trace_entry != 0) {
+        trace_slot_end = trace::Qpc();
+      }
+#endif
       unfenced_application.Reset();
       unfenced_physical.Reset();
       parameters_supplied = parameters != nullptr;
@@ -1084,6 +1095,11 @@ class FrontendDx12 final : public IDXGISwapChain4 {
           .color_state = (physical_buffer != nullptr ? D3D12_RESOURCE_STATE_PRESENT : D3D12_RESOURCE_STATE_COMMON), .producer_fence = fence.Get(),
           .producer_value = slot.value, .color_space = color_space, .enabled = false,
           .do_not_wait = (flags & DXGI_PRESENT_DO_NOT_WAIT) != 0, .complete_base = complete_base};
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (trace_entry != 0) {
+        trace_closed = trace::Qpc();
+      }
+#endif
       bool ready = false;
       {
         auto lease = lease_callbacks(&pending_callback_generation);
@@ -1091,6 +1107,11 @@ class FrontendDx12 final : public IDXGISwapChain4 {
           ready = lease.callbacks.prepare(&pending_source, &frame, lease.callbacks.context);
         }
       }
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (trace_entry != 0) {
+        trace_resolved = trace::Qpc();
+      }
+#endif
       if (nvidia_vfg_output) {
         frame.complete_base = complete_base;
         frame.final_color = complete_base;
@@ -1259,6 +1280,10 @@ class FrontendDx12 final : public IDXGISwapChain4 {
           TraceLoggingUInt64(trace_source_epoch, "SourceEpoch"),
           TraceLoggingUInt64(trace_source_sequence, "SourceSequence"),
           TraceLoggingUInt64(trace_entry, "EntryQpc"),
+          TraceLoggingUInt64(trace_slot_begin, "SlotBeginQpc"),
+          TraceLoggingUInt64(trace_slot_end, "SlotReadyQpc"),
+          TraceLoggingUInt64(trace_closed, "ClosedColorQpc"),
+          TraceLoggingUInt64(trace_resolved, "GuideResolvedQpc"),
           TraceLoggingUInt64(trace_owner_enter, "OwnerEnterQpc"),
           TraceLoggingUInt64(trace_owner_return, "OwnerReturnQpc"),
           TraceLoggingUInt64(trace::Qpc(), "ReturnQpc"),

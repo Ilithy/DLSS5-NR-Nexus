@@ -115,6 +115,7 @@ class DECLSPEC_UUID("e2d0ddf0-b3d8-4054-9abb-b37e088563c7") List final : public 
     }
     return original_->QueryInterface(iid, output);
   }
+  uint64_t RecordedLaunches() const noexcept { return counts_.launches; }
   ID3D12CommandList* UnwrapForSubmission(const Execution* owner, uint64_t& launches) const noexcept {
     if (execution_.get() == owner) launches += closed_launches_;
     return original_.Get();
@@ -685,18 +686,41 @@ class Adapter {
  public:
   bool Initialize(ID3D12Device* device, ID3D12CommandQueue* queue, const std::filesystem::path& fatbin_file,
                   NativeInterface native = nullptr) noexcept {
-    if (device_ != nullptr || queue_ != nullptr || device == nullptr || queue == nullptr) return false;
+    if (queue == nullptr || !InitializeDevice(device, fatbin_file, native)) return false;
+    queue_.Attach(new (std::nothrow) internal::Submission(queue, execution_));
+    if (queue_) return true;
+    Reset();
+    return false;
+  }
+
+  bool InitializeDevice(ID3D12Device* device, const std::filesystem::path& fatbin_file,
+                        NativeInterface native = nullptr) noexcept {
+    if (device_ != nullptr || device == nullptr) return false;
     try {
-      execution_ = std::make_shared<internal::Execution>();
-      execution_->native = native;
-      if (!execution_->kernels.Initialize(execution_->Resolve(device), fatbin_file)) return false;
-      device_.Attach(new internal::ComputeDevice(device, execution_));
-      queue_.Attach(new internal::Submission(queue, execution_));
+      auto execution = std::make_shared<internal::Execution>();
+      execution->native = native;
+      if (!execution->kernels.Initialize(execution->Resolve(device), fatbin_file)) return false;
+      device_.Attach(new internal::ComputeDevice(device, execution));
+      execution_ = std::move(execution);
       return true;
     } catch (const std::bad_alloc&) {
-      Reset();
       return false;
     }
+  }
+
+  // Intercept only the SDK recording. Closing, resetting and submitting the
+  // borrowed list still belong to its original owner.
+  template <class Record>
+  bool RecordOnBorrowedList(ID3D12GraphicsCommandList* list, Record&& record, uint64_t* launched) noexcept {
+    Microsoft::WRL::ComPtr<internal::List> view;
+    if (execution_ && list) {
+      view.Attach(new (std::nothrow) internal::List(list, execution_, nullptr));
+    }
+    const bool recorded = record(view ? view.Get() : list);
+    if (recorded && view && launched) {
+      *launched += view->RecordedLaunches();
+    }
+    return recorded;
   }
   ID3D12Device* Device() const noexcept { return device_.Get(); }
   ID3D12CommandQueue* Queue() const noexcept { return queue_.Get(); }

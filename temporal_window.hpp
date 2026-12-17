@@ -4280,8 +4280,11 @@ inline HRESULT CreateIndependentDxgi(
         if (!native_dlss) {
           const auto request = dlss_mfg_startup.load(std::memory_order_acquire).multiplier;
           RuntimeLock runtime_lock(runtime_mutex);
+          const auto tensor_asset = (standalone_xefg_tensor_core.load(std::memory_order_relaxed)
+              ? module->assets / L"xefg_cuda_layers.fatbin" : std::filesystem::path{});
           if (!fg::PinRuntimeCallback() || !native_game_xefg::Prepare(
-                  module->assets / INDEPENDENT_XEFG_DX12_DLL, module->assets / INDEPENDENT_XELL_DX12_DLL, request - 1)) {
+                  module->assets / INDEPENDENT_XEFG_DX12_DLL, module->assets / INDEPENDENT_XELL_DX12_DLL,
+                  tensor_asset, request - 1)) {
             return decline(Startup::MISSING_COMPONENTS);
           }
         }

@@ -6,6 +6,7 @@
 namespace native_game_xefg {
 namespace recording = temporal_backend::standalone_xefg::game_recording;
 namespace compatibility = temporal_backend::standalone_xefg::compatibility;
+namespace tensor = temporal_backend::standalone_xefg::tensor;
 namespace fg_ui_composition = temporal_backend::fg_ui_composition;
 using Microsoft::WRL::ComPtr;
 
@@ -14,8 +15,10 @@ inline HMODULE low_latency_image = nullptr;
 inline compatibility::Activation activation;
 inline bool active = false;
 inline uint32_t capacity = 0;
+inline std::filesystem::path tensor_asset;
 
-inline bool Prepare(const std::filesystem::path& source_fg, const std::filesystem::path& source_ll, uint32_t interpolations) {
+inline bool Prepare(const std::filesystem::path& source_fg, const std::filesystem::path& source_ll,
+                    std::filesystem::path acceleration_asset, uint32_t interpolations) {
   const auto target = compatibility::CapacityFor(interpolations);
   if (active) return interpolations <= capacity;
   if (image || low_latency_image || interpolations == 0) return false;
@@ -34,6 +37,7 @@ inline bool Prepare(const std::filesystem::path& source_fg, const std::filesyste
         : compatibility::MatchesImage(image, fg_path, compatibility::XEFG_IMAGE));
     if (admitted) {
       capacity = std::max(target, 1u);
+      tensor_asset = std::move(acceleration_asset);
       active = true;
       return true;
     }
@@ -57,6 +61,7 @@ struct Slot {
 };
 
 struct Session {
+  tensor::Adapter tensor_adapter;
   recording::Recorder model;
   std::shared_ptr<submission::RecordingStatus> model_recording;
   ComPtr<ID3D12Device> device;
@@ -67,6 +72,7 @@ struct Session {
   Slot* current = nullptr;
   Slot* previous = nullptr;
   uint64_t bases_prepared = 0, groups_recorded = 0, phases_recorded = 0, direct_composites = 0;
+  uint64_t tensor_recorded_launches = 0;
   uint32_t expected = 1;
   uint32_t total = 0;
   bool paired = false;
@@ -105,6 +111,11 @@ inline void Retire(std::unique_ptr<Session> session) {
             << " complete_groups_recorded=" << session->groups_recorded << " phases_recorded=" << session->phases_recorded
             << " direct_hud_composites=" << session->direct_composites
             << " source_slots=" << session->slots.size() << '/' << session->source_capacity;
+    if (!tensor_asset.empty()) {
+      const auto counts = session->tensor_adapter.Stats();
+      outcome << " tensor_recorded_launches=" << session->tensor_recorded_launches
+              << " tensor_matched_pipelines=" << counts.matched;
+    }
     LogPresent(reshade::log::level::info,outcome.str());
   }
   retiring.push_back(std::move(session));
@@ -131,14 +142,23 @@ inline void Shutdown() {
   low_latency_image = nullptr;
   image = nullptr;
   capacity = 0;
+  tensor_asset.clear();
   active = false;
   fg::xefg::ReleaseStandaloneImages();
 }
 
 inline bool EnsureImages(Session* state, const recording::Configuration& requested) {
   if (state->model.Ready()) return state->model.Format() == requested;
+  auto* model_device = state->device.Get();
+  if (!tensor_asset.empty() && state->tensor_adapter.InitializeDevice(model_device, tensor_asset,
+          +[](IUnknown* object) noexcept {
+            renodx::utils::directx::NativeFromReShadeProxy(&object);
+            return object;
+          })) {
+    model_device = state->tensor_adapter.Device();
+  }
   if (!state->model.Setup(image, capacity > 1 ? compatibility::State::ENABLED : compatibility::State::STOCK,
-                          capacity, state->device.Get(), requested)) return false;
+                          capacity, model_device, requested)) return false;
   for (uint32_t i = 0; i < requested.interpolations; ++i) {
     ID3D12Resource* data = nullptr;
     if (!CreateScratchTexture(state->device.Get(), requested.width, requested.height, requested.format,
@@ -598,7 +618,9 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
   submission::TrackUse(list,&previous);
   std::array<ID3D12Resource*,5> images{};
   for (uint32_t i=0; i<count; ++i) images[i]=s.generated[i].Get();
-  if (!s.model.Record(list,previous.input,current.input,std::span(images.data(),count),phase-1)) {
+  if (!s.tensor_adapter.RecordOnBorrowedList(list, [&](ID3D12GraphicsCommandList* target) noexcept {
+        return s.model.Record(target, previous.input, current.input, std::span(images.data(), count), phase - 1);
+      }, &s.tensor_recorded_launches)) {
     ExplainAdmission("Intel recording failed at an admitted phase");
     s.invalid=true;
     s.skip_generation=true;

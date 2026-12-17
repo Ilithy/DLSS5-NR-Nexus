@@ -397,6 +397,9 @@ struct Fixture : cases::Mock {
       fixture.physical_desc.Flags = flags;
       return fixture.AllocateBackbuffers();
     });
+    proxy.Set(16, +[](Com*, DXGI_FRAME_STATISTICS*) -> HRESULT {
+      return DXGI_ERROR_FRAME_STATISTICS_DISJOINT;
+    });
     proxy.Set(18, +[](Com* object, DXGI_SWAP_CHAIN_DESC1* desc) -> HRESULT {
       *desc = Get(object).physical_desc;
       return S_OK;
@@ -410,6 +413,10 @@ struct Fixture : cases::Mock {
         }
       }
       return Get(object).RecordPhysical(interval, flags, output);
+    });
+    proxy.Set(32, +[](Com* object, UINT* latency) -> HRESULT {
+      *latency = Get(object).physical_desc.BufferCount - 1;
+      return S_OK;
     });
     proxy.Set(36, +[](Com* object) -> UINT {
       const auto& fixture = Get(object);

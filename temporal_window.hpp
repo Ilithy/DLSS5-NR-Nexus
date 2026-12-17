@@ -3938,7 +3938,11 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
           .streamline_presentation = dlss_mfg || (fg::input::route.Selected() != fg::input::Source::DLSS_G
               && standalone_xefg_streamline.load(std::memory_order_relaxed)),
           .require_streamline = dlss_mfg,
-          .queue_after_game_render = dlss_mfg && native_render_queue};
+          // Native FG already owns a queued render interval. Let the
+          // intermediate XeFG producer wait on the captured source's fence
+          // instead of inheriting later work queued on the game's renderer.
+          .queue_after_game_render = dlss_mfg && native_render_queue
+              && fg::input::route.Selected() != fg::input::Source::DLSS_G};
     if (dlss_mfg) {
       if (!managed_handoff || !bind_application_latency) return WindowResult::INVALID_INPUT;
       options.read_output_fps = nullptr;

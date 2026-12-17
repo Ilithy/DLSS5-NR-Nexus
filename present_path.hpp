@@ -7382,6 +7382,10 @@ inline void CancelLateBridgePresent(reshade::api::swapchain* swapchain,
   });
 }
 
+namespace borrowed_mfg_game {
+inline bool OwnsEarlyColor(const output_framerate::OutputIdentity&, int64_t) noexcept;
+}  // namespace borrowed_mfg_game
+
 enum class OrdinaryPresentColorTurn : uint8_t {
   PRESENT,
   AFTER_PRODUCERS,
@@ -7902,7 +7906,7 @@ inline void RunPresentPath(
     if (stream.native_route_id == 0) {
       stream.native_route_id = ++native_route_serial;
     }
-    InvalidatePresentBaseFrames(&stream);
+    if (!borrowed_mfg_game::OwnsEarlyColor(output, now_ns)) InvalidatePresentBaseFrames(&stream);
     if (screenshot::WantsFinalPresent()) {
       screenshot::internal::requires_passthrough_frame.store(true, std::memory_order_release);
       RejectNativeFgFinalComparison();

@@ -70,6 +70,8 @@ inline thread_local Current current;
 inline std::atomic<const NVSDK_NGX_Handle*> edited_handle{nullptr};
 inline std::atomic_int edited_slot{-1};
 inline std::atomic_uint64_t accepted_output{0}, accepted_generation{0}, accepted_ns{0};
+inline std::atomic_uint64_t early_output{0}, early_generation{0};
+inline std::atomic_int64_t early_color_ns{0};
 
 inline void RegisterWindow(HWND window, ID3D12CommandQueue* queue) {
   if (window == nullptr || queue == nullptr) return;
@@ -145,6 +147,13 @@ inline bool ActiveModel(const output_framerate::OutputIdentity& output, int64_t 
   return last > 0 && now >= last && now - last < 750'000'000
       && accepted_output.load(std::memory_order_relaxed) == output.swapchain
       && accepted_generation.load(std::memory_order_relaxed) == output.generation;
+}
+
+inline bool OwnsEarlyColor(const output_framerate::OutputIdentity& output, int64_t now) noexcept {
+  const auto written = early_color_ns.load(std::memory_order_acquire);
+  return written > 0 && now >= written && now - written < 750'000'000
+      && early_output.load(std::memory_order_relaxed) == output.swapchain
+      && early_generation.load(std::memory_order_relaxed) == output.generation;
 }
 
 inline ID3D12Resource* ImageForRead(ID3D12GraphicsCommandList* list, uint32_t phase_index, void* payload) noexcept {
@@ -315,9 +324,15 @@ inline bool Begin(const fg::native_options::GameMfgSource& source, UINT flags) n
       nr_passes = WriteBorrowedGameMfgPresent(host);
       // Keep the standard game-owned NR route when early exact writeback
       // missed; do not read or publish unedited FG color as an NR result.
-      if (nr_passes == 0) return false;
+      if (nr_passes == 0) {
+        early_color_ns.store(0, std::memory_order_release);
+        return false;
+      }
       edited_slot.store(slot, std::memory_order_relaxed);
       edited_handle.store(handle, std::memory_order_release);
+      early_output.store(source.output.swapchain, std::memory_order_relaxed);
+      early_generation.store(source.output.generation, std::memory_order_relaxed);
+      early_color_ns.store(SteadyNowNs(), std::memory_order_release);
     }
     owner->nr_passes = nr_passes;
     const auto resource = [](const native_fg_input::Image& value) -> sdk::Resource {

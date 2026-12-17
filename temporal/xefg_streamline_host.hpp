@@ -260,19 +260,10 @@ class Host {
     return CreateOutput(factory, queue, window, description, fullscreen, restrict_output, output);
   }
 
-  // For sources without an application token, start at the prior Present.
+  // Called at the end of the previous source Present, before the game can
+  // sample the next input. Never hold the writer's queue lock across Sleep.
   HRESULT BeginFrame(uint64_t epoch, uint64_t sequence, bool before_input = true) noexcept {
-    return BeginInterval(epoch, sequence, before_input, std::nullopt);
-  }
-
-  HRESULT BeginGameInput(uint32_t token) noexcept {
-    return BeginInterval(0, 0, true, token);
-  }
-
- private:
-  HRESULT BeginInterval(uint64_t epoch, uint64_t sequence, bool before_input,
-                        std::optional<uint32_t> game_token) noexcept {
-    if (!game_token && (epoch == 0 || sequence == 0)) return E_INVALIDARG;
+    if (epoch == 0 || sequence == 0) return E_INVALIDARG;
     std::shared_lock lifetime(lifetime_, std::try_to_lock);
     if (!lifetime || !initialized_) return S_FALSE;
     Interval* interval = nullptr;
@@ -281,26 +272,16 @@ class Host {
       // A speculative start left over from the previous writer cannot
       // reclaim Reflex. A confirmed source can start its own interval.
       if (before_input && !reflex_enabled_) return S_FALSE;
-      if (game_token) {
-        if (!game_reflex_ || !sl_game::transferable_reflex.load(std::memory_order_acquire)) return S_FALSE;
-      } else {
-        if (before_input && game_input_clock_ && sl_game::transferable_reflex.load(std::memory_order_acquire)) {
-          return S_FALSE;
-        }
-        if (presented_epoch_ == epoch && presented_sequence_ == sequence) return S_FALSE;
-      }
+      if (presented_epoch_ == epoch && presented_sequence_ == sequence) return S_FALSE;
       for (const auto& pending : intervals_) {
-        if (game_token ? pending.game_token != game_token : (pending.epoch != epoch || pending.sequence != sequence)) {
-          continue;
-        }
+        if (pending.epoch != epoch || pending.sequence != sequence) continue;
         if (!pending.busy && pending.simulation_start != sl::Result::eOk) return E_FAIL;
-        return (game_token && !pending.busy ? S_OK : S_FALSE);
+        return S_FALSE;
       }
       if (intervals_[next_slot_].busy) return S_FALSE;
       if (SetReflex(true) != sl::Result::eOk) return E_FAIL;
       if (ReserveInterval(epoch, sequence, &interval) != sl::Result::eOk) return E_FAIL;
       interval->before_input = before_input;
-      interval->game_token = game_token;
     }
     const auto result = StartInterval(interval);
     std::lock_guard lock(intervals_mutex_);
@@ -308,14 +289,12 @@ class Host {
     // Only a failed Sleep can be retried. Once paced, keep even a rejected
     // SimulationStart for the confirmed source and its physical writer.
     if (!interval->simulation_start.has_value()) *interval = {};
-    if (game_token && result == sl::Result::eOk) game_input_clock_ = true;
     return (result == sl::Result::eOk ? S_OK : E_FAIL);
   }
 
- public:
-  // The source and the game's input can run on different threads. Only
-  // the token actually carried by these guides can adopt an early interval.
-  HRESULT BeginSubmit(uint64_t epoch, uint64_t sequence, std::optional<uint32_t> game_token = std::nullopt) noexcept {
+  // Only a previously started source owns an interval here. Publish both
+  // markers together so the writer cannot claim a half-started submission.
+  HRESULT BeginSubmit(uint64_t epoch, uint64_t sequence) noexcept {
     if (epoch == 0 || sequence == 0) return E_INVALIDARG;
     std::shared_lock lifetime(lifetime_, std::try_to_lock);
     if (!lifetime || !initialized_) return S_FALSE;
@@ -324,14 +303,6 @@ class Host {
       if (pending.epoch != epoch || pending.sequence != sequence) continue;
       if (pending.busy) return S_FALSE;
       if (pending.simulation_start != sl::Result::eOk) return E_FAIL;
-      return StartSubmit(&pending);
-    }
-    if (!game_token) return S_FALSE;
-    for (auto& pending : intervals_) {
-      if (pending.game_token != game_token || pending.epoch != 0 || pending.busy) continue;
-      if (pending.simulation_start != sl::Result::eOk) return E_FAIL;
-      pending.epoch = epoch;
-      pending.sequence = sequence;
       return StartSubmit(&pending);
     }
     return S_FALSE;
@@ -649,7 +620,6 @@ class Host {
     reflex_enabled_ = resources_in_use_ = false;
     index_ = next_slot_ = 0;
     intervals_ = {};
-    game_input_clock_ = false;
     presented_epoch_ = presented_sequence_ = 0;
     reserved_ = false;
     game_interposer_.store(false, std::memory_order_release);
@@ -716,9 +686,8 @@ class Host {
       if (!Check("slFreeResources", free_resources_(sl::kFeatureDLSS_G, viewport_))) return E_FAIL;
       resources_in_use_ = false;
     }
-    std::lock_guard lock(intervals_mutex_);
-    game_input_clock_ = false;
     if (!reflex_enabled_) return S_OK;
+    std::lock_guard lock(intervals_mutex_);
     for (auto& interval : intervals_) {
       if (!interval.busy) interval = {};
     }
@@ -733,7 +702,6 @@ class Host {
     sl::FrameToken* token = nullptr;
     bool busy = false;
     bool before_input = false;
-    std::optional<uint32_t> game_token;
     std::optional<sl::Result> simulation_start;
     bool simulation_ended = false;
     sl::Result submit_result = sl::Result::eOk;
@@ -765,7 +733,7 @@ class Host {
 #if defined(NR_NEXUS_DEV_CONTROL)
     interval->sleep_begin_qpc = static_cast<int64_t>(xefg_stage_timing::Qpc());
 #endif
-    const auto result = interval->game_token.has_value() ? sl::Result::eOk : sleep_(*interval->token);
+    const auto result = sleep_(*interval->token);
 #if defined(NR_NEXUS_DEV_CONTROL)
     interval->sleep_end_qpc = static_cast<int64_t>(xefg_stage_timing::Qpc());
 #endif
@@ -805,7 +773,6 @@ class Host {
   static inline std::atomic_bool owned_{false};
   static inline std::atomic_bool game_interposer_{false};
   bool game_reflex_ = false, boost_ = false;
-  bool game_input_clock_ = false;  // intervals_mutex_; cleared with the token ring.
   uint32_t limit_us_ = 0;
   static inline std::atomic<ID3D12Device*> ngx_device_{nullptr};
   HMODULE module_ = nullptr;

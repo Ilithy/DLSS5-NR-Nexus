@@ -243,7 +243,6 @@ static sl::Result HookedGameReflexOptions(const sl::ReflexOptions& options) {
     result = reflex_sleep.options(options);
   }
   if (result == sl::Result::eOk) {
-    temporal_backend::sl_game::transferable_reflex.store(transferable, std::memory_order_release);
     temporal_backend::sl_game::game_limit_us.store(options.frameLimitUs, std::memory_order_release);
     temporal_backend::sl_game::game_boost.store(options.mode == sl::ReflexMode::eLowLatencyWithBoost, std::memory_order_release);
     if (transferable) {
@@ -269,21 +268,16 @@ static sl::Result HookedGameReflexSleep(const sl::FrameToken& frame) {
   std::lock_guard lock(reflex_sleep.mutex);
   const auto token = static_cast<uint32_t>(frame);
   if (temporal_backend::sl_game::output_reflex.load(std::memory_order_acquire)) {
-    // A live converted source keeps the application's Reflex Sleep. The
-    // private presentation token joins that input without a second Sleep.
-    const auto wait = (!stopped.load(std::memory_order_acquire) && reflex_sleep.requested
-        ? native_reflex::target.Sleep(token, nullptr) : WaitResult::ORIGINAL);
-    const auto result = (wait == WaitResult::TRANSFERRED ? reflex_sleep.sleep(frame) : sl::Result::eOk);
+    // The physical writer starts the next interval before returning from
+    // Present. The game's own PCL markers continue to identify its input.
 #if defined(NR_NEXUS_DEV_CONTROL)
     namespace trace = temporal_backend::xefg_stage_timing;
     if (trace::Enabled()) {
       TraceLoggingWrite(trace::Provider(), "NativeFgOutputReflex", TraceLoggingLevel(5),
-          TraceLoggingUInt32(token, "FrameToken"),
-          TraceLoggingBool(wait == WaitResult::TRANSFERRED, "StartedAtGameInput"),
-          TraceLoggingInt32(static_cast<int32_t>(result), "ReflexResult"));
+          TraceLoggingUInt32(token, "FrameToken"));
     }
 #endif
-    return result;
+    return sl::Result::eOk;
   }
   const auto wait = !stopped.load(std::memory_order_acquire) && reflex_sleep.options != nullptr && reflex_sleep.requested
                       ? native_reflex::target.Sleep(token, &YieldReflexSleep) : WaitResult::ORIGINAL;

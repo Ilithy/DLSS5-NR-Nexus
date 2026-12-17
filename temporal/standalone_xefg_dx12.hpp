@@ -442,7 +442,6 @@ struct Frame {
   std::optional<DepthPolicy> shared_depth_policy;
   std::optional<float> relative_depth_device_scale;
   std::shared_ptr<const EarlyGuides> early_guides;
-  std::optional<uint32_t> game_reflex_token;
 #if defined(NR_NEXUS_DEV_CONTROL)
   uint64_t estimate_reference_sequence = 0;
 #endif
@@ -1550,7 +1549,7 @@ class Window {
                        .color_version = frame.color_version, .present_id = frame.present_id};
       // The application has handed us its rendered source. Mark our submit
       // before queuing ingress and XeFG work, not after the last SDK callback.
-      output_timing_->streamline->BeginSubmit(frame.source_epoch, frame.source_sequence, frame.game_reflex_token);
+      output_timing_->streamline->BeginSubmit(frame.source_epoch, frame.source_sequence);
       // XeFG submits its own latency markers inside its SDK Present, even
       // when SL owns the display. Match the Intel source ID, not the SL
       // token, and never run a second input wait.

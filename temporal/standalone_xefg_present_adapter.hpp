@@ -1419,7 +1419,6 @@ inline WindowResult Prepare(void* context, const WindowFrameDx12* frame, WindowR
       return WindowResult::FAILED;
     }
     auto native = BuildGuidedFrame(frame, inputs, application, owner.next_present_id, owner.status, configuration_matches);
-    native.game_reflex_token = reflex_token;
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (xefg_stage_timing::Enabled()) {
       TraceLoggingWrite(xefg_stage_timing::Provider(), "StandaloneXeFGCameraDecision", TraceLoggingLevel(5),
@@ -1989,18 +1988,6 @@ inline fg::native_reflex::WaitResult TransferReflexSleep(void* context, const fg
                                                           uint32_t token, fg::native_reflex::Yield yield) noexcept {
   using fg::native_reflex::WaitResult;
   auto& owner = *static_cast<Owner*>(context);
-  if (yield == nullptr) {
-    std::shared_ptr<sdk::streamline::Session> session;
-    {
-      std::shared_lock lock(owner.mutex, std::try_to_lock);
-      if (!lock.owns_lock() || owner.reflex_input != lease || owner.window == nullptr
-          || (owner.handoff != nullptr && owner.handoff->base_active)
-          || !owner.window->UsesStreamlineOutput()) return WaitResult::ORIGINAL;
-      session = owner.options.streamline_session;
-    }
-    // The game input must not hold the presentation owner's lock while pacing.
-    return session != nullptr && session->BeginGameInput(token) == S_OK ? WaitResult::TRANSFERRED : WaitResult::ORIGINAL;
-  }
   std::unique_lock lock(owner.mutex, std::try_to_lock);
   if (!lock.owns_lock() || owner.reflex_input != lease || owner.window == nullptr || owner.pending
       || owner.deferred.has_value() || owner.prepare_failure.has_value()

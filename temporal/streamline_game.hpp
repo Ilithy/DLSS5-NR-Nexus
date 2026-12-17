@@ -66,7 +66,6 @@ inline std::atomic<std::shared_ptr<const Bindings>> game;
 // game's Reflex Sleep is not visible on that clock, even on the same GPU.
 // Preserve the game limiter and Boost when the output host takes the wait.
 inline std::atomic_bool output_reflex{false};
-inline std::atomic_bool transferable_reflex{false};
 inline std::atomic_uint32_t game_limit_us{0};
 inline std::atomic_bool game_boost{false};
 

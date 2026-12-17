@@ -4172,6 +4172,25 @@ inline uint32_t ComposePresentPreFg(ID3D12GraphicsCommandList* command_list,
   // every later frame on the fallback while other sets are free.
   if (set == kPresentPreFgComposeSets) return kPreFgComposeBusy;
   const uint32_t serial = ++compose.serial;
+  ID3D12Resource* dispatch_output = compose.output;
+  if (generated && mode != 2 && generated->state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
+    const auto target = generated->image->GetDesc();
+    const auto target_id = renodx::utils::directx::NativeIdentity(generated->image);
+    ID3D12Resource* const inputs[]{backbuffer,hudless,enhanced_hudless,ui};
+    if (target.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && target.DepthOrArraySize == 1 && target.MipLevels == 1 && target.SampleDesc.Count == 1
+        && target.Width == back_desc.Width && target.Height == back_desc.Height
+        && target.Format == CodecViewFormat(format)
+        && (target.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+        && std::ranges::none_of(inputs,[&](ID3D12Resource* input) {
+          return input && renodx::utils::directx::NativeIdentity(input) == target_id;
+        })) {
+      // The same typed format is already supported by the composition
+      // scratch UAV. Exact alpha can write into NGX's destination directly;
+      // keep the old scratch/copy for aliases and incompatible destinations.
+      dispatch_output = generated->image;
+    }
+  }
   if (screenshot::PreFgCaptureMatches(present_prefg_target.service_serial)) {
     screenshot::AppendPreFgMeta(present_prefg_target.service_serial,
         "compose.original_bb_alias=original_bb\ncompose.original_hl_alias=original_hl\n"
@@ -4191,7 +4210,7 @@ inline uint32_t ComposePresentPreFg(ID3D12GraphicsCommandList* command_list,
   submission::TrackUse(command_list, &compose.slot_mode[set]);
   for (const void* object :
        {static_cast<const void*>(compose.heap),
-        static_cast<const void*>(compose.output),
+        static_cast<const void*>(dispatch_output),
         static_cast<const void*>(compose.stats),
         static_cast<const void*>(compose.zero),
         static_cast<const void*>(compose.readback)}) {
@@ -4218,7 +4237,7 @@ inline uint32_t ComposePresentPreFg(ID3D12GraphicsCommandList* command_list,
   D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
   uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
   uav.Format = CodecViewFormat(format);
-  device->CreateUnorderedAccessView(compose.output, nullptr, &uav,
+  device->CreateUnorderedAccessView(dispatch_output, nullptr, &uav,
                                     DescriptorHeapSlot(cpu_start, base + 4, compose.descriptor_size));
   uav = {};
   uav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
@@ -4302,6 +4321,10 @@ inline uint32_t ComposePresentPreFg(ID3D12GraphicsCommandList* command_list,
 
   if (mode == 2 && !compose.one_pass) {
     return compose.exceeded ? kPreFgTwoPassHudShare : kPreFgUnmeasured;
+  }
+  if (dispatch_output != compose.output) {
+    UavBarrier(command_list,dispatch_output);
+    return 0;
   }
   Transition(command_list, compose.output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
              D3D12_RESOURCE_STATE_COPY_SOURCE);

@@ -2370,12 +2370,12 @@ class SwapChain final : public IDXGISwapChain4 {
                 const bool disabled = confirmed_batch.first <= streamline_disabled_through_;
                 const UINT count = disabled ? 0u : (ingress_base ? 1u : generated_count);
                 if (phase_only) {
-                  uint64_t issued_value = 0;
+                  uint64_t issued_value = (ingress_base != nullptr ? staged_.PendingSnapshotWrite(*item.snapshot) : 0);
                   for (UINT i = 0; i < generated_count; ++i) {
                     issued_value = (std::max)(issued_value, staged_.PendingSnapshotWrite(generated[i]));
                   }
                   result = streamline->AcceptPhases(disabled ? nullptr : confirmation.inputs.get(),
-                      std::span(images.data(), disabled ? 0u : generated_count),
+                      std::span(images.data(), count),
                       staged_.SnapshotWriteFence(), issued_value, &delivered);
                 } else {
                   result = streamline->Present(physical_.Get(), item.interval, flags,
@@ -2534,7 +2534,10 @@ class SwapChain final : public IDXGISwapChain4 {
           staged_.ReleaseSnapshot(generated[i], transfer.fence_value,
               phase_only ? delivered.host.input_fence.Get() : nullptr, phase_only ? delivered.host.input_value : 0);
         }
-        staged_.ReleaseSnapshot(*item.snapshot, transfer.fence_value);
+        const bool retained_input_phase = phase_only && ingress_base != nullptr;
+        staged_.ReleaseSnapshot(*item.snapshot, transfer.fence_value,
+            retained_input_phase ? delivered.host.input_fence.Get() : nullptr,
+            retained_input_phase ? delivered.host.input_value : 0);
         confirmed_pacing.Sent(confirmed_batch, confirmed_position, entry, result == S_OK);
       } else {
         timing_->Sent(item.arrival, entry, result == S_OK, backpressured);

@@ -886,33 +886,14 @@ inline WindowResult Create(const CreateWindowDx12* info, const Options& options,
         if (native_queue != nullptr && native_queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT) {
           native_queue = nullptr;
         }
-        if (native_queue != nullptr && options.streamline_session != nullptr
-            && options.streamline_session->UsesOrderedSnapshotQueue()) {
-          D3D12_FEATURE_DATA_COMMAND_QUEUE_PRIORITY feature{
-              .CommandListType = D3D12_COMMAND_LIST_TYPE_DIRECT,
-              .Priority = D3D12_COMMAND_QUEUE_PRIORITY_HIGH,
-          };
-          if (SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_COMMAND_QUEUE_PRIORITY, &feature, sizeof(feature)))
-              && feature.PriorityForTypeIsSupported) {
-            // Run an older source's already-ready XeFG work ahead of a
-            // newer game render. The ingress fence still orders its input.
-            const D3D12_COMMAND_QUEUE_DESC description{
-                .Type = D3D12_COMMAND_LIST_TYPE_DIRECT,
-                .Priority = D3D12_COMMAND_QUEUE_PRIORITY_HIGH,
-                .NodeMask = native_queue->GetDesc().NodeMask,
-            };
-            if (FAILED(device->CreateCommandQueue(&description, IID_PPV_ARGS(&fg_queue)))) fg_queue.Reset();
-          }
-        }
-        if (fg_queue == nullptr) {
-          if (options.queue_after_game_render && native_queue != nullptr) {
-            // Keep the first phase behind this source's edits and ahead
-            // of the next render when no priority producer is available.
-            fg_queue = native_queue;
-          } else {
-            const D3D12_COMMAND_QUEUE_DESC description{.Type = D3D12_COMMAND_LIST_TYPE_DIRECT};
-            if (FAILED(device->CreateCommandQueue(&description, IID_PPV_ARGS(&fg_queue)))) fg_queue.Reset();
-          }
+        if (options.queue_after_game_render && native_queue != nullptr) {
+          // On a real D3D12 render queue, Intel's first phase must follow
+          // this source's edits before the next source's render work.
+          // The actual Streamline Present remains on its own queue.
+          fg_queue = native_queue;
+        } else {
+          const D3D12_COMMAND_QUEUE_DESC description{.Type = D3D12_COMMAND_LIST_TYPE_DIRECT};
+          if (FAILED(device->CreateCommandQueue(&description, IID_PPV_ARGS(&fg_queue)))) fg_queue.Reset();
         }
         if (fg_queue != nullptr) {
           owner->handoff = std::make_unique<Handoff>();

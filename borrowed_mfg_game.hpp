@@ -27,6 +27,7 @@ struct Output {
   bool depth_inverted = false;
   bool motion_jittered = false;
   bool initialization_failed = false;
+  bool reserved_images = false;
   uint8_t nr_passes = 0;
 
   void PruneReads() {
@@ -39,7 +40,9 @@ struct Output {
     PruneReads();
     if (std::ranges::any_of(readers, [](const auto& read) { return read != nullptr; })) return false;
     provider.reset();
-    return producer == nullptr || producer->Close() >= 0;
+    if (producer != nullptr && producer->Close() < 0) return false;
+    if (std::exchange(reserved_images, false)) ReleaseRestoredStandaloneXeFGImages();
+    return true;
   }
 };
 
@@ -252,25 +255,40 @@ inline bool Begin(const fg::native_options::GameMfgSource& source, UINT flags) n
         module = temporal_backend::client::modules.current;
       }
       if (!module) return false;
-      const sdk::RuntimePaths paths{.frame_generation = module->assets / INDEPENDENT_XEFG_DX12_DLL,
-          .low_latency = module->assets / INDEPENDENT_XELL_DX12_DLL, .admit = &fg::xefg::AdmitStandaloneImages,
+      const sdk::RuntimePaths paths{
+          .frame_generation = (module->assets / INDEPENDENT_XEFG_DX12_DLL).lexically_normal().make_preferred(),
+          .low_latency = (module->assets / INDEPENDENT_XELL_DX12_DLL).lexically_normal().make_preferred(),
+          .admit = &fg::xefg::AdmitStandaloneImages,
+          .report_failure = +[](const char* stage, int32_t status, HMODULE, HMODULE) noexcept {
+            GuardHook([&] { Log(reshade::log::level::warning, std::string("Borrowed game MFG: XeSS runtime ")
+                + stage + " result=" + std::to_string(status)); });
+          },
           .tensor_fatbin = standalone_xefg_tensor_core.load() ? module->assets / L"xefg_cuda_layers.fatbin" : std::filesystem::path{}};
+      NR_BORROWED_PHASE("intel_runtime_reservation_unavailable");
+      if (!fg::PinRuntimeCallback()
+          || !fg::xefg::ReserveStandaloneImages(paths.frame_generation.c_str(), paths.low_latency.c_str())) return false;
+      owner->reserved_images = true;
       NR_BORROWED_PHASE("intel_runtime_unavailable");
       auto runtime = sdk::Runtime::Load(paths, sdk::compatibility::CapacityFor((std::max)(2u, *chosen - 1)));
       if (!runtime) {
         owner->initialization_failed = true;
+        owner->Close();
         return false;
       }
       NR_BORROWED_PHASE("scratch_receiver_rejected");
       auto producer = std::make_unique<phase::Producer>();
+      sdk::InitializationCapacity capacity;
       const auto initialized = producer->Initialize({.runtime = std::move(runtime), .queue = owner->queue.Get(),
           .factory = factory.Get(), .window = window, .description = desc, .color_space = color_space,
           .maximum_interpolations = *chosen - 1, .inverted_depth = params.inverted, .motion_contains_jitter = params.jittered,
           .ui_mode = XEFG_SWAPCHAIN_UI_MODE_AUTO, .settings = {.interpolations = *chosen - 1},
           .device_identity = +[](IUnknown* object) noexcept -> const void* { return renodx::utils::directx::NativeIdentity(object); },
           .device_depth_shader = {static_cast<const std::byte*>(kStandaloneSdkDepthShader.data), kStandaloneSdkDepthShader.size},
-          .tensor_acceleration = standalone_xefg_tensor_core.load()});
+          .tensor_acceleration = standalone_xefg_tensor_core.load()}, &capacity);
       if (initialized < 0) {
+        Log(reshade::log::level::warning, "Borrowed game MFG: XeSS producer initialization "
+            + std::to_string(initialized) + "; factory=" + std::to_string(capacity.retained_factory.factory_hr)
+            + "; swapchain=" + std::to_string(capacity.swap_chain_result.value_or(initialized)));
         owner->initialization_failed = true;
         owner->producer = std::move(producer);
         return false;

@@ -2734,40 +2734,6 @@ inline std::optional<temporal_backend::OutputLimitStatus> ReadIndependentOutputL
   return {};
 }
 
-inline bool SealIndependentXeFGDeferredSource(
-    const temporal_dxgi::Dx12SourceFrame* source, const temporal_backend::WindowReceiptDx12* receipt) noexcept {
-  bool sealed = false;
-  GuardHook([&] {
-    RuntimeLock lock(runtime_mutex);
-    const auto frontend = reinterpret_cast<uintptr_t>(source->application);
-    const auto it = std::ranges::find_if(present_streams, [frontend](const auto& candidate) {
-      return candidate.second.temporal_registered_frontend == frontend;
-    });
-    if (it == present_streams.end()) return;
-    auto& stream = it->second;
-    const auto& frame = stream.temporal_source.pair.current.source;
-    if (stream.temporal_epoch != receipt->source_epoch || frame.sequence != receipt->source_sequence
-        || stream.deferred_fg_receipt.sequence != 0) return;
-    auto& native = stream.native_input;
-    std::optional<fg::input::Source> input;
-    if (fg::input::route.Selected() == fg::input::Source::NEXUS) {
-      input = fg::input::Source::NEXUS;
-    } else if (native.Matches(frontend, receipt->source_epoch, receipt->source_sequence)) {
-      input = native.lease.source;
-      const temporal_backend::client::GuideSubmission::ReadPoint read{receipt->first_read_fence, receipt->first_read_value};
-      native.hudless.MarkRead(read);
-      native.edited_hudless.MarkRead(read);
-      native.edited_ui.MarkRead(read);
-      native.ui.MarkRead(read);
-    }
-    stream.deferred_fg_receipt = {.buffer_generation = source->buffer_generation, .epoch = receipt->source_epoch,
-        .sequence = receipt->source_sequence, .color_version = receipt->color_version, .consumed_input = input,
-        .motion = std::exchange(stream.prepared_fg_motion, {})};
-    sealed = true;
-  });
-  return sealed;
-}
-
 inline void PublishIndependentWindowFrame(uintptr_t frontend, uint64_t buffer_generation,
     const temporal_backend::WindowReceiptDx12& receipt, HRESULT result,
     std::optional<uint64_t> submitted_id, double displayed_fps, int64_t display_age_ns, int64_t display_query_ns,
@@ -2867,12 +2833,6 @@ inline void PublishIndependentWindowFrame(uintptr_t frontend, uint64_t buffer_ge
         entry->second.temporal_fg_status_ns = now;
       }
     }
-    auto& deferred = entry->second.deferred_fg_receipt;
-    std::optional<PresentStream::DeferredFgReceipt> sealed;
-    if (deferred.sequence != 0 && deferred.buffer_generation == buffer_generation && deferred.epoch == receipt.source_epoch
-        && deferred.sequence == receipt.source_sequence && deferred.color_version == receipt.color_version) {
-      sealed = std::exchange(deferred, {});
-    }
     if (result == DXGI_STATUS_OCCLUDED || result == DXGI_ERROR_WAS_STILL_DRAWING) return;
     using temporal_backend::WindowResult;
     auto status = receipt.result;
@@ -2896,7 +2856,7 @@ inline void PublishIndependentWindowFrame(uintptr_t frontend, uint64_t buffer_ge
       return;
     }
     const auto& vfg_source = entry->second.temporal_vfg_source;
-    const bool same_source = sealed.has_value() || (vfg != nullptr
+    const bool same_source = (vfg != nullptr
         ? vfg_source.source_epoch != 0 && receipt.source_epoch == vfg_source.source_epoch
             && receipt.source_sequence == vfg_source.source_sequence && receipt.color_version == vfg_source.application_attempt
         : receipt.source_epoch == entry->second.temporal_epoch
@@ -2906,22 +2866,20 @@ inline void PublishIndependentWindowFrame(uintptr_t frontend, uint64_t buffer_ge
     auto& native = entry->second.native_input;
     actual.consumed_input.reset();
     if (actual.first_color_read_submitted && actual.generation_scheduled) {
-      if (sealed.has_value()) {
-        actual.consumed_input = sealed->consumed_input;
-      } else if (fg::input::route.Selected() == fg::input::Source::NEXUS) {
+      if (fg::input::route.Selected() == fg::input::Source::NEXUS) {
         actual.consumed_input = fg::input::Source::NEXUS;
       } else if (native.Matches(entry->second.temporal_frontend, receipt.source_epoch, receipt.source_sequence)) {
         actual.consumed_input = native.lease.source;
       }
     }
-    if (!sealed.has_value() && same_source && native.lease && receipt.first_read_fence && receipt.first_read_value) {
+    if (same_source && native.lease && receipt.first_read_fence && receipt.first_read_value) {
       const temporal_backend::client::GuideSubmission::ReadPoint read{receipt.first_read_fence, receipt.first_read_value};
       native.hudless.MarkRead(read);
       native.edited_hudless.MarkRead(read);
       native.edited_ui.MarkRead(read);
       native.ui.MarkRead(read);
     }
-    const auto prepared = (sealed.has_value() ? sealed->motion : std::exchange(entry->second.prepared_fg_motion, {}));
+    const auto prepared = std::exchange(entry->second.prepared_fg_motion, {});
     using MotionSource = temporal_backend::MotionSourceDx12;
     std::optional<MotionSource> motion;
     temporal_backend::AmdAnalysisUse amd_analysis;
@@ -3464,7 +3422,7 @@ inline temporal_backend::standalone_xefg::Settings RequestedStandaloneXeFGSettin
   using temporal_backend::standalone_xefg::PacingMode;
   if (context != nullptr) {
     const auto& options = static_cast<temporal_backend::standalone_xefg_present::Owner*>(context)->options;
-    if (options.require_streamline || options.fixed_model_settings) return options.settings;
+    if (options.require_streamline) return options.settings;
   }
   const auto dynamic = ConfiguredXeFGDynamic();
   const auto cap = ConfiguredIndependentFgOutputFps();
@@ -3821,13 +3779,6 @@ inline temporal_backend::WindowResult PrepareStandaloneXeFGWindow(
   return result;
 }
 
-inline bool PreferDeferredXeFGPresent() {
-  wchar_t selected[2]{};
-  if (GetEnvironmentVariableW(L"NR_NEXUS_XEFG_DEFER_PRESENT", selected, _countof(selected)) == 1
-      && selected[0] == L'1') return true;
-  return ReadPresentRestoreRaw("NRDLSSMFGDeferredXeFGPresent") == std::optional<std::string>{"1"};
-}
-
 inline temporal_backend::WindowResult CreateStandaloneXeFG(
     const temporal_backend::CreateWindowDx12* window, void** owner, IDXGISwapChain4** output,
     StandaloneXeFGHandoff handoff, bool dlss_mfg,
@@ -3853,12 +3804,10 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
       return factory->CreateSwapChainForHwnd(queue, hwnd, desc, fullscreen, restrict_output, chain);
     };
     temporal_dxgi::BindXeFGApplicationLatencyFn bind_application_latency = nullptr;
-    const bool defer_present = dlss_mfg && handoff == StandaloneXeFGHandoff::DX12 && PreferDeferredXeFGPresent();
-    const bool pace_output = !defer_present && standalone_xefg_present_pacing.load(std::memory_order_relaxed);
+    const bool pace_output = standalone_xefg_present_pacing.load(std::memory_order_relaxed);
     const auto settings = dlss_mfg
         ? standalone_xefg::Settings{.interpolations = dlss_mfg_startup.load(std::memory_order_acquire).multiplier - 1,
-                                    .pacing_mode = (defer_present ? standalone_xefg::PacingMode::INTEL_SDK
-                                                                 : standalone_xefg::PacingMode::STREAMLINE)}
+                                    .pacing_mode = standalone_xefg::PacingMode::STREAMLINE}
         : RequestedStandaloneXeFGSettings();
     if (pace_output || managed_handoff || settings.interpolations > 1) {
       // A downlevel companion forwards the Intel proxy's waitable to the game.
@@ -3986,11 +3935,10 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
             renodx::utils::directx::NativeFromReShadeProxy(&object);
             return object;
           },
-          .streamline_presentation = !defer_present && (dlss_mfg || (fg::input::route.Selected() != fg::input::Source::DLSS_G
-              && standalone_xefg_streamline.load(std::memory_order_relaxed))),
-          .require_streamline = dlss_mfg && !defer_present,
-          .queue_after_game_render = dlss_mfg && native_render_queue,
-          .fixed_model_settings = dlss_mfg};
+          .streamline_presentation = dlss_mfg || (fg::input::route.Selected() != fg::input::Source::DLSS_G
+              && standalone_xefg_streamline.load(std::memory_order_relaxed)),
+          .require_streamline = dlss_mfg,
+          .queue_after_game_render = dlss_mfg && native_render_queue};
     if (dlss_mfg) {
       if (!managed_handoff || !bind_application_latency) return WindowResult::INVALID_INPUT;
       options.read_output_fps = nullptr;
@@ -4420,17 +4368,6 @@ inline HRESULT CreateIndependentDxgi(
             }
           }, .submitted = AfterIndependentWindowFrame<temporal_dxgi::Dx12SourceFrame>, .context = &temporal_callbacks_active}};
       result = create_frontend12(&create, &owner, output);
-      if (dlss_mfg && use_xefg && PreferDeferredXeFGPresent() && result == WindowResult::READY && *output != nullptr) {
-        const auto configure = reinterpret_cast<bool (*)(IDXGISwapChain4*, temporal_dxgi::SealDeferredDx12Frame) noexcept>(
-            GetProcAddress(module->image, "NexusTemporalConfigureXeFGPresentWorkerDx12"));
-        if (configure == nullptr || !configure(*output, &SealIndependentXeFGDeferredSource)) {
-          (*output)->Release();
-          *output = nullptr;
-          result = WindowResult::FAILED;
-        } else {
-          Log(reshade::log::level::info, "DLSS MFG XeSS-FG: enabled independent Intel output with one queued SDK Present");
-        }
-      }
     } else {
       if (!use_vfg && (module->create_frontend11 == nullptr || (guided && module->create_configured_frontend11 == nullptr))) {
         return decline(Startup::MISSING_COMPONENTS);

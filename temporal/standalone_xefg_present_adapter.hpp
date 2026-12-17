@@ -117,7 +117,6 @@ struct Options {
   bool streamline_presentation = false;
   bool require_streamline = false;
   bool queue_after_game_render = false;
-  bool fixed_model_settings = false;
   std::shared_ptr<sdk::streamline::Session> streamline_session;
 };
 

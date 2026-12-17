@@ -886,11 +886,6 @@ struct PresentStream {
     std::optional<temporal_backend::MotionSourceDx12> source;
     temporal_backend::AmdAnalysisUse amd_analysis;
   } prepared_fg_motion;
-  struct DeferredFgReceipt {
-    uint64_t buffer_generation = 0, epoch = 0, sequence = 0, color_version = 0;
-    std::optional<fg::input::Source> consumed_input;
-    PreparedFgMotion motion;
-  } deferred_fg_receipt;
   int64_t temporal_external_input_ns = 0;
   fg::xefg::SourceTemporalIdentity temporal_external_input_owner;
   temporal_backend::client::MotionUseReceipt temporal_external_fg_motion;

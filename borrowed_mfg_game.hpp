@@ -54,7 +54,6 @@ struct Current {
   uint32_t count = 0;
   size_t reader_slot = 0;
   bool bound = false;
-  bool substitution = false;
   bool awaiting = true;
   std::shared_ptr<const phase::Phases> phases;
   std::chrono::steady_clock::time_point deadline;
@@ -368,15 +367,11 @@ inline bool Begin(const fg::native_options::GameMfgSource& source, UINT flags) n
       NR_BORROWED_PHASE("seed_or_unconfirmed_intel_output");
       owner->previous_ns = now;
       owner->previous_present = source.present;
-      current.substitution = !frame.constants.resetHistory && receipt.resources_tagged
-          && receipt.sdk_present.framesPresented == *chosen;
-    }
-    if (current.substitution || nr_passes != 0) {
-      if (current.substitution) NR_BORROWED_PHASE("phase_provider_begin");
-      current.bound = owner->provider->Begin({.sequence = source.present, .interpolations = current.count,
-          .state = D3D12_RESOURCE_STATE_COMMON, .preserve_game_inference = !current.substitution,
-          .preedited_game_color = nr_passes != 0, .get_image = current.substitution ? &ImageForRead : nullptr,
-          .read_context = &current});
+      if (!frame.constants.resetHistory && receipt.resources_tagged && receipt.sdk_present.framesPresented == *chosen) {
+        NR_BORROWED_PHASE("phase_provider_begin");
+        current.bound = owner->provider->Begin({.sequence = source.present, .interpolations = current.count,
+            .state = D3D12_RESOURCE_STATE_COMMON, .get_image = &ImageForRead, .read_context = &current});
+      }
     }
     return true;
   NR_BORROWED_PHASE("exception");
@@ -397,7 +392,7 @@ inline void End(const fg::native_options::GameMfgSource&, HRESULT result, bool h
   if (current.bound) recorded = owner.provider->End(accepted ? current.count + 1 : 1);
   owner.producer->Finish(current.source);
   if (current.phases) owner.readers[current.reader_slot] = std::move(current.phases);
-  const bool generated = accepted && current.substitution && !recorded.incomplete && recorded.rejected == 0
+  const bool generated = accepted && !recorded.incomplete && recorded.rejected == 0
       && recorded.recorded_mask == ((1u << current.count) - 1);
   if (generated) {
     accepted_output.store(current.source.output, std::memory_order_relaxed);
@@ -409,7 +404,7 @@ inline void End(const fg::native_options::GameMfgSource&, HRESULT result, bool h
   if (trace::Enabled()) {
     TraceLoggingWrite(trace::Provider(), "BorrowedGameMfgSubmission", TraceLoggingLevel(5),
         TraceLoggingUInt64(current.source.present, "ApplicationPresent"), TraceLoggingUInt32(current.source.reflex_token, "Token"),
-        TraceLoggingBool(current.bound, "Bound"), TraceLoggingUInt32(current.substitution ? recorded.recorded_mask : 0, "Generated"),
+        TraceLoggingBool(current.bound, "Bound"), TraceLoggingUInt32(recorded.recorded_mask, "Generated"),
         TraceLoggingUInt32(recorded.evaluations, "Evaluations"), TraceLoggingUInt32(recorded.rejected, "Rejected"),
         TraceLoggingUInt32(owner.nr_passes, "NrPasses"), TraceLoggingBool(handled, "GameHandled"));
   }

@@ -27,7 +27,7 @@
   ],
   "fatbin": {
     "file": "xefg_cuda_layers.fatbin",
-    "size": 1122728,
-    "sha256": "2ffae52e7878ae7e374ff953b864204f079c3199dc904b2ce7ecf8b37ee130f7"
+    "size": 1112920,
+    "sha256": "f62b452413629c2c813e2107fa094a4540e900633b36d4be083cada691dfd351"
   }
 }

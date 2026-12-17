@@ -494,7 +494,13 @@ POOL_KERNEL(06e97933, 2, 1, false, false, false, 16, 1)
 UPSKIP_KERNEL(3ed03daf, 1, 1, 16)
 UPSKIP_KERNEL(748b0baf, 4, 4, 8)
 UPSKIP_KERNEL(cb391582, 2, 2, 16)
+// Smaller output blocks improve occupancy on SM 120 without changing the
+// integer accumulation or the output layout. Keep the existing geometry on other GPUs.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200
+FLOW_KERNEL(fc1b8a04, 14, 8, 16, 4, 2)
+#else
 FLOW_KERNEL(fc1b8a04, 14, 8, 16, 8, 4)
+#endif
 FLOW_KERNEL(3459485, 14, 8, 18, 8, 4)
 FLOW_KERNEL(3452733, 14, 8, 19, 8, 4)
 FLOW_KERNEL(flow16_acc17, 4, 16, 17, 8, 4)

@@ -45,6 +45,7 @@ struct Layer {
   uint8_t group_width, group_height, groups_z;
   uint8_t tile_width, tile_height, grid_z;
   uint32_t required_constants;
+  uint8_t sm120_tile_height = 0, sm120_grid_z = 0;
 };
 
 inline constexpr uint32_t FLOW_CONSTANTS = (1u << 2) | (1u << 3) | (1u << 4) | (1u << 5) | (1u << 9) | (1u << 10);
@@ -72,7 +73,7 @@ inline constexpr Layer LAYERS[] = {
     {57372, "A60F7488872A675D66AFD2BEC02B0B89E3CC38C1C4ED1D25D745A7B2FE677412",
      "L_cb391582", Family::DECODER, 32, 8, 1, 16, 16, 1, 3},
     {13704, "8C1D7667722C8692B376ED7511723B5E58EFD61D4A4B8C4B61A1233F75DF76EE",
-     "L_fc1b8a04", Family::FLOW, 8, 8, 28, 16, 8, 7, FLOW_CONSTANTS},
+     "L_fc1b8a04", Family::FLOW, 8, 8, 28, 16, 8, 7, FLOW_CONSTANTS, 4, 14},
     {23912, "09887269759EF4D7588315F29E71126C899FDE79F9EDB336EEDD598C662D4AEA",
      "L_flow16_acc17", Family::FLOW, 8, 8, 4, 16, 8, 2, FLOW_CONSTANTS},
 };
@@ -112,6 +113,7 @@ struct Resources {
   int(__cdecl* object)(Descriptor*) = nullptr;
   int(__cdecl* launch)(ID3D12GraphicsCommandList*, void*, uint32_t, uint32_t, uint32_t, const void*, uint32_t) = nullptr;
   UINT stride = 0;
+  bool sm120 = false;
   std::array<void*, std::size(LAYERS)> handles{};
 
   ~Resources() {
@@ -160,12 +162,12 @@ class Kernels {
       std::ifstream file(fatbin_file, std::ios::binary | std::ios::ate);
       if (!file) return false;
       status_ = "fatbin_mismatch";
-      constexpr uint32_t SIZE = 1122728;
+      constexpr uint32_t SIZE = 1112920;
       if (file.tellg() != SIZE) return false;
       std::vector<uint8_t> fatbin(SIZE);
       file.seekg(0);
       if (!file.read(reinterpret_cast<char*>(fatbin.data()), SIZE)
-          || !compatibility::MatchesHash(fatbin, "2FFAE52E7878AE7E374FF953B864204F079C3199DC904B2CE7ECF8B37EE130F7")) {
+          || !compatibility::MatchesHash(fatbin, "F62B452413629C2C813E2107FA094A4540E900633B36D4BE083CADA691DFD351")) {
         return false;
       }
 
@@ -203,7 +205,8 @@ class Kernels {
         int minor = 0;
         if (cuda.device_attribute(&major, vfg::internal::COMPUTE_CAPABILITY_MAJOR, ordinal) != 0
             || cuda.device_attribute(&minor, vfg::internal::COMPUTE_CAPABILITY_MINOR, ordinal) != 0) return false;
-        supported = (major == 8 && (minor == 6 || minor == 9)) || (major == 12 && minor == 0);
+        resources->sm120 = (major == 12 && minor == 0);
+        supported = (major == 8 && (minor == 6 || minor == 9)) || resources->sm120;
         if (major == 7 && minor == 5) {
           // SM 7.5 includes GTX 16 and other Turing parts without tensor cores.
           int(WINAPI* name)(char*, int, int) = nullptr;
@@ -289,8 +292,11 @@ class Kernels {
     params.limitH = y * layer.group_height;
     std::ranges::copy(constants, params.constants);
     const auto grid_x = (params.limitW + layer.tile_width - 1) / layer.tile_width;
-    const auto grid_y = (params.limitH + layer.tile_height - 1) / layer.tile_height;
-    return Accept(internal::Call(api.launch, list, api.handles[layer_id - 1], grid_x, grid_y, layer.grid_z,
+    const bool tuned = api.sm120 && layer.sm120_tile_height != 0;
+    const auto tile_height = (tuned ? layer.sm120_tile_height : layer.tile_height);
+    const auto grid_y = (params.limitH + tile_height - 1) / tile_height;
+    const auto grid_z = (tuned ? layer.sm120_grid_z : layer.grid_z);
+    return Accept(internal::Call(api.launch, list, api.handles[layer_id - 1], grid_x, grid_y, grid_z,
                                  &params, static_cast<uint32_t>(sizeof(params))));
   }
 

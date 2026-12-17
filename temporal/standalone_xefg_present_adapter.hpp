@@ -61,6 +61,7 @@ struct FrameInputs {
   FrameCamera camera;
   bool complete_base_known = false;
   float motion_scale_x = 0.f, motion_scale_y = 0.f;
+  std::optional<std::array<float, 2>> motion_uv_scale;
   CameraReadStatusDx12 camera_read;
   CameraDepthMapDx12 depth_map;
   ID3D12Fence* guides_fence = nullptr;
@@ -1312,7 +1313,7 @@ inline sdk::Frame BuildGuidedFrame(const WindowFrameDx12* frame, const FrameInpu
       .guides_fence = inputs.guides_fence, .guides_value = inputs.guides_value,
       .shared_depth_policy = inputs.shared_depth_policy,
       .relative_depth_device_scale = inputs.relative_depth_device_scale,
-      .early_guides = inputs.early_guides};
+      .early_guides = inputs.early_guides, .motion_uv_scale = inputs.motion_uv_scale};
 #if defined(NR_NEXUS_DEV_CONTROL)
   native.estimate_reference_sequence = inputs.estimate_reference_sequence;
 #endif

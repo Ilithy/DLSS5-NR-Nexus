@@ -60,6 +60,7 @@ struct Frame {
   bool inverted_depth = true;
   bool motion_jittered = false;
   bool motion_dilated = false;
+  std::optional<std::array<float, 2>> motion_uv_scale;
   bool enabled = false;
 };
 
@@ -477,10 +478,12 @@ class Host {
       constants.cameraAspectRatio = projection[5] / projection[0];
       constants.cameraPinholeOffset = {0.f, 0.f};
       constants.jitterOffset = {frame.constants.jitterOffsetX, frame.constants.jitterOffsetY};
-      // Nexus motion is in normalized UV. Its XeFG scale expresses pixels in
-      // the complete output raster, including when guides are lower resolution.
-      constants.mvecScale = {frame.constants.motionVectorScaleX / static_cast<float>(color.Width),
-                             frame.constants.motionVectorScaleY / static_cast<float>(color.Height)};
+      // Retained game guides use explicit UV units for Streamline; the
+      // Intel call uses that same vector measured in render-raster pixels.
+      const auto motion_uv_scale = frame.motion_uv_scale.value_or(std::array{
+          frame.constants.motionVectorScaleX / static_cast<float>(color.Width),
+          frame.constants.motionVectorScaleY / static_cast<float>(color.Height)});
+      constants.mvecScale = {motion_uv_scale[0], motion_uv_scale[1]};
       constants.depthInverted = (frame.inverted_depth ? sl::eTrue : sl::eFalse);
       constants.cameraMotionIncluded = sl::eTrue;
       constants.motionVectors3D = sl::eFalse;

@@ -442,6 +442,7 @@ struct Frame {
   std::optional<DepthPolicy> shared_depth_policy;
   std::optional<float> relative_depth_device_scale;
   std::shared_ptr<const EarlyGuides> early_guides;
+  std::optional<std::array<float, 2>> motion_uv_scale;
 #if defined(NR_NEXUS_DEV_CONTROL)
   uint64_t estimate_reference_sequence = 0;
 #endif
@@ -1862,7 +1863,8 @@ class Window {
             .interpolations = settings_.status.applied_interpolations,
             .color_space = physical_output_->color_space.load(std::memory_order_acquire),
             .camera_valid = frame.camera_valid, .inverted_depth = inverted_depth_, .motion_jittered = motion_jittered_,
-            .motion_dilated = motion_extent.x == base_extent.x && motion_extent.y == base_extent.y, .enabled = true};
+            .motion_dilated = motion_extent.x == base_extent.x && motion_extent.y == base_extent.y,
+            .motion_uv_scale = frame.motion_uv_scale, .enabled = true};
         if (!inputs->Record(device_.Get(), slot.commands.Get(), submission)) {
           inputs->frame = {.source_epoch = frame.source_epoch, .source_sequence = frame.source_sequence,
                            .color_version = frame.color_version, .present_id = frame.present_id};

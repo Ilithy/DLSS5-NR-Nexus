@@ -3430,6 +3430,7 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
       inputs->depth = resource(render.depth);
       inputs->motion_scale_x = render.scale_x;
       inputs->motion_scale_y = render.scale_y;
+      inputs->motion_uv_scale = std::array{render.scale_x / render.motion.width, render.scale_y / render.motion.height};
       static std::atomic_bool logged_render_guides = false;
       if (!logged_render_guides.exchange(true)) {
         Log(reshade::log::level::info, "Independent XeFG selected native render guides "

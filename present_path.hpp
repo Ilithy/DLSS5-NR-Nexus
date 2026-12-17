@@ -7906,7 +7906,7 @@ inline void RunPresentPath(
     if (stream.native_route_id == 0) {
       stream.native_route_id = ++native_route_serial;
     }
-    if (!borrowed_mfg_game::OwnsEarlyColor(output, now_ns)) InvalidatePresentBaseFrames(&stream);
+    if (!borrowed_mfg_game::OwnsEarlyColor(output, SteadyNowNs())) InvalidatePresentBaseFrames(&stream);
     if (screenshot::WantsFinalPresent()) {
       screenshot::internal::requires_passthrough_frame.store(true, std::memory_order_release);
       RejectNativeFgFinalComparison();

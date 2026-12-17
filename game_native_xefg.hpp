@@ -276,6 +276,7 @@ struct ScopedPhaseCpuTiming {
   uint64_t layout = 0, slot = 0, transition = 0, guides = 0, hud = 0;
   uint64_t snapshots = 0, dependencies = 0, model = 0, composition = 0;
   bool generated = false;
+  bool gpu_sample = false;
   ~ScopedPhaseCpuTiming() {
     if (!begin) return;
     namespace timing = temporal_backend::xefg_stage_timing;
@@ -287,7 +288,7 @@ struct ScopedPhaseCpuTiming {
         TraceLoggingUInt64(hud,"HudQpc"),TraceLoggingUInt64(snapshots,"SnapshotsQpc"),
         TraceLoggingUInt64(dependencies,"DependenciesQpc"),TraceLoggingUInt64(model,"ModelRecordedQpc"),
         TraceLoggingUInt64(composition,"CompositionQpc"),TraceLoggingUInt64(timing::Qpc(),"EndQpc"),
-        TraceLoggingBool(generated,"Generated"),
+        TraceLoggingBool(generated,"Generated"),TraceLoggingBool(gpu_sample,"GpuSample"),
         TraceLoggingUInt64(begin_cycles,"BeginCycles"),TraceLoggingUInt64(snapshot_cycles,"SnapshotCycles"),
         TraceLoggingUInt64(snapshot_cpu.describe,"DescribeTicks"),TraceLoggingUInt64(snapshot_cpu.track,"TrackTicks"),
         TraceLoggingUInt64(snapshot_cpu.barriers,"BarrierTicks"),TraceLoggingUInt64(snapshot_cpu.copy,"CopyCallTicks"));
@@ -402,9 +403,11 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
   constexpr auto output_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
   constexpr auto producer_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 #if defined(NR_NEXUS_DEV_CONTROL)
-  const ScopedPhaseGpuTiming gpu{list,timing.begin && frame_id != 0 && frame_id % 4 == 0
+  const uint64_t source_sample = s.bases_prepared + (phase == 1 ? 1 : 0);
+  const ScopedPhaseGpuTiming gpu{list,timing.begin && source_sample != 0 && source_sample % 4 == 0
       && gpu_timers::BeginNativeXeFgPhase(list,s.device.Get(),static_cast<uint32_t>(base_desc.Width),
-                                         base_desc.Height,frame_id,phase)};
+                                         base_desc.Height,source_sample,phase)};
+  timing.gpu_sample=gpu.active;
 #endif
   if (phase == 1) {
     // If admission declines this phase, the caller may only use native NGX

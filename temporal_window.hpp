@@ -1480,7 +1480,7 @@ inline void SubmitGameFgGuides(PresentStream& stream, ID3D12CommandQueue* queue,
   if (accept_layer(packet->ui)) out.ui = std::move(packet->ui);
   // The existing normalized pair still belongs to NR. For XeFG, an exact
   // undilated render-domain pair lets the SDK perform its own upsampling.
-  const bool full_render_pair = params.inverted && !params.jittered
+  const bool full_render_pair = params.render_motion_undilated && params.inverted && !params.jittered
       && !frame.visible_x && !frame.visible_y && !motion.x && !motion.y && !depth.x && !depth.y
       && motion.width == depth.width && motion.height == depth.height
       && motion.width == motion_size.Width && motion.height == motion_size.Height
@@ -3417,7 +3417,7 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
     inputs->depth.state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     inputs->motion_scale_x = static_cast<float>(color.Width);
     inputs->motion_scale_y = static_cast<float>(color.Height);
-    if (converted && !inputs->depth_map.Needed() && input.xefg_render_guides) {
+    if (inputs->supports_native_render_guides && converted && !inputs->depth_map.Needed() && input.xefg_render_guides) {
       const auto& render = *input.xefg_render_guides;
       // Only the synchronous ingest reads these leased application tags.
       // Keep the normalized producer fence and capture the raw pair on

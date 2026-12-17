@@ -143,6 +143,7 @@ struct Parameters {
   bool pixel_units = false;
   float jitter_x = 0.f, jitter_y = 0.f;
   bool inverted = false, jittered = false, reset = false;
+  bool render_motion_undilated = false;
   std::optional<StreamlineCameraConstants> camera;
 };
 
@@ -309,7 +310,8 @@ inline void ObserveConstants(uint32_t view, uint32_t index, const sl::Constants&
   frame.parameters = Parameters{.scale_x = values.mvecScale.x, .scale_y = values.mvecScale.y,
       .jitter_x = values.jitterOffset.x, .jitter_y = values.jitterOffset.y,
       .inverted = values.depthInverted == sl::eTrue, .jittered = values.motionVectorsJittered == sl::eTrue,
-      .reset = values.reset == sl::eTrue, .camera = camera};
+      .reset = values.reset == sl::eTrue,
+      .render_motion_undilated = values.motionVectorsDilated == sl::eFalse, .camera = camera};
   frame.prepared = true;
 }
 
@@ -391,7 +393,8 @@ inline void Constants(void* context, uint32_t id, const abi::Constants& data, ui
   frame.parameters = Parameters{
       .scale_x = data.motion_scale_x * (ndc ? .5f : 1.f), .scale_y = data.motion_scale_y * (ndc ? -.5f : 1.f),
       .pixel_units = !ndc, .jitter_x = data.jitter_x, .jitter_y = data.jitter_y, .inverted = camera.depth_inverted,
-      .jittered = camera.motion_jittered, .reset = camera.reset, .camera = camera};
+      .jittered = camera.motion_jittered, .reset = camera.reset,
+      .render_motion_undilated = (flags & XEFG_SWAPCHAIN_INIT_FLAG_HIGH_RES_MV) == 0, .camera = camera};
   frame.prepared = true;
 }
 

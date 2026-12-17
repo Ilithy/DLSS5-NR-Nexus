@@ -60,6 +60,7 @@ struct FrameInputs {
   sdk::Resource ui;
   FrameCamera camera;
   bool complete_base_known = false;
+  bool supports_native_render_guides = false;
   float motion_scale_x = 0.f, motion_scale_y = 0.f;
   std::optional<std::array<float, 2>> motion_uv_scale;
   CameraReadStatusDx12 camera_read;
@@ -1377,7 +1378,7 @@ inline WindowResult Prepare(void* context, const WindowFrameDx12* frame, WindowR
   }
   owner.SetSource(*frame);
   try {
-    FrameInputs inputs;
+    FrameInputs inputs{.supports_native_render_guides = true};
     inputs.motion.texture = frame->motion;
     inputs.depth.texture = frame->depth;
     inputs.ui.texture = frame->ui;

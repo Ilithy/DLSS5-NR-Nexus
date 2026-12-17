@@ -493,7 +493,7 @@ inline sdk::Settings SelectSourceSettings(Owner& owner, sdk::Settings requested)
     maximum = (std::max)(maximum, owner.handoff->compatible_interpolations + 1);
   }
   if (owner.options.streamline_session != nullptr) {
-    maximum = (std::min)(maximum, owner.options.streamline_session->MaximumInterpolations() + 1);
+    maximum = (std::min)(maximum, owner.options.streamline_session->host.MaximumInterpolations() + 1);
   }
   uint32_t possible = 0;
   for (uint32_t m = dynamic_fg::MIN_MULTIPLIER; m <= (std::min)(maximum, dynamic_fg::MAX_MULTIPLIER); ++m) {

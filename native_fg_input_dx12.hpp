@@ -35,7 +35,7 @@ struct Copy {
   }
 };
 
-enum class Role : uint8_t { MOTION, DEPTH, HUDLESS, UI, UI_ALPHA, EDITED_HUDLESS, EDITED_UI, COUNT };
+enum class Role : uint8_t { MOTION, DEPTH, HUDLESS, UI, EDITED_HUDLESS, EDITED_UI, COUNT };
 struct Image {
   ComPtr<ID3D12Resource> texture;
   D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
@@ -149,7 +149,7 @@ struct Parameters {
 struct Frame {
   std::optional<uint64_t> token;
   uintptr_t backbuffer = 0;
-  Image motion, depth, hudless, ui, ui_alpha;
+  Image motion, depth, hudless, ui;
   std::optional<Parameters> parameters;
   bool prepared = false;
 
@@ -212,7 +212,6 @@ struct Batch {
       if (!match->depth.texture) match->depth = std::move(legacy->depth);
       if (!match->hudless.texture) match->hudless = std::move(legacy->hudless);
       if (!match->ui.texture) match->ui = std::move(legacy->ui);
-      if (!match->ui_alpha.texture) match->ui_alpha = std::move(legacy->ui_alpha);
     }
     if (!match->Complete()) return std::nullopt;
     last = match->token;
@@ -220,33 +219,6 @@ struct Batch {
   }
 };
 inline Batch batch;
-// An adopted game-owned Streamline Present never surrenders its input;
-// keep its observed M/D separate from the private conversion router.
-inline Batch observed_game_batch;
-
-inline std::optional<Frame> TakeGameGuides(const Lease& owner, uintptr_t backbuffer, uint32_t token) {
-  std::optional<RuntimeLock> lock;
-  if (!HoldingRuntimeLock()) lock.emplace(runtime_mutex);
-  observed_game_batch.present_id = token;
-  return observed_game_batch.Take(owner, backbuffer);
-}
-
-#if defined(NR_NEXUS_DEV_CONTROL)
-inline void TraceGameGuides(const Lease& owner, uintptr_t backbuffer, uint32_t token) noexcept {
-  GuardHook([&] {
-    const auto frame = TakeGameGuides(owner, backbuffer, token);
-    namespace trace = temporal_backend::xefg_stage_timing;
-    TraceLoggingWrite(trace::Provider(), "NativeFgGameProducerGuides", TraceLoggingLevel(5),
-        TraceLoggingUInt64(owner.frontend, "SwapChain"), TraceLoggingUInt64(owner.generation, "OutputGeneration"),
-        TraceLoggingUInt32(static_cast<uint32_t>(owner.context), "Viewport"), TraceLoggingUInt64(backbuffer, "Backbuffer"),
-        TraceLoggingUInt32(token, "FrameToken"), TraceLoggingBool(frame.has_value(), "Complete"),
-        TraceLoggingUInt64(frame ? frame->motion.identity : 0, "Motion"),
-        TraceLoggingUInt64(frame ? frame->depth.identity : 0, "Depth"),
-        TraceLoggingBool(frame && frame->motion.snapshot, "MotionSnapshot"),
-        TraceLoggingBool(frame && frame->depth.snapshot, "DepthSnapshot"));
-  });
-}
-#endif
 
 #if defined(NR_NEXUS_DEV_CONTROL)
 struct Fsr30Diagnostics {
@@ -320,14 +292,9 @@ inline void TracePending(uintptr_t frontend, uint64_t epoch, uint64_t sequence, 
 
 inline void ObserveConstants(uint32_t view, uint32_t index, const sl::Constants& values,
                              const std::optional<StreamlineCameraConstants>& camera, bool success) {
-  auto owner = fg::input::route.Current();
-  auto* input_batch = &batch;
-  if (!owner) {
-    owner = fg::native_options::internal::GameGuidesLease(view);
-    input_batch = &observed_game_batch;
-  }
-  if (!owner || owner.source != Source::DLSS_G || owner.context != view) return;
-  auto& frame = input_batch->For(owner, index);
+  const auto owner = fg::input::route.Current();
+  if (owner.source != Source::DLSS_G || owner.context != view) return;
+  auto& frame = batch.For(owner, index);
   frame.parameters.reset();
   frame.prepared = false;
   if (!success || values.structType != sl::Constants::s_structType || values.structVersion < sl::kStructVersion1
@@ -342,17 +309,12 @@ inline void ObserveConstants(uint32_t view, uint32_t index, const sl::Constants&
 
 inline void ObserveTags(uint32_t view, std::optional<uint32_t> index, const sl::ResourceTag* tags,
                         uint32_t count, sl::CommandBuffer* commands) {
-  auto owner = fg::input::route.Current();
-  auto* input_batch = &batch;
-  if (!owner) {
-    owner = fg::native_options::internal::GameGuidesLease(view);
-    input_batch = &observed_game_batch;
-  }
-  if (!owner || owner.source != Source::DLSS_G || owner.context != view || tags == nullptr) return;
+  const auto owner = fg::input::route.Current();
+  if (owner.source != Source::DLSS_G || owner.context != view || tags == nullptr) return;
   ComPtr<ID3D12GraphicsCommandList> list;
   list.Attach(NativeStreamlineCommandList(commands));
   RuntimeLock lock(runtime_mutex);
-  auto& frame = input_batch->For(owner, index);
+  auto& frame = batch.For(owner, index);
   for (uint32_t i = 0; i < count; ++i) {
     const auto& tag = tags[i];
     Role role;
@@ -362,11 +324,6 @@ inline void ObserveTags(uint32_t view, std::optional<uint32_t> index, const sl::
       case sl::kBufferTypeDepth: role = Role::DEPTH; dst = &frame.depth; break;
       case sl::kBufferTypeHUDLessColor: role = Role::HUDLESS; dst = &frame.hudless; break;
       case sl::kBufferTypeUIColorAndAlpha: role = Role::UI; dst = &frame.ui; break;
-      case sl::kBufferTypeUIAlpha:
-        if (input_batch != &observed_game_batch || !enabled.load(std::memory_order_relaxed)) continue;
-        role = Role::UI_ALPHA;
-        dst = &frame.ui_alpha;
-        break;
       case sl::kBufferTypeBackbuffer: {
         const auto image = ToStreamlineResourceRef(tag);
         frame.backbuffer = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(image.resource));

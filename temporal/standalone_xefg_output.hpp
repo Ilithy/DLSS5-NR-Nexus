@@ -2173,9 +2173,8 @@ class SwapChain final : public IDXGISwapChain4 {
       // A confirmed Intel group queues its final snapshot signal after
       // all generated images. Streamline can take the batch now and wait
       // on that GPU dependency rather than on the output thread.
-      const bool phase_only = streamline != nullptr && streamline->GeneratedPhasesOnly();
       const bool gpu_ordered_snapshot = streamline != nullptr && streamline->UsesOrderedSnapshotQueue()
-          && (ingress_base == nullptr || phase_only) && item.snapshot.has_value();
+          && ingress_base == nullptr && item.snapshot.has_value();
       [[maybe_unused]] int64_t snapshot_wait_begin = 0;
       const auto expired = [&](int64_t when) noexcept {
         return high_plan.discard || (can_pace && (timing_->Cancelled() || (high_plan.expires != 0 && when > high_plan.expires)));
@@ -2227,7 +2226,7 @@ class SwapChain final : public IDXGISwapChain4 {
       }
       StagedOutput::Transfer transfer;
       [[maybe_unused]] const auto copy_begin = OutputQpc();
-      if (result == S_OK && !phase_only) {
+      if (result == S_OK) {
         // Use the current physical buffer while this worker owns it. The
         // copy can run during the cadence wait, and the physical Present is
         // ordered after the copy on the same DIRECT queue.
@@ -2363,34 +2362,18 @@ class SwapChain final : public IDXGISwapChain4 {
               }
               if (streamline != nullptr && item.snapshot.has_value()) {
                 std::array<ID3D12Resource*, generated.size()> images{};
+                for (UINT i = 0; i < generated_count; ++i) images[i] = staged_.PendingSnapshot(generated[i]);
+                if (ingress_base) images[0] = staged_.PendingSnapshot(*item.snapshot);
                 // A batch waiting for B when the viewport closed must still deliver B
                 // without reactivating the feature during shutdown.
                 const bool disabled = confirmed_batch.first <= streamline_disabled_through_;
                 const UINT count = disabled ? 0u : (ingress_base ? 1u : generated_count);
-                if (phase_only) {
-                  // The original SDK submits one command list per phase, so
-                  // I1 must not wait for the write of I2 or I3.
-                  std::array<standalone_xefg::streamline::IssuedPhase, generated.size()> phases{};
-                  for (UINT i = 0; i < count; ++i) {
-                    const auto snapshot = (ingress_base != nullptr ? *item.snapshot : generated[i]);
-                    phases[i] = {staged_.PendingSnapshot(snapshot), staged_.PendingSnapshotWrite(snapshot)};
-                  }
-                  result = streamline->AcceptPhases(disabled ? nullptr : confirmation.inputs.get(),
-                      std::span(phases.data(), count), staged_.SnapshotWriteFence(), &delivered);
-                } else {
-                  for (UINT i = 0; i < generated_count; ++i) images[i] = staged_.PendingSnapshot(generated[i]);
-                  if (ingress_base) images[0] = staged_.PendingSnapshot(*item.snapshot);
-                  result = streamline->Present(physical_.Get(), item.interval, flags,
-                      disabled ? nullptr : confirmation.inputs.get(), std::span(images.data(), count), &delivered);
-                  // A successful flip is irreversible even if the following
-                  // retirement signal fails. Never replay B on that failure.
-                  retirement = staged_.SealPresentation(&transfer, delivered.host.input_fence.Get(),
-                      delivered.host.input_value, confirmation.inputs);
-                }
-              } else if (streamline != nullptr && streamline->GeneratedPhasesOnly()) {
-                // The composition receiver exists only to satisfy Intel's
-                // swap-chain interface. It never submits a physical flip.
-                result = S_OK;
+                result = streamline->Present(physical_.Get(), item.interval, flags,
+                    disabled ? nullptr : confirmation.inputs.get(), std::span(images.data(), count), &delivered);
+                // A successful flip is irreversible even if the following
+                // retirement signal fails. Never replay B on that failure.
+                retirement = staged_.SealPresentation(&transfer, delivered.host.input_fence.Get(),
+                    delivered.host.input_value, confirmation.inputs);
               } else if (streamline != nullptr && FAILED(streamline->Disable())) {
                 result = E_FAIL;
               } else {
@@ -2488,9 +2471,7 @@ class SwapChain final : public IDXGISwapChain4 {
           timing_->RecordPacingOwner(confirmation.pacing_epoch, owner);
         }
       }
-      // A phase-only consumer accepts texture leases, never a display flip.
-      // Its internal slot acknowledgement is separate from physical receipts.
-      if (result == S_OK && !phase_only) {
+      if (result == S_OK) {
         if (serial_timed || (plan.scheduled && waited && entry >= plan.target)) {
           const auto* physical = (item.host_receipt != nullptr ? &item.host_receipt
               : recovered.physical != nullptr ? &recovered.physical
@@ -2532,14 +2513,8 @@ class SwapChain final : public IDXGISwapChain4 {
         timing_->Fail(failure);
       }
       if (item.snapshot.has_value()) {
-        for (UINT i = 0; i < generated_count; ++i) {
-          staged_.ReleaseSnapshot(generated[i], transfer.fence_value,
-              phase_only ? delivered.host.input_fence.Get() : nullptr, phase_only ? delivered.host.input_value : 0);
-        }
-        const bool retained_input_phase = phase_only && ingress_base != nullptr;
-        staged_.ReleaseSnapshot(*item.snapshot, transfer.fence_value,
-            retained_input_phase ? delivered.host.input_fence.Get() : nullptr,
-            retained_input_phase ? delivered.host.input_value : 0);
+        for (UINT i = 0; i < generated_count; ++i) staged_.ReleaseSnapshot(generated[i], transfer.fence_value);
+        staged_.ReleaseSnapshot(*item.snapshot, transfer.fence_value);
         confirmed_pacing.Sent(confirmed_batch, confirmed_position, entry, result == S_OK);
       } else {
         timing_->Sent(item.arrival, entry, result == S_OK, backpressured);

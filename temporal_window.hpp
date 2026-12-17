@@ -618,10 +618,6 @@ inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSourc
   });
 }
 
-namespace borrowed_mfg_game {
-inline bool ActiveModel(const output_framerate::OutputIdentity&, int64_t) noexcept;
-}  // namespace borrowed_mfg_game
-
 inline void ObserveTemporalApplication(reshade::api::command_queue* queue, reshade::api::swapchain* swapchain,
                                        int64_t application_started_ns = 0,
                                        Dx11PreEffectsFallback* dx11_pre_effects = nullptr,
@@ -864,13 +860,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
         actual.consumed_input = (actual.generation_scheduled || actual.generated_submitted
             ? std::optional(fg::input::Source::DLSS_G) : std::nullopt);
         if (accepted && *accepted > 1) {
-          const auto xe_model = borrowed_mfg_game::ActiveModel(output, now);
-          if (dlss_mfg_startup.load(std::memory_order_acquire).model == 0 || xe_model) {
-            actual.dlss = panel::DlssMfgChoice{.model = xe_model ? 1u : 0u, .multiplier = *accepted};
-          } else {
-            actual.dlss.reset();
-            actual.generated_submitted = false;
-          }
+          actual.dlss = panel::DlssMfgChoice{.model = 0, .multiplier = *accepted};
         }
       }
     }
@@ -3789,8 +3779,6 @@ inline temporal_backend::WindowResult PrepareStandaloneXeFGWindow(
   return result;
 }
 
-#include "borrowed_mfg_game.hpp"
-
 inline temporal_backend::WindowResult CreateStandaloneXeFG(
     const temporal_backend::CreateWindowDx12* window, void** owner, IDXGISwapChain4** output,
     StandaloneXeFGHandoff handoff, bool dlss_mfg,
@@ -4183,7 +4171,7 @@ inline HRESULT CreateIndependentDxgi(
   const auto engine = independent_dxgi_backend.load(std::memory_order_relaxed);
   const bool dlss_mfg = engine == kDlssMfgEngine;
   const bool native_dlss = dlss_mfg && dlss_mfg_startup.load(std::memory_order_acquire).model == 0;
-  const auto game_sl = (dlss_mfg && fg::input::route.Selected() == fg::input::Source::DLSS_G
+  const auto game_sl = (native_dlss && fg::input::route.Selected() == fg::input::Source::DLSS_G
       ? sl_game::Lookup(sl_game::INTERPOSER) : nullptr);
   const bool use_xefg = engine == 1 || (dlss_mfg && !native_dlss);
   const bool guided = use_xefg || native_dlss;
@@ -4286,9 +4274,9 @@ inline HRESULT CreateIndependentDxgi(
       if ((from_streamline(request->call_origin)
               || std::any_of(stack.begin(), stack.begin() + depth, from_streamline))
           && fg::native_options::GameHasMfgProvider()) {
-        // Keep the game's queue, token, Reflex and physical swap chain.
-        // The Intel model supplies only generated phase images to this output.
-        if (!native_dlss) borrowed_mfg_game::RegisterWindow(request->window, queue.Get());
+        // Native DLSS-G is already the requested model. Only change its
+        // fixed multiplier on this output; leave the game's queue, token,
+        // resource ownership, Reflex and physical swap chain untouched.
         fg::native_options::ConfigureGameMfg(+[](IDXGISwapChain* chain) noexcept -> std::optional<uint32_t> {
           temporal_dxgi::StartupReceipt receipt;
           UINT size = sizeof(receipt);
@@ -4296,8 +4284,7 @@ inline HRESULT CreateIndependentDxgi(
               || size != sizeof(receipt) || receipt.outcome != Startup::GAME_DLSS_MFG) return std::nullopt;
           return IndependentFgEnabledForEngine(kDlssMfgEngine)
               ? dlss_mfg_startup.load(std::memory_order_acquire).multiplier : 0u;
-        }, native_dlss ? nullptr : &borrowed_mfg_game::Begin,
-           native_dlss ? nullptr : &borrowed_mfg_game::End);
+        });
         return decline(Startup::GAME_DLSS_MFG);
       }
     }

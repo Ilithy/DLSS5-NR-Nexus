@@ -6,7 +6,6 @@
 #pragma once
 
 #include <windows.h>
-#include <d3d12.h>
 #include <dxgi1_4.h>
 #include <wrl/client.h>
 
@@ -51,30 +50,15 @@ enum class PresentPhase { SDK_BEGIN, SDK_FORWARD, SDK_HANDLED, SDK_FAILED };
 // nullopt leaves this swap chain to the game; zero turns an adopted output
 // off; any other value is the requested number of physical frames per base.
 using GameMfgMultiplier = std::optional<uint32_t> (*)(IDXGISwapChain*) noexcept;
-struct GameMfgSource {
-  IDXGISwapChain* chain = nullptr;
-  output_framerate::OutputIdentity output;
-  uint64_t present = 0;
-  Microsoft::WRL::ComPtr<ID3D12Resource> application_color;
-  uint32_t token = 0;
-  input::Lease guides;
-};
-using GameMfgBegin = bool (*)(const GameMfgSource&, UINT flags) noexcept;
-using GameMfgEnd = void (*)(const GameMfgSource&, HRESULT result, bool handled) noexcept;
 
 namespace internal {
 using OptionsChanged = void (*)(bool enabled) noexcept;
 using PresentObserved = void (*)(IDXGISwapChain*, UINT, PresentPhase) noexcept;
 using Present = HRESULT (*)(IDXGISwapChain*, UINT, UINT, bool&);
 using Present1 = HRESULT (*)(IDXGISwapChain*, UINT, UINT, const DXGI_PRESENT_PARAMETERS*, bool&);
-// Same pre-hook ABI as Streamline's DXGI proxy (source/core/sl.api/internal.h).
-using GetApplicationBuffer = HRESULT (*)(IDXGISwapChain*, UINT, REFIID, void**, bool&);
-using GetApplicationIndex = UINT (*)(IDXGISwapChain*, bool&);
 static std::atomic<OptionsChanged> options_changed{nullptr};
 static std::atomic<PresentObserved> present_observed{nullptr};
 static std::atomic<GameMfgMultiplier> game_mfg_multiplier{nullptr};
-static std::atomic<GameMfgBegin> game_mfg_begin{nullptr};
-static std::atomic<GameMfgEnd> game_mfg_end{nullptr};
 
 struct GameMfgViewport {
   sl::DLSSGOptions requested;
@@ -88,31 +72,6 @@ struct GameMfgOptions {
   std::unordered_map<uint32_t, GameMfgViewport> viewports;
 };
 static GameMfgOptions game_mfg_options;
-#if defined(NR_NEXUS_DEV_CONTROL)
-using ObserveGameGuides = void (*)(const input::Lease&, uintptr_t, uint32_t) noexcept;
-static std::atomic<ObserveGameGuides> observe_game_guides{nullptr};
-#endif
-
-inline input::Lease GameGuidesLease(std::optional<uint32_t> viewport = std::nullopt,
-                                   output_framerate::OutputIdentity output = {}) noexcept {
-  bool capturing = game_mfg_begin.load(std::memory_order_acquire) != nullptr;
-#if defined(NR_NEXUS_DEV_CONTROL)
-  capturing |= observe_game_guides.load(std::memory_order_acquire) != nullptr && temporal_backend::xefg_stage_timing::Enabled();
-#endif
-  if (!capturing) return {};
-  std::shared_lock lock(game_mfg_options.mutex, std::try_to_lock);
-  if (!lock.owns_lock()) return {};
-  input::Lease lease;
-  for (const auto& [view, state] : game_mfg_options.viewports) {
-    if ((viewport && view != *viewport) || (output && output != state.output) || !state.output
-        || !state.controlled || *state.controlled <= 1 || !state.submitted
-        || state.forwarded_mode == static_cast<uint32_t>(sl::DLSSGMode::eOff)) continue;
-    if (lease) return {};
-    lease = {.source = input::Source::DLSS_G, .frontend = state.output.swapchain,
-             .context = view, .generation = state.output.generation};
-  }
-  return lease;
-}
 static std::atomic_bool stopped{false};
 static std::atomic_bool decisions_ready{false};
 static std::atomic_uint64_t native_create_generation{0};
@@ -137,8 +96,6 @@ struct State {
   detour_guard::Record get_state_record;
   Present present = nullptr;
   Present1 present1 = nullptr;
-  GetApplicationBuffer get_application_buffer = nullptr;
-  GetApplicationIndex get_application_index = nullptr;
   detour_guard::Record present_record;
   detour_guard::Record present1_record;
   uint64_t create_probe_generation = 0;
@@ -327,17 +284,12 @@ static sl::Result HookedGameReflexSleep(const sl::FrameToken& frame) {
   if (wait == WaitResult::ORIGINAL) RestoreReflexSleep();
   // SL still receives Sleep and the original PCL markers for statistics.
   // If Intel was called, never perform a second wait for this token.
-#if defined(NR_NEXUS_DEV_CONTROL)
-  namespace trace = temporal_backend::xefg_stage_timing;
-  const auto sleep_entry = trace::Enabled() ? trace::Qpc() : 0;
-#endif
   const auto result = reflex_sleep.sleep(frame);
   if (wait == WaitResult::FAILED_AFTER_TRANSFER) RestoreReflexSleep();
 #if defined(NR_NEXUS_DEV_CONTROL)
   namespace trace = temporal_backend::xefg_stage_timing;
   if (trace::Enabled()) {
     TraceLoggingWrite(trace::Provider(), "NativeFgReflexGameSleep", TraceLoggingLevel(5),
-        TraceLoggingInt64(sleep_entry, "SleepEntryQpc"), TraceLoggingInt64(trace::Qpc(), "SleepExitQpc"),
         TraceLoggingUInt32(token, "FrameToken"), TraceLoggingBool(reflex_sleep.requested.has_value(), "OptionsKnown"),
         TraceLoggingBool(reflex_sleep.yielded, "NativeYielded"), TraceLoggingUInt8(static_cast<uint8_t>(wait), "Owner"),
         TraceLoggingInt32(static_cast<int32_t>(result), "ReflexResult"));
@@ -411,26 +363,6 @@ struct PresentDecisionScope {
               application_back_buffer, NowNs(), &application_tags_conflicting);
         }
       }
-#if defined(NR_NEXUS_DEV_CONTROL)
-      if (fg::input::route.Selected() == fg::input::Source::DLSS_G && temporal_backend::xefg_stage_timing::Enabled()) {
-        namespace trace = temporal_backend::xefg_stage_timing;
-        const auto source = frame_source::CurrentFrame(native_swapchain, NowNs());
-        TraceLoggingWrite(trace::Provider(), "NativeFgGameProducerAnchor", TraceLoggingLevel(5),
-            TraceLoggingUInt64(native_swapchain, "SwapChain"), TraceLoggingUInt64(sdk_back_buffer, "Backbuffer"),
-            TraceLoggingUInt64(present_call, "Call"), TraceLoggingUInt64(binding_generation, "Binding"),
-            TraceLoggingUInt32(source.frame, "FrameToken"), TraceLoggingUInt64(source.epoch, "FrameEpoch"),
-            TraceLoggingBool(source.available, "TokenClaimed"), TraceLoggingString(source.reason, "Reason"),
-            TraceLoggingBool(application_frame.has_value(), "ApplicationTagClaimed"),
-            TraceLoggingBool(application_tags_conflicting, "ConflictingTag"));
-        if (output_identity && source.available && sdk_back_buffer != 0) {
-          const auto lease = GameGuidesLease(std::nullopt, output_identity);
-          const auto observe = observe_game_guides.load(std::memory_order_acquire);
-          if (lease && observe != nullptr && game_mfg_begin.load(std::memory_order_acquire) == nullptr) {
-            observe(lease, sdk_back_buffer, source.frame);
-          }
-        }
-      }
-#endif
       callback = present_observed.load(std::memory_order_acquire);
       if (callback != nullptr) {
         callback(swapchain, flags, PresentPhase::SDK_BEGIN);
@@ -438,43 +370,6 @@ struct PresentDecisionScope {
     }
     active = (!outermost && observing && previous != nullptr && previous->native_swapchain == native_swapchain
         ? previous : this);
-  }
-  std::pair<GameMfgSource, GameMfgEnd> BeginGeneratedPhases() const noexcept {
-    const auto begin = game_mfg_begin.load(std::memory_order_acquire);
-    const auto end = game_mfg_end.load(std::memory_order_acquire);
-    if (begin == nullptr || end == nullptr || !output_identity || present_call == 0 || sdk_back_buffer == 0
-        || application_tags_conflicting || (flags & DXGI_PRESENT_DO_NOT_WAIT) != 0
-        || !decisions_ready.load(std::memory_order_acquire)
-        || state.get_application_index == nullptr || state.get_application_buffer == nullptr) return {};
-    const auto frame = frame_source::CurrentFrame(native_swapchain, NowNs());
-    if (!frame.available || (application_frame && application_frame->index != frame.frame)) return {};
-    const auto lease = GameGuidesLease(std::nullopt, output_identity);
-    if (!lease) {
-#if defined(NR_NEXUS_DEV_CONTROL)
-      namespace trace = temporal_backend::xefg_stage_timing;
-      if (trace::Enabled()) {
-        TraceLoggingWrite(trace::Provider(), "BorrowedGameMfgBegin", TraceLoggingLevel(5),
-            TraceLoggingUInt64(present_call, "ApplicationPresent"), TraceLoggingUInt32(frame.frame, "Token"),
-            TraceLoggingString("game_options_lease_unavailable", "Decision"));
-      }
-#endif
-      return {};
-    }
-    // The callback's swapchain is the worker-owned physical endpoint. Use
-    // the same provider's overrides, as the application's DXGI proxy does,
-    // and require them to handle both calls. Raw DXGI is not a color fallback.
-    bool handled = false;
-    const auto index = state.get_application_index(swapchain, handled);
-    if (!handled) return {};
-    handled = false;
-    Microsoft::WRL::ComPtr<ID3D12Resource> application_color;
-    if (FAILED(state.get_application_buffer(swapchain, index, IID_PPV_ARGS(&application_color), handled))
-        || !handled || !application_color
-        || reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(application_color.Get()))
-            == sdk_back_buffer) return {};
-    GameMfgSource source{.chain = swapchain, .output = output_identity, .present = present_call,
-        .application_color = std::move(application_color), .token = frame.frame, .guides = lease};
-    return begin(source, flags) ? std::pair{std::move(source), end} : std::pair<GameMfgSource, GameMfgEnd>{};
   }
   void Publish(HRESULT result, bool skip) const {
     active = previous;
@@ -821,9 +716,7 @@ static HRESULT HookedPresent(IDXGISwapChain* swapchain, UINT interval, UINT flag
   if (!stopped.load(std::memory_order_acquire)) PinRuntimeCallback();
   UpdateGameMfgBeforePresent(swapchain, flags);
   const PresentDecisionScope scope(swapchain, flags);
-  const auto [source, end] = scope.BeginGeneratedPhases();
   const HRESULT result = state.present(swapchain, interval, flags, skip);
-  if (end != nullptr) end(source, result, skip);
   scope.Publish(result, skip);
   return result;
 }
@@ -833,9 +726,7 @@ static HRESULT HookedPresent1(IDXGISwapChain* swapchain, UINT interval, UINT fla
   if (!stopped.load(std::memory_order_acquire)) PinRuntimeCallback();
   UpdateGameMfgBeforePresent(swapchain, flags);
   const PresentDecisionScope scope(swapchain, flags);
-  const auto [source, end] = scope.BeginGeneratedPhases();
   const HRESULT result = state.present1(swapchain, interval, flags, parameters, skip);
-  if (end != nullptr) end(source, result, skip);
   scope.Publish(result, skip);
   return result;
 }
@@ -848,10 +739,8 @@ static const detour_guard::Hook PRESENT_HOOKS[] = {
 };
 }  // namespace internal
 
-inline void ConfigureGameMfg(GameMfgMultiplier control, GameMfgBegin begin = nullptr, GameMfgEnd end = nullptr) noexcept {
+inline void ConfigureGameMfg(GameMfgMultiplier control) noexcept {
   internal::game_mfg_multiplier.store(control, std::memory_order_release);
-  internal::game_mfg_end.store(end, std::memory_order_release);
-  internal::game_mfg_begin.store(begin, std::memory_order_release);
 }
 
 inline std::optional<uint32_t> GameMfgAppliedMultiplier(const output_framerate::OutputIdentity& output) {
@@ -1178,8 +1067,6 @@ struct OptionsImage {
   void* state = nullptr;
   void* present = nullptr;
   void* present1 = nullptr;
-  GetApplicationBuffer get_application_buffer = nullptr;
-  GetApplicationIndex get_application_index = nullptr;
   void* advertised_state = nullptr;
   bool exposes_dlssg_options = false;
 
@@ -1196,17 +1083,11 @@ inline OptionsImage ReadOptionsImage(ImageReference module) {
   const auto get_state = ResolvePluginFunction(gateway, "slDLSSGGetState");
   const auto present = ResolvePluginFunction(gateway, "slHookPresent");
   const auto present1 = ResolvePluginFunction(gateway, "slHookPresent1");
-  const auto get_buffer = ResolvePluginFunction(gateway, "slHookGetBuffer");
-  const auto get_index = ResolvePluginFunction(gateway, "slHookGetCurrentBackBufferIndex");
   OptionsImage image{.module = std::move(module),
       .options = (InPluginImage(plugin, size, options) ? options : nullptr),
       .state = (InPluginImage(plugin, size, get_state) ? get_state : nullptr),
       .present = (InPluginImage(plugin, size, present) ? present : nullptr),
       .present1 = (InPluginImage(plugin, size, present1) ? present1 : nullptr),
-      .get_application_buffer = (InPluginImage(plugin, size, get_buffer)
-          ? reinterpret_cast<GetApplicationBuffer>(get_buffer) : nullptr),
-      .get_application_index = (InPluginImage(plugin, size, get_index)
-          ? reinterpret_cast<GetApplicationIndex>(get_index) : nullptr),
       .advertised_state = get_state,
       .exposes_dlssg_options = options != nullptr && get_state != nullptr};
   // Wrapping options does not change which plug-in owns the active Present
@@ -1303,15 +1184,7 @@ inline void Poll(ActiveOptions (*active_options_lookup)() noexcept = nullptr) {
   ActiveOptions sdk;
   std::unique_lock lock(internal::state.mutex, std::try_to_lock);
   if (!lock.owns_lock() || internal::stopped.load(std::memory_order_acquire)) return;
-#if defined(NR_NEXUS_DEV_CONTROL)
-  if (internal::game_mfg_begin.load(std::memory_order_acquire) != nullptr
-      && temporal_backend::xefg_stage_timing::Enabled()) {
-    internal::PollReflexTranslation(true);
-  } else
-#endif
-  {
-    internal::PollReflexTranslation();
-  }
+  internal::PollReflexTranslation();
   if (internal::state.installed && internal::reflex_marker.installed) return;
 
   if (!internal::state.installed && active_options_lookup != nullptr) {
@@ -1403,8 +1276,6 @@ inline void Poll(ActiveOptions (*active_options_lookup)() noexcept = nullptr) {
   }
   internal::state.present = has_decisions ? reinterpret_cast<internal::Present>(active_image.present) : nullptr;
   internal::state.present1 = has_decisions ? reinterpret_cast<internal::Present1>(active_image.present1) : nullptr;
-  internal::state.get_application_buffer = active_image.get_application_buffer;
-  internal::state.get_application_index = active_image.get_application_index;
   const detour_guard::Hook hooks[] = {{
       .name = "slDLSSGSetOptions",
       .real = reinterpret_cast<void**>(&internal::state.real),

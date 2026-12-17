@@ -31,14 +31,6 @@ struct Inputs {
   std::array<ComPtr<ID3D12Resource>, 2> guides;
   standalone_xefg_output::BaseFrame retained_base;
 
-  // The game already supplies guides to its own Streamline instance.
-  // A phase receiver needs the source identity, not another copy of those guides.
-  void RecordPhaseIdentity(const Frame& source) noexcept {
-    frame = source;
-    frame.motion = {};
-    frame.depth = {};
-  }
-
   bool Record(ID3D12Device* device, ID3D12GraphicsCommandList* commands, const Frame& source) noexcept {
     frame = source;
     const std::array textures{&frame.motion, &frame.depth};
@@ -81,11 +73,6 @@ struct Inputs {
   }
 };
 
-struct IssuedPhase {
-  ID3D12Resource* image = nullptr;
-  uint64_t ready_value = 0;
-};
-
 struct Submission {
   Receipt host;
   ProviderReceipt provider;
@@ -98,29 +85,17 @@ class Session : public standalone_xefg_output::PresentationProxy {
  public:
   explicit Session(bool ordered_snapshot_queue = false) noexcept : ordered_snapshot_queue_(ordered_snapshot_queue) {}
   bool UsesOrderedSnapshotQueue() const noexcept { return ordered_snapshot_queue_; }
-  // Generated phases can have a consumer on a different queue without this
-  // session being the owner of the game's physical Streamline swap chain.
-  virtual bool GeneratedPhasesOnly() const noexcept { return false; }
-  virtual HRESULT AcceptPhases(const Inputs*, std::span<const IssuedPhase>,
-                                ID3D12Fence*, Submission*) noexcept { return E_NOTIMPL; }
-  virtual uint32_t MaximumInterpolations() const noexcept { return host.MaximumInterpolations(); }
-  virtual bool Supports(const DXGI_SWAP_CHAIN_DESC1& description, DXGI_COLOR_SPACE_TYPE color_space,
-                        uint32_t interpolations) const noexcept {
-    return host.Supports(description, color_space, interpolations);
-  }
   bool Unavailable() const noexcept { return unavailable_.load(std::memory_order_acquire); }
 
   HRESULT BeginFrame(uint64_t epoch, uint64_t sequence, bool before_input = true) noexcept {
-    if (GeneratedPhasesOnly()) return S_OK;
     return Unavailable() ? S_FALSE : host.BeginFrame(epoch, sequence, before_input);
   }
 
   void BeginSubmit(uint64_t epoch, uint64_t sequence) noexcept {
-    if (!GeneratedPhasesOnly() && !Unavailable()) host.BeginSubmit(epoch, sequence);
+    if (!Unavailable()) host.BeginSubmit(epoch, sequence);
   }
 
   HRESULT Disable() noexcept final {
-    if (GeneratedPhasesOnly()) return S_OK;
     const auto hr = host.Disable();
     if (FAILED(hr)) unavailable_.store(true, std::memory_order_release);
     return hr;

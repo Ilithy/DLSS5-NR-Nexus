@@ -52,9 +52,6 @@
 #include "gpu_lease.hpp"
 #include "module_guid.hpp"
 #include "native_guide_read.hpp"
-#if defined(NR_NEXUS_DEV_CONTROL)
-#include "temporal/dev_xefg_stage_timing.hpp"
-#endif
 
 namespace renodx::addons::dlss5::submission {
 
@@ -128,12 +125,6 @@ struct ResourceUse {
   OutputUse output;
 };
 
-struct IssuedGpuDependency {
-  FenceRef fence;
-  uint64_t value = 0;
-};
-inline std::atomic_bool issued_gpu_dependencies{false};
-
 // Optional observation survives pruning, so a CPU state ledger can distinguish
 // a discarded recording from one whose submitted work completed.
 struct RecordingStatus {
@@ -166,7 +157,6 @@ struct Generation {
   // Addon-owned GPU objects this recording can reference (deduplicated).
   std::vector<const void*> uses;
   std::vector<ResourceUse> classified_uses;
-  std::vector<IssuedGpuDependency> dependencies;
   std::vector<GenerationSubmission> submissions;
   std::shared_ptr<RecordingStatus> status;
   // The first observed Execute has its own reservation. A later Execute may
@@ -370,73 +360,6 @@ inline void TrackUse(ID3D12CommandList* list, const void* resource,
   generation.uses.push_back(resource);
   ++live_uses[resource];
   generations_outstanding.fetch_add(1, std::memory_order_relaxed);
-}
-
-
-// The producer Signal has already been enqueued on an independent queue.
-// Bind the Wait to the SDK's actual consuming recording, not to a guessed
-// presentation queue or to the thread on which Evaluate recorded the copy.
-inline bool RegisterIssuedGpuDependency(ID3D12CommandList* list, ID3D12Fence* fence, uint64_t value) {
-  if (list == nullptr || fence == nullptr || value == 0) return false;
-  const auto native = DestroyAlias(list);
-  std::lock_guard lock(tracker_mutex);
-  const auto identity = ListIdentity(list, true);
-  if ((identity >> 63) != 0) return false;
-  auto& state = tracked_lists[identity];
-  state.current_observed = true;
-  RememberAliasLocked(list, identity, state);
-  if (native != list) RememberAliasLocked(native, identity, state);
-  auto& generation = state.generations[state.current];
-  if (!generation.open || generation.first_execute != 0) return false;
-  auto& dependencies = generation.dependencies;
-  if (const auto found = std::ranges::find_if(dependencies, [fence](const auto& point) {
-        return point.fence.fence == fence;
-      }); found != dependencies.end()) {
-    found->value = (std::max)(found->value, value);
-  } else {
-    dependencies.push_back({FenceRef(fence), value});
-  }
-  issued_gpu_dependencies.store(true, std::memory_order_release);
-  return true;
-}
-
-inline void OrderIssuedGpuDependencies(ID3D12CommandQueue* queue, UINT count,
-                                       ID3D12CommandList* const* lists) {
-  if (queue == nullptr || count == 0 || lists == nullptr
-      || !issued_gpu_dependencies.load(std::memory_order_acquire)) return;
-  std::vector<IssuedGpuDependency> dependencies;
-  {
-    const std::lock_guard lock(tracker_mutex);
-    for (UINT i = 0; i < count; ++i) {
-      const auto list = tracked_lists.find(ListIdentity(lists[i], false));
-      if (list == tracked_lists.end()) continue;
-      const auto recording = list->second.generations.find(list->second.current);
-      if (recording == list->second.generations.end()) continue;
-      for (const auto& point : recording->second.dependencies) {
-        if (const auto found = std::ranges::find_if(dependencies, [&](const auto& previous) {
-              return previous.fence.fence == point.fence.fence;
-            }); found != dependencies.end()) {
-          found->value = (std::max)(found->value, point.value);
-        } else {
-          dependencies.push_back(point);
-        }
-      }
-    }
-  }
-  for (const auto& point : dependencies) {
-    const auto completed = point.fence->GetCompletedValue();
-    [[maybe_unused]] const HRESULT result = completed < point.value ? queue->Wait(point.fence.fence, point.value) : S_FALSE;
-#if defined(NR_NEXUS_DEV_CONTROL)
-    namespace trace = temporal_backend::xefg_stage_timing;
-    if (trace::Enabled()) {
-      TraceLoggingWrite(trace::Provider(), "BorrowedGameMfgExecuteDependency", TraceLoggingLevel(5),
-          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(queue), "ConsumingQueue"),
-          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(point.fence.fence), "ProducerFence"),
-          TraceLoggingUInt64(point.value, "RequestedValue"), TraceLoggingUInt64(completed, "CompletedValue"),
-          TraceLoggingUInt32(count, "ListCount"), TraceLoggingHResult(result, "WaitResult"));
-    }
-#endif
-  }
 }
 
 inline void CloseRecordingLocked(Generation* generation, CloseReason reason) {
@@ -1281,7 +1204,6 @@ inline void ResetAll() {
   live_uses.clear();
   generations_outstanding.store(0, std::memory_order_relaxed);
   ever_tracked_uses.store(false, std::memory_order_release);
-  issued_gpu_dependencies.store(false, std::memory_order_release);
 }
 
 }  // namespace renodx::addons::dlss5::submission

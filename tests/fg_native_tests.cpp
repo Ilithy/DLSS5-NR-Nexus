@@ -64,10 +64,6 @@ static std::atomic_bool expose_native_sdk_fixture{false};
 static std::atomic_bool wrap_native_sdk_controls_fixture{false};
 static std::atomic_uint32_t fixture_options_calls{0};
 static std::atomic_uint32_t fixture_state_calls{0};
-static IDXGISwapChain* fixture_application_chain = nullptr;
-static ID3D12Resource* fixture_application_color = nullptr;
-static bool fixture_handles_index = true;
-static bool fixture_handles_buffer = true;
 
 extern "C" __declspec(dllexport) void* slGetPluginFunction(const char* name) {
   // Only the native gateway test simulates being the loaded SDK. Without
@@ -107,19 +103,6 @@ extern "C" __declspec(dllexport) void* slGetPluginFunction(const char* name) {
     return reinterpret_cast<void*>(+[](IDXGISwapChain*, UINT, UINT, const DXGI_PRESENT_PARAMETERS*, bool& skip) -> HRESULT {
       skip = false;
       return S_OK;
-    });
-  }
-  if (entry == "slHookGetCurrentBackBufferIndex") {
-    return reinterpret_cast<void*>(+[](IDXGISwapChain* chain, bool& skip) -> UINT {
-      skip = chain == fixture_application_chain && fixture_handles_index;
-      return 2;
-    });
-  }
-  if (entry == "slHookGetBuffer") {
-    return reinterpret_cast<void*>(+[](IDXGISwapChain* chain, UINT slot, REFIID iid, void** buffer, bool& skip) -> HRESULT {
-      if (chain != fixture_application_chain || slot != 2 || fixture_application_color == nullptr) return E_INVALIDARG;
-      skip = fixture_handles_buffer;
-      return fixture_application_color->QueryInterface(iid, buffer);
     });
   }
   return nullptr;
@@ -8518,9 +8501,8 @@ int RunNativePresentDecisionTest() {
     const auto selected = options::internal::ResolveOptionsImage(wrapped);
     Check(selected.module.get() == GetModuleHandleW(nullptr) && selected.options == sdk_options
               && selected.state == sdk_state
-              && selected.present == sdk_present && selected.present1 == sdk_present1
-              && selected.get_application_index != nullptr && selected.get_application_buffer != nullptr,
-          "the active SDK image owns both Present and application buffer callbacks even when options are wrapped");
+              && selected.present == sdk_present && selected.present1 == sdk_present1,
+          "wrapped options do not hide the active SDK's own two Present entries");
     for (const void* other : {static_cast<const void*>(nullptr), wrapped_options, sdk_present}) {
       wrapped.present1 = other;
       Check(!options::internal::ResolveOptionsImage(wrapped).module,
@@ -8690,119 +8672,6 @@ int RunNativePresentDecisionTest() {
       const auto output = rate::MatchNativeSwapchain(canonical);
       const auto independent = rate::MatchNativeSwapchain(other_key);
       Check(output && independent, "native worker and independent outputs are registered");
-      {
-        namespace hooks = options::internal;
-        namespace source = options::frame_source;
-        funnel_accounting_tests::Restore app_buffers;
-        app_buffers.Value(&fixture_application_chain);
-        app_buffers.Value(&fixture_application_color);
-        app_buffers.Value(&fixture_handles_index);
-        app_buffers.Value(&fixture_handles_buffer);
-        app_buffers.Value(&hooks::game_mfg_options.viewports);
-        app_buffers.Value(&hooks::state.get_application_index);
-        app_buffers.Value(&hooks::state.get_application_buffer);
-        app_buffers.Value(&source::state.metadata);
-        app_buffers.Atomic(&hooks::decisions_ready);
-        app_buffers.Atomic(&hooks::game_mfg_begin);
-        app_buffers.Atomic(&hooks::game_mfg_end);
-        static uint32_t begun = 0;
-        begun = 0;
-        const auto application_color = gpu.Texture();
-        fixture_application_color = application_color.Get();
-        fixture_application_chain = swapchain.Get();
-        hooks::state.get_application_index = selected.get_application_index;
-        hooks::state.get_application_buffer = selected.get_application_buffer;
-        hooks::decisions_ready = true;
-        hooks::game_mfg_options.viewports[0] = {.output = output,
-            .forwarded_mode = static_cast<uint32_t>(sl::DLSSGMode::eOn), .forwarded_frames = 3,
-            .controlled = 4, .submitted = true};
-        hooks::game_mfg_begin.store(+[](const options::GameMfgSource&, UINT) noexcept { ++begun; return true; });
-        hooks::game_mfg_end.store(+[](const options::GameMfgSource&, HRESULT, bool) noexcept {});
-        source::Activate();
-        uint32_t token = 100;
-        const auto check_application_source = [&] {
-          source::MarkerCall(sl::PCLMarker::ePresentStart, ++token).Finish(true);
-          const hooks::PresentDecisionScope scope(swapchain.Get(), 0);
-          auto result = scope.BeginGeneratedPhases();
-          scope.Publish(S_OK, true);
-          return result;
-        };
-        const auto [application, finish] = check_application_source();
-        Check(finish != nullptr && begun == 1 && application.token == token && application.output == output
-                  && application.application_color.Get() == application_color.Get(),
-              "early NR and interpolation receive the actual logical image, not the worker's physical buffer");
-        fixture_handles_index = false;
-        Check(check_application_source().second == nullptr, "an unhandled logical index grants no surface access");
-        fixture_handles_index = true;
-        fixture_handles_buffer = false;
-        Check(check_application_source().second == nullptr, "an unhandled logical buffer grants no surface access");
-        fixture_handles_buffer = true;
-        ComPtr<IDXGISwapChain3> swapchain3;
-        Check(SUCCEEDED(swapchain.As(&swapchain3)), "physical swapchain index");
-        fixture_application_color = backbuffers[swapchain3->GetCurrentBackBufferIndex()].Get();
-        Check(check_application_source().second == nullptr && begun == 1,
-              "even a handled callback cannot route the worker's physical image to the early writer");
-      }
-
-      {
-        namespace input = native::native_fg_input;
-        funnel_accounting_tests::Restore composition_settings;
-        composition_settings.Atomic(&native::present_pre_fg);
-        native::present_pre_fg = 1;
-        const auto logical = gpu.Texture();
-        const auto scene = gpu.Texture();
-        const auto enhanced = gpu.Texture();
-        ComPtr<ID3D12Resource> alpha;
-        Check(native::CreateScratchTexture(gpu.device.Get(), 8, 8, DXGI_FORMAT_R8_UNORM,
-                  D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON, alpha.GetAddressOf(),
-                  L"borrowed FG UI alpha"), "create independently tagged red-channel UI alpha");
-        gpu.Write(logical.Get(), 64);
-        gpu.Write(scene.Get(), 64);
-        gpu.Write(enhanced.Get(), 96);
-        auto alpha_copy = gpu.CreateTextureTransfer(alpha.Get());
-        auto output_copy = gpu.CreateTextureTransfer(logical.Get());
-        auto scene_copy = gpu.CreateTextureTransfer(scene.Get());
-        auto enhanced_copy = gpu.CreateTextureTransfer(enhanced.Get());
-        std::array<uint8_t, 64> alpha_bytes{};
-        for (uint32_t y = 0; y < 8; ++y) {
-          for (uint32_t x = 0; x < 8; ++x) {
-            alpha_bytes[y * 8 + x] = (x < 3 ? 0 : x < 6 ? 128 : 255);
-          }
-        }
-        gpu.Transition(alpha.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
-        gpu.UploadTexture(alpha.Get(), alpha_copy, alpha_bytes.data(), alpha_bytes.size(), 8);
-        gpu.Transition(alpha.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
-        constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-        gpu.Transition(enhanced.Get(), D3D12_RESOURCE_STATE_COMMON, read);
-        input::Image scene_input{.texture = scene, .width = 8, .height = 8};
-        input::Image alpha_input{.texture = alpha, .width = 8, .height = 8};
-        native::BorrowedGameMfgLayers layers{.hudless = &scene_input};
-        Check(!layers.Compose(gpu.list.Get(), logical.Get(), D3D12_RESOURCE_STATE_PRESENT, enhanced.Get()),
-              "an untagged alpha layer cannot trigger differential UI reconstruction");
-        layers.ui_alpha = &alpha_input;
-        Check(layers.Compose(gpu.list.Get(), logical.Get(), D3D12_RESOURCE_STATE_PRESENT, enhanced.Get()),
-              "real red-channel alpha composes enhanced scene into the logical frame");
-        gpu.Transition(logical.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE);
-        gpu.Transition(scene.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
-        gpu.Transition(enhanced.Get(), read, D3D12_RESOURCE_STATE_COPY_SOURCE);
-        gpu.RecordTextureReadback(logical.Get(), output_copy);
-        gpu.RecordTextureReadback(scene.Get(), scene_copy);
-        gpu.RecordTextureReadback(enhanced.Get(), enhanced_copy);
-        gpu.Submit();
-        const auto colors = gpu.ReadTexture(output_copy);
-        for (uint32_t y = 0; y < 8; ++y) {
-          for (uint32_t x = 0; x < 8; ++x) {
-            const auto rgb = (x < 3 ? 96 : x < 6 ? 80 : 64);
-            const auto at = (y * 8 + x) * 4;
-            Check(colors[at] == rgb && colors[at + 1] == rgb && colors[at + 2] == rgb && colors[at + 3] == 64,
-                  "transparent and partial pixels retain the precise edit; opaque HUD retains original color");
-          }
-        }
-        Check(gpu.ReadTexture(scene_copy) == std::vector<uint8_t>(256, 64)
-                  && gpu.ReadTexture(enhanced_copy) == std::vector<uint8_t>(256, 96),
-              "composition leaves both scene inputs unchanged for the interpolation consumer");
-        native::RetirePreFgCompose();
-      }
 
       constexpr uintptr_t feature = 0xA40;
       uint64_t worker_source = 0;

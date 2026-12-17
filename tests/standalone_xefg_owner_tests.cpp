@@ -65,20 +65,6 @@ int main(int argc, char** argv) {
   namespace sdk = backend::standalone_xefg;
   using Mock = standalone_xefg_owner_cases::Mock;
   const auto routing_begin = failures;
-  {
-    Mock mock;
-    sdk::streamline::Inputs inputs;
-    const auto placeholder = mock.device.As<ID3D12Resource>();
-    sdk::streamline::Frame source{.motion = {.texture = placeholder}, .depth = {.texture = placeholder},
-        .source_epoch = 7, .source_sequence = 42, .color_version = 12, .present_id = 93, .interpolations = 3,
-        .enabled = true};
-    inputs.RecordPhaseIdentity(source);
-    check(inputs.frame.source_epoch == 7 && inputs.frame.source_sequence == 42 && inputs.frame.color_version == 12
-              && inputs.frame.present_id == 93 && inputs.frame.interpolations == 3 && inputs.frame.enabled
-              && inputs.frame.motion.texture == nullptr && inputs.frame.depth.texture == nullptr
-              && inputs.guides[0] == nullptr && inputs.guides[1] == nullptr,
-          "the original-game Streamline consumer receives phase identity without retained guide copies");
-  }
   for (bool tensor : {false, true}) {
     Mock mock;
     mock.max_supported_interpolations = 3;

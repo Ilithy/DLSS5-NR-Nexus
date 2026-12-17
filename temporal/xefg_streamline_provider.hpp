@@ -27,8 +27,6 @@ struct ProviderBatch {
   std::array<ID3D12Resource*, 5> images{};
   D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COPY_SOURCE;
   bool reset = false;
-  ID3D12Resource* (*get_image)(ID3D12GraphicsCommandList*, uint32_t, void*) noexcept = nullptr;
-  void* read_context = nullptr;
 };
 
 struct ProviderReceipt {
@@ -61,10 +59,9 @@ class Provider {
   }
 
   bool Initialize(ID3D12Device* device, const void* (*identify)(IUnknown*) noexcept = nullptr,
-                  bool native_inference = false, bool borrowed_feature = false) {
+                  bool native_inference = false) {
     if (device == nullptr || device_ != nullptr) return false;
     native_inference_ = native_inference;
-    borrowed_feature_ = borrowed_feature;
     if (native_inference_) {
       device_ = device;
       identify_ = identify;
@@ -98,25 +95,12 @@ class Provider {
 
   bool NativeInference() const noexcept { return native_inference_; }
 
-  bool AdoptExisting(const NVSDK_NGX_Handle* handle, int slot) noexcept {
-    if (!borrowed_feature_ || device_ == nullptr || handle == nullptr || slot < 0) return false;
-    std::lock_guard lock(binding_.mutex);
-    if (binding_.owner != nullptr) {
-      return binding_.owner == this && binding_.handle == handle && core_slot_ == slot && !binding_.incomplete;
-    }
-    core_slot_ = slot;
-    binding_.incomplete = false;
-    binding_.owner = this;
-    binding_.handle = handle;
-    return true;
-  }
-
   // Only the Nexus host's Present thread can acquire a feature. Streamline
   // can record the corresponding Evaluate on its own DLSS-G worker thread.
   bool Begin(const ProviderBatch& batch) noexcept {
     if (device_ == nullptr || recording_ != nullptr || batch.sequence == 0
         || batch.interpolations > batch.images.size()) return false;
-    if (!batch.reset && !native_inference_ && batch.get_image == nullptr) {
+    if (!batch.reset && !native_inference_) {
       for (uint32_t i = 0; i < batch.interpolations; ++i) {
         if (!SameDevice(batch.images[i])) return false;
       }
@@ -191,11 +175,10 @@ class Provider {
     if (handle == nullptr || handle != binding_.handle.load(std::memory_order_acquire)) return false;
     std::unique_lock lock(binding_.mutex);
     if (binding_.handle != handle || binding_.owner->core_slot_ != slot) return false;
-    const bool owned = !binding_.owner->borrowed_feature_;
     binding_.owner = nullptr;
     binding_.handle = nullptr;
     binding_.changed.notify_all();
-    return owned;
+    return true;
   }
 
   template <typename Evaluate>
@@ -221,14 +204,10 @@ class Provider {
       if (binding_.handle != handle || binding_.owner != &provider || sequence == 0
           || provider.batch_.sequence != sequence) return native;
     }
-    if (provider.batch_.sequence == 0) {
-      return provider.borrowed_feature_ ? std::nullopt : std::optional(NVSDK_NGX_Result_FAIL_InvalidParameter);
-    }
+    if (provider.batch_.sequence == 0) return NVSDK_NGX_Result_FAIL_InvalidParameter;
     const auto result = provider.Record(list, parameters, native);
-    const bool borrowing = provider.borrowed_feature_;
     lock.unlock();
     binding_.changed.notify_one();
-    if (borrowing && NVSDK_NGX_FAILED(result)) return std::nullopt;
     return native.value_or(result);
   }
 
@@ -290,9 +269,7 @@ class Provider {
     auto* const output = resource(NVSDK_NGX_DLSSG_Parameter_OutputInterpolated);
     auto* const real = resource(NVSDK_NGX_DLSSG_Parameter_OutputReal);
     auto* const disable = resource(NVSDK_NGX_DLSSG_Parameter_OutputDisableInterpolation);
-    auto* const image = (disabled ? base : batch.get_image != nullptr
-        ? batch.get_image(list, index, batch.read_context) : batch.images[index - 1]);
-    if (!disabled && (image == nullptr || !SameDevice(image))) return reject();
+    auto* const image = (disabled ? base : batch.images[index - 1]);
     if (base == nullptr || output == nullptr || output == image || output == base || output == real
         || (!disabled && (image == real || image == base))) return reject();
 
@@ -332,11 +309,6 @@ class Provider {
       if (buffer.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || buffer.Width < sizeof(uint32_t)) return reject();
     }
 
-    if (disabled && borrowed_feature_) {
-      // The original game owns base-only, reset and menu submission.
-      ++receipt.disabled;
-      return NVSDK_NGX_Result_FAIL_InvalidParameter;
-    }
     std::array<D3D12_RESOURCE_BARRIER, 4> barriers{};
     UINT used = 0;
     const auto transition = [&](ID3D12Resource* texture, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
@@ -409,7 +381,6 @@ class Provider {
   Microsoft::WRL::ComPtr<ID3D12Resource> disable_flags_;
   const void* (*identify_)(IUnknown*) noexcept = nullptr;
   bool native_inference_ = false;
-  bool borrowed_feature_ = false;
   int core_slot_ = -1;
   ProviderBatch batch_;
   ProviderReceipt receipt_;

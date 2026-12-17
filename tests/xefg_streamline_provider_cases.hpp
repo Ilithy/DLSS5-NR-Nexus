@@ -11,7 +11,6 @@
 #include <vector>
 
 #include <bridge_params.hpp>
-#include <temporal/xefg_borrowed_output.hpp>
 #include <temporal/xefg_streamline_provider.hpp>
 
 #include "d3d12_test_gpu.hpp"
@@ -72,40 +71,6 @@ void Run(const Check& check, bool hardware, bool debug_layer) {
       generated[i] = gpu.Texture(8, 8, format);
       gpu.Write(generated[i].Get(), static_cast<uint8_t>(40 + i * 60));
       batch.images[i] = generated[i].Get();
-    }
-    {
-      namespace borrowed = renodx::addons::dlss5::temporal_backend::standalone_xefg::borrowed;
-      borrowed::PhaseSink sink;
-      constexpr DXGI_SWAP_CHAIN_DESC1 scratch{.Width = 8, .Height = 8, .Format = format,
-          .SampleDesc = {1, 0}, .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT, .BufferCount = 2};
-      ComPtr<IDXGISwapChain1> backing;
-      d3d12_test::Check(SUCCEEDED(sink.Create(gpu.factory.Get(), gpu.queue.Get(), nullptr, &scratch, nullptr, nullptr,
-                                   backing.GetAddressOf())), "offscreen only producer");
-      ComPtr<ID3D12Fence> issued;
-      d3d12_test::Check(SUCCEEDED(gpu.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&issued))),
-                        "create per-phase producer fence");
-      for (const auto count : {1u, 3u}) {
-        const borrowed::Source source_id{11, 2, count, 82};
-        const sl_provider::Inputs inputs{.frame = {.source_epoch = 2, .source_sequence = count,
-            .interpolations = count, .enabled = true}};
-        const std::array<sl_provider::IssuedPhase, 3> outputs{{{generated[0].Get(), 41},
-            {generated[1].Get(), 42}, {generated[2].Get(), 43}}};
-        sl_provider::Submission receipt;
-        check(sink.Expect(source_id) && sink.AcceptPhases(&inputs, {outputs.data(), count}, issued.Get(), &receipt) == S_OK
-                  && receipt.host.input_fence != nullptr && receipt.host.input_value == 1,
-              "the borrowed game acquires an exact Intel phase group and one reader lease");
-        auto phase = sink.Take(source_id, std::chrono::steady_clock::now());
-        d3d12_test::Check(phase != nullptr, "receive the Intel phase group");
-        bool preserved = phase->count == count && phase->issued == issued;
-        for (uint32_t i = 0; i < count; ++i) {
-          preserved &= phase->images[i].texture == generated[i] && phase->images[i].ready_value == 41 + i;
-        }
-        check(preserved, "each image carries its own producer point, not the final image's fence value");
-        sink.Finish(source_id);
-        check(receipt.host.input_fence->GetCompletedValue() == 0 && phase->ReleaseRead()
-                  && receipt.host.input_fence->GetCompletedValue() == 1,
-              "finishing CPU Present does not release any image until the owning consumer retires");
-      }
     }
     auto output = make_output();
     auto real = make_output();

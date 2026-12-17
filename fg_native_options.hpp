@@ -269,21 +269,21 @@ static sl::Result HookedGameReflexSleep(const sl::FrameToken& frame) {
   std::lock_guard lock(reflex_sleep.mutex);
   const auto token = static_cast<uint32_t>(frame);
   if (temporal_backend::sl_game::output_reflex.load(std::memory_order_acquire)) {
-    // Let a live converted source start the private Reflex token at the
-    // real game input boundary. An unbound source keeps the Present clock.
+    // A live converted source keeps the application's Reflex Sleep. The
+    // private presentation token joins that input without a second Sleep.
     const auto wait = (!stopped.load(std::memory_order_acquire) && reflex_sleep.requested
         ? native_reflex::target.Sleep(token, nullptr) : WaitResult::ORIGINAL);
+    const auto result = (wait == WaitResult::TRANSFERRED ? reflex_sleep.sleep(frame) : sl::Result::eOk);
 #if defined(NR_NEXUS_DEV_CONTROL)
     namespace trace = temporal_backend::xefg_stage_timing;
     if (trace::Enabled()) {
       TraceLoggingWrite(trace::Provider(), "NativeFgOutputReflex", TraceLoggingLevel(5),
           TraceLoggingUInt32(token, "FrameToken"),
-          TraceLoggingBool(wait == WaitResult::TRANSFERRED, "StartedAtGameInput"));
+          TraceLoggingBool(wait == WaitResult::TRANSFERRED, "StartedAtGameInput"),
+          TraceLoggingInt32(static_cast<int32_t>(result), "ReflexResult"));
     }
-#else
-    (void)wait;
 #endif
-    return sl::Result::eOk;
+    return result;
   }
   const auto wait = !stopped.load(std::memory_order_acquire) && reflex_sleep.options != nullptr && reflex_sleep.requested
                       ? native_reflex::target.Sleep(token, &YieldReflexSleep) : WaitResult::ORIGINAL;

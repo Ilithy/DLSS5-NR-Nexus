@@ -765,7 +765,7 @@ class Host {
 #if defined(NR_NEXUS_DEV_CONTROL)
     interval->sleep_begin_qpc = static_cast<int64_t>(xefg_stage_timing::Qpc());
 #endif
-    const auto result = sleep_(*interval->token);
+    const auto result = interval->game_token.has_value() ? sl::Result::eOk : sleep_(*interval->token);
 #if defined(NR_NEXUS_DEV_CONTROL)
     interval->sleep_end_qpc = static_cast<int64_t>(xefg_stage_timing::Qpc());
 #endif

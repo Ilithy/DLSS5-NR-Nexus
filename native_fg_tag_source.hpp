@@ -1030,6 +1030,26 @@ inline fg::native_options::frame_source::Frame CurrentFrame(
     }
   }
   if (matching > 1) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+    namespace trace = temporal_backend::xefg_stage_timing;
+    if (TraceLoggingProviderEnabled(trace::Provider(), 5, 0)) {
+      const auto expected_roles = roles != nullptr ? roles->Identities() : std::array<const void*, 5>{};
+      for (const auto& item : state.versions) {
+        if (item.identity != identity) continue;
+        TraceLoggingWrite(trace::Provider(), "NativeFgTagConflict", TraceLoggingLevel(5),
+            TraceLoggingUInt32(item.frame, "Frame"), TraceLoggingUInt32(item.viewport, "Viewport"),
+            TraceLoggingUInt64(item.epoch, "Epoch"), TraceLoggingUInt64(claimed_epoch, "ClaimedEpoch"),
+            TraceLoggingBool(item.valid, "Valid"), TraceLoggingBool(item.published, "Published"),
+            TraceLoggingBool(item.expired, "Expired"), TraceLoggingBool(item.direct, "Direct"),
+            TraceLoggingBool(item.frame_roles == expected_roles, "RolesMatch"),
+            TraceLoggingBool(item.frame_roles[0] == expected_roles[0], "BackbufferMatch"),
+            TraceLoggingBool(item.frame_roles[1] == expected_roles[1], "DepthMatch"),
+            TraceLoggingBool(item.frame_roles[2] == expected_roles[2], "MotionMatch"),
+            TraceLoggingBool(static_cast<bool>(item.output), "OutputBound"),
+            TraceLoggingString(item.reason, "Reason"));
+      }
+    }
+#endif
     result.reason = "tagged_resource_tokens_ambiguous";
     result.conflicting = true;
     return result;

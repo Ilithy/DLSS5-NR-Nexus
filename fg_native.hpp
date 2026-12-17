@@ -3328,6 +3328,18 @@ inline ID3D12Resource* RunNativePreFg(ID3D12GraphicsCommandList* list,
   unsigned long long frame_id = 0;
   if (NVSDK_NGX_FAILED(parameters->Get(NVSDK_NGX_DLSSG_Parameter_BackbufferFrameID, &frame_id))) frame_id = 0;
   const auto sdk_frame = fg::native_options::CurrentPresentFrame(owner->native_output_identity, backbuffer);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  {
+    namespace trace = temporal_backend::xefg_stage_timing;
+    if (TraceLoggingProviderEnabled(trace::Provider(), 5, 0)) {
+      TraceLoggingWrite(trace::Provider(), "NativeFgNrInputFrame", TraceLoggingLevel(5),
+          TraceLoggingUInt64(frame_id, "NgxFrame"), TraceLoggingUInt32(index, "NgxPhase"),
+          TraceLoggingBool(sdk_frame.available, "SdkFrameValid"),
+          TraceLoggingUInt32(sdk_frame.frame, "SdkFrame"), TraceLoggingString(sdk_frame.reason, "SdkReason"),
+          TraceLoggingBool(tag_input_claimed, "TagClaimed"), TraceLoggingUInt32(tag_input_frame.frame, "TagFrame"));
+    }
+  }
+#endif
   uint64_t claimed_tag_epoch = (tag_input_claimed ? tag_input_frame.epoch : 0);
   if (index > 1 || (!tag_input_claimed && !sdk_frame.available && tag_input_frame.epoch != 0)) {
     const auto previous = fg_service::streams.find({true, reinterpret_cast<uintptr_t>(owner)});

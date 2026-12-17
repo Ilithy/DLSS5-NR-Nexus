@@ -208,6 +208,28 @@ inline void ExplainAdmission(const char* reason) {
       std::string("original Streamline XeSS recording unavailable: ") + reason);
 }
 
+#if defined(NR_NEXUS_DEV_CONTROL)
+struct ScopedPhaseCpuTiming {
+  const std::pair<uint64_t,uint64_t> recording;
+  const uint32_t count, phase;
+  const uint64_t begin;
+  uint64_t snapshots = 0, dependencies = 0, model = 0, composition = 0;
+  bool generated = false;
+  ~ScopedPhaseCpuTiming() {
+    if (!begin) return;
+    namespace timing = temporal_backend::xefg_stage_timing;
+    TraceLoggingWrite(timing::Provider(),"GameNativeXeFgPhaseCpu",TraceLoggingLevel(5),
+        TraceLoggingUInt64(recording.first,"List"),TraceLoggingUInt64(recording.second,"Recording"),
+        TraceLoggingUInt32(count,"Count"),TraceLoggingUInt32(phase,"Phase"),
+        TraceLoggingUInt64(begin,"BeginQpc"),TraceLoggingUInt64(snapshots,"SnapshotsQpc"),
+        TraceLoggingUInt64(dependencies,"DependenciesQpc"),TraceLoggingUInt64(model,"ModelRecordedQpc"),
+        TraceLoggingUInt64(composition,"CompositionQpc"),TraceLoggingUInt64(timing::Qpc(),"EndQpc"),
+        TraceLoggingBool(generated,"Generated"));
+  }
+  uint64_t Now() const noexcept { return begin ? temporal_backend::xefg_stage_timing::Qpc() : 0; }
+};
+#endif
+
 inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Handle* handle,
     const NVSDK_NGX_Parameter* parameters, const NativePreFgBindings& prepared,
     const void* source_identity, const output_framerate::OutputIdentity& owner) {
@@ -249,6 +271,10 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
   auto* real = PreFgResource(parameters,NVSDK_NGX_DLSSG_Parameter_OutputReal);
   auto* flags = PreFgResource(parameters,NVSDK_NGX_DLSSG_Parameter_OutputDisableInterpolation);
   const auto list_recording = submission::RecordingIdentity(list);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  namespace phase_trace = temporal_backend::xefg_stage_timing;
+  ScopedPhaseCpuTiming timing{list_recording,count,phase,phase_trace::Enabled() ? phase_trace::Qpc() : 0};
+#endif
   // Present NR may substitute the enhanced colour for only the first phase.
   // Use the application's unchanged parameter to recognize later phases.
   const auto* base_identity = source_identity;
@@ -430,6 +456,9 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
     return failed();
   }
   if (!enable) s.skip_generation = true;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  timing.snapshots=timing.Now();
+#endif
   if (!s.skip_generation && (!s.current || !s.previous || !s.current->capture || !s.previous->capture
       || !submission::DependOnRecorderWrite(list,*s.current->capture,s.current)
       || !submission::DependOnRecorderWrite(list,*s.previous->capture,s.previous)
@@ -437,6 +466,9 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
     ExplainAdmission("source snapshot not submitted for the consuming command recording");
     s.skip_generation=true;
   }
+#if defined(NR_NEXUS_DEV_CONTROL)
+  timing.dependencies=timing.Now();
+#endif
   const auto finish = [&]() -> std::optional<NVSDK_NGX_Result> {
     if (real && real != base) fg_service::CopyColor(list,real,output_state,base,read);
     if (flags) {
@@ -468,6 +500,9 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
     return finish();
   }
   s.model_recording=submission::ObserveRecording(list);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  timing.model=timing.Now();
+#endif
   if (current.hud) {
     const NativeFgUiWindow layer{current.owned[4].Get(),
         {0,0,static_cast<uint32_t>(base_desc.Width),base_desc.Height},current.alpha_plane};
@@ -488,6 +523,10 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
   } else {
     fg_service::CopyColor(list,output,output_state,generated,output_state);
   }
+#if defined(NR_NEXUS_DEV_CONTROL)
+  timing.composition=timing.Now();
+  timing.generated=true;
+#endif
   ++s.phases_recorded;
   if (phase == count) {
     ++s.groups_recorded;

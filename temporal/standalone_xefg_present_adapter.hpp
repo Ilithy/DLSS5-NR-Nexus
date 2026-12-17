@@ -1378,7 +1378,9 @@ inline WindowResult Prepare(void* context, const WindowFrameDx12* frame, WindowR
   }
   owner.SetSource(*frame);
   try {
-    FrameInputs inputs{.supports_native_render_guides = true};
+    // Nonblocking Prepare can save a DeferredFrame for a later Present.
+    // Its normalized guides are owned by Nexus; the game tags are not.
+    FrameInputs inputs{.supports_native_render_guides = !frame->do_not_wait};
     inputs.motion.texture = frame->motion;
     inputs.depth.texture = frame->depth;
     inputs.ui.texture = frame->ui;

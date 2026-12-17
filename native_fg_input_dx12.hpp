@@ -143,7 +143,6 @@ struct Parameters {
   bool pixel_units = false;
   float jitter_x = 0.f, jitter_y = 0.f;
   bool inverted = false, jittered = false, reset = false;
-  bool render_motion_undilated = false;
   std::optional<StreamlineCameraConstants> camera;
 };
 
@@ -157,17 +156,11 @@ struct Frame {
   bool Complete() const { return prepared && motion.texture && depth.texture && parameters; }
 };
 
-struct RenderGuides {
-  Image motion, depth;
-  float scale_x = 0.f, scale_y = 0.f;
-};
-
 struct Receipt {
   Lease lease;
   uint64_t epoch = 0, sequence = 0, token = 0;
   bool ready = false;
   Image hudless, ui, edited_hudless, edited_ui;
-  std::optional<RenderGuides> xefg_render_guides;
 
   bool Matches(uintptr_t frontend, uint64_t generation, uint64_t frame) const {
     return ready && lease.frontend == frontend && epoch == generation && frame == sequence
@@ -310,8 +303,7 @@ inline void ObserveConstants(uint32_t view, uint32_t index, const sl::Constants&
   frame.parameters = Parameters{.scale_x = values.mvecScale.x, .scale_y = values.mvecScale.y,
       .jitter_x = values.jitterOffset.x, .jitter_y = values.jitterOffset.y,
       .inverted = values.depthInverted == sl::eTrue, .jittered = values.motionVectorsJittered == sl::eTrue,
-      .reset = values.reset == sl::eTrue,
-      .render_motion_undilated = values.motionVectorsDilated == sl::eFalse, .camera = camera};
+      .reset = values.reset == sl::eTrue, .camera = camera};
   frame.prepared = true;
 }
 
@@ -393,8 +385,7 @@ inline void Constants(void* context, uint32_t id, const abi::Constants& data, ui
   frame.parameters = Parameters{
       .scale_x = data.motion_scale_x * (ndc ? .5f : 1.f), .scale_y = data.motion_scale_y * (ndc ? -.5f : 1.f),
       .pixel_units = !ndc, .jitter_x = data.jitter_x, .jitter_y = data.jitter_y, .inverted = camera.depth_inverted,
-      .jittered = camera.motion_jittered, .reset = camera.reset,
-      .render_motion_undilated = (flags & XEFG_SWAPCHAIN_INIT_FLAG_HIGH_RES_MV) == 0, .camera = camera};
+      .jittered = camera.motion_jittered, .reset = camera.reset, .camera = camera};
   frame.prepared = true;
 }
 

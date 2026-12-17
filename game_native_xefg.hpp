@@ -213,6 +213,9 @@ struct ScopedPhaseCpuTiming {
   const std::pair<uint64_t,uint64_t> recording;
   const uint32_t count, phase;
   const uint64_t begin;
+  const uint64_t begin_cycles;
+  uint64_t snapshot_cycles = 0;
+  uint64_t layout = 0, slot = 0, transition = 0, guides = 0, hud = 0;
   uint64_t snapshots = 0, dependencies = 0, model = 0, composition = 0;
   bool generated = false;
   ~ScopedPhaseCpuTiming() {
@@ -221,10 +224,13 @@ struct ScopedPhaseCpuTiming {
     TraceLoggingWrite(timing::Provider(),"GameNativeXeFgPhaseCpu",TraceLoggingLevel(5),
         TraceLoggingUInt64(recording.first,"List"),TraceLoggingUInt64(recording.second,"Recording"),
         TraceLoggingUInt32(count,"Count"),TraceLoggingUInt32(phase,"Phase"),
-        TraceLoggingUInt64(begin,"BeginQpc"),TraceLoggingUInt64(snapshots,"SnapshotsQpc"),
+        TraceLoggingUInt64(begin,"BeginQpc"),TraceLoggingUInt64(layout,"LayoutQpc"),TraceLoggingUInt64(slot,"SlotQpc"),
+        TraceLoggingUInt64(transition,"TransitionQpc"),TraceLoggingUInt64(guides,"GuidesQpc"),
+        TraceLoggingUInt64(hud,"HudQpc"),TraceLoggingUInt64(snapshots,"SnapshotsQpc"),
         TraceLoggingUInt64(dependencies,"DependenciesQpc"),TraceLoggingUInt64(model,"ModelRecordedQpc"),
         TraceLoggingUInt64(composition,"CompositionQpc"),TraceLoggingUInt64(timing::Qpc(),"EndQpc"),
-        TraceLoggingBool(generated,"Generated"));
+        TraceLoggingBool(generated,"Generated"),
+        TraceLoggingUInt64(begin_cycles,"BeginCycles"),TraceLoggingUInt64(snapshot_cycles,"SnapshotCycles"));
   }
   uint64_t Now() const noexcept { return begin ? temporal_backend::xefg_stage_timing::Qpc() : 0; }
 };
@@ -273,7 +279,8 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
   const auto list_recording = submission::RecordingIdentity(list);
 #if defined(NR_NEXUS_DEV_CONTROL)
   namespace phase_trace = temporal_backend::xefg_stage_timing;
-  ScopedPhaseCpuTiming timing{list_recording,count,phase,phase_trace::Enabled() ? phase_trace::Qpc() : 0};
+  const auto entry = phase_trace::Enabled() ? phase_trace::ReadThreadPoint() : phase_trace::ThreadPoint{};
+  ScopedPhaseCpuTiming timing{list_recording,count,phase,entry.qpc,entry.cycles};
 #endif
   // Present NR may substitute the enhanced colour for only the first phase.
   // Use the application's unchanged parameter to recognize later phases.
@@ -380,6 +387,9 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
       Release(handle);
       return {};
     }
+#if defined(NR_NEXUS_DEV_CONTROL)
+    timing.layout=timing.Now();
+#endif
     if (!EnsureImages(&s,requested)) { s.invalid = true; return reject("Intel context or output images"); }
     const auto available_slot = [&s] {
       const auto available = std::ranges::find_if(s.slots,[&s](const auto& slot) {
@@ -398,6 +408,9 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
     }
     if (!next) return reject("all source recordings still retained");
     auto& target = *next;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    timing.slot=timing.Now();
+#endif
     auto* clean = (hud ? game_hudless : base);
     const auto clean_state = (prepared.inputs[0].replacement.Get() == clean || !hud ? read : producer_state);
     // The SDK's exact original clean and composite color are consumed for
@@ -407,12 +420,21 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
     const auto original_clean_state = (original_clean==clean ? clean_state : producer_state);
     submission::TrackUse(list,&s);
     submission::TrackUse(list,&target);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    timing.transition=timing.Now();
+#endif
     if (!CopyInput(list,s.device.Get(),clean,clean_state,&target.owned[0])
         || !CopyInput(list,s.device.Get(),depth,producer_state,&target.owned[1],true)
-        || !CopyInput(list,s.device.Get(),motion,producer_state,&target.owned[2])
-        || (hud && (!CopyInput(list,s.device.Get(),original_base,read,&target.owned[3])
-                    || !CopyInput(list,s.device.Get(),alpha,producer_state,&target.owned[4])
-                    || !CopyInput(list,s.device.Get(),original_clean,original_clean_state,&target.owned[5])))) return reject("input snapshots");
+        || !CopyInput(list,s.device.Get(),motion,producer_state,&target.owned[2])) return reject("guide snapshots");
+#if defined(NR_NEXUS_DEV_CONTROL)
+    timing.guides=timing.Now();
+#endif
+    if (hud && (!CopyInput(list,s.device.Get(),original_base,read,&target.owned[3])
+                || !CopyInput(list,s.device.Get(),alpha,producer_state,&target.owned[4])
+                || !CopyInput(list,s.device.Get(),original_clean,original_clean_state,&target.owned[5]))) return reject("HUD snapshots");
+#if defined(NR_NEXUS_DEV_CONTROL)
+    timing.hud=timing.Now();
+#endif
     target.capture = submission::ObserveRecording(list);
     target.hud = hud;
     target.alpha_plane = alpha_plane;
@@ -458,7 +480,11 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
   }
   if (!enable) s.skip_generation = true;
 #if defined(NR_NEXUS_DEV_CONTROL)
-  timing.snapshots=timing.Now();
+  if (timing.begin) {
+    const auto snapshot_end = phase_trace::ReadThreadPoint();
+    timing.snapshots=snapshot_end.qpc;
+    timing.snapshot_cycles=snapshot_end.cycles;
+  }
 #endif
   if (!s.skip_generation && (!s.current || !s.previous || !s.current->capture || !s.previous->capture
       || !submission::DependOnRecorderWrite(list,*s.current->capture,s.current)

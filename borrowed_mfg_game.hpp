@@ -22,7 +22,6 @@ struct Output {
   std::unique_ptr<phase::Producer> producer;
   std::unique_ptr<sdk::streamline::Provider> provider;
   std::array<std::shared_ptr<const phase::Phases>, 8> readers;
-  int64_t previous_ns = 0;
   uint64_t previous_present = 0;
   bool depth_inverted = false;
   bool motion_jittered = false;
@@ -349,14 +348,15 @@ inline bool Begin(const fg::native_options::GameMfgSource& source, UINT flags) n
         frame.ui = resource(guides->ui);
       }
     }
-    const auto now = SteadyNowNs();
     std::ranges::copy(params.camera->view, frame.constants.viewMatrix);
     std::ranges::copy(params.camera->projection, frame.constants.projectionMatrix);
     frame.constants.jitterOffsetX = params.jitter_x;
     frame.constants.jitterOffsetY = params.jitter_y;
     frame.constants.motionVectorScaleX = params.pixel_units ? params.scale_x : params.scale_x * desc.Width;
     frame.constants.motionVectorScaleY = params.pixel_units ? params.scale_y : params.scale_y * desc.Height;
-    frame.constants.frameRenderTime = (owner->previous_ns != 0 ? (now - owner->previous_ns) / 1'000'000.f : 0.f);
+    // Successive Presents include the game's Reflex sleep and render cap.
+    // Leave the SDK's optional render duration unset without a measurement.
+    frame.constants.frameRenderTime = 0.f;
     frame.constants.resetHistory = params.reset || owner->previous_present == 0 || source.present != owner->previous_present + 1;
     current = {.output = owner, .source = {source.output.swapchain, source.output.generation, source.present, source.token},
         .handle = handle, .slot = slot, .count = *chosen - 1, .reader_slot = reader_slot,
@@ -365,7 +365,6 @@ inline bool Begin(const fg::native_options::GameMfgSource& source, UINT flags) n
     NR_BORROWED_PHASE("intel_source_submission_failed");
     if (owner->producer->Submit(current.source, frame, &receipt)) {
       NR_BORROWED_PHASE("seed_or_unconfirmed_intel_output");
-      owner->previous_ns = now;
       owner->previous_present = source.present;
       if (!frame.constants.resetHistory && receipt.resources_tagged && receipt.sdk_present.framesPresented == *chosen) {
         NR_BORROWED_PHASE("phase_provider_begin");

@@ -2036,6 +2036,8 @@ inline int RunNativeFactoryOwnershipCase() {
     size_t accepted_count = 0;
     ID3D12Fence* publish_color = nullptr;
     bool color_fence_only = false;
+    bool withdraw_edit = false, fresh_after_withdrawal = false;
+    ComPtr<ID3D12Resource> withdrawn_color;
   } bound{fixture, *physical, base_writer, &old_sdk_writer};
 
   // The test supplies the bound SDK without running Controller::Bind or
@@ -2130,6 +2132,15 @@ inline int RunNativeFactoryOwnershipCase() {
             frame->enabled = true;
             frame->source_epoch = source->buffer_generation;
             frame->source_sequence = ++sdk.source;
+            if (std::exchange(sdk.withdraw_edit, false)) {
+              sdk.withdrawn_color = source->closed_color;
+              frame->producer_fence = nullptr;
+              frame->producer_value = dxgi::UNPUBLISHED_EDIT_DX12;
+              return false;
+            }
+            if (sdk.withdrawn_color != nullptr) {
+              sdk.fresh_after_withdrawal = source->closed_color != sdk.withdrawn_color.Get();
+            }
             if (sdk.publish_color != nullptr) {
               frame->producer_fence = std::exchange(sdk.publish_color, nullptr);
               frame->producer_value = 1;
@@ -2341,6 +2352,18 @@ inline int RunNativeFactoryOwnershipCase() {
     if (!check(before_edit == WAIT_TIMEOUT && SUCCEEDED(release_edit) && after_edit == WAIT_OBJECT_0,
                "a partial Present1 queues behind the previous accepted edited color, without blocking the application CPU")) return 1;
     std::cout << "PASS Present1 reads the previously edited color only after its producer fence evidence=WARP+MOCK\n";
+
+    bound.color_fence_only = true;
+    bound.withdraw_edit = true;
+    const auto accepted_before_failure = bound.accepted_count;
+    if (!check(frontend.Present(0, 0) == E_FAIL && bound.withdrawn_color != nullptr
+                   && bound.accepted_count == accepted_before_failure,
+               "an unfenced edit stops before the display owner can see that color slot")) return 1;
+    if (!check(frontend.Present(0, 0) == S_OK && bound.fresh_after_withdrawal
+                   && bound.accepted_count == accepted_before_failure + 1,
+               "retry uses fresh color storage even while the failed editor could still hold the old slot")) return 1;
+    bound.color_fence_only = false;
+    std::cout << "PASS unpublished edited color isolation evidence=WARP+MOCK\n";
   }
   if (!check(physical->ChangeWriter(&old_sdk_writer, nullptr), "release the retired SDK writer")) return 1;
   sdk_chain.Reset();

@@ -68,6 +68,10 @@ struct Dx12SourceFrame {
   DXGI_COLOR_SPACE_TYPE color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
   const DXGI_PRESENT_PARAMETERS* presentation_parameters = nullptr;
 };
+// A callback may withdraw a color slot after submitting work that has no
+// valid completion signal. No DXGI/SDK reader may use that slot as a B.
+inline constexpr uint64_t UNPUBLISHED_EDIT_DX12 = UINT64_MAX;
+
 using PrepareDx12Frame = bool (*)(const Dx12SourceFrame*, backend::WindowFrameDx12*, void*) noexcept;
 using SubmittedDx12Frame = void (*)(const Dx12SourceFrame*, const backend::WindowReceiptDx12*, HRESULT, void*) noexcept;
 struct Dx12Callbacks {
@@ -962,6 +966,7 @@ class FrontendDx12 final : public IDXGISwapChain4 {
         next_slot = first_slot;
       }
       auto& slot = slots[next_slot];
+      if (slot.closed_color == nullptr) return E_FAIL;
 #if defined(NR_NEXUS_DEV_CONTROL)
       if (trace_entry != 0) {
         trace_slot_begin = trace::Qpc();
@@ -1133,6 +1138,25 @@ class FrontendDx12 final : public IDXGISwapChain4 {
         trace_resolved = trace::Qpc();
       }
 #endif
+      if (frame.producer_fence == nullptr && frame.producer_value == UNPUBLISHED_EDIT_DX12) {
+        // The editor withdrew this result without a valid completion. It
+        // still owns its destination; do not copy, retain, or present it.
+        const auto desc = slot.closed_color->GetDesc();
+        if (accepted_color == slot.closed_color) {
+          accepted_color.Reset();
+          accepted_edit.Reset();
+          accepted_edit_value = 0;
+        }
+        slot.closed_color.Reset();
+        pending_source = {};
+        pending_application_color.Reset();
+        const auto removed = device->GetDeviceRemovedReason();
+        if (FAILED(removed)) return removed;
+        const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
+        device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON,
+                                        nullptr, IID_PPV_ARGS(&slot.closed_color));
+        return E_FAIL;
+      }
       if (frame.complete_base == slot.closed_color.Get()
           && frame.producer_fence != nullptr && frame.producer_fence != fence.Get() && frame.producer_value != 0) {
         slot.edit_fence = frame.producer_fence;

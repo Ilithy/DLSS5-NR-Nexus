@@ -2292,6 +2292,7 @@ inline bool PrepareIndependentWindow(
       stream.private_edit = nullptr;
       // Write the exact edited B into the frontend's own sealed slot; it
       // owns future partial updates as well as the first receiver read.
+      stream.temporal_delivery.edited = false;
       if (source_frame->closed_color != nullptr && source_frame->closed_color == frame->complete_base
           && source_frame->producer_fence != nullptr && source_frame->producer_value != 0) {
         HRESULT opened;
@@ -2318,9 +2319,20 @@ inline bool PrepareIndependentWindow(
             present_ring.editor->ExecuteCommandLists(1, work);
             edit->consumer_fence = FenceRef(present_ring.editor_fence.Get());
             edit->consumer_value = ++present_ring.editor_submitted;
+            if (FAILED(present_ring.editor->Signal(present_ring.editor_fence.Get(), edit->consumer_value))) {
+              // The copy may execute, but its fence is not publishable. Own
+              // the failed destination until the editor can seal its real tail.
+              edit->unpublished_destination = source_frame->closed_color;
+              present_ring.unfenced_editor = edit->consumer_value;
+              frame->final_color = frame->complete_base = nullptr;
+              frame->producer_fence = nullptr;
+              frame->producer_value = temporal_dxgi::UNPUBLISHED_EDIT_DX12;
+              return false;
+            }
             frame->producer_fence = present_ring.editor_fence.Get();
             frame->producer_value = edit->consumer_value;
-            frame->nr_edited = SUCCEEDED(present_ring.editor->Signal(present_ring.editor_fence.Get(), edit->consumer_value));
+            frame->nr_edited = true;
+            stream.temporal_delivery.edited = true;
           }
         }
       }

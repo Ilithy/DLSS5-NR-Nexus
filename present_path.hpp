@@ -721,6 +721,7 @@ struct PrivatePresentEdit {
   Microsoft::WRL::ComPtr<ID3D12Resource> motion;
   Microsoft::WRL::ComPtr<ID3D12Resource> depth;
   Microsoft::WRL::ComPtr<ID3D12Resource> confidence;
+  Microsoft::WRL::ComPtr<ID3D12Resource> unpublished_destination;
   Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocator;
   Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> materialize;
   Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> export_color;
@@ -781,6 +782,7 @@ struct PresentRing {
   Microsoft::WRL::ComPtr<ID3D12CommandQueue> editor;
   Microsoft::WRL::ComPtr<ID3D12Fence> editor_fence;
   uint64_t editor_submitted = 0;
+  uint64_t unfenced_editor = 0;
   PresentSlot slots[kPresentRing];
 };
 
@@ -1730,7 +1732,16 @@ inline void DrainPresentRetired() {
 // Our own queue signal follows every submission, including any guide waits.
 // A removed device cannot execute the recording again. Caller holds
 // runtime_mutex, which keeps the ring and its submitted value together.
+inline bool SealPresentEditor() {
+  if (present_ring.unfenced_editor == 0) return true;
+  if (present_ring.editor_fence->GetCompletedValue() != UINT64_MAX
+      && FAILED(present_ring.editor->Signal(present_ring.editor_fence.Get(), present_ring.unfenced_editor))) return false;
+  present_ring.unfenced_editor = 0;
+  return true;
+}
+
 inline bool PresentRingComplete() {
+  if (!SealPresentEditor()) return false;
   if (present_ring.fence == nullptr ? present_ring.submitted != 0
                                    : present_ring.fence->GetCompletedValue() < present_ring.submitted) return false;
   if (present_ring.editor_fence == nullptr) return true;
@@ -5349,10 +5360,11 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
     native_queue->ExecuteCommandLists(1, &list);
   };
   const auto order_previous_editor = [&] {
-    if (stream.last_private_edit_value == 0) return true;
-    if (!present_ring.editor_fence
-        || (present_ring.editor_fence->GetCompletedValue() < stream.last_private_edit_value
-            && FAILED(native_queue->Wait(present_ring.editor_fence.Get(), stream.last_private_edit_value)))) return false;
+    const auto previous = std::max(stream.last_private_edit_value, present_ring.unfenced_editor);
+    if (previous == 0) return true;
+    if (!SealPresentEditor() || !present_ring.editor_fence
+        || (present_ring.editor_fence->GetCompletedValue() < previous
+            && FAILED(native_queue->Wait(present_ring.editor_fence.Get(), previous)))) return false;
     stream.last_private_edit_value = 0;
     return true;
   };
@@ -5761,7 +5773,7 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
       && target.swapchain_format == temporal_dxgi::PresentationFormat(target.swapchain_format)
       && target.output_state == D3D12_RESOURCE_STATE_PRESENT && source_frame.application_attempt != 0
       && source_frame.buffer_generation != 0 && stream.private_edit == nullptr
-      && edit->Reusable(present_ring.editor_fence.Get());
+      && present_ring.unfenced_editor == 0 && edit->Reusable(present_ring.editor_fence.Get());
   if (private_color && !present_ring.editor) {
     const D3D12_COMMAND_QUEUE_DESC desc{.Type = D3D12_COMMAND_LIST_TYPE_COMPUTE};
     if (FAILED(present_ring.device->CreateCommandQueue(&desc, IID_PPV_ARGS(&present_ring.editor)))
@@ -5779,6 +5791,7 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
     edit = nullptr;
   }
   if (edit != nullptr) {
+    edit->unpublished_destination.Reset();
     bool open = SUCCEEDED(edit->allocator->Reset());
     if (open) {
       if (edit->commands != nullptr) {
@@ -6060,8 +6073,12 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
     ID3D12CommandList* commands[]{edit_list};
     present_ring.editor->ExecuteCommandLists(1, commands);
     edit->producer_value = ++present_ring.editor_submitted;
-    stream.last_private_edit_value = edit->producer_value;
     edit_signaled = SUCCEEDED(present_ring.editor->Signal(present_ring.editor_fence.Get(), edit->producer_value));
+    if (edit_signaled) {
+      stream.last_private_edit_value = edit->producer_value;
+    } else {
+      present_ring.unfenced_editor = edit->producer_value;
+    }
     if (edit_signaled && frame_ordered && recording.output_ready && recording.group_complete) {
       edit->source = source_frame;
       edit->consumer_fence = {};
@@ -6102,7 +6119,7 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
       published.depth_policy = recorded_depth_policy;
     }
     published.edited = frame_ordered && written_color.pass_count != 0
-        && (edit == nullptr || edit_signaled);
+        && (edit == nullptr || stream.private_edit == edit);
     published.nr_workload = published.edited ? written_color.workload : 0;
     if (slot->temporal != nullptr && slot->temporal_output.source_sequence != 0) {
       published.nr_used_estimated_guides = !converted && (bound_motion || bound_depth);

@@ -69,7 +69,7 @@ struct Session {
   bool bypass = false;
   bool skip_generation = false;
   bool invalid = false;
-  bool diagnosed_decline = false;
+  uint64_t frame_id = 0;
   const void* base_identity = nullptr;
   const void* list_identity = nullptr;
   std::pair<uint64_t, uint64_t> group_recording{};
@@ -164,6 +164,13 @@ inline bool CopyInput(ID3D12GraphicsCommandList* list, ID3D12Device* device, ID3
   return true;
 }
 
+inline void ExplainAdmission(const char* reason) {
+  // One report per distinct contract failure, not one per interpolated phase.
+  static std::unordered_set<std::string_view> seen;
+  if (seen.insert(reason).second) LogPresent(reshade::log::level::info,
+      std::string("original Streamline XeSS recording unavailable: ") + reason);
+}
+
 inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Handle* handle,
     const NVSDK_NGX_Parameter* parameters, const NativePreFgBindings& prepared,
     const output_framerate::OutputIdentity& owner) {
@@ -175,7 +182,10 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
   uint32_t count = 1, phase = 1;
   GetUIntIfPresent(parameters, NVSDK_NGX_DLSSG_Parameter_MultiFrameCount, &count);
   GetUIntIfPresent(parameters, NVSDK_NGX_DLSSG_Parameter_MultiFrameIndex, &phase);
-  if (count == 0 || count > capacity || phase == 0 || phase > count) return {};
+  if (count == 0 || count > capacity || phase == 0 || phase > count) {
+    ExplainAdmission("phase count or index");
+    return {};
+  }
   if (found == sessions.end()) {
     if (phase != 1) return {};
     auto value = std::make_unique<Session>();
@@ -192,9 +202,18 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
   const auto* list_identity = renodx::utils::directx::NativeIdentity(list);
   const auto failed = [] { return std::optional<NVSDK_NGX_Result>(NVSDK_NGX_Result_FAIL_InvalidParameter); };
   if (phase != 1 && s.bypass) return {};
+  unsigned long long frame_id = 0;
+  parameters->Get(NVSDK_NGX_DLSSG_Parameter_BackbufferFrameID, &frame_id);
+  int enable = 1;
+  if (NVSDK_NGX_FAILED(parameters->Get("DLSSG.EnableInterp", &enable))) {
+    uint32_t flag = 1;
+    GetUIntIfPresent(parameters, "DLSSG.EnableInterp", &flag);
+    enable = flag != 0;
+  }
   if (phase == 1) Collect();
   if (!base || !output || output == base || output == real || !list_recording.first || !list_recording.second
       || (flags && (flags->GetDesc().Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || flags->GetDesc().Width < 4))) {
+    ExplainAdmission("caller resources or command-list identity");
     if (phase == 1) { s.bypass = true; s.paired = false; return {}; }
     return failed();
   }
@@ -206,7 +225,23 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
         && desc.Width == base_desc.Width && desc.Height == base_desc.Height
         && fg_ui_composition::FormatFamily(desc.Format) == fg_ui_composition::FormatFamily(base_desc.Format);
   };
-  if (!compatible(dst_desc) || (real && (phase != 1 || !compatible(real->GetDesc())))) {
+  if (!compatible(dst_desc) || (real && !compatible(real->GetDesc()))) {
+    ExplainAdmission("caller resources or command-list identity");
+    if (phase == 1) { s.bypass = true; s.paired = false; return {}; }
+    return failed();
+  }
+  const auto whole = [&](const char* x, const char* y, const char* w, const char* h, const D3D12_RESOURCE_DESC& desc) {
+    const auto width = GetUInt(parameters,w), height = GetUInt(parameters,h);
+    return GetUInt(parameters,x) == 0 && GetUInt(parameters,y) == 0
+        && ((width == 0 && height == 0) || (width == desc.Width && height == desc.Height));
+  };
+  if (!whole(NVSDK_NGX_DLSSG_Parameter_InputBackbufferSubrectBaseX,NVSDK_NGX_DLSSG_Parameter_InputBackbufferSubrectBaseY,
+             NVSDK_NGX_DLSSG_Parameter_InputBackbufferSubrectWidth,NVSDK_NGX_DLSSG_Parameter_InputBackbufferSubrectHeight,base_desc)
+      || !whole(NVSDK_NGX_DLSSG_Parameter_OutputInterpolatedSubrectBaseX,NVSDK_NGX_DLSSG_Parameter_OutputInterpolatedSubrectBaseY,
+                NVSDK_NGX_DLSSG_Parameter_OutputInterpolatedSubrectWidth,NVSDK_NGX_DLSSG_Parameter_OutputInterpolatedSubrectHeight,dst_desc)
+      || (real && !whole(NVSDK_NGX_DLSSG_Parameter_OutputRealSubrectBaseX,NVSDK_NGX_DLSSG_Parameter_OutputRealSubrectBaseY,
+                         NVSDK_NGX_DLSSG_Parameter_OutputRealSubrectWidth,NVSDK_NGX_DLSSG_Parameter_OutputRealSubrectHeight,real->GetDesc()))) {
+    ExplainAdmission("color subrect");
     if (phase == 1) { s.bypass = true; s.paired = false; return {}; }
     return failed();
   }
@@ -220,23 +255,13 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
     s.bypass = true;
     const auto reject = [&s](const char* reason) -> std::optional<NVSDK_NGX_Result> {
       s.paired = false;
-      if (!std::exchange(s.diagnosed_decline,true)) LogPresent(reshade::log::level::warning,
-          std::string("original Streamline XeSS recording unavailable: ") + reason);
+      ExplainAdmission(reason);
       return {};
     };
     if (s.invalid || base_desc.Width > UINT32_MAX
         || (dst_desc.Format != DXGI_FORMAT_R10G10B10A2_UNORM && dst_desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM)) {
       return reject("output format or retired recorder");
     }
-    const auto whole = [&](const char* x, const char* y, const char* w, const char* h, const D3D12_RESOURCE_DESC& desc) {
-      const auto width = GetUInt(parameters,w), height = GetUInt(parameters,h);
-      return GetUInt(parameters,x) == 0 && GetUInt(parameters,y) == 0
-          && ((width == 0 && height == 0) || (width == desc.Width && height == desc.Height));
-    };
-    if (!whole(NVSDK_NGX_DLSSG_Parameter_InputBackbufferSubrectBaseX,NVSDK_NGX_DLSSG_Parameter_InputBackbufferSubrectBaseY,
-               NVSDK_NGX_DLSSG_Parameter_InputBackbufferSubrectWidth,NVSDK_NGX_DLSSG_Parameter_InputBackbufferSubrectHeight,base_desc)
-        || !whole(NVSDK_NGX_DLSSG_Parameter_OutputInterpolatedSubrectBaseX,NVSDK_NGX_DLSSG_Parameter_OutputInterpolatedSubrectBaseY,
-                  NVSDK_NGX_DLSSG_Parameter_OutputInterpolatedSubrectWidth,NVSDK_NGX_DLSSG_Parameter_OutputInterpolatedSubrectHeight,dst_desc)) return reject("color subrect");
     auto* motion = PreFgResource(parameters,NVSDK_NGX_DLSSG_Parameter_MVecs);
     auto* depth = PreFgResource(parameters,NVSDK_NGX_DLSSG_Parameter_Depth);
     auto* game_hudless = PreFgResource(parameters,NVSDK_NGX_DLSSG_Parameter_HUDLess);
@@ -312,12 +337,18 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
     s.base_identity=base_identity;
     s.list_identity=list_identity;
     s.group_recording=list_recording;
-    s.skip_generation=reset || !s.paired;
-    s.paired=!reset;
+    const bool sequence = !frame_id || !s.frame_id || frame_id == s.frame_id + 1;
+    s.skip_generation=reset || !enable || !s.paired || !sequence;
+    s.frame_id = frame_id;
+    s.paired=false;
     s.bypass=false;
   }
   if (phase != s.expected || count != s.total || s.base_identity != base_identity || s.list_identity != list_identity
-      || s.group_recording != list_recording) return failed();
+      || s.group_recording != list_recording || (s.frame_id && frame_id && s.frame_id != frame_id)) {
+    ExplainAdmission("phase changed source identity or command recording");
+    return failed();
+  }
+  if (!enable) s.skip_generation = true;
   const auto finish = [&]() -> std::optional<NVSDK_NGX_Result> {
     if (real && real != base) fg_service::CopyColor(list,real,output_state,base,read);
     if (flags) {
@@ -326,6 +357,7 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
       list->CopyBufferRegion(flags,0,s.flags.Get(),s.skip_generation ? 4 : 0,4);
     }
     ++s.expected;
+    if (phase == count) s.paired = !s.invalid && enable;
     return NVSDK_NGX_Result_Success;
   };
   auto* generated=s.generated[phase-1].Get();
@@ -341,8 +373,11 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
   std::array<ID3D12Resource*,5> images{};
   for (uint32_t i=0; i<count; ++i) images[i]=s.generated[i].Get();
   if (!s.model.Record(list,previous.input,current.input,std::span(images.data(),count),phase-1)) {
+    ExplainAdmission("Intel recording failed at an admitted phase");
     s.invalid=true;
-    return failed();
+    s.skip_generation=true;
+    fg_service::CopyColor(list,output,output_state,base,read);
+    return finish();
   }
   if (current.hud) {
     const NativeFgUiWindow layer{current.owned[4].Get(),
@@ -352,7 +387,13 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
     const auto ready=ComposePresentPreFg(list,parameters,current.owned[3].Get(),current.owned[5].Get(),
                                        base_desc,read,generated,&layer,&write);
     Transition(list,generated,read,output_state);
-    if (ready != 0) { s.invalid=true; return failed(); }
+    if (ready != 0) {
+      ExplainAdmission("HUD composition failed at an admitted phase");
+      s.invalid=true;
+      s.skip_generation=true;
+      fg_service::CopyColor(list,output,output_state,base,read);
+      return finish();
+    }
   } else {
     fg_service::CopyColor(list,output,output_state,generated,output_state);
   }

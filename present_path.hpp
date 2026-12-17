@@ -4869,10 +4869,20 @@ inline uint64_t PresentColourVersion(PresentStream& stream, const void* backbuff
 inline std::optional<NVSDK_NGX_Result> TryNativeGameXeFG(ID3D12GraphicsCommandList* list,
     const NVSDK_NGX_Handle* handle, const NVSDK_NGX_Parameter* parameters, const NativePreFgBindings& prepared,
     const output_framerate::OutputIdentity& owner) {
-  if (dlss_mfg_startup.load(std::memory_order_acquire).model != 1 || !owner) return {};
+  if (dlss_mfg_startup.load(std::memory_order_acquire).model != 1) return {};
   RuntimeLock lock(runtime_mutex);
-  if (!fg::native_options::GameMfgAppliedMultiplier(owner) || !InstallCommandListStateHooks(list)) return {};
-  return native_game_xefg::Evaluate(list,handle,parameters,prepared,owner);
+  auto output = owner;
+  if (!output) output = output_framerate::NativeFeatureOutput(reinterpret_cast<uintptr_t>(handle));
+  if (!output) {
+    native_game_xefg::ExplainAdmission("unbound game DLSS-G feature and backbuffer");
+    return {};
+  }
+  const auto applied = fg::native_options::GameMfgAppliedMultiplier(output);
+  if (applied.value_or(0) < 2 || !InstallCommandListStateHooks(list)) {
+    native_game_xefg::ExplainAdmission("original game options did not authorize generation or list tracking is unavailable");
+    return {};
+  }
+  return native_game_xefg::Evaluate(list,handle,parameters,prepared,output);
 }
 
 // Transfer the final base edit while the unmodified B is still available.

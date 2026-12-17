@@ -71,6 +71,8 @@ struct Dx12SourceFrame {
 // A callback may withdraw a color slot after submitting work that has no
 // valid completion signal. No DXGI/SDK reader may use that slot as a B.
 inline constexpr uint64_t UNPUBLISHED_EDIT_DX12 = UINT64_MAX;
+inline constexpr GUID MATERIALIZE_EXPOSED_DX12_BUFFER{0x0d0b0d3b, 0x0386, 0x4b54, {0xb5, 0xc1, 0x3d, 0x20, 0x8e, 0x69, 0xcc, 0xa2}};
+using MaterializeBufferDx12 = void (*)(IDXGISwapChain4*, ID3D12CommandQueue*, ID3D12Resource*, UINT) noexcept;
 
 inline bool IsFullPresentUpdate(const DXGI_PRESENT_PARAMETERS* regions, UINT width, UINT height) {
   if (regions == nullptr) return true;
@@ -389,6 +391,7 @@ class FrontendDx12 final : public IDXGISwapChain4 {
   bool counted = false, pending = false;
   bool nvidia_vfg_output = false;
   std::atomic_bool nvidia_vfg_retry{false};
+  std::atomic<MaterializeBufferDx12> materialize_exposed_buffer{nullptr};
 #if defined(NR_NEXUS_DEV_CONTROL)
   // Resize can precede the trace window. Keep the last explicit DXGI request.
   std::atomic_uint32_t explicit_count{0}, explicit_node{UINT_MAX};
@@ -1167,10 +1170,31 @@ class FrontendDx12 final : public IDXGISwapChain4 {
                                         nullptr, IID_PPV_ARGS(&slot.closed_color));
         return E_FAIL;
       }
-      if (frame.complete_base == slot.closed_color.Get()
+      if ((frame.complete_base == slot.closed_color.Get() || (host_base && frame.complete_base == physical_buffer.Get()))
           && frame.producer_fence != nullptr && frame.producer_fence != fence.Get() && frame.producer_value != 0) {
         slot.edit_fence = frame.producer_fence;
         slot.edit_value = frame.producer_value;
+        if (host_base && physical_buffer != nullptr) {
+          // The host fallback presents the actual physical buffer instead of
+          // importing WindowFrameDx12. Materialize this accepted B there.
+          if (const auto result = queue->Wait(slot.edit_fence.Get(), slot.edit_value); FAILED(result)) return result;
+          if (const auto result = slot.commands->Reset(slot.allocator.Get(), nullptr); FAILED(result)) return result;
+          transition(slot.closed_color.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+          transition(physical_buffer.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST);
+          slot.commands->CopyResource(physical_buffer.Get(), slot.closed_color.Get());
+          transition(physical_buffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT);
+          transition(slot.closed_color.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+          if (const auto result = slot.commands->Close(); FAILED(result)) return result;
+          ID3D12CommandList* edits[]{slot.commands.Get()};
+          queue->ExecuteCommandLists(1, edits);
+          unfenced_slot = &slot;
+          if (const auto result = SealCopy(); FAILED(result)) {
+            unfenced_physical = physical_buffer;
+            return result;
+          }
+          frame.producer_fence = fence.Get();
+          frame.producer_value = slot.value;
+        }
       }
       if (nvidia_vfg_output) {
         frame.complete_base = complete_base;
@@ -1376,11 +1400,20 @@ class FrontendDx12 final : public IDXGISwapChain4 {
     if (value == nullptr) return E_POINTER;
     *value = nullptr;
     if (!initialized || index >= description.BufferCount) return DXGI_ERROR_INVALID_CALL;
-    if (!application_buffers.empty()) return application_buffers[index]->QueryInterface(iid, value);
-    ComPtr<ID3D12Resource> texture;
-    const auto result = swapchain->GetBuffer(index, IID_PPV_ARGS(&texture));
-    if (FAILED(result)) return result;
-    return texture->QueryInterface(iid, value);
+    if (application_buffers.empty()) {
+      ComPtr<ID3D12Resource> texture;
+      const auto result = swapchain->GetBuffer(index, IID_PPV_ARGS(&texture));
+      return FAILED(result) ? result : texture->QueryInterface(iid, value);
+    }
+    auto* const texture = application_buffers[index].Get();
+    const auto result = texture->QueryInterface(iid, value);
+    if (SUCCEEDED(result)) {
+      if (const auto materialize = materialize_exposed_buffer.load(std::memory_order_acquire); materialize != nullptr
+          && index == GetCurrentBackBufferIndex()) {
+        materialize(this, queue.Get(), texture, index);
+      }
+    }
+    return result;
   }
   HRESULT STDMETHODCALLTYPE GetDevice(REFIID iid, void** value) override { return device->QueryInterface(iid, value); }
   HRESULT STDMETHODCALLTYPE ResizeBuffers(UINT count, UINT width, UINT height, DXGI_FORMAT format, UINT flags) override {
@@ -1503,9 +1536,28 @@ class FrontendDx12 final : public IDXGISwapChain4 {
     const auto recovery = RecoverWindow();
     return FAILED(result) ? result : FAILED(recovery) ? recovery : result;
   }
-  HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID name, UINT size, const void* data) override { return swapchain->SetPrivateData(name, size, data); }
+  HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID name, UINT size, const void* data) override {
+    if (name == MATERIALIZE_EXPOSED_DX12_BUFFER) {
+      MaterializeBufferDx12 callback = nullptr;
+      if (size != sizeof(callback) || data == nullptr) return E_INVALIDARG;
+      std::memcpy(&callback, data, sizeof(callback));
+      materialize_exposed_buffer.store(callback, std::memory_order_release);
+      return S_OK;
+    }
+    return swapchain->SetPrivateData(name, size, data);
+  }
   HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID name, const IUnknown* value) override { return swapchain->SetPrivateDataInterface(name, value); }
   HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID name, UINT* size, void* data) override {
+    if (name == MATERIALIZE_EXPOSED_DX12_BUFFER) {
+      if (size == nullptr) return E_INVALIDARG;
+      const auto capacity = *size;
+      *size = sizeof(uint32_t);
+      if (data == nullptr) return S_OK;
+      if (capacity < *size) return DXGI_ERROR_MORE_DATA;
+      const uint32_t bound = (materialize_exposed_buffer.load(std::memory_order_acquire) != nullptr ? 1u : 0u);
+      std::memcpy(data, &bound, sizeof(bound));
+      return S_OK;
+    }
     if (name == backend::NVIDIA_VFG_RETRY_DXGI) {
       if (!nvidia_vfg_retry.load(std::memory_order_acquire)) return DXGI_ERROR_NOT_FOUND;
     } else if (name != backend::APPLICATION_FRAME_IDENTITY_DXGI) {

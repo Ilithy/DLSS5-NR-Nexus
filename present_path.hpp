@@ -730,6 +730,8 @@ struct PrivatePresentEdit {
   uint64_t consumer_value = 0;
   uint64_t producer_value = 0;
   temporal_backend::StandaloneSourceFrame source;
+  bool host_ui_absent = false;
+
   bool Reusable(ID3D12Fence* completed_edits) const {
     return (producer_value == 0 || (completed_edits != nullptr && completed_edits->GetCompletedValue() >= producer_value))
         && (consumer_value == 0 || (!consumer_fence.empty() && consumer_fence->GetCompletedValue() >= consumer_value));
@@ -877,6 +879,9 @@ struct PresentStream {
   PrivatePresentEdit* private_edit = nullptr;
   uint64_t last_private_edit_value = 0;
   bool private_edit_logged = false;
+  bool private_export_logged = false;
+  bool private_materialize_logged = false;
+  bool private_edit_armed = false;
   native_view::Window dx12_view;
   void RetireDx12GuideFrontend() {
     dx12_view.Reset();
@@ -5772,8 +5777,7 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
   auto* edit = &slot->private_edit;
   const bool native_layers = converted && shared_guides && stream.native_input.hudless.texture
       && !target.source_color;
-  const bool private_color = dlss_mfg_async_nr_startup.load(std::memory_order_acquire)
-      && host_color_turn && !mixed && !base_frame && shared_guides && bound_motion && bound_depth
+  const bool private_color = stream.private_edit_armed && host_color_turn && !mixed && !base_frame && shared_guides && bound_motion && bound_depth
       && installed.dlss && installed.dlss->model == 1
       && target.domain == present_restore_scope::Domain::FINAL_PRESENT && target.temporal_xefg_camera
       && target.ordinary_attempt && order != ordinary_present_attempts.end()
@@ -6092,6 +6096,7 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
     }
     if (edit_signaled && frame_ordered && recording.output_ready && recording.group_complete) {
       edit->source = source_frame;
+      edit->host_ui_absent = false;
       edit->consumer_fence = {};
       edit->consumer_value = 0;
       stream.private_edit = edit;

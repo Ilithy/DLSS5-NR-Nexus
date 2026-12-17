@@ -689,6 +689,12 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     startup = {};
   }
   const bool shared_dlss_mfg = startup.outcome == temporal_dxgi::StartupOutcome::GAME_DLSS_MFG;
+  uint32_t private_edit_bound = 0;
+  UINT edit_bytes = sizeof(private_edit_bound);
+  const bool private_edit_armed = own_window && installed_engine == kDlssMfgEngine
+      && api == reshade::api::device_api::d3d12 && dlss_mfg_async_nr_startup.load(std::memory_order_acquire)
+      && SUCCEEDED(frontend->GetPrivateData(temporal_dxgi::MATERIALIZE_EXPOSED_DX12_BUFFER, &edit_bytes, &private_edit_bound))
+      && edit_bytes == sizeof(private_edit_bound) && private_edit_bound == 1;
   temporal_backend::ApplicationFrameIdentityDxgi application_identity;
   UINT identity_size = sizeof(application_identity);
   if (!own_window || FAILED(frontend->GetPrivateData(temporal_backend::APPLICATION_FRAME_IDENTITY_DXGI,
@@ -1068,6 +1074,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
           .application_attempt = application_identity.application_attempt,
           .source_epoch = stream.temporal_epoch, .source_sequence = sequence, .complete_scene = complete};
     }
+    stream.private_edit_armed = private_edit_armed;
     if (stream.private_edit != nullptr
         && !stream.private_edit->source.Matches(reinterpret_cast<uintptr_t>(frontend),
              reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(reinterpret_cast<IUnknown*>(color.handle))),
@@ -1354,6 +1361,9 @@ inline void MaterializePrivatePresentColor(const host_gui_dx12::Draw& draw) {
     edit->consumer_fence = FenceRef(present_ring.fence);
     edit->consumer_value = slot->value = ++present_ring.submitted;
     stream->second.temporal_delivery.edited = SUCCEEDED(draw.queue->Signal(present_ring.fence, slot->value));
+    if (stream->second.temporal_delivery.edited && !std::exchange(stream->second.private_materialize_logged, true)) {
+      LogPresent(reshade::log::level::info, "Present NR: published the private edit before an application buffer reader");
+    }
     return stream->second.temporal_delivery.edited;
   });
 }
@@ -1411,6 +1421,23 @@ inline void OnHostGuiOverlay(reshade::api::effect_runtime* runtime) {
                .producer_fence = frame.producer_fence,
                .reader_fence = frame.reader_fence, .value = frame.value};
            return owner->publish_host_gui12(observation, &source);
+         },
+         .no_draw = +[](IDXGISwapChain4* window, void*) noexcept {
+           GuardHook([&] {
+             temporal_backend::ApplicationFrameIdentityDxgi application;
+             UINT bytes = sizeof(application);
+             if (window == nullptr || FAILED(window->GetPrivateData(temporal_backend::APPLICATION_FRAME_IDENTITY_DXGI,
+                       &bytes, &application)) || bytes != sizeof(application)) return;
+             RuntimeLock lock(runtime_mutex);
+             const auto entry = std::ranges::find_if(present_streams, [window](const auto& item) {
+               return item.second.temporal_frontend == reinterpret_cast<uintptr_t>(window);
+             });
+             if (entry == present_streams.end() || entry->second.private_edit == nullptr) return;
+             auto& edit = *entry->second.private_edit;
+             edit.host_ui_absent = edit.source.frontend == reinterpret_cast<uintptr_t>(window)
+                 && edit.source.buffer_generation == application.buffer_generation
+                 && edit.source.application_attempt == application.application_attempt;
+           });
          }, .context = module.get(), .lifetime = module}, queue_tracking_active.load(std::memory_order_acquire));
     return;
   }
@@ -2296,7 +2323,7 @@ inline bool PrepareIndependentWindow(
       const bool full_frame = temporal_dxgi::IsFullPresentUpdate(source_frame->presentation_parameters,
           static_cast<UINT>(desc.Width), desc.Height);
       stream.temporal_delivery.edited = false;
-      if (full_frame && source_frame->closed_color != nullptr && source_frame->closed_color == frame->complete_base
+      if (full_frame && edit->host_ui_absent && source_frame->closed_color != nullptr && frame->complete_base != nullptr
           && source_frame->producer_fence != nullptr && source_frame->producer_value != 0) {
         HRESULT opened;
         if (edit->export_color != nullptr) {
@@ -2336,6 +2363,9 @@ inline bool PrepareIndependentWindow(
             frame->producer_value = edit->consumer_value;
             frame->nr_edited = true;
             stream.temporal_delivery.edited = true;
+            if (!std::exchange(stream.private_export_logged, true)) {
+              LogPresent(reshade::log::level::info, "Present NR: published the private edit to the physical B consumer");
+            }
           }
         }
       }
@@ -4556,6 +4586,22 @@ inline HRESULT CreateIndependentDxgi(
       return decline(result == WindowResult::INVALID_INPUT ? Startup::UNSUPPORTED : Startup::FAILED);
     }
     const HRESULT registered = (*output)->SetPrivateData(kIndependentFrontendEngine, sizeof(engine), &engine);
+    uint32_t edit_capability = 0;
+    UINT edit_bytes = sizeof(edit_capability);
+    if (SUCCEEDED(registered) && dx12 && dlss_mfg && use_xefg
+        && dlss_mfg_async_nr_startup.load(std::memory_order_acquire)
+        && SUCCEEDED((*output)->GetPrivateData(temporal_dxgi::MATERIALIZE_EXPOSED_DX12_BUFFER, &edit_bytes, &edit_capability))
+        && edit_bytes == sizeof(edit_capability) && fg::PinRuntimeCallback()) {
+      const temporal_dxgi::MaterializeBufferDx12 materialize =
+          +[](IDXGISwapChain4* front, ID3D12CommandQueue* queue, ID3D12Resource* image, UINT index) noexcept {
+        if (runtime_lock::State::HeldByThisThread()) return;
+        renodx::utils::directx::NativeFromReShadeProxy(&queue);
+        GuardHook([&] {
+          MaterializePrivatePresentColor({.frontend = front, .queue = queue, .complete_base = image, .buffer_index = index});
+        });
+      };
+      (*output)->SetPrivateData(temporal_dxgi::MATERIALIZE_EXPOSED_DX12_BUFFER, sizeof(materialize), &materialize);
+    }
     if (SUCCEEDED(registered) && dx12 && guided) {
       fg::input::route.Attach(reinterpret_cast<uintptr_t>(*output), reinterpret_cast<uintptr_t>(request->window));
     }

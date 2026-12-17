@@ -61,6 +61,7 @@ struct Callbacks {
   // Only retain the capture on this native Execute call stack. Prepare and
   // submit its consumer reads from the frontend's turn.
   bool (*publish)(uint64_t ticket, const Frame&, void*) noexcept = nullptr;
+  void (*no_draw)(IDXGISwapChain4*, void*) noexcept = nullptr;
   void* context = nullptr;
   // Pins the companion selected for this draw while context is borrowed.
   std::shared_ptr<void> lifetime;
@@ -422,6 +423,8 @@ struct Attempt {
   uint64_t ticket = 0;
   bool admission = false;
   bool recording_complete = false;
+  bool begin_armed = false;
+  bool draw_started = false;
 
   ComPtr<ID3D12PipelineState> PrecisionPipeline(ID3D12GraphicsCommandList* list) const noexcept {
     ComPtr<ID3D12PipelineState> precision;
@@ -466,6 +469,7 @@ static void End(const ImDrawList* list, const ImDrawCmd* command) noexcept {
 static void Begin(const ImDrawList* list, const ImDrawCmd* command) noexcept try {
   if (attempt.runtime == nullptr || attempt.slot != nullptr || list != attempt.background
       || command->UserCallbackData != attempt.runtime) return;
+  attempt.draw_started = true;
   auto* runtime = attempt.runtime;
   auto* api_queue = runtime->get_command_queue();
   if (api_queue == nullptr) return;
@@ -667,6 +671,7 @@ inline void Overlay(reshade::api::effect_runtime* runtime, const Callbacks& call
   });
   if (opening == commands.end()) return;
   std::rotate(commands.begin(), opening, opening + 1);
+  attempt.begin_armed = true;
   if (attempt.admission) {
     DXGI_SWAP_CHAIN_DESC1 description{};
     if (SUCCEEDED(front->GetDesc1(&description)) && SupportsFormat(description.Format)) {
@@ -686,6 +691,9 @@ inline void Overlay(reshade::api::effect_runtime* runtime, const Callbacks& call
 inline void AfterPresent(reshade::api::effect_runtime* runtime) noexcept {
   auto& attempt = internal::attempt;
   if (attempt.runtime != runtime) return;
+  if (attempt.admission && attempt.begin_armed && !attempt.draw_started && attempt.callbacks.no_draw != nullptr) {
+    attempt.callbacks.no_draw(attempt.draw.frontend, attempt.callbacks.context);
+  }
   if (attempt.slot != nullptr) {
     // The SDK flush itself does not report Close success. Only the native
     // submission callback can publish, and it consumes this attempt.

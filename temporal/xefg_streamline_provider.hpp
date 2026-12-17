@@ -27,8 +27,8 @@ struct ProviderBatch {
   std::array<ID3D12Resource*, 5> images{};
   D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COPY_SOURCE;
   bool reset = false;
-  bool (*before_read)(ID3D12GraphicsCommandList*, ID3D12Resource*, const void*) noexcept = nullptr;
-  const void* read_context = nullptr;
+  ID3D12Resource* (*get_image)(ID3D12GraphicsCommandList*, uint32_t, void*) noexcept = nullptr;
+  void* read_context = nullptr;
 };
 
 struct ProviderReceipt {
@@ -116,7 +116,7 @@ class Provider {
   bool Begin(const ProviderBatch& batch) noexcept {
     if (device_ == nullptr || recording_ != nullptr || batch.sequence == 0
         || batch.interpolations > batch.images.size()) return false;
-    if (!batch.reset && !native_inference_) {
+    if (!batch.reset && !native_inference_ && batch.get_image == nullptr) {
       for (uint32_t i = 0; i < batch.interpolations; ++i) {
         if (!SameDevice(batch.images[i])) return false;
       }
@@ -290,7 +290,9 @@ class Provider {
     auto* const output = resource(NVSDK_NGX_DLSSG_Parameter_OutputInterpolated);
     auto* const real = resource(NVSDK_NGX_DLSSG_Parameter_OutputReal);
     auto* const disable = resource(NVSDK_NGX_DLSSG_Parameter_OutputDisableInterpolation);
-    auto* const image = (disabled ? base : batch.images[index - 1]);
+    auto* const image = (disabled ? base : batch.get_image != nullptr
+        ? batch.get_image(list, index, batch.read_context) : batch.images[index - 1]);
+    if (!disabled && (image == nullptr || !SameDevice(image))) return reject();
     if (base == nullptr || output == nullptr || output == image || output == base || output == real
         || (!disabled && (image == real || image == base))) return reject();
 
@@ -330,7 +332,6 @@ class Provider {
       if (buffer.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || buffer.Width < sizeof(uint32_t)) return reject();
     }
 
-    if (!disabled && batch.before_read != nullptr && !batch.before_read(list, image, batch.read_context)) return reject();
     if (disabled && borrowed_feature_) {
       // The original game owns base-only, reset and menu submission.
       ++receipt.disabled;

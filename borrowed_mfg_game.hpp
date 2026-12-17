@@ -1,0 +1,337 @@
+/* Copyright (C) 2026. SPDX-License-Identifier: MIT */
+#pragma once
+
+// Included in the add-on's internal namespace after the native input and
+// Present adapters. Only an admitted DX12 game-owned Streamline output uses
+// this path. The game retains its original Present proxy and Reflex.
+namespace borrowed_mfg_game {
+
+namespace sdk = temporal_backend::standalone_xefg;
+namespace phase = sdk::borrowed;
+namespace sl_game = temporal_backend::sl_game;
+using Microsoft::WRL::ComPtr;
+
+struct Feature {
+  int slot = -1;
+  uintptr_t device = 0;
+};
+
+struct Output {
+  ComPtr<ID3D12CommandQueue> queue;
+  output_framerate::OutputIdentity identity;
+  std::unique_ptr<phase::Producer> producer;
+  std::unique_ptr<sdk::streamline::Provider> provider;
+  std::array<std::shared_ptr<const phase::Phases>, 8> readers;
+  int64_t previous_ns = 0;
+  uint64_t previous_present = 0;
+  bool depth_inverted = false;
+  bool motion_jittered = false;
+  bool initialization_failed = false;
+  uint8_t nr_passes = 0;
+
+  void PruneReads() {
+    for (auto& read : readers) {
+      if (read && submission::ResourceReleasable(read.get()) && read->ReleaseRead()) read.reset();
+    }
+  }
+
+  bool Close() {
+    PruneReads();
+    if (std::ranges::any_of(readers, [](const auto& read) { return read != nullptr; })) return false;
+    provider.reset();
+    return producer == nullptr || producer->Close() >= 0;
+  }
+};
+
+struct Current {
+  std::shared_ptr<Output> output;
+  phase::Source source;
+  const NVSDK_NGX_Handle* handle = nullptr;
+  int slot = -1;
+  uint32_t count = 0;
+  size_t reader_slot = 0;
+  bool bound = false;
+  bool awaiting = true;
+  std::shared_ptr<const phase::Phases> phases;
+  std::chrono::steady_clock::time_point deadline;
+};
+
+inline std::mutex mutex;
+inline std::unordered_map<HWND, std::shared_ptr<Output>> windows;
+inline std::unordered_map<const NVSDK_NGX_Handle*, Feature> game_features;
+inline std::atomic_bool game_features_observed{false};
+inline std::vector<std::shared_ptr<Output>> retiring;
+inline thread_local Current current;
+// The original Streamline worker records on another thread. The marker is
+// set only after the corresponding application B already recorded its NR.
+inline std::atomic<const NVSDK_NGX_Handle*> edited_handle{nullptr};
+inline std::atomic_int edited_slot{-1};
+inline std::atomic_uint64_t accepted_output{0}, accepted_generation{0}, accepted_ns{0};
+
+inline void RegisterWindow(HWND window, ID3D12CommandQueue* queue) {
+  if (window == nullptr || queue == nullptr) return;
+  renodx::utils::directx::NativeFromReShadeProxy(&queue);
+  if (queue == nullptr || queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT) return;
+  const std::lock_guard lock(mutex);
+  auto& entry = windows[window];
+  if (entry && renodx::utils::directx::SameNativeObject(entry->queue.Get(), queue)) return;
+  if (entry) retiring.push_back(std::move(entry));
+  entry = std::make_shared<Output>();
+  entry->queue = queue;
+}
+
+inline void RetireOutput(const output_framerate::OutputIdentity& identity, bool resize) {
+  if (!identity) return;
+  const std::lock_guard lock(mutex);
+  for (auto it = windows.begin(); it != windows.end();) {
+    if (it->second->identity != identity) {
+      ++it;
+    } else if (resize) {
+      // A resize keeps the actual game queue. The old scratch backing and
+      // its readers retire separately from the new output registration.
+      auto next = std::make_shared<Output>();
+      next->queue = it->second->queue;
+      retiring.push_back(std::exchange(it->second, std::move(next)));
+      ++it;
+    } else {
+      retiring.push_back(std::move(it->second));
+      it = windows.erase(it);
+    }
+  }
+  std::erase_if(retiring, [](const auto& output) { return output.use_count() == 1 && output->Close(); });
+}
+
+inline void RememberFeature(const NVSDK_NGX_Handle* handle, ID3D12GraphicsCommandList* list, int slot) {
+  if (handle == nullptr || list == nullptr || fg::native_options::internal::game_mfg_begin.load() == nullptr) return;
+  const auto game = sl_game::Lookup(sl_game::GENERATION);
+  if (game == nullptr) return;
+  std::array<void*, 14> frames{};
+  const auto found = CaptureStackBackTrace(1, static_cast<DWORD>(frames.size()), frames.data(), nullptr);
+  const auto game_call = std::any_of(frames.begin(), frames.begin() + found, [&](const void* pc) {
+    MEMORY_BASIC_INFORMATION mapping{};
+    return pc && VirtualQuery(pc, &mapping, sizeof(mapping)) != 0 && mapping.AllocationBase == game;
+  });
+  if (!game_call) return;
+  ComPtr<ID3D12Device> device;
+  if (FAILED(list->GetDevice(IID_PPV_ARGS(&device)))) return;
+  const auto identity = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(device.Get()));
+  if (identity == 0) return;
+  std::lock_guard lock(mutex);
+  game_features[handle] = {.slot = slot, .device = identity};
+  game_features_observed.store(true, std::memory_order_release);
+}
+
+inline void ForgetFeature(const NVSDK_NGX_Handle* handle) {
+  if (!game_features_observed.load(std::memory_order_acquire)) return;
+  const std::lock_guard lock(mutex);
+  game_features.erase(handle);
+}
+
+inline bool AlreadyEdited(const NVSDK_NGX_Handle* handle, int slot) noexcept {
+  return handle != nullptr && edited_handle.load(std::memory_order_acquire) == handle
+      && edited_slot.load(std::memory_order_relaxed) == slot;
+}
+
+inline bool ActiveModel(const output_framerate::OutputIdentity& output, int64_t now) noexcept {
+  const auto last = accepted_ns.load(std::memory_order_acquire);
+  return last > 0 && now >= last && now - last < 750'000'000
+      && accepted_output.load(std::memory_order_relaxed) == output.swapchain
+      && accepted_generation.load(std::memory_order_relaxed) == output.generation;
+}
+
+inline ID3D12Resource* ImageForRead(ID3D12GraphicsCommandList* list, uint32_t phase_index, void* payload) noexcept {
+  auto& frame = *static_cast<Current*>(payload);
+  try {
+    if (frame.awaiting) {
+      frame.awaiting = false;
+      frame.phases = frame.output->producer->Take(frame.source, frame.deadline);
+    }
+    if (!frame.phases || frame.phases->count != frame.count || phase_index == 0 || phase_index > frame.phases->count
+        || !queue_tracking_active.load(std::memory_order_acquire) || !InstallCommandListStateHooks(list)) return nullptr;
+    if (!submission::RegisterIssuedGpuDependency(list, frame.phases->issued.Get(), frame.phases->value)) return nullptr;
+    submission::TrackUse(list, frame.phases.get(), submission::UseKind::kProvider);
+    return frame.phases->images[phase_index - 1].Get();
+  } catch (...) {
+    return nullptr;
+  }
+}
+
+inline bool Begin(const fg::native_options::GameMfgSource& source, UINT flags) noexcept {
+  try {
+    if (current.output || !source.output || !source.chain || (flags & DXGI_PRESENT_DO_NOT_WAIT) != 0) return false;
+    const auto chosen = fg::native_options::GameMfgAppliedMultiplier(source.output);
+    if (!chosen || *chosen < 2 || *chosen > phase::Phases::MAX_INTERPOLATIONS + 1) return false;
+    const auto guides = native_fg_input::TakeGameGuides(source.guides, source.backbuffer, source.token);
+    if (!guides || !guides->parameters->camera) return false;
+    const auto& params = *guides->parameters;
+    if (!std::isfinite(params.scale_x) || !std::isfinite(params.scale_y) || params.scale_x == 0.f || params.scale_y == 0.f
+        || params.scale_x == sl::INVALID_FLOAT || params.scale_y == sl::INVALID_FLOAT) return false;
+    ComPtr<IDXGISwapChain4> screen;
+    HWND window = nullptr;
+    DXGI_SWAP_CHAIN_DESC1 desc{};
+    if (FAILED(source.chain->QueryInterface(IID_PPV_ARGS(&screen))) || FAILED(screen->GetHwnd(&window)) || window == nullptr
+        || FAILED(screen->GetDesc1(&desc)) || desc.Width == 0 || desc.Height == 0 || desc.SampleDesc.Count != 1) return false;
+    ComPtr<ID3D12Resource> backbuffer;
+    if (FAILED(screen->GetBuffer(screen->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&backbuffer)))
+        || reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(backbuffer.Get())) != source.backbuffer) return false;
+    std::shared_ptr<Output> owner;
+    const NVSDK_NGX_Handle* handle = nullptr;
+    int slot = -1;
+    {
+      const std::lock_guard lock(mutex);
+      std::erase_if(retiring, [](const auto& output) { return output.use_count() == 1 && output->Close(); });
+      const auto where = windows.find(window);
+      if (where == windows.end()) return false;
+      owner = where->second;
+      if (owner->identity && owner->identity != source.output) return false;
+      owner->identity = source.output;
+      for (const auto& [feature, binding] : game_features) {
+        if (binding.device != source.output.device) continue;
+        if (handle != nullptr) return false;
+        handle = feature;
+        slot = binding.slot;
+      }
+    }
+    if (handle == nullptr || edited_handle.load(std::memory_order_acquire) != nullptr) return false;
+    owner->PruneReads();
+    const auto reader = std::ranges::find(owner->readers, nullptr);
+    if (reader == owner->readers.end()) return false;
+    const auto reader_slot = static_cast<size_t>(reader - owner->readers.begin());
+    ComPtr<ID3D12Device> device;
+    if (FAILED(owner->queue->GetDevice(IID_PPV_ARGS(&device)))
+        || reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(device.Get())) != source.output.device
+        || !InstallQueueCompletionHooks(owner->queue.Get())
+        || !guides->motion.Ready(owner->queue.Get(), device.Get()) || !guides->depth.Ready(owner->queue.Get(), device.Get())) return false;
+    const auto host = FindBorrowedGameMfgPresent(source.output, source.backbuffer);
+    if (!host) return false;
+    const auto color_space = (host.space == reshade::api::color_space::hdr10_pq ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+        : host.space == reshade::api::color_space::scrgb ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
+                                                        : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+    if (owner->initialization_failed) return false;
+    if (owner->producer == nullptr) {
+      ComPtr<IDXGIFactory2> factory;
+      if (FAILED(screen->GetParent(IID_PPV_ARGS(&factory)))) return false;
+      std::shared_ptr<temporal_backend::client::Module> module;
+      {
+        const std::shared_lock lock(temporal_backend::client::modules.mutex);
+        module = temporal_backend::client::modules.current;
+      }
+      if (!module) return false;
+      const sdk::RuntimePaths paths{.frame_generation = module->assets / INDEPENDENT_XEFG_DX12_DLL,
+          .low_latency = module->assets / INDEPENDENT_XELL_DX12_DLL, .admit = &fg::xefg::AdmitStandaloneImages,
+          .tensor_fatbin = standalone_xefg_tensor_core.load() ? module->assets / L"xefg_cuda_layers.fatbin" : std::filesystem::path{}};
+      auto runtime = sdk::Runtime::Load(paths, sdk::compatibility::CapacityFor((std::max)(2u, *chosen - 1)));
+      if (!runtime) {
+        owner->initialization_failed = true;
+        return false;
+      }
+      auto producer = std::make_unique<phase::Producer>();
+      const auto initialized = producer->Initialize({.runtime = std::move(runtime), .queue = owner->queue.Get(),
+          .factory = factory.Get(), .window = window, .description = desc, .color_space = color_space,
+          .maximum_interpolations = *chosen - 1, .inverted_depth = params.inverted, .motion_contains_jitter = params.jittered,
+          .ui_mode = XEFG_SWAPCHAIN_UI_MODE_AUTO, .settings = {.interpolations = *chosen - 1},
+          .device_identity = +[](IUnknown* object) noexcept -> const void* { return renodx::utils::directx::NativeIdentity(object); },
+          .device_depth_shader = {static_cast<const std::byte*>(kStandaloneSdkDepthShader.data), kStandaloneSdkDepthShader.size},
+          .tensor_acceleration = standalone_xefg_tensor_core.load()});
+      if (initialized < 0) {
+        owner->initialization_failed = true;
+        owner->producer = std::move(producer);
+        return false;
+      }
+      owner->producer = std::move(producer);
+      owner->depth_inverted = params.inverted;
+      owner->motion_jittered = params.jittered;
+      owner->provider = std::make_unique<sdk::streamline::Provider>();
+      if (!owner->provider->Initialize(device.Get(), +[](IUnknown* object) noexcept -> const void* {
+            return renodx::utils::directx::NativeIdentity(object);
+          }, false, true)) {
+        owner->initialization_failed = true;
+        owner->provider.reset();
+        return false;
+      }
+    }
+    if (owner->provider == nullptr || owner->depth_inverted != params.inverted || owner->motion_jittered != params.jittered
+        || !owner->provider->AdoptExisting(handle, slot)) return false;
+    uint8_t nr_passes = 0;
+    if (enabled.load(std::memory_order_relaxed) && PresentHookServes(false)) {
+      nr_passes = WriteBorrowedGameMfgPresent(host);
+      // Keep the standard game-owned NR route when early exact writeback
+      // missed; do not read or publish unedited FG color as an NR result.
+      if (nr_passes == 0) return false;
+      edited_slot.store(slot, std::memory_order_relaxed);
+      edited_handle.store(handle, std::memory_order_release);
+    }
+    owner->nr_passes = nr_passes;
+    const auto resource = [](const native_fg_input::Image& value) -> sdk::Resource {
+      return {.texture = value.texture.Get(), .state = value.state,
+              .offset = {value.x, value.y}, .extent = {value.width, value.height}};
+    };
+    sdk::Frame frame{.base = {.texture = backbuffer.Get(), .state = D3D12_RESOURCE_STATE_PRESENT},
+        .motion = resource(guides->motion), .depth = resource(guides->depth), .camera_valid = true, .nr_edited = nr_passes != 0};
+    // A layer with a different image or edit basis must not undo the
+    // enhanced base. The original game still owns its display overlays.
+    if (nr_passes == 0 && guides->hudless.FitsLayer(backbuffer->GetDesc()) && guides->hudless.Ready(owner->queue.Get(), device.Get())) {
+      frame.hudless = resource(guides->hudless);
+      if (guides->ui.FitsLayer(backbuffer->GetDesc()) && guides->ui.Ready(owner->queue.Get(), device.Get())) {
+        frame.ui = resource(guides->ui);
+      }
+    }
+    const auto now = SteadyNowNs();
+    std::ranges::copy(params.camera->view, frame.constants.viewMatrix);
+    std::ranges::copy(params.camera->projection, frame.constants.projectionMatrix);
+    frame.constants.jitterOffsetX = params.jitter_x;
+    frame.constants.jitterOffsetY = params.jitter_y;
+    frame.constants.motionVectorScaleX = params.pixel_units ? params.scale_x : params.scale_x * desc.Width;
+    frame.constants.motionVectorScaleY = params.pixel_units ? params.scale_y : params.scale_y * desc.Height;
+    frame.constants.frameRenderTime = (owner->previous_ns != 0 ? (now - owner->previous_ns) / 1'000'000.f : 0.f);
+    frame.constants.resetHistory = params.reset || owner->previous_present == 0 || source.present != owner->previous_present + 1;
+    current = {.output = owner, .source = {source.output.swapchain, source.output.generation, source.present, source.token},
+        .handle = handle, .slot = slot, .count = *chosen - 1, .reader_slot = reader_slot,
+        .deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(18)};
+    sdk::Receipt receipt;
+    if (owner->producer->Submit(current.source, frame, &receipt)) {
+      owner->previous_ns = now;
+      owner->previous_present = source.present;
+      if (!frame.constants.resetHistory && receipt.resources_tagged && receipt.sdk_present.framesPresented == *chosen) {
+        current.bound = owner->provider->Begin({.sequence = source.present, .interpolations = current.count,
+            .state = D3D12_RESOURCE_STATE_COMMON, .get_image = &ImageForRead, .read_context = &current});
+      }
+    }
+    return true;
+  } catch (...) {
+    if (current.output != nullptr) return true;  // The matching End still retires this owned frame.
+    edited_handle.store(nullptr, std::memory_order_release);
+    return false;
+  }
+}
+
+inline void End(const fg::native_options::GameMfgSource&, HRESULT result, bool handled) noexcept {
+  if (!current.output) return;
+  auto& owner = *current.output;
+  const auto accepted = SUCCEEDED(result) && handled;
+  sdk::streamline::ProviderReceipt recorded;
+  if (current.bound) recorded = owner.provider->End(accepted ? current.count + 1 : 1);
+  owner.producer->Finish(current.source);
+  if (current.phases) owner.readers[current.reader_slot] = std::move(current.phases);
+  const bool generated = accepted && !recorded.incomplete && recorded.rejected == 0
+      && recorded.recorded_mask == ((1u << current.count) - 1);
+  if (generated) {
+    accepted_output.store(current.source.output, std::memory_order_relaxed);
+    accepted_generation.store(current.source.generation, std::memory_order_relaxed);
+    accepted_ns.store(SteadyNowNs(), std::memory_order_release);
+  }
+#if defined(NR_NEXUS_DEV_CONTROL)
+  namespace trace = temporal_backend::xefg_stage_timing;
+  if (trace::Enabled()) {
+    TraceLoggingWrite(trace::Provider(), "BorrowedGameMfgSubmission", TraceLoggingLevel(5),
+        TraceLoggingUInt64(current.source.present, "ApplicationPresent"), TraceLoggingUInt32(current.source.reflex_token, "Token"),
+        TraceLoggingBool(current.bound, "Bound"), TraceLoggingUInt32(recorded.recorded_mask, "Generated"),
+        TraceLoggingUInt32(recorded.evaluations, "Evaluations"), TraceLoggingUInt32(recorded.rejected, "Rejected"),
+        TraceLoggingUInt32(owner.nr_passes, "NrPasses"), TraceLoggingBool(handled, "GameHandled"));
+  }
+#endif
+  edited_handle.store(nullptr, std::memory_order_release);
+  current = {};
+}
+
+}  // namespace borrowed_mfg_game

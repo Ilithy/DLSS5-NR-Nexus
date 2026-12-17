@@ -23642,6 +23642,12 @@ inline void ConfirmNativeSrRuntime(sr::Binding& binding, HMODULE module, bool co
   binding.runtime = sr::ReadSessionRuntime(get, destroy);
 }
 
+namespace borrowed_mfg_game {
+inline void RememberFeature(const NVSDK_NGX_Handle*, ID3D12GraphicsCommandList*, int);
+inline void ForgetFeature(const NVSDK_NGX_Handle*);
+inline bool AlreadyEdited(const NVSDK_NGX_Handle*, int) noexcept;
+}  // namespace borrowed_mfg_game
+
 template <int Slot>
 inline NVSDK_NGX_Result NVSDK_CONV HookedCreateFeatureSlot(
     ID3D12GraphicsCommandList* command_list,
@@ -23769,6 +23775,9 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedCreateFeatureSlot(
   if (InsideDirectCall() || NVSDK_NGX_FAILED(result)
       || output_handle == nullptr || *output_handle == nullptr || parameters == nullptr) {
     return result;
+  }
+  if (feature == NVSDK_NGX_Feature_FrameGeneration) {
+    GuardHook([&] { borrowed_mfg_game::RememberFeature(*output_handle, command_list, Slot); });
   }
   RuntimeLock lock(runtime_mutex);
   RegisterCreatedFeatureLocked(*output_handle, feature, parameters, nullptr, sr_binding);
@@ -26718,13 +26727,14 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureSlot(
         native_fg_owns.store(true, std::memory_order_release);
       }
     }
-    if (native_may_own && native_bindings_ready && !evaluate_chain.prefg_ran
+    const bool borrowed_edit = native_may_own && borrowed_mfg_game::AlreadyEdited(handle, Slot);
+    if (native_may_own && !borrowed_edit && native_bindings_ready && !evaluate_chain.prefg_ran
         && !NrYieldsToForeign() && !NrWaitsForTeardown(command_list)
         && InstallCommandListStateHooks(command_list)) {
       evaluate_chain.prefg_ran = true;
       prefg_owner = true;
       prefg_hudless = RunNativePreFg(command_list, parameters, handle, &prefg_backbuffer_replaced, &prefg_bindings);
-    } else if (native_may_own && !evaluate_chain.prefg_ran) {
+    } else if (native_may_own && !borrowed_edit && !evaluate_chain.prefg_ran) {
       native_fg_marker.store(nullptr, std::memory_order_release);
       native_fg_continuing_submission.store(false, std::memory_order_release);
       native_fg_result.store(fg::Result::NOT_SERVED, std::memory_order_release);
@@ -27117,13 +27127,14 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureCSlot(
         native_fg_owns.store(true, std::memory_order_release);
       }
     }
-    if (native_may_own && native_bindings_ready && !evaluate_chain.prefg_ran
+    const bool borrowed_edit = native_may_own && borrowed_mfg_game::AlreadyEdited(handle, Slot);
+    if (native_may_own && !borrowed_edit && native_bindings_ready && !evaluate_chain.prefg_ran
         && !NrYieldsToForeign() && !NrWaitsForTeardown(command_list)
         && InstallCommandListStateHooks(command_list)) {
       evaluate_chain.prefg_ran = true;
       prefg_owner = true;
       prefg_hudless = RunNativePreFg(command_list, parameters, handle, &prefg_backbuffer_replaced, &prefg_bindings);
-    } else if (native_may_own && !evaluate_chain.prefg_ran) {
+    } else if (native_may_own && !borrowed_edit && !evaluate_chain.prefg_ran) {
       native_fg_marker.store(nullptr, std::memory_order_release);
       native_fg_continuing_submission.store(false, std::memory_order_release);
       native_fg_result.store(fg::Result::NOT_SERVED, std::memory_order_release);
@@ -27346,6 +27357,7 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedReleaseFeatureSlot(NVSDK_NGX_Handle* ha
   ngx_entry_release[Slot].fetch_add(1, std::memory_order_relaxed);
   const auto real = ngx_serial::Serialized(
       reinterpret_cast<decltype(&NVSDK_NGX_D3D12_ReleaseFeature)>(ngx_slot_real[Slot].release));
+  GuardHook([&] { borrowed_mfg_game::ForgetFeature(handle); });
   if (temporal_backend::standalone_xefg::streamline::Provider::OnRelease(handle, Slot)) return real(handle);
   bool foreign_last_feature = false;
   bool game_dlss_release = false;
@@ -43090,6 +43102,11 @@ inline void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize) 
     depth_section.emplace();
   }
   CancelLateBridgePresent(swapchain);
+  if (device != nullptr && device->get_api() == reshade::api::device_api::d3d12) {
+    const auto output = output_framerate::MatchNativeSwapchain(reinterpret_cast<uintptr_t>(
+        renodx::utils::directx::NativeIdentity(reinterpret_cast<IUnknown*>(swapchain->get_native()))));
+    if (output) GuardHook([&] { borrowed_mfg_game::RetireOutput(output, resize); });
+  }
 #if defined(NR_NEXUS_DEV_CONTROL)
   native_ui_alpha_observation::EndScope("swapchain_lifecycle_changed");
 #endif

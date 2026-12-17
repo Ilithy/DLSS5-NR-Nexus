@@ -563,6 +563,15 @@ static sl::Result HookedSetOptions(const sl::ViewportHandle& viewport, const sl:
                           ? input::Lease{}
                           : input::route.Begin(input::Source::DLSS_G, view, 0, native_output);
   const auto control = (observing ? game_mfg_multiplier.load(std::memory_order_acquire) : nullptr);
+  std::unique_lock cache(game_mfg_options.mutex, std::defer_lock);
+  if (control) cache.lock();
+  auto controlled_output = entered_output;
+  if (control && !controlled_output) {
+    if (const auto previous = game_mfg_options.viewports.find(view); previous != game_mfg_options.viewports.end()) {
+      controlled_output = previous->second.output;
+      native_output = output_framerate::NativeSwapchain(controlled_output);
+    }
+  }
   Microsoft::WRL::ComPtr<IDXGISwapChain> native_chain;
   const auto requested = (control && native_output != 0
       && SUCCEEDED(reinterpret_cast<IUnknown*>(native_output)->QueryInterface(IID_PPV_ARGS(&native_chain)))
@@ -578,8 +587,6 @@ static sl::Result HookedSetOptions(const sl::ViewportHandle& viewport, const sl:
     copy.mode = sl::DLSSGMode::eOff;
     forwarded = &copy;
   }
-  std::unique_lock cache(game_mfg_options.mutex, std::defer_lock);
-  if (control) cache.lock();
   if (requested && cacheable) {
     copy = ControlledGameMfgOptions(copy, *requested);
     forwarded = &copy;
@@ -597,7 +604,7 @@ static sl::Result HookedSetOptions(const sl::ViewportHandle& viewport, const sl:
   if (cacheable && result == sl::Result::eOk) {
     auto& saved = game_mfg_options.viewports[view];
     std::memcpy(&saved.requested, &options, bytes);
-    saved.output = entered_output;
+    saved.output = (native_output != 0 ? controlled_output : output_framerate::OutputIdentity{});
     saved.controlled = (forwarded != &options ? requested : std::nullopt);
     saved.forwarded_mode = static_cast<uint32_t>(forwarded->mode);
     saved.forwarded_frames = forwarded->numFramesToGenerate;
@@ -630,29 +637,57 @@ inline void UpdateGameMfgBeforePresent(IDXGISwapChain* swapchain, UINT flags) no
   if (!control || stopped.load(std::memory_order_acquire) || (flags & DXGI_PRESENT_TEST) != 0) return;
   const auto desired = control(swapchain);
   if (!desired) return;
-  const auto output = output_framerate::MatchNativeSwapchain(
+  auto output = output_framerate::MatchNativeSwapchain(
       reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(swapchain)));
-  const auto view = output_framerate::NativeViewport(output);
-  if (!view) return;
+  if (!output) {
+    output = output_framerate::FindPresentOutput(0, CurrentNativeBackbuffer(swapchain));
+  }
+  if (!output) return;
+  const auto official_view = output_framerate::NativeViewport(output);
+  uint32_t selected_view = 0;
   sl::DLSSGOptions applied;
   {
     std::unique_lock lock(game_mfg_options.mutex);
-    const auto entry = game_mfg_options.viewports.find(*view);
+    auto entry = game_mfg_options.viewports.end();
+    if (official_view) {
+      entry = game_mfg_options.viewports.find(*official_view);
+    } else {
+      // This callback is from the admitted game's DLSS-G Present owner,
+      // not a module-load guess. Some engines pass only HUDless tags and
+      // never bind a viewport by backbuffer; use its sole active options
+      // record only when there is no second active viewport to confuse it.
+      for (auto candidate = game_mfg_options.viewports.begin(); candidate != game_mfg_options.viewports.end(); ++candidate) {
+        if (!candidate->second.submitted || candidate->second.requested.mode == sl::DLSSGMode::eOff) continue;
+        if (entry != game_mfg_options.viewports.end()) return;
+        entry = candidate;
+      }
+    }
     if (entry == game_mfg_options.viewports.end()) return;
     auto& saved = entry->second;
+    selected_view = entry->first;
     if (saved.output && (saved.output.swapchain != output.swapchain || saved.output.device != output.device)) return;
     // An app may set its mode before the first tag establishes the viewport
     // binding. Apply that preserved request on its first known Present.
     if (saved.output == output && saved.controlled == desired && saved.submitted) return;
     applied = ControlledGameMfgOptions(saved.requested, *desired);
-    if (state.real(sl::ViewportHandle(*view), applied) != sl::Result::eOk) return;
+    if (state.real(sl::ViewportHandle(selected_view), applied) != sl::Result::eOk) return;
     saved.output = output;
     saved.controlled = desired;
     saved.forwarded_mode = static_cast<uint32_t>(applied.mode);
     saved.forwarded_frames = applied.numFramesToGenerate;
     saved.submitted = true;
   }
-  PublishNativeMfgOptions(*view, applied, output);
+  PublishNativeMfgOptions(selected_view, applied, official_view ? output : output_framerate::OutputIdentity{});
+#if defined(NR_NEXUS_DEV_CONTROL)
+  namespace trace = temporal_backend::xefg_stage_timing;
+  if (trace::Enabled()) {
+    TraceLoggingWrite(trace::Provider(), "NativeGameMfgControl", TraceLoggingLevel(5),
+        TraceLoggingUInt64(output.swapchain, "SwapChain"), TraceLoggingUInt64(output.generation, "OutputGeneration"),
+        TraceLoggingUInt32(selected_view, "Viewport"), TraceLoggingUInt32(*desired, "Requested"),
+        TraceLoggingUInt32(static_cast<uint32_t>(applied.mode), "Mode"),
+        TraceLoggingUInt32(applied.numFramesToGenerate, "Interpolations"), TraceLoggingBool(official_view.has_value(), "TaggedViewport"));
+  }
+#endif
 }
 
 static sl::Result HookedGetState(const sl::ViewportHandle& viewport, sl::DLSSGState& output,
@@ -707,11 +742,12 @@ inline void ConfigureGameMfg(GameMfgMultiplier control) noexcept {
 
 inline std::optional<uint32_t> GameMfgAppliedMultiplier(const output_framerate::OutputIdentity& output) {
   const auto view = output_framerate::NativeViewport(output);
-  if (!view) return std::nullopt;
   std::shared_lock lock(internal::game_mfg_options.mutex);
-  const auto entry = internal::game_mfg_options.viewports.find(*view);
-  if (entry == internal::game_mfg_options.viewports.end() || entry->second.output != output
-      || !entry->second.controlled) return std::nullopt;
+  const auto& viewports = internal::game_mfg_options.viewports;
+  const auto entry = (view ? viewports.find(*view) : std::ranges::find_if(viewports, [&](const auto& pair) {
+    return pair.second.output == output && pair.second.controlled.has_value();
+  }));
+  if (entry == viewports.end() || entry->second.output != output || !entry->second.controlled) return std::nullopt;
   const auto& saved = entry->second;
   return (saved.forwarded_mode == static_cast<uint32_t>(sl::DLSSGMode::eOff) ? 0u : saved.forwarded_frames + 1);
 }

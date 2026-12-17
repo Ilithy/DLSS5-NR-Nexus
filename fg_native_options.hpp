@@ -128,7 +128,12 @@ struct ReflexMarkerHook {
 };
 static ReflexMarkerHook reflex_marker;
 static ReflexMarkerHook pcl_marker;
-static thread_local bool forwarding_marker = false;
+struct MarkerForwarding {
+  frame_source::SetMarker real;
+  sl::PCLMarker marker;
+  uint32_t frame;
+};
+static thread_local const MarkerForwarding* forwarding_marker = nullptr;
 
 struct NativeCreateOrigin {
   struct Image {
@@ -142,16 +147,24 @@ static std::mutex native_create_mutex;
 static NativeCreateOrigin native_create_origin;
 
 static sl::Result ObserveGameMarker(frame_source::SetMarker real, sl::PCLMarker marker, const sl::FrameToken& frame) {
-  if (stopped.load(std::memory_order_acquire) || forwarding_marker) return real(marker, frame);
+  if (stopped.load(std::memory_order_acquire)) return real(marker, frame);
+  const uint32_t token = static_cast<uint32_t>(frame);
+  if (forwarding_marker != nullptr && forwarding_marker->real != real
+      && forwarding_marker->marker == marker && forwarding_marker->frame == token) {
+    // Reflex can forward the same event through PCL. A distinct reentrant
+    // PresentStart still has to invalidate competing frame ownership.
+    return real(marker, frame);
+  }
   PinRuntimeCallback();
+  const MarkerForwarding current{real, marker, token};
   struct Forwarding {
-    Forwarding() { forwarding_marker = true; }
-    ~Forwarding() { forwarding_marker = false; }
-  } forwarding;
+    const MarkerForwarding* previous;
+    ~Forwarding() { forwarding_marker = previous; }
+  } forwarding{std::exchange(forwarding_marker, &current)};
   const auto result = frame_source::ObserveMarker(real, marker, frame, NowNs);
   if (result == sl::Result::eOk && input::route.Selected() == input::Source::DLSS_G
       && static_cast<uint32_t>(marker) <= static_cast<uint32_t>(sl::PCLMarker::eRenderSubmitEnd)) {
-    native_reflex::target.Mark(static_cast<uint32_t>(frame), static_cast<uint8_t>(marker));
+    native_reflex::target.Mark(token, static_cast<uint8_t>(marker));
   }
   return result;
 }

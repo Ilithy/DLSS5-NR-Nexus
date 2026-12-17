@@ -1024,23 +1024,24 @@ class SwapChain final : public IDXGISwapChain4 {
                   && (sequence_ < confirmed || staged_.SnapshotWritable(outputs)))
           || unavailable("streamline-tail");
     }
-    if (!staged_.SnapshotWritable(outputs)) {
-      if (!timing_->UsesNexusSoftwarePacing() || confirmed_tail_wait.count() <= 0 || sequence_ != confirmed) {
-        return unavailable("snapshot-capacity");
-      }
-      // A confirmed backlog can temporarily fill the snapshot ring when the
-      // game renders faster than the software-paced display. These pictures
-      // already belong to this writer and can retire without another source.
+    const bool writable = staged_.SnapshotWritable(outputs);
+    if (timing_->UsesNexusSoftwarePacing() && confirmed_tail_wait.count() > 0 && sequence_ <= confirmed
+        && ((!writable && sequence_ == confirmed) || (sequence_ < confirmed && (pending_ != 0 || presenting_)))) {
+      // The admitted pictures of a confirmed software group can occupy the
+      // receiver while the SDK's output thread delivers the rest. Its tail and
+      // snapshot room can advance without another application Present.
       const auto wait_begin = OutputQpc();
       staged_.WatchSnapshotRoom(outputs, &work_mutex_, &work_changed_);
       const auto ready = work_changed_.wait_for(lock, std::chrono::nanoseconds(SoftwareFlipQueue::STALL_NS), [&] {
-        return !usable() || sequence_ != confirmed || staged_.SnapshotWritable(outputs);
+        return !usable() || sequence_ > confirmed
+            || (sequence_ == confirmed && staged_.SnapshotWritable(outputs));
       });
       staged_.WatchSnapshotRoom(0);
-      if (!ready || !usable() || sequence_ != confirmed) return unavailable("snapshot-drain");
+      if (!ready || !usable() || sequence_ != confirmed) return unavailable("software-drain");
       timing_->RecordSourceBackpressure(OutputQpc() - wait_begin);
       return true;
     }
+    if (!writable) return unavailable("snapshot-capacity");
     if (sequence_ == confirmed) return true;
     if (confirmed_tail_wait.count() <= 0 || sequence_ > confirmed
         || tail_arrived_ == nullptr || tail_deadline_ == nullptr) return unavailable("tail-not-eligible");

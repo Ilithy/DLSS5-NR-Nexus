@@ -40,7 +40,7 @@ enum class OldCallbacks {
   BASE, INTERPOLATION_THEN_ASYNC_BASE, SYNCHRONOUS_FOUR, SATURATE_PACED_RING, STAGED_RETRY, CONFIGURED_GROUP,
   BASE_ACKNOWLEDGEMENT, CONFIRMED_ASYNC_TAIL,
 };
-enum class TailDelivery { SHORT, DX11_LATE, MISSING, NONBLOCKING, ACTIVE_SWITCH };
+enum class TailDelivery { SHORT, DX11_LATE, SOFTWARE_LATE, MISSING, NONBLOCKING, ACTIVE_SWITCH };
 enum class PendingInterpolation { PRODUCER_FENCE, PHYSICAL_BACKPRESSURE };
 enum class ColdCapacity {
   EXACT, DEVICE_LIMIT, FORMAT_LIMIT, READBACK_LIMIT, SHARED_PROFILE, HOT_PROFILE_RETURN, LEGACY_PROFILE_FIRST,
@@ -744,8 +744,8 @@ inline int RunCase(bool simulate_interpolation, PresentStatus present_status = P
   fixture.simulate_interpolation = simulate_interpolation;
   fixture.injected_status = present_status;
   fixture.old_callbacks = old_callbacks;
-  if (managed_dx11_retry) {
-    fixture.managed_dx11_bridge = true;
+  fixture.managed_dx11_bridge = managed_dx11_retry;
+  if (managed_dx11_retry || tail == TailDelivery::SOFTWARE_LATE) {
     fixture.requested_pacing = sdk::PacingMode::NEXUS_SOFTWARE;
   }
   fixture.backpressure_old_base = backpressure_old_base;
@@ -892,7 +892,7 @@ inline int RunCase(bool simulate_interpolation, PresentStatus present_status = P
     if (confirmed_tail) {
       constexpr UINT interval = 1;
       constexpr UINT outputs = 3;
-      constexpr UINT source_flags = DXGI_PRESENT_RESTRICT_TO_OUTPUT;
+      const UINT source_flags = (tail == TailDelivery::SOFTWARE_LATE ? 0u : DXGI_PRESENT_RESTRICT_TO_OUTPUT);
       const auto physical = owner->window->RetainPhysicalOutput();
       const auto received = [&](UINT count) { return Await([&] { return fixture.presented.load() >= count; }); };
       if (!check(physical != nullptr && present(interval) == S_OK && fixture.warmed_from_base && received(1)
@@ -908,14 +908,16 @@ inline int RunCase(bool simulate_interpolation, PresentStatus present_status = P
       std::array<HRESULT, 2> callbacks{E_PENDING, E_PENDING};
       std::atomic_bool ready{false};
       std::jthread deliver;
-      const bool settles = tail == TailDelivery::SHORT || tail == TailDelivery::DX11_LATE;
+      const bool settles = tail == TailDelivery::SHORT || tail == TailDelivery::DX11_LATE
+          || tail == TailDelivery::SOFTWARE_LATE;
       if (settles) {
         deliver = std::jthread([&](std::stop_token stop) {
           ready.store(true);
           while (!fixture.tail_boundary_entered.load()) {
             if (stop.stop_requested()) return;
           }
-          const auto delay = std::chrono::microseconds(tail == TailDelivery::DX11_LATE ? 2200 : 180);
+          const auto delay = std::chrono::microseconds(tail == TailDelivery::SOFTWARE_LATE ? 8'000
+              : tail == TailDelivery::DX11_LATE ? 2'200 : 180);
           const auto due = std::chrono::steady_clock::now() + delay;
           while (std::chrono::steady_clock::now() < due) {}
           callbacks[0] = fixture.AdmitTagged(Output::OLD_INTERPOLATION, interval, source_flags, old_chain);
@@ -3245,6 +3247,7 @@ inline int Run() {
   };
   const bool short_tail = confirmed_tail(TailDelivery::SHORT);
   const bool dx11_late_tail = confirmed_tail(TailDelivery::DX11_LATE);
+  const bool software_late_tail = confirmed_tail(TailDelivery::SOFTWARE_LATE);
   const bool missing_tail = confirmed_tail(TailDelivery::MISSING);
   const bool nonblocking_tail = confirmed_tail(TailDelivery::NONBLOCKING);
   const bool active_switch_with_tail = confirmed_tail(TailDelivery::ACTIVE_SWITCH);
@@ -3339,6 +3342,6 @@ inline int Run() {
           && in_place_multiplier == 0 && shared_cold_capacity == 0 && hot_profile_return == 0 && legacy_profile_first == 0
           && snapshot_deadline == 0
           && early_guides == 0 && dx11_copy_order && managed_dx11 && cold_capacity
-          && short_tail && dx11_late_tail && missing_tail && nonblocking_tail && active_switch_with_tail ? 0 : 1);
+          && short_tail && dx11_late_tail && software_late_tail && missing_tail && nonblocking_tail && active_switch_with_tail ? 0 : 1);
 }
 }  // namespace standalone_xefg_handoff_cases

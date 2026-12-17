@@ -14,7 +14,8 @@ setup-xefg-streamline.ps1 first. A hidden run checks tagging, group submission
 and provider inputs. -Streamline -Foreground opens the test window and requires
 at least two consecutive fully interpolated groups during measurement. Losing
 focus fails it. Use -SourceFps 35 to simulate a game producing 35 sources/s.
-By default source submission runs uncapped. Before each SL arm the launcher
+Use -Multiplier 5,6 -Streamline to check the higher DLSS MFG output modes
+with the XeSS-FG model. By default source submission runs uncapped. Before each SL arm the launcher
 waits up to 60 seconds for an active NVIDIA updater and a stable mapping file.
 
 -Streamline -Dx11Bridge produces the same scene on D3D11 and shares color,
@@ -38,7 +39,7 @@ per interpolated image fails the run. There is no timing threshold.
 #>
 [CmdletBinding()]
 param(
-    [ValidateNotNullOrEmpty()][ValidateSet(2, 3, 4)][int[]]$Multiplier = @(3, 4, 2),
+    [ValidateNotNullOrEmpty()][ValidateSet(2, 3, 4, 5, 6)][int[]]$Multiplier = @(3, 4, 2),
     [ValidateRange(640, 3840)][int]$Width = 640,
     [ValidateRange(360, 2160)][int]$Height = 360,
     [ValidateRange(1, 100)][int]$Warmup = 12,
@@ -119,6 +120,7 @@ function Wait-StreamlineUpdater {
 if ($Foreground -and -not $Streamline) { throw '-Foreground requires -Streamline.' }
 if ($Dx11Bridge -and -not $Streamline) { throw '-Dx11Bridge requires -Streamline.' }
 if ($Streamline -and $RealPresent) { throw 'Choose -Streamline or -RealPresent.' }
+if (-not $Streamline -and ($Multiplier -contains 5 -or $Multiplier -contains 6)) { throw '5x and 6x require -Streamline.' }
 if ($Streamline -and -not $PSBoundParameters.ContainsKey('Width')) { $Width = 1280 }
 if ($Streamline -and -not $PSBoundParameters.ContainsKey('Height')) { $Height = 720 }
 $root = Split-Path -Parent $PSScriptRoot

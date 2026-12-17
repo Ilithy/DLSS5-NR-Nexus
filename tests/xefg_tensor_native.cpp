@@ -539,7 +539,9 @@ int wmain(int argc, wchar_t** argv) try {
   const auto height = static_cast<UINT>(std::stoul(argv[4]));
   const auto warmup = static_cast<UINT>(std::stoul(argv[5]));
   const auto samples = static_cast<UINT>(std::stoul(argv[6]));
-  Require(multiplier >= 2 && multiplier <= 4 && width >= 640 && width <= 3840 && height >= 360 && height <= 2160
+  const bool streamline = argc >= 11;
+  const auto maximum = (streamline ? sdk::compatibility::MAX_INTERPOLATIONS + 1 : 4u);
+  Require(multiplier >= 2 && multiplier <= maximum && width >= 640 && width <= 3840 && height >= 360 && height <= 2160
       && warmup >= 1 && warmup <= 100 && samples >= 2 && samples <= 512, "fixture bounds");
   const bool tensor = std::wstring_view(argv[7]) != L"baseline";
   const std::wstring_view receiver_mode = argv[8];
@@ -547,7 +549,6 @@ int wmain(int argc, wchar_t** argv) try {
   const bool foreground = receiver_mode == L"foreground";
   const auto source_fps = static_cast<UINT>(std::stoul(argv[9]));
   Require(source_fps == 0 || (source_fps >= 10 && source_fps <= 240), "source fps");
-  const bool streamline = argc >= 11;
   const bool dx11 = argc == 12;
   Require(streamline ? foreground || receiver_mode == L"streamline"
                      : real_present || receiver_mode == L"offscreen", "receiver mode");

@@ -2711,8 +2711,15 @@ class Window {
     }
 #endif
     const bool split_guides = frame->early_guides != nullptr;
-    const std::array resources{&frame->base, split_guides ? nullptr : &frame->motion,
-                               split_guides ? nullptr : &frame->depth, &frame->hudless, &frame->ui};
+    // A phase-only producer on the application's queue records OnlyNow
+    // guide reads before Present. There is no second queue borrowing these
+    // guides and no Streamline tag consumer for a retained snapshot.
+    const bool use_application_guides = !split_guides && queue_.Get() == ingress_queue_.Get()
+        && output_timing_->streamline != nullptr && output_timing_->streamline->GeneratedPhasesOnly();
+    const std::array resources{&frame->base, split_guides || use_application_guides ? nullptr : &frame->motion,
+                               split_guides || use_application_guides ? nullptr : &frame->depth,
+                               use_application_guides ? nullptr : &frame->hudless,
+                               use_application_guides ? nullptr : &frame->ui};
     for (size_t index = 0; index < resources.size(); ++index) {
       if (resources[index] == nullptr) continue;
       const auto& input = *resources[index];
@@ -2777,7 +2784,7 @@ class Window {
       return result;
     };
     if (const auto result = wait_source(frame->producer_fence, frame->producer_value); FAILED(result)) return result;
-    if (!split_guides) {
+    if (!split_guides && !use_application_guides) {
       if (const auto result = wait_source(frame->guides_fence, frame->guides_value); FAILED(result)) return result;
     }
     for (const auto* input : resources) {
@@ -2829,7 +2836,7 @@ class Window {
       frame->depth.state = D3D12_RESOURCE_STATE_COMMON;
       frame->depth.producer_fence = nullptr;
       frame->depth.producer_value = 0;
-    } else {
+    } else if (!use_application_guides) {
       frame->guides_fence = nullptr;
       frame->guides_value = 0;
     }

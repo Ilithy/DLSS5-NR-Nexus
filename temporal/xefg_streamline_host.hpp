@@ -548,7 +548,9 @@ class Host {
       receipt->activation_result = get_state_(viewport_, prior, nullptr);
       check("slDLSSGGetState(drain)", receipt->activation_result);
     }
-    if (receipt->tagged && receipt->result == sl::Result::eOk) {
+    if (receipt->tagged && receipt->result == sl::Result::eOk && active_ != frame.interpolations) {
+      // The private viewport has no other options writer. Apply a settings
+      // transition, not a new SDK request for every identical source frame.
       sl::DLSSGOptions options{};
       options.mode = sl::DLSSGMode::eOn;
       options.flags = sl::DLSSGFlags::eRetainResourcesWhenOff;

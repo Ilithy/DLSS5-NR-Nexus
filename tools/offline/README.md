@@ -572,6 +572,8 @@ GPU 计时和静态有限输出检查仍沿用上述口径，动态转镜、遮�
 
 ## ControlMask 原生成本
 
+测试 DX12 原生 NR 能否记录及完成在独立 Compute 队列上时，仅此用例支持进程局部 `NR_NEXUS_TEST_NR_COST_QUEUE=compute`；不设置即为 Direct 对照。结果记录实际队列类型。串行成本结果不代表两队列在游戏中的重叠或送显性能。
+
 `fg-native` 的 `control-mask-native-ngx-cost` 用例在固定 4K 合成输入上计量
 生产 Upscaled 单 Pass，通过已初始化的公开 NGX Core 执行真实 NR。使用现有
 ProjectID、SDK 静态库和 310.9.16.0 Runtime，沿用统一测试入口的参数：

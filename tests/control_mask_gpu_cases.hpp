@@ -3816,7 +3816,10 @@ int RunNativeNgx(const char* project_id_path, bool hot_toggle = false,
     }
     reshade::internal::get_reshade_module_handle(GetModuleHandleW(nullptr));
     addon::addon_module = GetModuleHandleW(nullptr);
-    Gpu gpu(true);
+    const auto* probe_queue = (cost ? std::getenv("NR_NEXUS_TEST_NR_COST_QUEUE") : nullptr);
+    Check(probe_queue == nullptr || std::strcmp(probe_queue, "compute") == 0, "known NR cost queue");
+    Gpu gpu(true, 8, 8, &D3D12CreateDevice,
+            (probe_queue != nullptr ? D3D12_COMMAND_LIST_TYPE_COMPUTE : D3D12_COMMAND_LIST_TYPE_DIRECT));
     const UINT width = (cost || cache_cost || preparation_cost ? 3840 : (resize_test ? 1920 : 960));
     const UINT height = (cost || cache_cost || preparation_cost ? 2160 : (resize_test ? 1080 : 540));
     const UINT render_width = (cache_cost || preparation_cost ? 2560 : (motion_test ? (resize_test ? 1280 : 640) : width));
@@ -9048,6 +9051,7 @@ int RunNativeNgx(const char* project_id_path, bool hot_toggle = false,
       cost_report = {{"schema", "nr-nexus-controlmask-cost-v1"}, {"evidence", "NATIVE_GPU+NATIVE_NGX"},
           {"host_sr", "MOCK no GPU work"}, {"backend", "borrowed-Core"}, {"stage", "Upscaled"},
           {"preset_request", "B"}, {"internal_model", "unknown"}, {"mode", cost_mode},
+          {"d3d12_queue", (probe_queue != nullptr ? "compute" : "direct")},
           {"environment", {{"NR_NEXUS_TEST_CONTROL_MASK_COST_MODE", cost_mode},
               {"mode_defaulted", cost_mode_environment == nullptr}}},
           {"width", width}, {"height", height}, {"color_output_format", "RGBA16F"},

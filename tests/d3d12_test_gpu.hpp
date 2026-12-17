@@ -46,7 +46,8 @@ struct Gpu {
   uint64_t serial = 0;
   bool submission_pending = false;
   explicit Gpu(bool hardware = false, UINT width = 8, UINT height = 8,
-               decltype(&D3D12CreateDevice) create_device = &D3D12CreateDevice)
+               decltype(&D3D12CreateDevice) create_device = &D3D12CreateDevice,
+               D3D12_COMMAND_LIST_TYPE queue_type = D3D12_COMMAND_LIST_TYPE_DIRECT)
       : swapchain_width(width), swapchain_height(height) {
 #if defined(NR_NEXUS_TEST_WARP_ONLY)
     Check(!hardware, "hardware adapter forbidden in WARP-only test build");
@@ -78,10 +79,10 @@ struct Gpu {
       std::wcout << L"GPU fixture: " << adapter_desc.Description << L" software=1\n";
     }
     Check(SUCCEEDED(create_device(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device))), "D3D12 device");
-    D3D12_COMMAND_QUEUE_DESC desc{};
+    D3D12_COMMAND_QUEUE_DESC desc{.Type = queue_type};
     Check(SUCCEEDED(device->CreateCommandQueue(&desc, IID_PPV_ARGS(&queue))), "queue");
-    Check(SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator))), "allocator");
-    Check(SUCCEEDED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr,
+    Check(SUCCEEDED(device->CreateCommandAllocator(queue_type, IID_PPV_ARGS(&allocator))), "allocator");
+    Check(SUCCEEDED(device->CreateCommandList(0, queue_type, allocator.Get(), nullptr,
                                             IID_PPV_ARGS(&list))), "list");
     Check(SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))), "fence");
   }

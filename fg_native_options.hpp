@@ -50,6 +50,16 @@ enum class PresentPhase { SDK_BEGIN, SDK_FORWARD, SDK_HANDLED, SDK_FAILED };
 // nullopt leaves this swap chain to the game; zero turns an adopted output
 // off; any other value is the requested number of physical frames per base.
 using GameMfgMultiplier = std::optional<uint32_t> (*)(IDXGISwapChain*) noexcept;
+struct GameMfgSource {
+  IDXGISwapChain* chain = nullptr;
+  output_framerate::OutputIdentity output;
+  uint64_t present = 0;
+  uintptr_t backbuffer = 0;
+  uint32_t token = 0;
+  input::Lease guides;
+};
+using GameMfgBegin = bool (*)(const GameMfgSource&, UINT flags) noexcept;
+using GameMfgEnd = void (*)(const GameMfgSource&, HRESULT result, bool handled) noexcept;
 
 namespace internal {
 using OptionsChanged = void (*)(bool enabled) noexcept;
@@ -59,6 +69,8 @@ using Present1 = HRESULT (*)(IDXGISwapChain*, UINT, UINT, const DXGI_PRESENT_PAR
 static std::atomic<OptionsChanged> options_changed{nullptr};
 static std::atomic<PresentObserved> present_observed{nullptr};
 static std::atomic<GameMfgMultiplier> game_mfg_multiplier{nullptr};
+static std::atomic<GameMfgBegin> game_mfg_begin{nullptr};
+static std::atomic<GameMfgEnd> game_mfg_end{nullptr};
 
 struct GameMfgViewport {
   sl::DLSSGOptions requested;
@@ -75,10 +87,15 @@ static GameMfgOptions game_mfg_options;
 #if defined(NR_NEXUS_DEV_CONTROL)
 using ObserveGameGuides = void (*)(const input::Lease&, uintptr_t, uint32_t) noexcept;
 static std::atomic<ObserveGameGuides> observe_game_guides{nullptr};
+#endif
 
 inline input::Lease GameGuidesLease(std::optional<uint32_t> viewport = std::nullopt,
                                    output_framerate::OutputIdentity output = {}) noexcept {
-  if (observe_game_guides.load(std::memory_order_acquire) == nullptr || !temporal_backend::xefg_stage_timing::Enabled()) return {};
+  bool capturing = game_mfg_begin.load(std::memory_order_acquire) != nullptr;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  capturing |= observe_game_guides.load(std::memory_order_acquire) != nullptr && temporal_backend::xefg_stage_timing::Enabled();
+#endif
+  if (!capturing) return {};
   std::shared_lock lock(game_mfg_options.mutex, std::try_to_lock);
   if (!lock.owns_lock()) return {};
   input::Lease lease;
@@ -92,7 +109,6 @@ inline input::Lease GameGuidesLease(std::optional<uint32_t> viewport = std::null
   }
   return lease;
 }
-#endif
 static std::atomic_bool stopped{false};
 static std::atomic_bool decisions_ready{false};
 static std::atomic_uint64_t native_create_generation{0};
@@ -398,7 +414,9 @@ struct PresentDecisionScope {
         if (output_identity && source.available && sdk_back_buffer != 0) {
           const auto lease = GameGuidesLease(std::nullopt, output_identity);
           const auto observe = observe_game_guides.load(std::memory_order_acquire);
-          if (lease && observe != nullptr) observe(lease, sdk_back_buffer, source.frame);
+          if (lease && observe != nullptr && game_mfg_begin.load(std::memory_order_acquire) == nullptr) {
+            observe(lease, sdk_back_buffer, source.frame);
+          }
         }
       }
 #endif
@@ -409,6 +427,18 @@ struct PresentDecisionScope {
     }
     active = (!outermost && observing && previous != nullptr && previous->native_swapchain == native_swapchain
         ? previous : this);
+  }
+  std::pair<GameMfgSource, GameMfgEnd> BeginGeneratedPhases() const noexcept {
+    const auto begin = game_mfg_begin.load(std::memory_order_acquire);
+    const auto end = game_mfg_end.load(std::memory_order_acquire);
+    if (begin == nullptr || end == nullptr || !output_identity || present_call == 0 || sdk_back_buffer == 0
+        || application_tags_conflicting) return {};
+    const auto frame = frame_source::CurrentFrame(native_swapchain, NowNs());
+    if (!frame.available || (application_frame && application_frame->index != frame.frame)) return {};
+    const auto lease = GameGuidesLease(std::nullopt, output_identity);
+    if (!lease) return {};
+    const GameMfgSource source{swapchain, output_identity, present_call, sdk_back_buffer, frame.frame, lease};
+    return begin(source, flags) ? std::pair{source, end} : std::pair<GameMfgSource, GameMfgEnd>{};
   }
   void Publish(HRESULT result, bool skip) const {
     active = previous;
@@ -755,7 +785,9 @@ static HRESULT HookedPresent(IDXGISwapChain* swapchain, UINT interval, UINT flag
   if (!stopped.load(std::memory_order_acquire)) PinRuntimeCallback();
   UpdateGameMfgBeforePresent(swapchain, flags);
   const PresentDecisionScope scope(swapchain, flags);
+  const auto [source, end] = scope.BeginGeneratedPhases();
   const HRESULT result = state.present(swapchain, interval, flags, skip);
+  if (end != nullptr) end(source, result, skip);
   scope.Publish(result, skip);
   return result;
 }
@@ -765,7 +797,9 @@ static HRESULT HookedPresent1(IDXGISwapChain* swapchain, UINT interval, UINT fla
   if (!stopped.load(std::memory_order_acquire)) PinRuntimeCallback();
   UpdateGameMfgBeforePresent(swapchain, flags);
   const PresentDecisionScope scope(swapchain, flags);
+  const auto [source, end] = scope.BeginGeneratedPhases();
   const HRESULT result = state.present1(swapchain, interval, flags, parameters, skip);
+  if (end != nullptr) end(source, result, skip);
   scope.Publish(result, skip);
   return result;
 }
@@ -778,8 +812,10 @@ static const detour_guard::Hook PRESENT_HOOKS[] = {
 };
 }  // namespace internal
 
-inline void ConfigureGameMfg(GameMfgMultiplier control) noexcept {
+inline void ConfigureGameMfg(GameMfgMultiplier control, GameMfgBegin begin = nullptr, GameMfgEnd end = nullptr) noexcept {
   internal::game_mfg_multiplier.store(control, std::memory_order_release);
+  internal::game_mfg_end.store(end, std::memory_order_release);
+  internal::game_mfg_begin.store(begin, std::memory_order_release);
 }
 
 inline std::optional<uint32_t> GameMfgAppliedMultiplier(const output_framerate::OutputIdentity& output) {

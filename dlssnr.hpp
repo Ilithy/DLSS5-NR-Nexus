@@ -25625,9 +25625,17 @@ inline void STDMETHODCALLTYPE HookedQueueExecuteCommandLists(
     // Foreign CB writes and their invalidation share the source's ordering
     // domain, so a draw cannot consume old bytes between these two operations.
     if (observe_camera || observe_foreign) camera_lock = std::unique_lock(camera_order->submit_mutex);
-    const auto forward = reinterpret_cast<QueueExecuteCommandListsFn>(real_queue_execute_command_lists);
+    const auto real_forward = reinterpret_cast<QueueExecuteCommandListsFn>(real_queue_execute_command_lists);
+    const auto forward = [real_forward, tracking](ID3D12CommandQueue* actual, UINT size, ID3D12CommandList* const* lists) {
+      if (tracking && size != UINT_MAX) {
+        GuardHook([&] { submission::OrderIssuedGpuDependencies(actual, size, lists); });
+      }
+      real_forward(actual, size, lists);
+    };
     if (std::ranges::none_of(pending_submissions, [](const auto& pending) { return pending.guide_read != nullptr; })) {
-      ordered = control_mask_execution::ExecuteOrdered(queue, count, command_lists, forward);
+      ordered = control_mask_execution::ExecuteOrderedWithKind(queue, count, command_lists,
+          [&](ID3D12CommandQueue* actual, UINT size, ID3D12CommandList* const* lists,
+              control_mask_execution::ForwardKind) { forward(actual, size, lists); });
     } else {
       ordered = control_mask_execution::ExecuteOrderedWithKind(queue, count, command_lists,
           [&](ID3D12CommandQueue* actual, UINT actual_count, ID3D12CommandList* const* actual_lists,
@@ -43089,13 +43097,11 @@ inline void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize) 
   if (swapchain != nullptr) {
     RuntimeLock lock(runtime_mutex);
     InvalidateOrdinaryPresentAttemptsLocked(reinterpret_cast<uintptr_t>(swapchain));
-#if defined(NR_NEXUS_DEV_CONTROL)
     if (const auto output = output_framerate::MatchNativeSwapchain(reinterpret_cast<uintptr_t>(
             renodx::utils::directx::NativeIdentity(reinterpret_cast<IUnknown*>(swapchain->get_native()))));
         output && native_fg_input::observed_game_batch.lease.frontend == output.swapchain) {
       native_fg_input::observed_game_batch = {};
     }
-#endif
     if (auto stream = present_streams.find(swapchain); stream != present_streams.end()) {
       const auto frontend = stream->second.temporal_registered_frontend;
       if (frontend && fg::input::route.Selected() != fg::input::Source::NEXUS) {

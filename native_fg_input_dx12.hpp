@@ -219,15 +219,21 @@ struct Batch {
   }
 };
 inline Batch batch;
-#if defined(NR_NEXUS_DEV_CONTROL)
+// An adopted game-owned Streamline Present never surrenders its input;
+// keep its observed M/D separate from the private conversion router.
 inline Batch observed_game_batch;
 
+inline std::optional<Frame> TakeGameGuides(const Lease& owner, uintptr_t backbuffer, uint32_t token) {
+  std::optional<RuntimeLock> lock;
+  if (!HoldingRuntimeLock()) lock.emplace(runtime_mutex);
+  observed_game_batch.present_id = token;
+  return observed_game_batch.Take(owner, backbuffer);
+}
+
+#if defined(NR_NEXUS_DEV_CONTROL)
 inline void TraceGameGuides(const Lease& owner, uintptr_t backbuffer, uint32_t token) noexcept {
   GuardHook([&] {
-    std::optional<RuntimeLock> lock;
-    if (!HoldingRuntimeLock()) lock.emplace(runtime_mutex);
-    observed_game_batch.present_id = token;
-    const auto frame = observed_game_batch.Take(owner, backbuffer);
+    const auto frame = TakeGameGuides(owner, backbuffer, token);
     namespace trace = temporal_backend::xefg_stage_timing;
     TraceLoggingWrite(trace::Provider(), "NativeFgGameProducerGuides", TraceLoggingLevel(5),
         TraceLoggingUInt64(owner.frontend, "SwapChain"), TraceLoggingUInt64(owner.generation, "OutputGeneration"),
@@ -315,12 +321,10 @@ inline void ObserveConstants(uint32_t view, uint32_t index, const sl::Constants&
                              const std::optional<StreamlineCameraConstants>& camera, bool success) {
   auto owner = fg::input::route.Current();
   auto* input_batch = &batch;
-#if defined(NR_NEXUS_DEV_CONTROL)
   if (!owner) {
     owner = fg::native_options::internal::GameGuidesLease(view);
     input_batch = &observed_game_batch;
   }
-#endif
   if (!owner || owner.source != Source::DLSS_G || owner.context != view) return;
   auto& frame = input_batch->For(owner, index);
   frame.parameters.reset();
@@ -339,12 +343,10 @@ inline void ObserveTags(uint32_t view, std::optional<uint32_t> index, const sl::
                         uint32_t count, sl::CommandBuffer* commands) {
   auto owner = fg::input::route.Current();
   auto* input_batch = &batch;
-#if defined(NR_NEXUS_DEV_CONTROL)
   if (!owner) {
     owner = fg::native_options::internal::GameGuidesLease(view);
     input_batch = &observed_game_batch;
   }
-#endif
   if (!owner || owner.source != Source::DLSS_G || owner.context != view || tags == nullptr) return;
   ComPtr<ID3D12GraphicsCommandList> list;
   list.Attach(NativeStreamlineCommandList(commands));

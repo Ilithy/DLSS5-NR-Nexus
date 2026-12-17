@@ -363,6 +363,19 @@ struct PresentDecisionScope {
               application_back_buffer, NowNs(), &application_tags_conflicting);
         }
       }
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (fg::input::route.Selected() == fg::input::Source::DLSS_G && temporal_backend::xefg_stage_timing::Enabled()) {
+        namespace trace = temporal_backend::xefg_stage_timing;
+        const auto source = frame_source::CurrentFrame(native_swapchain, NowNs());
+        TraceLoggingWrite(trace::Provider(), "NativeFgGameProducerAnchor", TraceLoggingLevel(5),
+            TraceLoggingUInt64(native_swapchain, "SwapChain"), TraceLoggingUInt64(sdk_back_buffer, "Backbuffer"),
+            TraceLoggingUInt64(present_call, "Call"), TraceLoggingUInt64(binding_generation, "Binding"),
+            TraceLoggingUInt32(source.frame, "FrameToken"), TraceLoggingUInt64(source.epoch, "FrameEpoch"),
+            TraceLoggingBool(source.available, "TokenClaimed"), TraceLoggingString(source.reason, "Reason"),
+            TraceLoggingBool(application_frame.has_value(), "ApplicationTagClaimed"),
+            TraceLoggingBool(application_tags_conflicting, "ConflictingTag"));
+      }
+#endif
       callback = present_observed.load(std::memory_order_acquire);
       if (callback != nullptr) {
         callback(swapchain, flags, PresentPhase::SDK_BEGIN);

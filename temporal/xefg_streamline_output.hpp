@@ -31,6 +31,14 @@ struct Inputs {
   std::array<ComPtr<ID3D12Resource>, 2> guides;
   standalone_xefg_output::BaseFrame retained_base;
 
+  // The game already supplies guides to its own Streamline instance.
+  // A phase receiver needs the source identity, not another copy of those guides.
+  void RecordPhaseIdentity(const Frame& source) noexcept {
+    frame = source;
+    frame.motion = {};
+    frame.depth = {};
+  }
+
   bool Record(ID3D12Device* device, ID3D12GraphicsCommandList* commands, const Frame& source) noexcept {
     frame = source;
     const std::array textures{&frame.motion, &frame.depth};

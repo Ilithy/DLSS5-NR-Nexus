@@ -1863,7 +1863,9 @@ class Window {
             .color_space = physical_output_->color_space.load(std::memory_order_acquire),
             .camera_valid = frame.camera_valid, .inverted_depth = inverted_depth_, .motion_jittered = motion_jittered_,
             .motion_dilated = motion_extent.x == base_extent.x && motion_extent.y == base_extent.y, .enabled = true};
-        if (!inputs->Record(device_.Get(), slot.commands.Get(), submission)) {
+        if (output_timing_->streamline->GeneratedPhasesOnly()) {
+          inputs->RecordPhaseIdentity(submission);
+        } else if (!inputs->Record(device_.Get(), slot.commands.Get(), submission)) {
           inputs->frame = {.source_epoch = frame.source_epoch, .source_sequence = frame.source_sequence,
                            .color_version = frame.color_version, .present_id = frame.present_id};
         }

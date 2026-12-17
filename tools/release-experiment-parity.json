@@ -942,8 +942,8 @@
       "intent": ["NRIndependentFGBackend", "NRDLSSMFGModel", "NRDLSSMFGMultiplier"],
       "commands": [],
       "producer": "The selected Nexus or game input supplies the edited base and the corresponding camera, depth and motion.",
-      "consumer": "A single Streamline proxy consumes one base with either original NVIDIA inference or matching XeFG phases. Source, inference provider and presentation ownership are separate.",
-      "success": "The proxy reports the requested group and the bound provider records each interpolation phase. Display cadence is checked separately.",
+      "consumer": "One Streamline owner consumes each base with NVIDIA inference or matching XeFG phases. When the DX12 game owns Streamline, only its verified FG input can use the Nexus XeSS recorder on the game's own lists. Source, inference and presentation ownership remain distinct.",
+      "success": "The bound provider records every requested phase. For the game-owned recorder, only the matching source and an ordered producer recording may supply the pair. Physical cadence is checked separately.",
       "refusal": "No supported proxy, input pair or complete group means no inferred success. Only Nexus FG is admitted on the DX11 and Vulkan bridges.",
       "fallback": "The game retains its original output on startup failure; a missing frame input leaves the base in place.",
       "sources": [
@@ -954,6 +954,9 @@
         ["temporal/standalone_dlss_mfg.hpp", "session_->Present(chain_.Get(), sync, flags,"],
         ["temporal/standalone_dlss_mfg.hpp", "receipt->generation_scheduled = submission.interpolated"],
         ["temporal/xefg_streamline_output.hpp", "if (provider.NativeInference()) {"],
+        ["present_path.hpp", "inline void ObserveNativeGameXeFGCreate("],
+        ["game_native_xefg.hpp", "submission::DependOnRecorderWrite"],
+        ["temporal/game_xefg_recording_dx12.hpp", "class Recorder {"],
         ["temporal/vk_window.hpp", "VulkanMfg::Supported(adjusted, *owner)"],
         ["temporal/vk_dlss_mfg.hpp", "create.functions.create = &CreateStandaloneDlssMfg<false, Resolve>;"],
         ["temporal/vk_dlss_mfg.hpp", "if (frame.generated) delivered_.generated += interpolations_;"]

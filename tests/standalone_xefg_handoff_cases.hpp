@@ -40,9 +40,7 @@ enum class OldCallbacks {
   BASE, INTERPOLATION_THEN_ASYNC_BASE, SYNCHRONOUS_FOUR, SATURATE_PACED_RING, STAGED_RETRY, CONFIGURED_GROUP,
   BASE_ACKNOWLEDGEMENT, CONFIRMED_ASYNC_TAIL,
 };
-enum class TailDelivery {
-  SHORT, DX11_LATE, SOFTWARE_LATE, SOFTWARE_MISSING, SOFTWARE_PACING_SWITCH, MISSING, NONBLOCKING, ACTIVE_SWITCH,
-};
+enum class TailDelivery { SHORT, DX11_LATE, MISSING, NONBLOCKING, ACTIVE_SWITCH };
 enum class PendingInterpolation { PRODUCER_FENCE, PHYSICAL_BACKPRESSURE };
 enum class ColdCapacity {
   EXACT, DEVICE_LIMIT, FORMAT_LIMIT, READBACK_LIMIT, SHARED_PROFILE, HOT_PROFILE_RETURN, LEGACY_PROFILE_FIRST,
@@ -399,9 +397,6 @@ struct Fixture : cases::Mock {
       fixture.physical_desc.Flags = flags;
       return fixture.AllocateBackbuffers();
     });
-    proxy.Set(16, +[](Com*, DXGI_FRAME_STATISTICS*) -> HRESULT {
-      return DXGI_ERROR_FRAME_STATISTICS_DISJOINT;
-    });
     proxy.Set(18, +[](Com* object, DXGI_SWAP_CHAIN_DESC1* desc) -> HRESULT {
       *desc = Get(object).physical_desc;
       return S_OK;
@@ -415,10 +410,6 @@ struct Fixture : cases::Mock {
         }
       }
       return Get(object).RecordPhysical(interval, flags, output);
-    });
-    proxy.Set(32, +[](Com* object, UINT* latency) -> HRESULT {
-      *latency = Get(object).physical_desc.BufferCount - 1;
-      return S_OK;
     });
     proxy.Set(36, +[](Com* object) -> UINT {
       const auto& fixture = Get(object);
@@ -753,10 +744,8 @@ inline int RunCase(bool simulate_interpolation, PresentStatus present_status = P
   fixture.simulate_interpolation = simulate_interpolation;
   fixture.injected_status = present_status;
   fixture.old_callbacks = old_callbacks;
-  fixture.managed_dx11_bridge = managed_dx11_retry;
-  const bool software_tail = tail == TailDelivery::SOFTWARE_LATE || tail == TailDelivery::SOFTWARE_MISSING
-      || tail == TailDelivery::SOFTWARE_PACING_SWITCH;
-  if (managed_dx11_retry || software_tail) {
+  if (managed_dx11_retry) {
+    fixture.managed_dx11_bridge = true;
     fixture.requested_pacing = sdk::PacingMode::NEXUS_SOFTWARE;
   }
   fixture.backpressure_old_base = backpressure_old_base;
@@ -903,7 +892,7 @@ inline int RunCase(bool simulate_interpolation, PresentStatus present_status = P
     if (confirmed_tail) {
       constexpr UINT interval = 1;
       constexpr UINT outputs = 3;
-      const UINT source_flags = (software_tail ? 0u : DXGI_PRESENT_RESTRICT_TO_OUTPUT);
+      constexpr UINT source_flags = DXGI_PRESENT_RESTRICT_TO_OUTPUT;
       const auto physical = owner->window->RetainPhysicalOutput();
       const auto received = [&](UINT count) { return Await([&] { return fixture.presented.load() >= count; }); };
       if (!check(physical != nullptr && present(interval) == S_OK && fixture.warmed_from_base && received(1)
@@ -919,16 +908,14 @@ inline int RunCase(bool simulate_interpolation, PresentStatus present_status = P
       std::array<HRESULT, 2> callbacks{E_PENDING, E_PENDING};
       std::atomic_bool ready{false};
       std::jthread deliver;
-      const bool settles = tail == TailDelivery::SHORT || tail == TailDelivery::DX11_LATE
-          || tail == TailDelivery::SOFTWARE_LATE;
+      const bool settles = tail == TailDelivery::SHORT || tail == TailDelivery::DX11_LATE;
       if (settles) {
         deliver = std::jthread([&](std::stop_token stop) {
           ready.store(true);
           while (!fixture.tail_boundary_entered.load()) {
             if (stop.stop_requested()) return;
           }
-          const auto delay = std::chrono::microseconds(tail == TailDelivery::SOFTWARE_LATE ? 8'000
-              : tail == TailDelivery::DX11_LATE ? 2'200 : 180);
+          const auto delay = std::chrono::microseconds(tail == TailDelivery::DX11_LATE ? 2200 : 180);
           const auto due = std::chrono::steady_clock::now() + delay;
           while (std::chrono::steady_clock::now() < due) {}
           callbacks[0] = fixture.AdmitTagged(Output::OLD_INTERPOLATION, interval, source_flags, old_chain);
@@ -937,7 +924,6 @@ inline int RunCase(bool simulate_interpolation, PresentStatus present_status = P
         if (!Await([&] { return ready.load(); })) return 1;
       }
       if (tail == TailDelivery::ACTIVE_SWITCH) fixture.requested = 3;
-      if (tail == TailDelivery::SOFTWARE_PACING_SWITCH) fixture.requested_pacing = sdk::PacingMode::INTEL_SDK;
       fixture.watch_tail_boundary = true;
       const UINT flags = source_flags | (tail == TailDelivery::NONBLOCKING ? DXGI_PRESENT_DO_NOT_WAIT : 0);
       std::atomic<HRESULT> attempted{E_PENDING};
@@ -958,9 +944,9 @@ inline int RunCase(bool simulate_interpolation, PresentStatus present_status = P
       if (!check(returned_while_held && fixture.tail_boundary_flags == flags,
                  "confirmed tail: the application passes its exact flags and returns while the old producer is held")) return 1;
       const auto preserves_present_arguments = [&](UINT first, UINT count) {
-        const UINT physical_flags = (!owner->handoff->base_active && fixture.requested_pacing == sdk::PacingMode::NEXUS_SOFTWARE
+        const UINT physical_flags = fixture.requested_pacing == sdk::PacingMode::NEXUS_SOFTWARE
                                         ? source_flags
-                                        : source_flags | DXGI_PRESENT_DO_NOT_WAIT);
+                                        : source_flags | DXGI_PRESENT_DO_NOT_WAIT;
         for (UINT index = first; index < first + count; ++index) {
           if (fixture.physical_arguments[index] != std::pair{interval, physical_flags}) return false;
         }
@@ -980,19 +966,14 @@ inline int RunCase(bool simulate_interpolation, PresentStatus present_status = P
         return failures == 0 ? 0 : 1;
       }
 
-      if (tail == TailDelivery::SOFTWARE_MISSING) {
-        check(boundary_us < 150'000, "missing software callback gives up before the receiver stall watchdog");
-      } else if (tail == TailDelivery::SOFTWARE_PACING_SWITCH) {
-        check(boundary_us < 30'000, "a same-multiplier pacing change skips the old software receiver's tail wait");
-      }
       const auto old_callback = fixture.AdmitTagged(Output::OLD_INTERPOLATION, interval, source_flags, old_chain);
       if (!check(owner->handoff->base_active && owner->handoff->setup.retained_output == physical
                      && fixture.synchronous_callbacks == 1 && old_callback == DXGI_ERROR_INVALID_CALL
                      && (tail != TailDelivery::MISSING || boundary_us >= 1000),
-                 tail == TailDelivery::MISSING || tail == TailDelivery::SOFTWARE_MISSING
+                 tail == TailDelivery::MISSING
                      ? "missing confirmed tail: bounded wait gives up, preserves the same physical writer and rejects late old I"
                      : tail == TailDelivery::NONBLOCKING ? "DO_NOT_WAIT skips the confirmed tail wait"
-                                                        : "an explicit FG route change skips the confirmed tail wait")) return 1;
+                                                        : "an explicit multiplier change skips the confirmed tail wait")) return 1;
       if (result == DXGI_ERROR_WAS_STILL_DRAWING) {
         if (!Await([&] {
               result = frontend->Present(interval, flags);
@@ -3264,9 +3245,6 @@ inline int Run() {
   };
   const bool short_tail = confirmed_tail(TailDelivery::SHORT);
   const bool dx11_late_tail = confirmed_tail(TailDelivery::DX11_LATE);
-  const bool software_late_tail = confirmed_tail(TailDelivery::SOFTWARE_LATE);
-  const bool software_missing_tail = confirmed_tail(TailDelivery::SOFTWARE_MISSING);
-  const bool software_pacing_switch = confirmed_tail(TailDelivery::SOFTWARE_PACING_SWITCH);
   const bool missing_tail = confirmed_tail(TailDelivery::MISSING);
   const bool nonblocking_tail = confirmed_tail(TailDelivery::NONBLOCKING);
   const bool active_switch_with_tail = confirmed_tail(TailDelivery::ACTIVE_SWITCH);
@@ -3361,6 +3339,6 @@ inline int Run() {
           && in_place_multiplier == 0 && shared_cold_capacity == 0 && hot_profile_return == 0 && legacy_profile_first == 0
           && snapshot_deadline == 0
           && early_guides == 0 && dx11_copy_order && managed_dx11 && cold_capacity
-          && short_tail && dx11_late_tail && software_late_tail && software_missing_tail && software_pacing_switch && missing_tail && nonblocking_tail && active_switch_with_tail ? 0 : 1);
+          && short_tail && dx11_late_tail && missing_tail && nonblocking_tail && active_switch_with_tail ? 0 : 1);
 }
 }  // namespace standalone_xefg_handoff_cases

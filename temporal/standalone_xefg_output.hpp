@@ -42,8 +42,6 @@
 namespace renodx::addons::dlss5::temporal_backend::standalone_xefg_output {
 using Microsoft::WRL::ComPtr;
 
-inline constexpr auto OUTPUT_OWNER_PROGRESS_BUDGET = std::chrono::milliseconds(50);
-
 inline constexpr GUID PROXY_LIFETIME_DATA{0x7d4deb69, 0xc8f7, 0x40e7, {0x86, 0x0d, 0xe2, 0xe1, 0x98, 0x57, 0x38, 0x03}};
 
 inline int64_t OutputQpc() noexcept {
@@ -678,7 +676,7 @@ class SwapChain final : public IDXGISwapChain4 {
     const auto finished = [this] { return pending_ == 0 && recovered_bases_.empty() && !presenting_; };
     // Only this host's already admitted B can be in flight. The blocking
     // caller has not admitted its next B, and no FG retirement lock is held.
-    const auto settled = work_changed_.wait_for(work, OUTPUT_OWNER_PROGRESS_BUDGET, [&] {
+    const auto settled = work_changed_.wait_for(work, std::chrono::milliseconds(50), [&] {
       return finished() || stopping_ || FAILED(Failure()) || sequence_ != expected_outputs;
     });
     return settled && !stopping_ && SUCCEEDED(Failure()) && finished() && sequence_ == expected_outputs
@@ -1026,36 +1024,23 @@ class SwapChain final : public IDXGISwapChain4 {
                   && (sequence_ < confirmed || staged_.SnapshotWritable(outputs)))
           || unavailable("streamline-tail");
     }
-    const bool writable = staged_.SnapshotWritable(outputs);
-    if (timing_->UsesNexusSoftwarePacing() && confirmed_tail_wait.count() > 0 && sequence_ <= confirmed
-        && ((!writable && sequence_ == confirmed) || (sequence_ < confirmed && (pending_ != 0 || presenting_)))) {
-      // The admitted pictures of a confirmed software group can occupy the
-      // receiver while the SDK's output thread delivers the rest. Its tail and
-      // snapshot room can advance without another application Present.
-      const auto wait_begin = OutputQpc();
-      auto budget = std::chrono::nanoseconds(SoftwareFlipQueue::STALL_NS);
-      if (sequence_ < confirmed) {
-        budget = OUTPUT_OWNER_PROGRESS_BUDGET;
-        if (confirmation_count_ != 0) {
-          const auto last = (confirmation_head_ + confirmation_count_ - 1) % confirmations_.size();
-          const auto period = standalone_xefg::sdk_direct::internal::ToNs(confirmations_[last].batch.period);
-          if (period > 0) {
-            budget = (std::min)(budget, std::chrono::nanoseconds(period));
-          }
-        }
+    if (!staged_.SnapshotWritable(outputs)) {
+      if (!timing_->UsesNexusSoftwarePacing() || confirmed_tail_wait.count() <= 0 || sequence_ != confirmed) {
+        return unavailable("snapshot-capacity");
       }
+      // A confirmed backlog can temporarily fill the snapshot ring when the
+      // game renders faster than the software-paced display. These pictures
+      // already belong to this writer and can retire without another source.
+      const auto wait_begin = OutputQpc();
       staged_.WatchSnapshotRoom(outputs, &work_mutex_, &work_changed_);
-      const auto ready = work_changed_.wait_for(lock, budget, [&] {
-        return !usable() || sequence_ > confirmed
-            || (sequence_ == confirmed && staged_.SnapshotWritable(outputs))
-            || (sequence_ < confirmed && pending_ == 0 && !presenting_);
+      const auto ready = work_changed_.wait_for(lock, std::chrono::nanoseconds(SoftwareFlipQueue::STALL_NS), [&] {
+        return !usable() || sequence_ != confirmed || staged_.SnapshotWritable(outputs);
       });
       staged_.WatchSnapshotRoom(0);
-      if (!ready || !usable() || sequence_ != confirmed) return unavailable("software-drain");
+      if (!ready || !usable() || sequence_ != confirmed) return unavailable("snapshot-drain");
       timing_->RecordSourceBackpressure(OutputQpc() - wait_begin);
       return true;
     }
-    if (!writable) return unavailable("snapshot-capacity");
     if (sequence_ == confirmed) return true;
     if (confirmed_tail_wait.count() <= 0 || sequence_ > confirmed
         || tail_arrived_ == nullptr || tail_deadline_ == nullptr) return unavailable("tail-not-eligible");

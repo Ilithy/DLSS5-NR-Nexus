@@ -783,6 +783,7 @@ struct PresentRing {
   Microsoft::WRL::ComPtr<ID3D12Fence> editor_fence;
   uint64_t editor_submitted = 0;
   uint64_t unfenced_editor = 0;
+  uint64_t recovered_editor = 0;
   PresentSlot slots[kPresentRing];
 };
 
@@ -1733,9 +1734,18 @@ inline void DrainPresentRetired() {
 // A removed device cannot execute the recording again. Caller holds
 // runtime_mutex, which keeps the ring and its submitted value together.
 inline bool SealPresentEditor() {
+  if (present_ring.editor_fence == nullptr) return present_ring.unfenced_editor == 0;
+  const auto completed = present_ring.editor_fence->GetCompletedValue();
+  if (completed >= present_ring.recovered_editor) {
+    present_ring.recovered_editor = 0;
+  }
   if (present_ring.unfenced_editor == 0) return true;
-  if (present_ring.editor_fence->GetCompletedValue() != UINT64_MAX
-      && FAILED(present_ring.editor->Signal(present_ring.editor_fence.Get(), present_ring.unfenced_editor))) return false;
+  if (completed < present_ring.unfenced_editor) {
+    if (FAILED(present_ring.editor->Signal(present_ring.editor_fence.Get(), present_ring.unfenced_editor))) return false;
+    // A real queued signal can be consumed now, but does not retire the
+    // old ownership or the shared workset until it actually completes.
+    present_ring.recovered_editor = present_ring.unfenced_editor;
+  }
   present_ring.unfenced_editor = 0;
   return true;
 }
@@ -5360,9 +5370,10 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
     native_queue->ExecuteCommandLists(1, &list);
   };
   const auto order_previous_editor = [&] {
-    const auto previous = std::max(stream.last_private_edit_value, present_ring.unfenced_editor);
+    if (!SealPresentEditor()) return false;
+    const auto previous = std::max(stream.last_private_edit_value, present_ring.recovered_editor);
     if (previous == 0) return true;
-    if (!SealPresentEditor() || !present_ring.editor_fence
+    if (!present_ring.editor_fence
         || (present_ring.editor_fence->GetCompletedValue() < previous
             && FAILED(native_queue->Wait(present_ring.editor_fence.Get(), previous)))) return false;
     stream.last_private_edit_value = 0;

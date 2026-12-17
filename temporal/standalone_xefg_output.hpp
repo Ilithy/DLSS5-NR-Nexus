@@ -2173,9 +2173,14 @@ class SwapChain final : public IDXGISwapChain4 {
           SoftwareFlipQueue::SupportsMode(item.interval, item.flags & ~DXGI_PRESENT_DO_NOT_WAIT) &&
           timing_->BeginRelease(confirmed_batch.generation);
       bool pressure = false;
+      bool software_group_admitted = false;
       if (item.snapshot.has_value()) {
         std::unique_lock lock(work_mutex_);
         pressure = capacity_pressure_;
+        // The SDK's count can precede its last write callbacks. Do not queue
+        // irrevocable I until the known final B is also owned by this FIFO.
+        software_group_admitted = software_release
+            && sequence_ >= confirmed_batch.first + confirmed_batch.outputs - 1;
       }
       bool discard = confirmed_interpolation && ((!software_mode && pressure) || !timing_->IsCurrent(confirmed_batch.generation));
       if (discard && result == S_OK) {
@@ -2190,7 +2195,7 @@ class SwapChain final : public IDXGISwapChain4 {
       // the software meter still waits for the completed backbuffer copy.
       const bool gpu_ordered_snapshot = ingress_base == nullptr && item.snapshot.has_value()
           && ((streamline != nullptr && streamline->UsesOrderedSnapshotQueue())
-              || (software_release && software_->CanPace()));
+              || (software_group_admitted && software_->CanPace()));
       [[maybe_unused]] int64_t snapshot_wait_begin = 0;
       const auto expired = [&](int64_t when) noexcept {
         return high_plan.discard || (can_pace && (timing_->Cancelled() || (high_plan.expires != 0 && when > high_plan.expires)));

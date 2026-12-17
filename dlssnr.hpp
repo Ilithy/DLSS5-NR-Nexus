@@ -25744,7 +25744,7 @@ inline void STDMETHODCALLTYPE HookedQueueExecuteCommandLists(
           });
     }
     if (observe_camera) GuardHook([&] {
-      if (ordered.forward_calls != 0 && ordered.unsafe_lists == 0) {
+      if (unordered_recorder_lists.empty() && ordered.forward_calls != 0 && ordered.unsafe_lists == 0) {
         for (UINT index = 0; index < count; ++index) {
           if (temporal_backend::IsCameraNeutralCommandsDx12(command_lists[index])) continue;
           temporal_backend::standalone_camera_source::NativeSubmit(queue, 1, command_lists + index);
@@ -25758,7 +25758,10 @@ inline void STDMETHODCALLTYPE HookedQueueExecuteCommandLists(
       // Application queues still revoke provenance after actual foreign writes.
       GuardHook([&] {
         for (UINT index = 0; index < count; ++index) {
-          if (temporal_backend::IsCameraNeutralCommandsDx12(command_lists[index])) continue;
+          if (temporal_backend::IsCameraNeutralCommandsDx12(command_lists[index])
+              || (!unordered_recorder_lists.empty()
+                  && std::ranges::find(unordered_recorder_lists,submission::RecordingIdentity(command_lists[index]))
+                      != unordered_recorder_lists.end())) continue;
           temporal_backend::standalone_camera_source::NativeForeignSubmit(queue, 1, command_lists + index);
         }
       });

@@ -5,7 +5,8 @@ param(
     [string]$ShaderIncludeDirectory = (Join-Path (Split-Path $PSScriptRoot -Parent) 'build/dlss5.include'),
     [hashtable]$ReusableSuites = @{},
     [hashtable]$ReusableIndependentCases = @{},
-    [string]$ResumeFrom
+    [string]$ResumeFrom,
+    [string]$UiRefreshOriginCommit
 )
 
 $ErrorActionPreference = 'Stop'
@@ -13,6 +14,7 @@ Set-StrictMode -Version Latest
 $repo = Split-Path $PSScriptRoot -Parent
 . (Join-Path $repo 'tests/test-support.ps1')
 . (Join-Path $PSScriptRoot 'check-release-experiment-parity.ps1')
+. (Join-Path $PSScriptRoot 'release-ui-cache.ps1')
 $OutputDirectory = Initialize-TestOutput $OutputDirectory
 $previousCl = $env:CL
 $outcome = 'Failed'
@@ -94,6 +96,60 @@ try {
     }
     $compileInputs = @{BuildProject=$BuildProject; ShaderIncludeDirectory=$ShaderIncludeDirectory}
     $suiteOutput = Join-Path $OutputDirectory 'suites'
+    $devOutput = Join-Path $OutputDirectory 'dev-suites'
+    $previousDev = @{}
+    if ($ResumeFrom) {
+        Assert-TestArtifactPath $ResumeFrom
+        $previousDevPath = Join-Path $ResumeFrom 'dev-origins.json'
+        if (Test-Path -LiteralPath $previousDevPath -PathType Leaf) {
+            $previousDev = Get-Content -LiteralPath $previousDevPath -Raw | ConvertFrom-Json -AsHashtable
+        }
+    }
+    $uiPriorContext = $null
+    $uiPairs = @{}
+    if ($UiRefreshOriginCommit) {
+        if (!$ResumeFrom) { throw 'Release UI refresh requires a previous core checkpoint.' }
+        $origin = Get-ReleaseUiRefreshOrigin $repo $UiRefreshOriginCommit $summary.sourceCommit
+        $uiPriorContext = Get-ReleaseUiPriorBuildContext $buildContext $origin
+        $previousAllOrigin = Get-Content -LiteralPath (Join-Path (Split-Path -Parent $ResumeFrom) 'all-origin.json') -Raw | ConvertFrom-Json -AsHashtable
+        Assert-ReleaseUiCompileSetup $previousAllOrigin.setup $compileInputs
+        $uiCompiler = Get-ReleaseUiCompilerIdentity
+        $origin['compiler'] = $uiCompiler
+        $origin['setup'] = $compileInputs
+        $summary['uiRefreshOrigin'] = $origin
+        & (Join-Path $repo 'tests/run-release-ui-cache-tests.ps1')
+    }
+    function Read-UiUnchangedPair([string]$Suite, [string]$Off, [string]$On) {
+        if (!$uiPriorContext -or !$Off -or !$On) { return }
+        try {
+            Assert-TestArtifactPath $Off
+            Assert-TestArtifactPath $On
+            foreach ($directory in @($Off,$On)) {
+                $state = Get-Content -LiteralPath (Join-Path $directory 'artifact-lifecycle.json') -Raw | ConvertFrom-Json -AsHashtable
+                if ($state.status -cne 'Passed' -or $state.sourceCommit -cne $uiPriorContext.commit) { return }
+            }
+            $pair = Assert-ReleaseParityBuildPair $Suite $Off $On $uiPriorContext
+            Assert-ReleaseUiCompilerIdentity $pair.Off $uiCompiler
+            Assert-ReleaseUiCompilerIdentity $pair.On $uiCompiler
+            foreach ($case in @($parityCases | Where-Object suite -CEQ $Suite)) {
+                if ($pair.On.cases -cnotcontains $case.name) {
+                    throw "Missing DEV invocation: $($case.name)"
+                }
+                foreach ($mode in 'Off','On') {
+                    if ($mode -ceq 'Off' -and $Suite -ceq 'fg-native' -and $independentCases.Contains($case.name)) { continue }
+                    if ($mode -ceq 'Off' -and $pair.Off.cases -cnotcontains $case.name) { throw "Missing ordinary invocation: $($case.name)" }
+                    $directory = if ($mode -ceq 'Off') { $Off } else { $On }
+                    $variant = if ($mode -ceq 'Off') { '0' } else { '1' }
+                    $log = Join-Path $directory "$($case.log).stdout.log"
+                    $null = Get-CoreCaseReceipt "$Suite/$($case.name)" $log $case.receipt.Replace('{dev}', $variant)
+                }
+            }
+            if ($Suite -ceq 'fg-native') {
+                $null = Get-CoreCaseReceipt 'native-present-decision' (Join-Path $On 'native-present-decision.stdout.log') '^PASS case=native-present-decision evidence=WARP\+MOCK dev=1$'
+            }
+            return @{off=$Off;on=$On}
+        } catch { Write-Host ('Re-running {0}: {1}' -f $Suite,$_.Exception.Message) }
+    }
     $ordinary = @{}
     $reusedSuites = [ordered]@{}
     $priorOrdinary = @{}
@@ -126,6 +182,16 @@ try {
             $explicitOff = $suite -notin $explicitOffSuites -or
                 ($identity -and $identity.mode -ceq 'Off' -and $identity.softwareOnly -eq $true -and
                     ($identity.source | ConvertTo-Json -Depth 5 -Compress) -ceq ($buildContext | ConvertTo-Json -Depth 5 -Compress))
+            if ($uiPriorContext -and $state.sourceCommit -ceq $uiPriorContext.commit -and $suite -in $explicitOffSuites) {
+                $on = if ($previousDev[$suite]) { $previousDev[$suite] } else { Join-Path $ResumeFrom "dev-suites/$suite" }
+                $pair = Read-UiUnchangedPair $suite $directory $on
+                if ($pair) {
+                    $ordinary[$suite] = $directory
+                    $reusedSuites[$suite] = $directory
+                    $uiPairs[$suite] = $pair
+                    break
+                }
+            }
             if ($state.status -ceq 'Passed' -and $state.sourceCommit -ceq $summary.sourceCommit -and
                 $result.suite -ceq $suite -and $result.build -ceq 'passed' -and $result.run -ceq 'passed' -and $explicitOff) {
                 $manifest = Get-Content -LiteralPath $inputsPath -Raw | ConvertFrom-Json -AsHashtable -NoEnumerate
@@ -216,9 +282,20 @@ try {
     }
 
     $bridgeOutput = Join-Path $OutputDirectory 'bridge-suites'
-    & (Join-Path $PSScriptRoot 'run-tests.ps1') -Suite bridge-motion -BridgeCase $pairedBridgeCases -DevControlMode Off `
-        -SoftwareOnly -UiPreview None -OutputDirectory $bridgeOutput -RetentionMode Standard @compileInputs
     $bridge = Join-Path $bridgeOutput 'bridge-motion'
+    if ($uiPriorContext) {
+        $previousBridge = Join-Path $ResumeFrom 'bridge-suites/bridge-motion'
+        $bridgeDev = if ($previousDev['bridge-motion']) { $previousDev['bridge-motion'] } else { Join-Path $ResumeFrom 'dev-suites/bridge-motion' }
+        $pair = Read-UiUnchangedPair 'bridge-motion' $previousBridge $bridgeDev
+        if ($pair) {
+            $bridge = $pair.off
+            $uiPairs['bridge-motion'] = $pair
+        }
+    }
+    if (!$uiPairs['bridge-motion']) {
+        & (Join-Path $PSScriptRoot 'run-tests.ps1') -Suite bridge-motion -BridgeCase $pairedBridgeCases -DevControlMode Off `
+            -SoftwareOnly -UiPreview None -OutputDirectory $bridgeOutput -RetentionMode Standard @compileInputs
+    }
     $bridgeResult = Get-Content -LiteralPath (Join-Path $bridge 'result.json') -Raw | ConvertFrom-Json
     if ($bridgeResult.suite -cne 'bridge-motion' -or $bridgeResult.build -cne 'passed' -or $bridgeResult.run -cne 'passed') {
         throw 'Bridge production edit reuse requires a passing Bridge build and run.'
@@ -231,22 +308,18 @@ try {
     $summary['inlineFrameTrace'] = & (Join-Path $PSScriptRoot 'check-inline-frame-traces.ps1') `
         -PublicLog (Join-Path $caseDirectories['nr-edit-reuse-contracts-public'] 'test.stdout.log') -BridgeLog $bridgeStdout
 
-    $devOutput = Join-Path $OutputDirectory 'dev-suites'
     $devSuites = $explicitOffSuites + 'bridge-motion'
     $ordinaryBuilds = @{ 'bridge-motion'=$bridge }
     foreach ($suite in $explicitOffSuites) { $ordinaryBuilds[$suite] = $ordinary[$suite] }
     $devBuilds = @{}
     $devReused = [ordered]@{}
-    $previousDev = @{}
-    if ($ResumeFrom -and (Test-Path -LiteralPath $ResumeFrom -PathType Container)) {
-        Assert-TestArtifactPath $ResumeFrom
-        $previousDevPath = Join-Path $ResumeFrom 'dev-origins.json'
-        if (Test-Path -LiteralPath $previousDevPath -PathType Leaf) {
-            $previousDev = Get-Content -LiteralPath $previousDevPath -Raw | ConvertFrom-Json -AsHashtable
-        }
-    }
     $neededDev = @(foreach ($suite in $devSuites) {
         $devBuilds[$suite] = Join-Path $devOutput $suite
+        if ($uiPairs[$suite]) {
+            $devBuilds[$suite] = $uiPairs[$suite].on
+            $devReused[$suite] = $uiPairs[$suite].on
+            continue
+        }
         if ($ResumeFrom) {
             $candidate = if ($previousDev[$suite]) { $previousDev[$suite] } else { Join-Path $ResumeFrom "dev-suites/$suite" }
             Assert-TestArtifactPath $candidate
@@ -276,6 +349,7 @@ try {
     })
     $devBuilds | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $OutputDirectory 'dev-origins.json') -Encoding utf8
     $summary['reusedDevSuites'] = $devReused
+    $summary['uiUnchangedPairs'] = $uiPairs
     if ($neededDev.Count) {
         $devRun = @{ Suite=$neededDev; DevControlMode='On'; SoftwareOnly=$true; UiPreview='None'
             OutputDirectory=$devOutput; RetentionMode='Standard' }
@@ -289,6 +363,8 @@ try {
         $directory = Join-Path $suiteRoot 'ui'
         & (Join-Path $repo 'tests/run-ui-layout-tests.ps1') -MonitorSessionMode $mode `
             -OutputDirectory $directory -RetentionMode Standard @compileInputs
+        $null = Get-CoreCaseReceipt "monitor-session/$mode" (Join-Path $directory 'monitor-session.stdout.log') `
+            '^PASS production monitor session evidence cases; checks=[1-9][0-9]*$'
         $result = Get-Content -LiteralPath (Join-Path $directory 'result.json') -Raw | ConvertFrom-Json -AsHashtable
         if ($result.build -cne 'passed' -or $result.run -cne 'passed' -or $result.buildIdentity.mode -cne $mode) {
             throw "UI monitor session requires a completed $mode run."
@@ -304,14 +380,15 @@ try {
         throw 'Core source or locked dependencies changed between the two modes.'
     }
     foreach ($suite in $ordinaryBuilds.Keys) {
+        $pairContext = if ($uiPairs[$suite]) { $uiPriorContext } else { $buildContext }
         $summary.releaseParity.builds[$suite] = Assert-ReleaseParityBuildPair $suite $ordinaryBuilds[$suite] `
-            $devBuilds[$suite] $buildContext
+            $devBuilds[$suite] $pairContext
     }
     $ordinaryBuilds['ui'] = Join-Path $suiteOutput 'ui'
     $devBuilds['ui'] = Join-Path $devOutput 'ui'
     $devController = Get-Content -LiteralPath (Join-Path $devBuilds['adaptive-resolution'] 'result.json') -Raw | ConvertFrom-Json
     if ($devController.dependency_policy -cne 'passed') { throw 'DEV controller requires STATIC dependency isolation.' }
-    $devFg = Join-Path $devOutput 'fg-native'
+    $devFg = $summary.releaseParity.builds['fg-native'].On.directory
     $summary.independent += @{name='native-present-decision';status='Passed';evidence='WARP+MOCK'
         receipt=(Get-CoreCaseReceipt 'native-present-decision' (Join-Path $devFg 'native-present-decision.stdout.log') `
             '^PASS case=native-present-decision evidence=WARP\+MOCK dev=1$')

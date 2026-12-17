@@ -25,6 +25,7 @@ param(
     [string]$BuildProject = (Join-Path (Split-Path $PSScriptRoot -Parent) 'build/dlss5.vcxproj'),
     [string]$ShaderIncludeDirectory = (Join-Path (Split-Path $PSScriptRoot -Parent) 'build/dlss5.include'),
     [switch]$RefreshFg,
+    [switch]$RefreshUi,
     [string]$PythonExecutable,
     [string]$VulkanIncludeDirectory,
     [string]$NativeNgxProjectIdPath,
@@ -43,6 +44,7 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $repo = Split-Path $PSScriptRoot -Parent
 . (Join-Path $repo 'tests/test-support.ps1')
+. (Join-Path $PSScriptRoot 'release-ui-cache.ps1')
 
 function Archive-NativeExecutable([string]$Directory) {
     $Directory = [IO.Path]::GetFullPath($Directory)
@@ -143,6 +145,16 @@ if ($ResumeFrom) {
         }
     }
     if (!$sameSetup) { $resumeFg = $null }
+    if ($RefreshUi) {
+        if (!$origin -or !$origin['directory'] -or ($ReuseAllOutputDirectory -and
+                [IO.Path]::GetFullPath($ReuseAllOutputDirectory) -ine [IO.Path]::GetFullPath($origin.directory))) {
+            throw 'UI refresh requires the original All directory recorded by the resume checkpoint.'
+        }
+        Assert-ReleaseUiCompileSetup $origin['setup'] @{
+            BuildProject=$BuildProject;ShaderIncludeDirectory=$ShaderIncludeDirectory
+            PythonExecutable=$PythonExecutable;VulkanIncludeDirectory=$VulkanIncludeDirectory
+        } @('BuildProject','ShaderIncludeDirectory','PythonExecutable','VulkanIncludeDirectory')
+    }
     if ($sameSetup -and !$ReuseAllOutputDirectory -and $resumeAll) {
         Assert-TestArtifactPath $resumeAll
         $marker = Join-Path $resumeAll 'artifact-lifecycle.json'
@@ -214,6 +226,9 @@ try {
         # actual code and dependencies, including uncommitted fixture fixes.
         & git --no-optional-locks -C $repo diff --quiet $allState.sourceCommit $source -- tools/run-tests.ps1 tests/test-support.ps1
         if ($LASTEXITCODE -ne 0) { throw 'Suite all runner changed; run a fresh all precheck.' }
+        $uiOrigin = $null
+        $originalUi = Join-Path $all 'ui'
+        $uiDirectory = $originalUi
         $originalFg = Join-Path $all 'fg-native'
         $fgDirectory = $originalFg
         if (!$RefreshFg -and $resumeFg -and $all -eq $resumeAll) {
@@ -226,14 +241,45 @@ try {
             & (Join-Path $PSScriptRoot 'run-tests.ps1') -Suite fg-native -DevControlMode Off -SoftwareOnly -UiPreview None -OutputDirectory $fgRoot @compileInputs
             $fgDirectory = Join-Path $fgRoot 'fg-native'
         }
+        if ($RefreshUi) {
+            if (!$ReuseAllOutputDirectory -or !$ResumeFrom) { throw '-RefreshUi requires a completed All checkpoint via -ResumeFrom.' }
+            $uiOrigin = Get-ReleaseUiRefreshOrigin $repo $allState.sourceCommit $source
+            $compiler = Get-ReleaseUiCompilerIdentity
+            foreach ($directory in @($fgDirectory, (Join-Path $all 'bridge-motion'))) {
+                $build = Get-Content -LiteralPath (Join-Path $directory 'result.json') -Raw | ConvertFrom-Json -AsHashtable
+                Assert-ReleaseUiCompilerIdentity $build.buildIdentity $compiler
+            }
+            $uiOrigin['compiler'] = $compiler
+            $uiOrigin['setup'] = $setup
+            $uiRoot = Join-Path $OutputDirectory 'refreshed-ui'
+            $selectors = @('NR_NEXUS_UI_SNAPSHOTS','NR_NEXUS_DOC_CAPTURES','NR_NEXUS_ADAPTIVE_UI_ONLY',
+                'NR_NEXUS_DEV_CONTROL_ONLY','NR_NEXUS_MONITOR_SESSION_ONLY','NR_NEXUS_STAGE_REENTRY_UI_ONLY',
+                'NR_NEXUS_STAGE_SWITCH_UI_ONLY','NR_NEXUS_MONITOR_PERFORMANCE','NR_NEXUS_PROFILE_MENU_COST','NR_NEXUS_UX_REPRO')
+            $oldSelectors = @{}
+            try {
+                foreach ($key in $selectors) {
+                    $oldSelectors[$key] = [Environment]::GetEnvironmentVariable($key,'Process')
+                    [Environment]::SetEnvironmentVariable($key,$null,'Process')
+                }
+                & (Join-Path $PSScriptRoot 'run-tests.ps1') -Suite ui -DevControlMode Off -SoftwareOnly -UiPreview None -OutputDirectory $uiRoot @compileInputs
+            } finally {
+                foreach ($key in $oldSelectors.Keys) { [Environment]::SetEnvironmentVariable($key,$oldSelectors[$key],'Process') }
+            }
+            $uiDirectory = Join-Path $uiRoot 'ui'
+            Assert-ReleaseUiSuiteReceipts $uiDirectory
+        }
         @{directory=$all;fgDirectory=$fgDirectory;setup=$setup} | ConvertTo-Json | Set-Content -LiteralPath $originPath -Encoding utf8
         $differentFg = $fgDirectory -ne $originalFg
+        $differentUi = $uiDirectory -ne $originalUi
         $verified = @{}
         $checkoutEquivalent = @{}
         $inputFiles = @(Get-ChildItem -LiteralPath $all -Filter '*inputs.json' -File -Recurse | Where-Object {
-            !$differentFg -or $_.DirectoryName -ne $originalFg
+            (!$differentFg -or $_.DirectoryName -ne $originalFg) -and
+                (!$differentUi -or ($_.DirectoryName -ne $originalUi -and
+                    !$_.DirectoryName.StartsWith($originalUi + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)))
         })
         if ($differentFg) { $inputFiles += Get-Item (Join-Path $fgDirectory 'inputs.json') }
+        if ($differentUi) { $inputFiles += @(Get-ChildItem -LiteralPath $uiDirectory -Filter '*inputs.json' -File -Recurse) }
         foreach ($file in $inputFiles) {
             $data = Get-Content -LiteralPath $file.FullName -Raw | ConvertFrom-Json -AsHashtable
             $inputs = if ($data -is [Collections.IDictionary]) { $data['inputs'] } else { $data }
@@ -280,18 +326,22 @@ try {
                 }
             }
         }
-        $summary['allEvidence'] = @{directory=$all;sourceCommit=$allState.sourceCommit;reused=[bool]$ReuseAllOutputDirectory;verifiedInputs=$verified.Count;checkoutLineEndingsOnly=@($checkoutEquivalent.Keys);fgDirectory=$fgDirectory;refreshedFg=[bool]$RefreshFg}
+        $summary['allEvidence'] = @{directory=$all;sourceCommit=$allState.sourceCommit;reused=[bool]$ReuseAllOutputDirectory;verifiedInputs=$verified.Count;checkoutLineEndingsOnly=@($checkoutEquivalent.Keys);fgDirectory=$fgDirectory;refreshedFg=[bool]$RefreshFg;uiDirectory=$uiDirectory;refreshedUi=[bool]$RefreshUi;uiRefreshOrigin=$uiOrigin}
         $required = @('report','ui','presets','unicode-input','branding','native','sdr-policy','lastgasp',
             'hdr-policy','scope','config','constants','control-mask','control-mask-execution','vulkan-control-mask',
             'fg-xefg','fg-native','lifecycle','bridge-motion','stage-plan','edit-reuse-policy',
             'present-frame-policy','capability-policy','adaptive-resolution','copy-slots')
         $reusableSuites = @{}
         foreach ($suite in $required) {
-            $directory = if ($suite -eq 'fg-native') { $fgDirectory } else { Join-Path $all $suite }
+            $directory = if ($suite -eq 'fg-native') { $fgDirectory } elseif ($suite -eq 'ui') { $uiDirectory } else { Join-Path $all $suite }
             $state = Get-Content (Join-Path $directory 'artifact-lifecycle.json') -Raw | ConvertFrom-Json -AsHashtable
-            if ($state.status -ne 'Passed') { throw "Suite did not complete: $suite" }
+            if ($state.status -ne 'Passed' -or ($suite -ceq 'ui' -and $differentUi -and $state.sourceCommit -cne $source)) {
+                throw "Suite did not complete at the expected source: $suite"
+            }
             $checks.Add(@{name="all/$suite";status='Passed';sourceCommit=$state.sourceCommit;evidence=$directory})
-            if ($state.sourceCommit -ceq $source) { $reusableSuites[$suite] = $directory }
+            if ($state.sourceCommit -ceq $source -or ($uiOrigin -and $state.sourceCommit -ceq $uiOrigin.commit)) {
+                $reusableSuites[$suite] = $directory
+            }
         }
         $vulkan = $checks | Where-Object name -EQ 'all/vulkan-control-mask'
         $vulkan.status = 'NotRun'
@@ -378,7 +428,7 @@ try {
         }
         $core = Join-Path $OutputDirectory 'ci-core'
         & (Join-Path $PSScriptRoot 'ci-core.ps1') -OutputDirectory $core -ReusableSuites $reusableSuites `
-            -ReusableIndependentCases $reusableCases -ResumeFrom $(if ($ResumeFrom) { Join-Path $ResumeFrom "ci-core" }) @compileInputs
+            -ReusableIndependentCases $reusableCases -UiRefreshOriginCommit $(if ($uiOrigin) { $uiOrigin.commit }) -ResumeFrom $(if ($ResumeFrom) { Join-Path $ResumeFrom "ci-core" }) @compileInputs
         $corePath = Join-Path $core 'result.json'
         $coreResult = Get-Content -LiteralPath $corePath -Raw | ConvertFrom-Json -AsHashtable
         $tree = (& git --no-optional-locks -C $repo rev-parse 'HEAD^{tree}').Trim()
@@ -389,7 +439,7 @@ try {
         $checks.Add(@{name='ci/core';status='Passed';sourceCommit=$source;sourceTree=$tree;evidence=$corePath
             evidenceSha256=(Get-FileHash -LiteralPath $corePath).Hash})
     } else {
-        if ($ReuseAllOutputDirectory) { throw 'Native mode does not rerun or consume Suite all.' }
+        if ($ReuseAllOutputDirectory -or $RefreshUi) { throw 'Native mode does not rerun or consume Suite all.' }
         if ($previousCl -match 'NR_NEXUS_TEST_WARP_ONLY') { throw 'Native mode conflicts with the inherited WARP-only build guard.' }
         $summary['softwareDefaultGroups'] = 'NotRun in this native branch; use the separate Software result.'
         $arguments = @{Suite=@('fg-native');OutputDirectory=(Join-Path $OutputDirectory 'native');RetentionMode='Standard'}

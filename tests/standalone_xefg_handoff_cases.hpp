@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <future>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -2491,7 +2492,7 @@ inline int RunNativeFactoryOwnershipCase() {
   return check_fullscreen(true, "recover a transient first fullscreen query at the same application transition") ? 0 : 1;
 }
 
-inline int RunPacedReceptionCase(UINT outputs, UINT physical_buffers, bool pace_output = true) {
+inline int RunPacedReceptionCase(UINT outputs, UINT physical_buffers, bool pace_output = true, bool software = false) {
   namespace staged = backend::standalone_xefg_output;
   const auto check = [=](bool passed, const char* message) {
     std::printf("%s paced %ux/%u buffers: %s\n", passed ? "PASS" : "FAIL", outputs, physical_buffers, message);
@@ -2515,7 +2516,7 @@ inline int RunPacedReceptionCase(UINT outputs, UINT physical_buffers, bool pace_
              "the SDK writer owns a separate producer queue")) return 1;
   const auto physical = std::make_shared<staged::PhysicalOutput>(true);
   const auto timing = std::make_shared<staged::Timing>(fixture.application_queue.Get(), physical, true,
-                                                       outputs - 1, nullptr, pace_output);
+                                                       outputs - 1, nullptr, pace_output, nullptr, software);
   const auto window = reinterpret_cast<HWND>(&fixture);
   ComPtr<staged::Factory> factory;
   factory.Attach(new staged::Factory(window, fixture.factory.Get(), nullptr, fixture.graphics_device.Get(),
@@ -2615,7 +2616,7 @@ inline int RunPacedReceptionCase(UINT outputs, UINT physical_buffers, bool pace_
             return;
           }
         }
-        admission.store(receiver->Present(0, 0));
+        admission.store(software ? S_OK : receiver->Present(0, 0));
       });
       if (!check(Await([&] { return admission.load() != E_PENDING; }),
                  "all admissions return while the producer is held")) {
@@ -2623,14 +2624,25 @@ inline int RunPacedReceptionCase(UINT outputs, UINT physical_buffers, bool pace_
         return 1;
       }
     }
-    if (!check(admission.load() == DXGI_ERROR_WAS_STILL_DRAWING && producer_gate->GetCompletedValue() == 0
+    if (!check(admission.load() == (software ? S_OK : DXGI_ERROR_WAS_STILL_DRAWING) && producer_gate->GetCompletedValue() == 0
                    && receiver->AdmittedSequence() == first + queued && receiver->SubmittedSequence() == first
                    && fixture.presented.load() == 0 && !receiver->HasWholeGroupCapacity(1),
-               "18 snapshots are queued and the 19th callback returns busy")) {
+               "18 snapshots are queued while the held producer has not signalled")) {
       std::printf("6x admission receipt: result=0x%08lx admitted=%llu/%u physical=%u\n",
                   static_cast<unsigned long>(admission.load()),
                   static_cast<unsigned long long>(receiver->AdmittedSequence() - first), queued, fixture.presented.load());
       return 1;
+    }
+
+    if (software) {
+      constexpr auto blocking = std::chrono::milliseconds(1);
+      if (!check(!receiver->ReadyForNextStagedSource(outputs, std::chrono::milliseconds(0)),
+                 "a nonblocking source does not wait for a saturated snapshot ring")) return 1;
+      auto waiting = std::async(std::launch::async, [&] { return receiver->ReadyForNextStagedSource(outputs, blocking); });
+      const bool pending = waiting.wait_for(std::chrono::milliseconds(10)) == std::future_status::timeout;
+      const auto release = producer_gate->Signal(1);
+      if (!check(pending && SUCCEEDED(release) && waiting.get() && fixture.creations == 1,
+                 "a blocking source waits for room and reuses the same software receiver")) return 1;
     }
     if (!check(SUCCEEDED(producer_gate->Signal(1)) && drain_display(queued)
                    && Await([&] { return receiver->SubmittedSequence() == first + queued; })
@@ -3215,6 +3227,7 @@ inline int Run() {
   const int paced_3x = RunPacedReceptionCase(3, 2);
   const int paced_4x = RunPacedReceptionCase(4, 3);
   const int snapshot_saturation_6x = RunPacedReceptionCase(6, 3);
+  const int software_backpressure_6x = RunPacedReceptionCase(6, 3, true, true);
   const int snapshot_deadline = RunSnapshotDeadlineCase();
   const int early_guides = RunEarlyGuideOwnershipCase();
   const bool dx11_copy_order = RunDx11CopyOrderCase(CopyOrderPreference::OFF) == 0
@@ -3287,7 +3300,8 @@ inline int Run() {
           && capacity == 0 && pending_interpolation == 0 && physical_backpressure == 0
           && unresolved_status && confirmation_capacity == 0 && snapshot_saturation == 0 && staged_retry == 0
           && managed_dx11_retry == 0 && legacy_pair == 0
-          && snapshot_saturation_6x == 0 && hot_multiplier == 0 && base_acknowledgement == 0 && paced_3x == 0 && paced_4x == 0
+          && snapshot_saturation_6x == 0 && software_backpressure_6x == 0 && hot_multiplier == 0
+          && base_acknowledgement == 0 && paced_3x == 0 && paced_4x == 0
           && in_place_multiplier == 0 && shared_cold_capacity == 0 && hot_profile_return == 0 && legacy_profile_first == 0
           && snapshot_deadline == 0
           && early_guides == 0 && dx11_copy_order && managed_dx11 && cold_capacity

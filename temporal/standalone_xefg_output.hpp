@@ -1017,7 +1017,18 @@ class SwapChain final : public IDXGISwapChain4 {
                   && (sequence_ < confirmed || staged_.SnapshotWritable(outputs)))
           || unavailable("streamline-tail");
     }
-    if (!staged_.SnapshotWritable(outputs)) return unavailable("snapshot-capacity");
+    if (!staged_.SnapshotWritable(outputs)) {
+      if (!timing_->UsesNexusSoftwarePacing() || confirmed_tail_wait.count() <= 0 || sequence_ != confirmed) {
+        return unavailable("snapshot-capacity");
+      }
+      // A confirmed backlog can temporarily fill the snapshot ring when the
+      // game renders faster than the software-paced display. These pictures
+      // already belong to this writer and can retire without another source.
+      const auto ready = work_changed_.wait_for(lock, std::chrono::nanoseconds(SoftwareFlipQueue::STALL_NS), [&] {
+        return !usable() || sequence_ != confirmed || staged_.SnapshotWritable(outputs);
+      });
+      return (ready && usable() && sequence_ == confirmed) || unavailable("snapshot-drain");
+    }
     if (sequence_ == confirmed) return true;
     if (confirmed_tail_wait.count() <= 0 || sequence_ > confirmed
         || tail_arrived_ == nullptr || tail_deadline_ == nullptr) return unavailable("tail-not-eligible");

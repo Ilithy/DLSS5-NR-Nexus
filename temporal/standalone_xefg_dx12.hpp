@@ -1588,6 +1588,7 @@ class Window {
             xefg_stage_timing::Provider(), "StandaloneXeFGIngressPrepare", TraceLoggingLevel(5),
             TraceLoggingPointer(ingress_queue_.Get(), "Queue"), TraceLoggingPointer(ingress_fence_.Get(), "Fence"),
             TraceLoggingBool(!IndependentQueues(queue_.Get(), ingress_queue_.Get(), device_identity_), "ProducerOnIngress"),
+            TraceLoggingInt32(queue_->GetDesc().Priority, "ProducerPriority"),
             TraceLoggingUInt64(frame.source_epoch, "Epoch"), TraceLoggingUInt64(frame.source_sequence, "Sequence"),
             TraceLoggingUInt32(frame.present_id, "PresentId"), TraceLoggingUInt32(index, "Slot"),
             TraceLoggingUInt64(slot_wait_end, "SlotReadyCpuQpc"), TraceLoggingUInt64(ingress_requested, "PriorFenceValue"),

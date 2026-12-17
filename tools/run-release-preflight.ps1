@@ -259,11 +259,15 @@ try {
             try {
                 foreach ($key in $selectors) {
                     $oldSelectors[$key] = [Environment]::GetEnvironmentVariable($key,'Process')
-                    [Environment]::SetEnvironmentVariable($key,$null,'Process')
+                    Remove-Item -LiteralPath "Env:$key" -ErrorAction SilentlyContinue
+                    if (Test-Path -LiteralPath "Env:$key") { throw "UI selector remained set: $key." }
                 }
                 & (Join-Path $PSScriptRoot 'run-tests.ps1') -Suite ui -SoftwareOnly -UiPreview None -OutputDirectory $uiRoot @compileInputs
             } finally {
-                foreach ($key in $oldSelectors.Keys) { [Environment]::SetEnvironmentVariable($key,$oldSelectors[$key],'Process') }
+                foreach ($key in $oldSelectors.Keys) {
+                    if ($null -eq $oldSelectors[$key]) { Remove-Item -LiteralPath "Env:$key" -ErrorAction SilentlyContinue }
+                    else { Set-Item -LiteralPath "Env:$key" -Value $oldSelectors[$key] }
+                }
             }
             $uiDirectory = Join-Path $uiRoot 'ui'
             Assert-ReleaseUiSuiteReceipts $uiDirectory

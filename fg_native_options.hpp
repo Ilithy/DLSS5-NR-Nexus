@@ -677,13 +677,10 @@ inline void UpdateGameMfgBeforePresent(IDXGISwapChain* swapchain, UINT flags) no
     saved.forwarded_frames = applied.numFramesToGenerate;
     saved.submitted = true;
   }
-  if (!official_view) {
-    // This is the actual game Streamline Present and its sole live options
-    // record, already accepted by that provider. Let existing SDK counts
-    // refer to this window even if its tags do not name a backbuffer.
-    output_framerate::BindNativeOutput(output, selected_view);
-  }
-  PublishNativeMfgOptions(selected_view, applied, output);
+  // The game's Present proves which swapchain may receive options, not
+  // which resources its viewport tagged. Use the saved control association
+  // for the UI, without enrolling unbound HUDless tags in NR ownership.
+  PublishNativeMfgOptions(selected_view, applied, official_view ? output : output_framerate::OutputIdentity{});
 #if defined(NR_NEXUS_DEV_CONTROL)
   namespace trace = temporal_backend::xefg_stage_timing;
   if (trace::Enabled()) {

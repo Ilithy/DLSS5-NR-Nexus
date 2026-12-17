@@ -38,6 +38,37 @@ inline void Run() {
   const auto native_identity = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(proxy.Get()));
   rate::RegisterPresentOutput(owner, reinterpret_cast<uintptr_t>(device.Get()), native_identity, buffers);
   const auto output = rate::MatchPresentOutput(owner, buffer);
+  {
+    const auto original = native_adapter::state.real;
+    static uint32_t requested_game_multiplier = 4;
+    requested_game_multiplier = 4;
+    native_adapter::state.real = +[](const sl::ViewportHandle&, const sl::DLSSGOptions&) { return sl::Result::eOk; };
+    fg::native_options::ConfigureGameMfg(+[](IDXGISwapChain*) noexcept -> std::optional<uint32_t> {
+      return requested_game_multiplier;
+    });
+    constexpr uint32_t untagged_view = 77;
+    sl::DLSSGOptions requested;
+    requested.mode = sl::DLSSGMode::eOn;
+    const auto binding = rate::NativeBindingGeneration(output);
+    Check(native_adapter::HookedSetOptions(sl::ViewportHandle(untagged_view), requested) == sl::Result::eOk,
+          "game options arrive without a backbuffer tag");
+    native_adapter::UpdateGameMfgBeforePresent(proxy.Get(), 0);
+    Check(fg::native_options::GameMfgAppliedMultiplier(output) == 4
+              && !rate::NativeViewportOutput(untagged_view) && rate::NativeBindingGeneration(output) == binding,
+          "the game writer accepts 4x without binding an untagged viewport to NR");
+    requested_game_multiplier = 0;
+    native_adapter::UpdateGameMfgBeforePresent(proxy.Get(), 0);
+    Check(fg::native_options::GameMfgAppliedMultiplier(output) == 0
+              && !rate::NativeViewportOutput(untagged_view) && rate::NativeBindingGeneration(output) == binding,
+          "the game writer accepts Off without invalidating an unrelated NR tag lifetime");
+    fg::native_options::ConfigureGameMfg(nullptr);
+    {
+      std::unique_lock lock(native_adapter::game_mfg_options.mutex);
+      native_adapter::game_mfg_options.viewports.erase(untagged_view);
+    }
+    rate::ReleaseNativeViewport(untagged_view);
+    native_adapter::state.real = original;
+  }
   sl::Resource back_buffer(sl::ResourceType::eTex2d, buffer_face.Get());
   sl::Resource source_texture(sl::ResourceType::eTex2d, source_face.Get());
   const sl::ResourceTag tags[] = {

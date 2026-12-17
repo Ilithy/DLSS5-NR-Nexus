@@ -4255,10 +4255,23 @@ int RunNativeNgx(const char* project_id_path, bool hot_toggle = false,
         native_runtime_results.clear();
         parameters.Set(NVSDK_NGX_Parameter_Reset, frame == 0 ? 1 : 0);
         restore_cost_inputs();
+        const auto role = cache_stream.roles[0].Handle();
+        const auto current_models = [&]() {
+          const auto feature = addon::features.find(role);
+          if (feature == addon::features.end()) return uint32_t{0};
+          return (feature->second.slots[0].handle != nullptr ? 1u : 0u)
+                 | (feature->second.slots[1].handle != nullptr ? 2u : 0u);
+        };
+        const auto models_before = current_models();
         const auto record = record_xefg();
         std::cout << "Present queue probe frame=" << frame << " ready=" << record
                   << " evaluates=" << native_runtime_results.size() << '\n';
-        if (!record && native_runtime_results.empty() && complete_sources == 0 && frame < max_prefix) {
+        if (complete_sources == 0 && frame < max_prefix && models_before != 3
+            && native_runtime_results.size() < 2
+            && std::ranges::all_of(native_runtime_results, [](auto result) { return NVSDK_NGX_SUCCEED(result); })
+            && (!record || current_models() != models_before)) {
+          // The production chain may publish the first edit while creating
+          // the second model. It is not a two-Pass sample yet.
           ++prepared_sources;
           gpu.Submit();
           continue;

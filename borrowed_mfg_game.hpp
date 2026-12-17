@@ -287,7 +287,7 @@ inline bool Begin(const fg::native_options::GameMfgSource& source, UINT flags) n
           .tensor_acceleration = standalone_xefg_tensor_core.load()}, &capacity);
       if (initialized < 0) {
         Log(reshade::log::level::warning, "Borrowed game MFG: XeSS producer initialization "
-            + std::to_string(initialized) + "; factory=" + std::to_string(capacity.retained_factory.factory_hr)
+            + std::to_string(initialized) + "; factory=" + std::to_string(capacity.retained_factory.factory_hr.value_or(E_PENDING))
             + "; swapchain=" + std::to_string(capacity.swap_chain_result.value_or(initialized)));
         owner->initialization_failed = true;
         owner->producer = std::move(producer);

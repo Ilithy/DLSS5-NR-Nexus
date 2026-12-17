@@ -160,14 +160,15 @@ class Window {
     const auto result = session_->Present(chain_.Get(), sync, flags, frame.enabled ? &pending_ : nullptr, {}, &submission);
     const auto& actual = submission.host;
     if (frame.enabled) {
-      const auto consumed = (actual.input_fence && actual.input_value
-          ? queue_->Wait(actual.input_fence.Get(), actual.input_value) : S_OK);
-      if (FAILED(consumed)) status_.sdk_return_code = consumed;
+      // This is the SDK's presenting queue, also used for all reads and
+      // rewrites of these slots. D3D12 DLSS-G orders that client queue; the
+      // input-consumption fence is required for a different writer queue.
+      // Seal the same queue tail before releasing or reusing inputs on CPU.
       const auto sealed = Seal(&slots_[next_slot_], receipt);
       if (result == DXGI_ERROR_WAS_STILL_DRAWING) return result;
       next_slot_ = (next_slot_ + 1) % slots_.size();
       receipt->first_color_read_submitted = result == S_OK && actual.tagged && actual.enabled;
-      receipt->generation_scheduled = submission.interpolated && SUCCEEDED(consumed) && SUCCEEDED(sealed);
+      receipt->generation_scheduled = submission.interpolated && SUCCEEDED(sealed);
       receipt->result = (receipt->generation_scheduled ? WindowResult::READY : WindowResult::WARMING);
       status_.enabled = receipt->generation_scheduled;
       if (status_.enabled) {

@@ -726,8 +726,8 @@ class StagedOutput {
     if (const auto hr = commands_->Close(); FAILED(hr)) return fail(hr);
 
     if (mode == CopyMode::FENCE_ORDERED && ready_value != 0) {
-      // For Streamline this is the client Present queue. Its fence orders
-      // the copy of B and SDK access to all earlier Intel snapshots.
+      // Order the display copy after the SDK write without blocking its CPU
+      // worker. The software meter or Streamline owns the later release.
       if (const auto hr = display_->Wait(ready_fence, ready_value); FAILED(hr)) return fail(hr);
     }
     if (relay && producer_ != nullptr) {

@@ -2185,11 +2185,12 @@ class SwapChain final : public IDXGISwapChain4 {
       bool can_pace = false;
       ConfirmedOutputPacing::Release high_plan;
       Timing::ReleaseTime plan;
-      // A confirmed Intel group queues its final snapshot signal after
-      // all generated images. Streamline can take the batch now and wait
-      // on that GPU dependency rather than on the output thread.
-      const bool gpu_ordered_snapshot = streamline != nullptr && streamline->UsesOrderedSnapshotQueue()
-          && ingress_base == nullptr && item.snapshot.has_value();
+      // Streamline and the software meter can admit a confirmed snapshot
+      // ahead of its producer fence. The display queue waits on the write;
+      // the software meter still waits for the completed backbuffer copy.
+      const bool gpu_ordered_snapshot = ingress_base == nullptr && item.snapshot.has_value()
+          && ((streamline != nullptr && streamline->UsesOrderedSnapshotQueue())
+              || (software_release && software_->CanPace()));
       [[maybe_unused]] int64_t snapshot_wait_begin = 0;
       const auto expired = [&](int64_t when) noexcept {
         return high_plan.discard || (can_pace && (timing_->Cancelled() || (high_plan.expires != 0 && when > high_plan.expires)));

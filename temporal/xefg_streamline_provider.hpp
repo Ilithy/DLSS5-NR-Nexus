@@ -27,6 +27,8 @@ struct ProviderBatch {
   std::array<ID3D12Resource*, 5> images{};
   D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COPY_SOURCE;
   bool reset = false;
+  bool preserve_game_inference = false;
+  bool preedited_game_color = false;
   ID3D12Resource* (*get_image)(ID3D12GraphicsCommandList*, uint32_t, void*) noexcept = nullptr;
   void* read_context = nullptr;
 };
@@ -116,7 +118,7 @@ class Provider {
   bool Begin(const ProviderBatch& batch) noexcept {
     if (device_ == nullptr || recording_ != nullptr || batch.sequence == 0
         || batch.interpolations > batch.images.size()) return false;
-    if (!batch.reset && !native_inference_ && batch.get_image == nullptr) {
+    if (!batch.reset && !native_inference_ && !batch.preserve_game_inference && batch.get_image == nullptr) {
       for (uint32_t i = 0; i < batch.interpolations; ++i) {
         if (!SameDevice(batch.images[i])) return false;
       }
@@ -150,7 +152,9 @@ class Provider {
     // BackbufferFrameID is optional and absent on some SL versions. On
     // timeout only a real Release can rule out a stale callback arriving
     // in the middle of the next Present for this handle.
-    if (binding_.owner == this) binding_.incomplete = !native_inference_ && receipt_.incomplete;
+    if (binding_.owner == this) {
+      binding_.incomplete = !native_inference_ && !batch_.preserve_game_inference && receipt_.incomplete;
+    }
     recording_ = nullptr;
     batch_ = {};
     receipt_.feature_bound = (binding_.owner == this);
@@ -209,7 +213,7 @@ class Provider {
     // Do not hold the binding lock while entering NGX: Release and Present can
     // execute on other threads. A late result belongs only to its original batch.
     std::optional<NVSDK_NGX_Result> native;
-    if (provider.native_inference_) {
+    if (provider.native_inference_ || (provider.borrowed_feature_ && provider.batch_.preserve_game_inference)) {
       Microsoft::WRL::ComPtr<ID3D12Device> face;
       if (list == nullptr || FAILED(list->GetDevice(IID_PPV_ARGS(&face))) || face.Get() != provider.device_.Get()) {
         return NVSDK_NGX_Result_FAIL_InvalidParameter;
@@ -226,9 +230,15 @@ class Provider {
     }
     const auto result = provider.Record(list, parameters, native);
     const bool borrowing = provider.borrowed_feature_;
+    const bool already_edited = borrowing && provider.batch_.preedited_game_color;
     lock.unlock();
     binding_.changed.notify_one();
-    if (borrowing && NVSDK_NGX_FAILED(result)) return std::nullopt;
+    if (borrowing && NVSDK_NGX_FAILED(result)) {
+      // The real game still owns inference on a source whose Intel group
+      // failed admission. Do not send its already written B through NR twice.
+      if (already_edited) return native ? *native : evaluate();
+      return std::nullopt;
+    }
     return native.value_or(result);
   }
 

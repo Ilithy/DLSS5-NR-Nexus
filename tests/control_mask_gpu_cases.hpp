@@ -3786,10 +3786,11 @@ int RunNativeNgx(const char* project_id_path, bool hot_toggle = false,
     const bool render_cache_test = cache_route == "render";
     const auto* probe_queue = (cost ? std::getenv("NR_NEXUS_TEST_NR_COST_QUEUE") : nullptr);
     const std::string_view probe = (probe_queue != nullptr ? probe_queue : "");
-    Check(probe.empty() || probe == "compute" || probe == "present-compute" || probe == "present-direct",
+    const bool present_handoff = probe == "present-compute-handoff";
+    Check(probe.empty() || probe == "compute" || probe == "present-compute" || probe == "present-direct" || present_handoff,
           "known NR cost queue");
     const bool present_queue_probe = probe.starts_with("present-");
-    const bool on_compute_queue = probe == "compute" || probe == "present-compute";
+    const bool on_compute_queue = probe == "compute" || probe == "present-compute" || present_handoff;
     const bool xefg_cache_test = (cache_test && cache_route == "xefg-record") || present_queue_probe;
     const char* cache_format_environment = (cache_test ? std::getenv("NR_NEXUS_TEST_NR_CACHE_FORMAT") : nullptr);
     const std::string cache_format = (cache_cost ? "scrgb"
@@ -4121,11 +4122,11 @@ int RunNativeNgx(const char* project_id_path, bool hot_toggle = false,
     const auto* nr_owner = (xefg_cache_test ? cache_stream.roles[0].Handle() : owner);
     const auto* nr_workset_key = (xefg_cache_test
         ? reinterpret_cast<const ID3D12Resource*>(&cache_stream.roles[0]) : (render_cache_test ? color.Get() : output.Get()));
-    const auto record_xefg = [&] {
+    const auto record_xefg = [&](ID3D12Resource* sealed_color = nullptr) {
       // Exercise production Record and private-color writeback. SDK/Service
       // admission is covered by WARP+MOCK. PQ input construction submits the
       // real SR recording separately, before the contiguous NR GPU interval.
-      if (pq_cache_test) {
+      if (pq_cache_test && sealed_color == nullptr) {
         // Input construction only: retain real SR's FP16 snapshot, then convert
         // BT.709 scRGB (80 nits/unit) to BT.2020/PQ (10000 nits/unit).
         // The extra readback/CPU conversion/upload precedes the NR chain timer.
@@ -4168,9 +4169,11 @@ int RunNativeNgx(const char* project_id_path, bool hot_toggle = false,
           native_history_queries->Begin(gpu.list.Get(), native_history_interval + 2);
         }
       }
+      auto* const writeback = (sealed_color != nullptr ? sealed_color : cache_color);
+      const auto back_state = (sealed_color != nullptr ? D3D12_RESOURCE_STATE_COMMON : D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
       renodx::addons::dlss5::fg::FrameInput input{
-          .queue = gpu.queue.Get(), .backbuffer = cache_color, .depth = depth.Get(), .motion = motion.Get(),
-          .backbuffer_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+          .queue = gpu.queue.Get(), .backbuffer = writeback, .depth = depth.Get(), .motion = motion.Get(),
+          .backbuffer_state = back_state,
           .depth_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
           .motion_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
           .color_width = width, .color_height = height, .guide_width = render_width, .guide_height = render_height,
@@ -4204,7 +4207,7 @@ int RunNativeNgx(const char* project_id_path, bool hot_toggle = false,
            .debug_bypass = target.diagnostic.bypass_hdr_pedestal});
       target.divisor = addon::codec::PresentDivisor(
           target.units, 200.f, addon::paper_white_scale.load(), addon::pq_calibration.load());
-      target.swapchain_format = cache_color->GetDesc().Format;
+      target.swapchain_format = writeback->GetDesc().Format;
       const renodx::addons::dlss5::EvaluateChainScope chain;
       bool ready = false;
       std::array<addon::NrRecording, 2> recordings;
@@ -4215,7 +4218,7 @@ int RunNativeNgx(const char* project_id_path, bool hot_toggle = false,
                   << " model_pending=" << slot.model_preparation_pending << '\n';
       }
       if (ready) {
-        addon::fg_service::CopyColor(gpu.list.Get(), cache_color, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        addon::fg_service::CopyColor(gpu.list.Get(), writeback, back_state,
             slot.color[0], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, 0, 0, 0, 0, width, height);
       }
       return ready;
@@ -4288,6 +4291,96 @@ int RunNativeNgx(const char* project_id_path, bool hot_toggle = false,
               "Present queue probe output retires on a healthy queue");
       }
       Check(complete_sources == sources, "Present queue reaches the bounded steady source window");
+      if (present_handoff) {
+        ComPtr<ID3D12CommandQueue> graphics;
+        ComPtr<ID3D12CommandAllocator> allocator;
+        ComPtr<ID3D12GraphicsCommandList> copy, overwrite;
+        ComPtr<ID3D12Fence> application_ready, edit_gate;
+        const D3D12_COMMAND_QUEUE_DESC desc{.Type = D3D12_COMMAND_LIST_TYPE_DIRECT};
+        Check(SUCCEEDED(gpu.device->CreateCommandQueue(&desc, IID_PPV_ARGS(&graphics)))
+                  && SUCCEEDED(gpu.device->CreateCommandAllocator(desc.Type, IID_PPV_ARGS(&allocator)))
+                  && SUCCEEDED(gpu.device->CreateCommandList(0, desc.Type, allocator.Get(), nullptr, IID_PPV_ARGS(&copy)))
+                  && SUCCEEDED(gpu.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&application_ready)))
+                  && SUCCEEDED(gpu.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&edit_gate))),
+              "producer and editor use independent queues and fences");
+        auto application = gpu.Texture(width, height, DXGI_FORMAT_R10G10B10A2_UNORM);
+        auto sealed = gpu.Texture(width, height, DXGI_FORMAT_R10G10B10A2_UNORM);
+        auto upload = gpu.CreateTextureTransfer(application.Get());
+        auto erased = gpu.CreateTextureTransfer(application.Get());
+        const auto transition = [](ID3D12GraphicsCommandList* list, ID3D12Resource* color,
+                                   D3D12_RESOURCE_STATES a, D3D12_RESOURCE_STATES b) {
+          const D3D12_RESOURCE_BARRIER barrier{.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+              .Transition = {color, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, a, b}};
+          list->ResourceBarrier(1, &barrier);
+        };
+        const auto fill = [&](ID3D12GraphicsCommandList* list, const d3d12_test::TextureTransfer& resource,
+                              const uint32_t* pixels) {
+          void* mapped = nullptr;
+          Check(SUCCEEDED(resource.upload->Map(0, nullptr, &mapped)), "map application producer upload");
+          Check(resource.footprint.Footprint.RowPitch == width * sizeof(uint32_t), "tight 4K application input");
+          if (pixels != nullptr) std::memcpy(mapped, pixels, static_cast<size_t>(resource.allocation_bytes));
+          else std::memset(mapped, 0, static_cast<size_t>(resource.allocation_bytes));
+          resource.upload->Unmap(0, nullptr);
+          const D3D12_TEXTURE_COPY_LOCATION source{.pResource = resource.upload.Get(),
+              .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, .PlacedFootprint = resource.footprint};
+          const D3D12_TEXTURE_COPY_LOCATION destination{.pResource = application.Get(),
+              .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+          transition(list, application.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+          list->CopyTextureRegion(&destination, 0, 0, 0, &source, nullptr);
+          transition(list, application.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+        };
+        fill(copy.Get(), upload, pq_source_codes.data());
+        transition(copy.Get(), application.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        transition(copy.Get(), sealed.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+        copy->CopyResource(sealed.Get(), application.Get());
+        transition(copy.Get(), application.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+        transition(copy.Get(), sealed.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+        Check(SUCCEEDED(copy->Close())
+                  && SUCCEEDED(gpu.device->CreateCommandList(0, desc.Type, allocator.Get(), nullptr, IID_PPV_ARGS(&overwrite))),
+              "close the immutable copy before recording application overwrite");
+        fill(overwrite.Get(), erased, nullptr);
+        Check(SUCCEEDED(overwrite->Close()), "close independent application overwrite");
+
+        native_runtime_results.clear();
+        parameters.Set(NVSDK_NGX_Parameter_Reset, 0);
+        Check(record_xefg(sealed.Get()) && native_runtime_results.size() == 2
+                  && std::ranges::all_of(native_runtime_results, [](auto result) { return NVSDK_NGX_SUCCEED(result); }),
+              "both real Present passes record against the sealed resource, not the application texture");
+        gpu.Transition(sealed.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        gpu.RecordTextureReadback(sealed.Get(), transfer);
+        gpu.Transition(sealed.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+        Check(SUCCEEDED(gpu.list->Close()), "close true NR editor commands before sending either queue");
+        const std::unique_ptr<std::remove_pointer_t<HANDLE>, decltype(&CloseHandle)>
+            writer_event(CreateEventW(nullptr, FALSE, FALSE, nullptr), &CloseHandle),
+            editor_event(CreateEventW(nullptr, FALSE, FALSE, nullptr), &CloseHandle);
+        Check(writer_event != nullptr && editor_event != nullptr, "separate writer and editor completion events");
+        ID3D12CommandList* copied[]{copy.Get()};
+        graphics->ExecuteCommandLists(1, copied);
+        Check(SUCCEEDED(graphics->Signal(application_ready.Get(), 1))
+                  && SUCCEEDED(gpu.queue->Wait(application_ready.Get(), 1))
+                  && SUCCEEDED(gpu.queue->Wait(edit_gate.Get(), 1)), "editor waits only for its immutable source and probe gate");
+        ID3D12CommandList* edited[]{gpu.list.Get()};
+        gpu.queue->ExecuteCommandLists(1, edited);
+        gpu.submission_pending = true;
+        const auto edit_signal = gpu.queue->Signal(gpu.fence.Get(), ++gpu.serial);
+        ID3D12CommandList* overwritten[]{overwrite.Get()};
+        graphics->ExecuteCommandLists(1, overwritten);
+        const HRESULT writer_signal = graphics->Signal(application_ready.Get(), 2);
+        const auto complete = (SUCCEEDED(writer_signal)
+              && SUCCEEDED(application_ready->SetEventOnCompletion(2, writer_event.get()))
+              ? WaitForSingleObject(writer_event.get(), 10000) : WAIT_FAILED);
+        const bool independent = complete == WAIT_OBJECT_0 && application_ready->GetCompletedValue() == 2
+                                 && gpu.fence->GetCompletedValue() < gpu.serial;
+        const auto release_edit = edit_gate->Signal(1);
+        const auto edit_complete = (SUCCEEDED(edit_signal) && SUCCEEDED(release_edit)
+              && SUCCEEDED(gpu.fence->SetEventOnCompletion(gpu.serial, editor_event.get()))
+              ? WaitForSingleObject(editor_event.get(), 10000) : WAIT_FAILED);
+        gpu.submission_pending = edit_complete != WAIT_OBJECT_0;
+        Check(independent && edit_complete == WAIT_OBJECT_0 && gpu.fence->GetCompletedValue() == gpu.serial
+                  && SUCCEEDED(gpu.device->GetDeviceRemovedReason()),
+              "graphics overwrites its live source while the true editor remains blocked, then editor completes");
+        std::cout << "PASS application overwrote original before actual NR GPU execution; sealed color retained\n";
+      }
       const auto pixels = gpu.ReadTexture(transfer);
       Check(pixels.size() == pq_source_codes.size() * sizeof(uint32_t), "read back exact-size 4K HDR10 target");
       uint64_t rgb_differences = 0, alpha_differences = 0;

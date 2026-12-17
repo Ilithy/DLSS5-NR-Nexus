@@ -572,7 +572,7 @@ GPU 计时和静态有限输出检查仍沿用上述口径，动态转镜、遮�
 
 ## ControlMask 原生成本
 
-测试 DX12 原生 NR 能否记录及完成在独立 Compute 队列上时，仅此用例支持进程局部 `NR_NEXUS_TEST_NR_COST_QUEUE=compute`；不设置即为 Direct 对照。结果记录实际队列类型。选择 `present-direct`／`present-compute` 时，复用现有 XeFG 私有色面上的 Present 路径，核对两次真 NR、GPU 完成、4K HDR10 输出及 alpha，不跑原单 Pass 计时。两者都是串行夹具，不验证游戏实际重叠或送显性能。
+测试 DX12 原生 NR 能否记录及完成在独立 Compute 队列上时，仅此用例支持进程局部 `NR_NEXUS_TEST_NR_COST_QUEUE=compute`；不设置即为 Direct 对照。结果记录实际队列类型。选择 `present-direct`／`present-compute` 时，复用现有 XeFG 私有色面上的 Present 路径，核对两次真 NR、GPU 完成、4K HDR10 输出及 alpha，不跑原单 Pass 计时。两者都是串行夹具。`present-compute-handoff` 另用独立 Direct 生产者在 Compute 编辑前覆盖原图，检验已封存的 HDR10 画面及队列互不反等；不验证游戏实际重叠或送显性能。
 
 `fg-native` 的 `control-mask-native-ngx-cost` 用例在固定 4K 合成输入上计量
 生产 Upscaled 单 Pass，通过已初始化的公开 NGX Core 执行真实 NR。使用现有

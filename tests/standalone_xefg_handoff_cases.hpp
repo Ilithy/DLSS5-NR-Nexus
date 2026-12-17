@@ -2034,6 +2034,8 @@ inline int RunNativeFactoryOwnershipCase() {
     DXGI_COLOR_SPACE_TYPE prepared_color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
     std::array<backend::WindowReceiptDx12, 5> accepted{};
     size_t accepted_count = 0;
+    ID3D12Fence* publish_color = nullptr;
+    bool color_fence_only = false;
   } bound{fixture, *physical, base_writer, &old_sdk_writer};
 
   // The test supplies the bound SDK without running Controller::Bind or
@@ -2107,6 +2109,7 @@ inline int RunNativeFactoryOwnershipCase() {
           .present = +[](void* context, UINT interval, UINT flags, backend::WindowReceiptDx12* receipt) noexcept {
             auto& sdk = *static_cast<BoundSdk*>(context);
             if (!sdk.physical.CanPresent(sdk.writer)) return DXGI_ERROR_INVALID_CALL;
+            if (sdk.color_fence_only) return S_OK;
             if (const auto result = std::exchange(sdk.next_present_result, S_OK); FAILED(result)) return result;
             if (sdk.seeded) {
               for (unsigned index = 0; index < 3; ++index) {
@@ -2127,6 +2130,10 @@ inline int RunNativeFactoryOwnershipCase() {
             frame->enabled = true;
             frame->source_epoch = source->buffer_generation;
             frame->source_sequence = ++sdk.source;
+            if (sdk.publish_color != nullptr) {
+              frame->producer_fence = std::exchange(sdk.publish_color, nullptr);
+              frame->producer_value = 1;
+            }
             return true;
           },
           .submitted = +[](const dxgi::Dx12SourceFrame* source, const backend::WindowReceiptDx12* receipt,
@@ -2309,6 +2316,31 @@ inline int RunNativeFactoryOwnershipCase() {
                "after a failed resize only the recovered SDK writer submits the seed B")) return 1;
     if (!resize(40, DXGI_FORMAT_UNKNOWN, "changed-size resize also reaches the SDK proxy and original chain once")) return 1;
     if (!present_resized_group(false)) return 1;
+
+    ComPtr<ID3D12Fence> edited_color, graphics_end;
+    if (!check(SUCCEEDED(fixture.graphics_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&edited_color)))
+                   && SUCCEEDED(fixture.graphics_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&graphics_end))),
+               "use separate ownership fences for edited color and frontend copy")) return 1;
+    if (!check(frontend.Drain() == S_OK, "retire unrelated full-frame fixture work before holding the edit")) return 1;
+    bound.publish_color = edited_color.Get();
+    bound.color_fence_only = true;
+    if (!check(frontend.Present(0, 0) == S_OK && bound.publish_color == nullptr,
+               "a full application present adopts one edited color producer")) return 1;
+    RECT region{1, 1, 2, 2};
+    const DXGI_PRESENT_PARAMETERS dirty{.DirtyRectsCount = 1, .pDirtyRects = &region};
+    const bool submitted = frontend.Present1(0, 0, &dirty) == S_OK
+        && SUCCEEDED(fixture.application_queue->Signal(graphics_end.Get(), 1));
+    const std::unique_ptr<std::remove_pointer_t<HANDLE>, decltype(&CloseHandle)>
+        graphics_event(CreateEventW(nullptr, FALSE, FALSE, nullptr), &CloseHandle);
+    const bool watching = submitted && graphics_event != nullptr
+        && SUCCEEDED(graphics_end->SetEventOnCompletion(1, graphics_event.get()));
+    const auto before_edit = (watching ? WaitForSingleObject(graphics_event.get(), 25) : WAIT_FAILED);
+    const auto release_edit = edited_color->Signal(1);
+    const auto after_edit = (watching ? WaitForSingleObject(graphics_event.get(), 10000) : WAIT_FAILED);
+    bound.color_fence_only = false;
+    if (!check(before_edit == WAIT_TIMEOUT && SUCCEEDED(release_edit) && after_edit == WAIT_OBJECT_0,
+               "a partial Present1 queues behind the previous accepted edited color, without blocking the application CPU")) return 1;
+    std::cout << "PASS Present1 reads the previously edited color only after its producer fence evidence=WARP+MOCK\n";
   }
   if (!check(physical->ChangeWriter(&old_sdk_writer, nullptr), "release the retired SDK writer")) return 1;
   sdk_chain.Reset();

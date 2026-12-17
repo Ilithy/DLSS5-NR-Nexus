@@ -2486,7 +2486,9 @@ class SwapChain final : public IDXGISwapChain4 {
           timing_->RecordPacingOwner(confirmation.pacing_epoch, owner);
         }
       }
-      if (result == S_OK) {
+      // A phase-only consumer accepts texture leases, never a display flip.
+      // Its internal slot acknowledgement is separate from physical receipts.
+      if (result == S_OK && !phase_only) {
         if (serial_timed || (plan.scheduled && waited && entry >= plan.target)) {
           const auto* physical = (item.host_receipt != nullptr ? &item.host_receipt
               : recovered.physical != nullptr ? &recovered.physical

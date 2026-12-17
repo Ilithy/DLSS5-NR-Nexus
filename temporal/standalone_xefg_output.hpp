@@ -978,7 +978,22 @@ class SwapChain final : public IDXGISwapChain4 {
     const auto usable = [this] {
       return !stopping_ && SUCCEEDED(Failure()) && !HasRejectedOutput() && !HasUnacceptedBase();
     };
-    if (!usable() || !confirmed_sequence_.has_value()) return false;
+    const auto unavailable = [&](const char* reason) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (xefg_stage_timing::Enabled()) {
+        TraceLoggingWrite(xefg_stage_timing::Provider(), "StandaloneXeFGStagedSourceUnavailable", TraceLoggingLevel(5),
+            TraceLoggingUInt64(reinterpret_cast<uintptr_t>(this), "Output"), TraceLoggingString(reason, "Reason"),
+            TraceLoggingUInt32(outputs, "RequestedOutputs"),
+            TraceLoggingUInt64(confirmed_sequence_.value_or(0), "Confirmed"),
+            TraceLoggingUInt64(sequence_, "Enqueued"), TraceLoggingUInt64(SubmittedSequence(), "Submitted"),
+            TraceLoggingUInt32(static_cast<uint32_t>(pending_ + (presenting_ ? 1 : 0)), "Pending"),
+            TraceLoggingBool(HasRejectedOutput(), "Rejected"), TraceLoggingBool(HasUnacceptedBase(), "MissedBase"),
+            TraceLoggingHResult(Failure(), "Failure"));
+      }
+#endif
+      return false;
+    };
+    if (!usable() || !confirmed_sequence_.has_value()) return unavailable("receiver-not-usable");
     const auto confirmed = *confirmed_sequence_;
     if (timing_->streamline != nullptr && confirmed_tail_wait.count() > 0) {
       // The locked 2x proxy can post B during the next application Present,
@@ -998,13 +1013,14 @@ class SwapChain final : public IDXGISwapChain4 {
         return !usable() || sequence_ > confirmed
             || (sequence_ == confirmed && pending_ == 0 && !presenting_) || can_overlap();
       });
-      return settled && usable() && sequence_ <= confirmed
-          && (sequence_ < confirmed || staged_.SnapshotWritable(outputs));
+      return (settled && usable() && sequence_ <= confirmed
+                  && (sequence_ < confirmed || staged_.SnapshotWritable(outputs)))
+          || unavailable("streamline-tail");
     }
-    if (!staged_.SnapshotWritable(outputs)) return false;
+    if (!staged_.SnapshotWritable(outputs)) return unavailable("snapshot-capacity");
     if (sequence_ == confirmed) return true;
     if (confirmed_tail_wait.count() <= 0 || sequence_ > confirmed
-        || tail_arrived_ == nullptr || tail_deadline_ == nullptr) return false;
+        || tail_arrived_ == nullptr || tail_deadline_ == nullptr) return unavailable("tail-not-eligible");
     // The previous SDK receipt already owns this range. Give its callbacks a
     // short chance to enqueue the tail. A normal Windows wait timeout can
     // round a millisecond up to a scheduler tick.
@@ -1021,7 +1037,7 @@ class SwapChain final : public IDXGISwapChain4 {
     }
     waiting_for_confirmed_tail_ = false;
     CancelWaitableTimer(tail_deadline_.get());
-    return usable() && sequence_ == confirmed && staged_.SnapshotWritable(outputs);
+    return (usable() && sequence_ == confirmed && staged_.SnapshotWritable(outputs)) || unavailable("tail-wait");
   }
 
   bool HasRejectedOutput() const noexcept { return discard_unconfirmed_.load(std::memory_order_acquire); }

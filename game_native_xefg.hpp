@@ -162,8 +162,28 @@ inline bool EnsureImages(Session* state, const recording::Configuration& request
   return true;
 }
 
+#if defined(NR_NEXUS_DEV_CONTROL)
+struct SnapshotCpuTiming {
+  uint64_t describe = 0, track = 0, barriers = 0, copy = 0;
+  static uint64_t Now() { return temporal_backend::xefg_stage_timing::Qpc(); }
+};
+#endif
+
 inline bool CopyInput(ID3D12GraphicsCommandList* list, ID3D12Device* device, ID3D12Resource* source,
-                      D3D12_RESOURCE_STATES source_state, ComPtr<ID3D12Resource>* target, bool depth_plane = false) {
+                      D3D12_RESOURCE_STATES source_state, ComPtr<ID3D12Resource>* target, bool depth_plane
+#if defined(NR_NEXUS_DEV_CONTROL)
+                      , SnapshotCpuTiming* timing
+#endif
+                      ) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+  auto stamp = (timing ? timing->Now() : 0);
+  const auto record = [&](uint64_t SnapshotCpuTiming::* stage) {
+    if (timing == nullptr) return;
+    const auto now = timing->Now();
+    timing->*stage += now-stamp;
+    stamp=now;
+  };
+#endif
   if (!source) return false;
   const auto desc = source->GetDesc();
   if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.DepthOrArraySize != 1
@@ -180,6 +200,29 @@ inline bool CopyInput(ID3D12GraphicsCommandList* list, ID3D12Device* device, ID3
                               D3D12_RESOURCE_FLAG_NONE, state, &image, L"" NR_NEXUS_NAME " direct XeSS input")) return false;
     target->Attach(image);
   }
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (timing) {
+    record(&SnapshotCpuTiming::describe);
+    submission::TrackUse(list,source);
+    submission::TrackUse(list,target->Get());
+    record(&SnapshotCpuTiming::track);
+    Transition(list,source,source_state,D3D12_RESOURCE_STATE_COPY_SOURCE,0u);
+    Transition(list,target->Get(),state,D3D12_RESOURCE_STATE_COPY_DEST,0u);
+    record(&SnapshotCpuTiming::barriers);
+    D3D12_TEXTURE_COPY_LOCATION input{}, copy{};
+    input.pResource=source;
+    input.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    copy.pResource=target->Get();
+    copy.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    const D3D12_BOX box{0,0,0,static_cast<UINT>(desc.Width),desc.Height,1};
+    list->CopyTextureRegion(&copy,0,0,0,&input,depth_plane ? nullptr : &box);
+    record(&SnapshotCpuTiming::copy);
+    Transition(list,target->Get(),D3D12_RESOURCE_STATE_COPY_DEST,state,0u);
+    Transition(list,source,D3D12_RESOURCE_STATE_COPY_SOURCE,source_state,0u);
+    record(&SnapshotCpuTiming::barriers);
+    return true;
+  }
+#endif
   if (depth_plane) {
     // A depth subresource requires a full plane copy and a null source box.
     // The model does not consume the stencil plane.
@@ -215,6 +258,7 @@ struct ScopedPhaseCpuTiming {
   const uint64_t begin;
   const uint64_t begin_cycles;
   uint64_t snapshot_cycles = 0;
+  SnapshotCpuTiming snapshot_cpu;
   uint64_t layout = 0, slot = 0, transition = 0, guides = 0, hud = 0;
   uint64_t snapshots = 0, dependencies = 0, model = 0, composition = 0;
   bool generated = false;
@@ -230,7 +274,9 @@ struct ScopedPhaseCpuTiming {
         TraceLoggingUInt64(dependencies,"DependenciesQpc"),TraceLoggingUInt64(model,"ModelRecordedQpc"),
         TraceLoggingUInt64(composition,"CompositionQpc"),TraceLoggingUInt64(timing::Qpc(),"EndQpc"),
         TraceLoggingBool(generated,"Generated"),
-        TraceLoggingUInt64(begin_cycles,"BeginCycles"),TraceLoggingUInt64(snapshot_cycles,"SnapshotCycles"));
+        TraceLoggingUInt64(begin_cycles,"BeginCycles"),TraceLoggingUInt64(snapshot_cycles,"SnapshotCycles"),
+        TraceLoggingUInt64(snapshot_cpu.describe,"DescribeTicks"),TraceLoggingUInt64(snapshot_cpu.track,"TrackTicks"),
+        TraceLoggingUInt64(snapshot_cpu.barriers,"BarrierTicks"),TraceLoggingUInt64(snapshot_cpu.copy,"CopyCallTicks"));
   }
   uint64_t Now() const noexcept { return begin ? temporal_backend::xefg_stage_timing::Qpc() : 0; }
 };
@@ -423,15 +469,21 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
 #if defined(NR_NEXUS_DEV_CONTROL)
     timing.transition=timing.Now();
 #endif
-    if (!CopyInput(list,s.device.Get(),clean,clean_state,&target.owned[0])
-        || !CopyInput(list,s.device.Get(),depth,producer_state,&target.owned[1],true)
-        || !CopyInput(list,s.device.Get(),motion,producer_state,&target.owned[2])) return reject("guide snapshots");
+    const auto snapshot = [&](ID3D12Resource* source, D3D12_RESOURCE_STATES source_state, size_t destination,
+                              bool depth_plane = false) {
+      return CopyInput(list,s.device.Get(),source,source_state,&target.owned[destination],depth_plane
+#if defined(NR_NEXUS_DEV_CONTROL)
+                       , (timing.begin ? &timing.snapshot_cpu : nullptr)
+#endif
+                       );
+    };
+    if (!snapshot(clean,clean_state,0) || !snapshot(depth,producer_state,1,true)
+        || !snapshot(motion,producer_state,2)) return reject("guide snapshots");
 #if defined(NR_NEXUS_DEV_CONTROL)
     timing.guides=timing.Now();
 #endif
-    if (hud && (!CopyInput(list,s.device.Get(),original_base,read,&target.owned[3])
-                || !CopyInput(list,s.device.Get(),alpha,producer_state,&target.owned[4])
-                || !CopyInput(list,s.device.Get(),original_clean,original_clean_state,&target.owned[5]))) return reject("HUD snapshots");
+    if (hud && (!snapshot(original_base,read,3) || !snapshot(alpha,producer_state,4)
+                || !snapshot(original_clean,original_clean_state,5))) return reject("HUD snapshots");
 #if defined(NR_NEXUS_DEV_CONTROL)
     timing.hud=timing.Now();
 #endif

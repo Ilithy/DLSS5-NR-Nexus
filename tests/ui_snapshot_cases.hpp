@@ -1209,10 +1209,12 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     const auto shows_temporal_text = [&](const std::string& phrase) {
       return std::ranges::any_of(rendered_text, [&](const auto& text) { return text.text == phrase; });
     };
+    const auto setting_value_id = [](const ImGuiWindow* window, const runtime::Setting& setting) {
+      return ImHashStr("##value", 0, ImHashStr(setting.key, 0, window->ID));
+    };
     const auto choose_setting = [&](const ImGuiWindow* window, const runtime::Setting& setting,
                                     const char* label, const char* following = nullptr) {
-      const auto scope = ImHashStr(setting.key, 0, window->ID);
-      const auto value_id = ImHashStr("##value", 0, scope);
+      const auto value_id = setting_value_id(window, setting);
       const bool dropdown = items.contains(value_id);
       if (dropdown) {
         const Item target = items.at(value_id);
@@ -1372,8 +1374,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     }
     ImGuiID fg_switch_id = 0;
     ImRect motion_bounds;
-    const auto multiplier_option_id = [](const ImGuiWindow* window, const runtime::Setting& setting, const char* label) {
-      return ImHashStr(ui::Tr(label), 0, ImHashStr("##value", 0, ImHashStr(setting.key, 0, window->ID)));
+    const auto multiplier_option_id = [&](const ImGuiWindow* window, const runtime::Setting& setting, const char* label) {
+      return ImHashStr(ui::Tr(label), 0, setting_value_id(window, setting));
     };
     const auto current_pacing_is = [&](const ImGuiWindow* window, const char* value) {
       const auto label = std::ranges::find_if(rendered_text, [&](const auto& item) {
@@ -1611,8 +1613,10 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
             "the Intel selection keeps the shared output cap and the pending output rate unmeasured");
       fit_settings_page();
       const auto& multiplier = runtime::kSetXeFGInterpolations;
-      const auto xefg_choice = [&](const char* label) { return multiplier_option_id(fg_window, multiplier, label); };
-      check(items.contains(xefg_choice("2x")) && !items.at(xefg_choice("2x")).disabled
+      const auto xefg_combo_id = setting_value_id(fg_window, multiplier);
+      const auto fixed_choice_id = multiplier_option_id(fg_window, multiplier, "2x");
+      const auto multiplier_id = items.contains(xefg_combo_id) ? xefg_combo_id : fixed_choice_id;
+      check(items.contains(multiplier_id) && !items.at(multiplier_id).disabled
                 && shows(ui::Tr("FG output FPS limit")) && shows(ui::Tr("FG engine"))
                 && !items.contains(ImHashStr("independent_ffx_pacing", 0, fg_window->ID)),
             "selecting Intel exposes its settings while AMD still owns the current window");
@@ -1666,7 +1670,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       const auto& dynamic = runtime::kSetIndependentXeFGDynamic;
       const auto manual_cap_id = ImHashStr("##independent_fg_output_fps", 0, fg_window->ID);
       const auto auto_target_id = ImHashStr("##independent_fg_dynamic_target", 0, fg_window->ID);
-      click(items.at(xefg_choice("Dynamic")));
+      choose_setting(fg_window, multiplier, "Dynamic");
       settle();
       check(dynamic.Get() == 1.f && multiplier.Get() == 1.f && shows(ui::Tr("Maximum FG multiplier"))
                 && shows(ui::Tr("Target output FPS")) && shows(ui::Tr("Pending confirmation"))
@@ -1681,7 +1685,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       settle();
       check(runtime::kSetIndependentXeFGTargetLimit.Get() == 1.f && runtime::kSetIndependentVfgTargetLimit.Get() == 0.f,
             "the production link is saved only for the selected backend");
-      click(items.at(xefg_choice("2x")));
+      choose_setting(fg_window, multiplier, "2x");
       settle();
       check(dynamic.Get() == 0.f && !shows(ui::Tr("Maximum FG multiplier")) && multiplier.Get() == 1.f
                 && items.contains(manual_cap_id) && !items.contains(auto_target_id) && !items.contains(xe_limit),
@@ -1741,7 +1745,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                 && shows(ui::Tr("Provide inputs to external FG"))
                 && runtime::kSetIndependentDxgiBackend.Get() == 1,
             "the actual external owner is rendered without changing the saved Intel engine");
-      check(!items.contains(xefg_choice("2x")) && !shows(ui::Tr("FG multiplier")) && shows(ui::Tr("FG output FPS limit"))
+      check(!items.contains(xefg_combo_id) && !items.contains(fixed_choice_id)
+                && !shows(ui::Tr("FG multiplier")) && shows(ui::Tr("FG output FPS limit"))
                 && !items.contains(match_id)
                 && !items.contains(copy_order_id) && !shows(ui::Tr("XeSS-FG display queue priority"))
                 && !items.contains(toggle_id(runtime::kSetXeFGTensorCore)) && !items.contains(toggle_id(runtime::kSetXeFGStreamline))
@@ -1767,13 +1772,10 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
             "the live multiplier starts at 2x in the fixture");
       check(shows(std::string(ui::Tr("Generated frames reported by SDK")) + ": 1"),
             "the matching Intel receipt still displays its SDK diagnostic");
-      check(!items.at(xefg_choice("3x")).disabled && !items.at(xefg_choice("4x")).disabled
-                && !items.at(xefg_choice("5x")).disabled && !items.at(xefg_choice("6x")).disabled,
-            "a stock 2x receipt leaves the legal Intel rebuild requests available");
       const auto current_prefix = std::string(ui::Tr("This window")) + ": ";
       for (const uint32_t count : {4u, 5u, 3u, 1u, 2u}) {
         const auto label = std::to_string(count + 1u) + "x";
-        choose_setting(fg_window, multiplier, label.c_str());
+        choose_setting(fg_window, multiplier, label.c_str(), count == 4u ? "6x" : nullptr);
         check(multiplier.Get() == static_cast<float>(count)
                   && runtime::ReadPresentRestoreRaw(multiplier.key) == std::to_string(count)
                   && runtime::RequestedStandaloneXeFGSettings().interpolations == count,
@@ -3097,8 +3099,14 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       });
       check(label != rendered_text.end(), "the capture shows the live multiplier label");
       auto bounds = label->rect;
-      for (const char* option : {"2x", "3x", "4x", "5x", "6x"}) {
-        bounds.Add(items.at(multiplier_option_id(toggle.window, runtime::kSetXeFGInterpolations, option)).rect);
+      const auto& multiplier = runtime::kSetXeFGInterpolations;
+      const auto combo = items.find(setting_value_id(toggle.window, multiplier));
+      if (combo != items.end()) {
+        bounds.Add(combo->second.rect);
+      } else {
+        for (const char* option : {"2x", "3x", "4x", "5x", "6x"}) {
+          bounds.Add(items.at(multiplier_option_id(toggle.window, multiplier, option)).rect);
+        }
       }
       check(toggle.window->InnerClipRect.Contains(bounds), "the live multiplier control fits in the capture");
       regions["xefg_multiplier"] = {bounds.Min.x, bounds.Min.y, bounds.Max.x, bounds.Max.y};

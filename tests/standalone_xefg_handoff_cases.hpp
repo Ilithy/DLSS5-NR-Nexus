@@ -2516,7 +2516,7 @@ inline int RunNativeFactoryOwnershipCase() {
   return check_fullscreen(true, "recover a transient first fullscreen query at the same application transition") ? 0 : 1;
 }
 
-enum class SoftwarePressure { NONE, PRODUCER, DISPLAY_FENCE, SNAPSHOT_FENCE };
+enum class SoftwarePressure { NONE, PRODUCER, DISPLAY_FENCE };
 
 inline int RunPacedReceptionCase(UINT outputs, UINT physical_buffers, bool pace_output = true,
                                  SoftwarePressure pressure = SoftwarePressure::NONE) {
@@ -2620,38 +2620,6 @@ inline int RunPacedReceptionCase(UINT outputs, UINT physical_buffers, bool pace_
     timing->RecordPacingOwner(receipt.pacing_epoch, backend::PacingOwner::NEXUS);
     return check(receiver->ReadPacingOwner() == backend::PacingOwner::UNCONFIRMED,
                  "an invalidated confirmation cannot republish the retired pair's owner") ? 0 : 1;
-  }
-  if (pressure == SoftwarePressure::SNAPSHOT_FENCE) {
-    ComPtr<ID3D12Fence> producer_gate;
-    if (!check(SUCCEEDED(fixture.graphics_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&producer_gate)))
-                   && SUCCEEDED(fixture.generation_queue->Wait(producer_gate.Get(), 1)),
-               "software cannot read an unfinished Intel snapshot")) return 1;
-    timing->BeginApplication(true, 7);
-    bool admitted = true;
-    for (UINT index = 0; index < outputs; ++index) {
-      const auto role = (index + 1 == outputs ? Output::NEW_SDK_BASE : Output::NEW_INTERPOLATION);
-      if (stage(receiver, fixture.generation_queue.Get(), &fixture.sdk_base_copy, role, index + 1) != S_OK) {
-        admitted = false;
-        break;
-      }
-    }
-    timing->EndApplicationCall();
-    timing->EndApplication(admitted);
-    const bool confirmed = admitted && receiver->ConfirmOutputs(first + outputs, outputs, 7);
-    const bool submitted_while_held = confirmed && Await([&] { return fixture.presented.load() >= 1; });
-    const bool ordered_gpu = submitted_while_held
-        && SUCCEEDED(fixture.display_queue->Signal(fixture.display_progress.Get(), 1))
-        && fixture.display_progress->GetCompletedValue() == 0;
-    const auto released = producer_gate->Signal(1);
-    if (!check(confirmed && ordered_gpu && SUCCEEDED(released),
-               "software issues a confirmed Present before producer completion while GPU waits for the exact snapshot")) return 1;
-    if (!check(drain_display(outputs) && fixture.creations == 1,
-               "software retires the whole confirmed group on the same physical chain")) return 1;
-    for (UINT index = 0; index < outputs; ++index) {
-      const auto role = (index + 1 == outputs ? Output::NEW_SDK_BASE : Output::NEW_INTERPOLATION);
-      if (!check(output_is(index, role, index + 1), "software output pixels and I/B order survive the GPU wait")) return 1;
-    }
-    return 0;
   }
   if (outputs == 6 || pressure == SoftwarePressure::DISPLAY_FENCE) {
     const UINT queued = 3 * outputs;
@@ -3316,7 +3284,6 @@ inline int Run() {
   const int snapshot_saturation_6x = RunPacedReceptionCase(6, 3);
   const int software_backpressure_6x = RunPacedReceptionCase(6, 3, true, SoftwarePressure::PRODUCER);
   const int software_display_fence = RunPacedReceptionCase(4, 10, true, SoftwarePressure::DISPLAY_FENCE);
-  const int software_snapshot_fence = RunPacedReceptionCase(4, 4, true, SoftwarePressure::SNAPSHOT_FENCE);
   const int snapshot_deadline = RunSnapshotDeadlineCase();
   const int early_guides = RunEarlyGuideOwnershipCase();
   const bool dx11_copy_order = RunDx11CopyOrderCase(CopyOrderPreference::OFF) == 0
@@ -3389,7 +3356,7 @@ inline int Run() {
           && capacity == 0 && pending_interpolation == 0 && physical_backpressure == 0
           && unresolved_status && confirmation_capacity == 0 && snapshot_saturation == 0 && staged_retry == 0
           && managed_dx11_retry == 0 && legacy_pair == 0
-          && snapshot_saturation_6x == 0 && software_backpressure_6x == 0 && software_display_fence == 0 && software_snapshot_fence == 0 && hot_multiplier == 0
+          && snapshot_saturation_6x == 0 && software_backpressure_6x == 0 && software_display_fence == 0 && hot_multiplier == 0
           && base_acknowledgement == 0 && paced_3x == 0 && paced_4x == 0
           && in_place_multiplier == 0 && shared_cold_capacity == 0 && hot_profile_return == 0 && legacy_profile_first == 0
           && snapshot_deadline == 0

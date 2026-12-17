@@ -853,10 +853,12 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
         const auto accepted = fg::native_options::GameMfgAppliedMultiplier(output);
         const auto schedule = output_framerate::Read(output, now);
         actual.enabled = (accepted ? std::optional(*accepted > 1) : std::nullopt);
+        actual.generation_scheduled = accepted && *accepted > 1 && schedule.declared_multiplier >= 2;
         actual.generated_submitted = accepted && *accepted > 1 && schedule.source == output_framerate::Source::NATIVE_STATE
             && schedule.observed_multiplier >= 2.;
         actual.generated_displayed = false;
-        actual.consumed_input = (actual.generated_submitted ? std::optional(fg::input::Source::DLSS_G) : std::nullopt);
+        actual.consumed_input = (actual.generation_scheduled || actual.generated_submitted
+            ? std::optional(fg::input::Source::DLSS_G) : std::nullopt);
         if (accepted && *accepted > 1) {
           actual.dlss = panel::DlssMfgChoice{.model = 0, .multiplier = *accepted};
         }

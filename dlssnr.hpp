@@ -25686,9 +25686,12 @@ inline void STDMETHODCALLTYPE HookedQueueExecuteCommandLists(
       }
       if (begin < actual_count) real_forward(actual,actual_count-begin,actual_lists+begin);
     };
-    if (!unordered_recorder_lists.empty()
-        || std::ranges::none_of(pending_submissions, [](const auto& pending) { return pending.guide_read != nullptr; })) {
-      ordered = control_mask_execution::ExecuteOrdered(queue, count, command_lists, forward);
+    if (!unordered_recorder_lists.empty()) {
+      ordered = control_mask_execution::ExecuteOrderedWithKind(queue,count,command_lists,
+          [&](ID3D12CommandQueue* actual, UINT actual_count, ID3D12CommandList* const* actual_lists,
+              control_mask_execution::ForwardKind) { forward(actual,actual_count,actual_lists); });
+    } else if (std::ranges::none_of(pending_submissions, [](const auto& pending) { return pending.guide_read != nullptr; })) {
+      ordered = control_mask_execution::ExecuteOrdered(queue,count,command_lists,real_forward);
     } else {
       ordered = control_mask_execution::ExecuteOrderedWithKind(queue, count, command_lists,
           [&](ID3D12CommandQueue* actual, UINT actual_count, ID3D12CommandList* const* actual_lists,

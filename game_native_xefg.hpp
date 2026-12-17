@@ -62,9 +62,11 @@ struct Session {
   ComPtr<ID3D12Device> device;
   ComPtr<ID3D12Resource> flags;
   std::array<ComPtr<ID3D12Resource>, 5> generated;
-  std::array<Slot, 3> slots;
-  uint32_t current = 2;
-  uint32_t previous = 2;
+  std::vector<std::unique_ptr<Slot>> slots;
+  size_t source_capacity = 3;
+  Slot* current = nullptr;
+  Slot* previous = nullptr;
+  uint64_t bases_prepared = 0, groups_recorded = 0, phases_recorded = 0;
   uint32_t expected = 1;
   uint32_t total = 0;
   bool paired = false;
@@ -96,17 +98,26 @@ inline void Collect() {
   });
 }
 
+inline void Retire(std::unique_ptr<Session> session) {
+  if (session->bases_prepared) {
+    std::ostringstream outcome;
+    outcome << "original Streamline XeSS recorder summary: bases_prepared=" << session->bases_prepared
+            << " complete_groups_recorded=" << session->groups_recorded << " phases_recorded=" << session->phases_recorded
+            << " source_slots=" << session->slots.size() << '/' << session->source_capacity;
+    LogPresent(reshade::log::level::info,outcome.str());
+  }
+  retiring.push_back(std::move(session));
+}
+
 inline void Release(const NVSDK_NGX_Handle* handle) {
   auto extracted = sessions.extract(handle);
-  if (!extracted.empty()) {
-    retiring.push_back(std::move(extracted.mapped()));
-  }
+  if (!extracted.empty()) Retire(std::move(extracted.mapped()));
   Collect();
 }
 
 inline void Shutdown() {
   for (auto& [handle, session] : sessions) {
-    retiring.push_back(std::move(session));
+    Retire(std::move(session));
   }
   sessions.clear();
   created_features.clear();
@@ -218,6 +229,17 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
     if (phase != 1) return {};
     auto value = std::make_unique<Session>();
     if (FAILED(list->GetDevice(IID_PPV_ARGS(&value->device)))) return {};
+    // The game's physical chain specifies its buffering depth. The previous
+    // retained source can outlive the next B, so allow one additional slot,
+    // allocating only when real outstanding recordings require it.
+    if (const auto native = output_framerate::NativeSwapchain(owner)) {
+      ComPtr<IDXGISwapChain> swapchain;
+      DXGI_SWAP_CHAIN_DESC desc{};
+      if (SUCCEEDED(reinterpret_cast<IUnknown*>(native)->QueryInterface(IID_PPV_ARGS(&swapchain)))
+          && SUCCEEDED(swapchain->GetDesc(&desc)) && desc.BufferCount <= DXGI_MAX_SWAP_CHAIN_BUFFERS) {
+        value->source_capacity = std::max<size_t>(3, size_t(desc.BufferCount)+1);
+      }
+    }
     found = sessions.emplace(handle,std::move(value)).first;
   }
   auto& s = *found->second;
@@ -332,12 +354,22 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
       return {};
     }
     if (!EnsureImages(&s,requested)) { s.invalid = true; return reject("Intel context or output images"); }
-    auto next = s.slots.size();
-    for (uint32_t i=0; i<s.slots.size(); ++i) {
-      if (i != s.current && submission::ResourceReleasable(&s.slots[i])) { next=i; break; }
+    const auto available_slot = [&s] {
+      const auto available = std::ranges::find_if(s.slots,[&s](const auto& slot) {
+        return slot.get() != s.current && submission::ResourceReleasable(slot.get());
+      });
+      return (available != s.slots.end() ? available->get() : nullptr);
+    };
+    auto* next = available_slot();
+    if (!next) {
+      PruneCompletedSubmissionUses();
+      next = available_slot();
     }
-    if (next == s.slots.size()) return reject("all source recordings still retained");
-    auto& target = s.slots[next];
+    if (!next && s.slots.size() < s.source_capacity) {
+      next = s.slots.emplace_back(std::make_unique<Slot>()).get();
+    }
+    if (!next) return reject("all source recordings still retained");
+    auto& target = *next;
     auto* clean = (hud ? game_hudless : base);
     const auto clean_state = (prepared.inputs[0].replacement.Get() == clean || !hud ? read : producer_state);
     // The SDK's exact original clean and composite color are consumed for
@@ -375,7 +407,8 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
     const bool reset = GetUInt(parameters,NVSDK_NGX_DLSSG_Parameter_Reset) != 0;
     s.source_rendered = GetUInt(parameters,NVSDK_NGX_DLSSG_Parameter_NotRenderingGameFrames) == 0;
     s.previous=s.current;
-    s.current=static_cast<uint32_t>(next);
+    s.current=next;
+    ++s.bases_prepared;
     s.expected=1;
     s.total=count;
     s.base_identity=base_identity;
@@ -396,11 +429,9 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
     return failed();
   }
   if (!enable) s.skip_generation = true;
-  auto& current=s.slots[s.current];
-  auto& previous=s.slots[s.previous];
-  if (!s.skip_generation && (!current.capture || !previous.capture
-      || !submission::DependOnRecorderWrite(list,*current.capture,&current)
-      || !submission::DependOnRecorderWrite(list,*previous.capture,&previous)
+  if (!s.skip_generation && (!s.current || !s.previous || !s.current->capture || !s.previous->capture
+      || !submission::DependOnRecorderWrite(list,*s.current->capture,s.current)
+      || !submission::DependOnRecorderWrite(list,*s.previous->capture,s.previous)
       || (s.model_recording && !submission::DependOnRecorderWrite(list,*s.model_recording,&s)))) {
     ExplainAdmission("source snapshot not submitted for the consuming command recording");
     s.skip_generation=true;
@@ -422,6 +453,8 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
     fg_service::CopyColor(list,output,output_state,base,read);
     return finish();
   }
+  const auto& current = *s.current;
+  const auto& previous = *s.previous;
   submission::TrackUse(list,&current);
   submission::TrackUse(list,&previous);
   std::array<ID3D12Resource*,5> images{};
@@ -452,7 +485,9 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
   } else {
     fg_service::CopyColor(list,output,output_state,generated,output_state);
   }
+  ++s.phases_recorded;
   if (phase == count) {
+    ++s.groups_recorded;
     recorded_output = owner;
     recorded_ns = SteadyNowNs();
     recorded_multiplier = count + 1;

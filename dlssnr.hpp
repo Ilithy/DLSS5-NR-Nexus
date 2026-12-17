@@ -25945,7 +25945,20 @@ inline void STDMETHODCALLTYPE HookedQueueExecuteCommandLists(
   if (ordered.forward_calls != 0) {
     // Publishing to a frontend can take its Present lock. No queue-order lock
     // may be held here because Present itself can submit a private GPU list.
-    GuardHook([&] { host_gui_dx12::OnSubmitted(queue, count, command_lists, ordered.unsafe_lists == 0); });
+    GuardHook([&] {
+      if (unordered_recorder_lists.empty()) {
+        host_gui_dx12::OnSubmitted(queue,count,command_lists,ordered.unsafe_lists == 0);
+        return;
+      }
+      // OnSubmitted may publish a usable colour fence. Never include a
+      // recording whose GPU dependency Wait failed and was not forwarded.
+      for (UINT index = 0; index < count; ++index) {
+        if (std::ranges::find(unordered_recorder_lists,submission::RecordingIdentity(command_lists[index]))
+            == unordered_recorder_lists.end()) {
+          host_gui_dx12::OnSubmitted(queue,1,command_lists+index,ordered.unsafe_lists == 0);
+        }
+      }
+    });
   }
 }
 

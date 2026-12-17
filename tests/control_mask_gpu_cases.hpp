@@ -4207,7 +4207,12 @@ int RunNativeNgx(const char* project_id_path, bool hot_toggle = false,
       const renodx::addons::dlss5::EvaluateChainScope chain;
       bool ready = false;
       std::array<addon::NrRecording, 2> recordings;
-      addon::fg_service::Record(&cache_stream, &slot, gpu.list.Get(), input, target, &ready, &recordings);
+      const auto result = addon::fg_service::Record(&cache_stream, &slot, gpu.list.Get(), input, target, &ready, &recordings);
+      if (present_queue_probe && !ready) {
+        std::cout << "Present queue prepare result=" << static_cast<uint32_t>(result)
+                  << " pipeline_pending=" << slot.pipeline_pending
+                  << " model_pending=" << slot.model_preparation_pending << '\n';
+      }
       if (ready) {
         addon::fg_service::CopyColor(gpu.list.Get(), cache_color, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
             slot.color[0], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, 0, 0, 0, 0, width, height);
@@ -4242,17 +4247,25 @@ int RunNativeNgx(const char* project_id_path, bool hot_toggle = false,
       addon::stack_passes = 2;
       addon::pass_stage[0] = 0u;
       constexpr uint32_t sources = 6;
+      constexpr uint32_t max_prefix = addon::kContractDebounceFrames + 8;
+      uint32_t complete_sources = 0, prepared_sources = 0;
       auto transfer = gpu.CreateTextureTransfer(cache_color);
-      for (uint32_t frame = 0; frame < sources; ++frame) {
+      for (uint32_t frame = 0; frame < max_prefix + sources && complete_sources < sources; ++frame) {
         native_runtime_results.clear();
         parameters.Set(NVSDK_NGX_Parameter_Reset, frame == 0 ? 1 : 0);
         restore_cost_inputs();
         const auto record = record_xefg();
         std::cout << "Present queue probe frame=" << frame << " ready=" << record
                   << " evaluates=" << native_runtime_results.size() << '\n';
+        if (!record && native_runtime_results.empty() && complete_sources == 0 && frame < max_prefix) {
+          ++prepared_sources;
+          gpu.Submit();
+          continue;
+        }
         Check(record && native_runtime_results.size() == 2
                   && std::ranges::all_of(native_runtime_results, [](auto result) { return NVSDK_NGX_SUCCEED(result); }),
-              "Present queue probe completes exactly two true NGX calls per source");
+              "Present queue probe completes exactly two true NGX calls per steady source");
+        ++complete_sources;
         gpu.Transition(cache_color, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
         gpu.RecordTextureReadback(cache_color, transfer);
         gpu.Transition(cache_color, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -4260,6 +4273,7 @@ int RunNativeNgx(const char* project_id_path, bool hot_toggle = false,
         Check(gpu.fence->GetCompletedValue() >= gpu.serial && SUCCEEDED(gpu.device->GetDeviceRemovedReason()),
               "Present queue probe output retires on a healthy queue");
       }
+      Check(complete_sources == sources, "Present queue reaches the bounded steady source window");
       const auto pixels = gpu.ReadTexture(transfer);
       Check(pixels.size() == pq_source_codes.size() * sizeof(uint32_t), "read back exact-size 4K HDR10 target");
       uint64_t rgb_differences = 0, alpha_differences = 0;
@@ -4273,7 +4287,8 @@ int RunNativeNgx(const char* project_id_path, bool hot_toggle = false,
       Check(rgb_differences > 0 && alpha_differences == 0, "native two-Pass writeback modifies HDR10 RGB while preserving alpha");
       addon::fg_service::Release(&cache_stream);
       std::cout << "PASS isolated Present NR queue=" << (on_compute_queue ? "compute" : "direct")
-                << " sources=" << sources << " passes=2 evidence=NATIVE_GPU+NATIVE_NGX color=HDR10 edited_pixels="
+                << " sources=" << sources << " prepared_sources=" << prepared_sources
+                << " passes=2 evidence=NATIVE_GPU+NATIVE_NGX color=HDR10 edited_pixels="
                 << rgb_differences << " alpha_differences=" << alpha_differences << '\n';
       return 0;
     }

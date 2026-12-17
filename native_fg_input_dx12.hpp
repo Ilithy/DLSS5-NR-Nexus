@@ -156,11 +156,17 @@ struct Frame {
   bool Complete() const { return prepared && motion.texture && depth.texture && parameters; }
 };
 
+struct RenderGuides {
+  Image motion, depth;
+  float scale_x = 0.f, scale_y = 0.f;
+};
+
 struct Receipt {
   Lease lease;
   uint64_t epoch = 0, sequence = 0, token = 0;
   bool ready = false;
   Image hudless, ui, edited_hudless, edited_ui;
+  std::optional<RenderGuides> xefg_render_guides;
 
   bool Matches(uintptr_t frontend, uint64_t generation, uint64_t frame) const {
     return ready && lease.frontend == frontend && epoch == generation && frame == sequence

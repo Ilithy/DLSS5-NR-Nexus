@@ -1478,6 +1478,26 @@ inline void SubmitGameFgGuides(PresentStream& stream, ID3D12CommandQueue* queue,
   };
   if (accept_layer(packet->hudless)) out.hudless = std::move(packet->hudless);
   if (accept_layer(packet->ui)) out.ui = std::move(packet->ui);
+  // The existing normalized pair still belongs to NR. For XeFG, an exact
+  // undilated render-domain pair lets the SDK perform its own upsampling.
+  const bool full_render_pair = params.inverted && !params.jittered
+      && !frame.visible_x && !frame.visible_y && !motion.x && !motion.y && !depth.x && !depth.y
+      && motion.width == depth.width && motion.height == depth.height
+      && motion.width == motion_size.Width && motion.height == motion_size.Height
+      && depth.width == depth_size.Width && depth.height == depth_size.Height
+      && motion.width < frame.visible_width && motion.height < frame.visible_height
+      && uint64_t(motion.width) * frame.visible_height == uint64_t(motion.height) * frame.visible_width;
+  const bool typed_motion = motion_size.Format == DXGI_FORMAT_R16G16_FLOAT
+      || motion_size.Format == DXGI_FORMAT_R32G32_FLOAT;
+  const bool supported_depth = depth_size.Format == DXGI_FORMAT_R32_FLOAT
+      || depth_size.Format == DXGI_FORMAT_R32G8X24_TYPELESS;
+  const float render_scale_x = frame.motion_to_uv_x * motion.width;
+  const float render_scale_y = frame.motion_to_uv_y * motion.height;
+  if (full_render_pair && typed_motion && supported_depth
+      && std::isfinite(render_scale_x) && std::isfinite(render_scale_y)) {
+    out.xefg_render_guides = RenderGuides{
+        .motion = motion, .depth = depth, .scale_x = render_scale_x, .scale_y = render_scale_y};
+  }
   static std::atomic_bool logged = false;
   if (!logged.exchange(true)) {
     Log(reshade::log::level::info, "Native FG input: source=" + std::to_string(static_cast<uint32_t>(lease.source))
@@ -2878,6 +2898,10 @@ inline void PublishIndependentWindowFrame(uintptr_t frontend, uint64_t buffer_ge
       native.edited_hudless.MarkRead(read);
       native.edited_ui.MarkRead(read);
       native.ui.MarkRead(read);
+      if (native.xefg_render_guides) {
+        native.xefg_render_guides->motion.MarkRead(read);
+        native.xefg_render_guides->depth.MarkRead(read);
+      }
     }
     const auto prepared = std::exchange(entry->second.prepared_fg_motion, {});
     using MotionSource = temporal_backend::MotionSourceDx12;
@@ -3390,6 +3414,25 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
     inputs->depth.state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     inputs->motion_scale_x = static_cast<float>(color.Width);
     inputs->motion_scale_y = static_cast<float>(color.Height);
+    if (converted && !inputs->depth_map.Needed() && input.xefg_render_guides) {
+      const auto& render = *input.xefg_render_guides;
+      // Only the synchronous ingest reads these leased application tags.
+      // Keep the normalized producer fence and capture the raw pair on
+      // the application queue before the Intel context consumes its copy.
+      const auto resource = [](const native_fg_input::Image& guide) {
+        return standalone_xefg::Resource{.texture = guide.texture.Get(), .state = guide.state,
+                                         .extent = {guide.width, guide.height}};
+      };
+      inputs->motion = resource(render.motion);
+      inputs->depth = resource(render.depth);
+      inputs->motion_scale_x = render.scale_x;
+      inputs->motion_scale_y = render.scale_y;
+      static std::atomic_bool logged_render_guides = false;
+      if (!logged_render_guides.exchange(true)) {
+        Log(reshade::log::level::info, "Independent XeFG selected native render guides "
+            + std::to_string(render.motion.width) + "x" + std::to_string(render.motion.height));
+      }
+    }
     // Use the same owner as the game sleep hook. Editing the next engine in
     // the menu must not transfer a running window's low-latency token.
     if (converted && !sl_game::output_reflex.load(std::memory_order_acquire)

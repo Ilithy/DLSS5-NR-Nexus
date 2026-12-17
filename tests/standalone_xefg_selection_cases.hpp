@@ -293,8 +293,8 @@ bool Run(const Check& check) {
   constexpr Selection five{"5x Intel", 4, PacingMode::INTEL_SDK, PacingOwner::INTEL_SDK};
   constexpr Selection six{"6x Intel", 5, PacingMode::INTEL_SDK, PacingOwner::INTEL_SDK};
   Fixture higher;
-  const bool cold = higher.Initialize(five, handoff::OldCallbacks::CONFIGURED_GROUP, sdk::MAX_OUTPUT_INTERPOLATIONS);
-  const bool valid = cold && higher.Select(five) && higher.Select(six);
+  const bool cold = higher.Initialize(LEGACY, handoff::OldCallbacks::CONFIGURED_GROUP, sdk::MAX_OUTPUT_INTERPOLATIONS);
+  const bool valid = cold && higher.Select(LEGACY) && higher.Select(five) && higher.Select(six);
   check(valid, "Intel 5x to 6x keeps the same physical writer and delivers every requested phase");
   check(valid && higher.Select({"6x NVIDIA", 5, PacingMode::NVIDIA_DRIVER, PacingOwner::UNCONFIRMED})
             && higher.Select({"6x Preferred", 5, PacingMode::DRIVER_PREFERRED, PacingOwner::INTEL_SDK}),

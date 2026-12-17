@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "../temporal_fg_api.hpp"
+#include "../temporal_xefg_pacing_api.hpp"
 #include "standalone_xefg_direct.hpp"
 #include "software_flip_queue.hpp"
 #include "standalone_xefg_pacing_policy.hpp"
@@ -2112,8 +2113,8 @@ class SwapChain final : public IDXGISwapChain4 {
                                    && confirmed_batch.outputs >= 3;
       const bool confirmed_interpolation = high_multiplier && confirmed_position + 1 < confirmed_batch.outputs;
       const bool software_mode = timing_->UsesNexusSoftwarePacing();
-      const bool software_group = software_mode && high_multiplier &&
-          (confirmed_batch.outputs == 3 || confirmed_batch.outputs == 4);
+      const bool software_group = software_mode && high_multiplier
+          && confirmed_batch.outputs <= standalone_xefg::MAX_OUTPUT_INTERPOLATIONS + 1;
       const bool software_release = software_group && software_ && software_->Available() &&
           SoftwareFlipQueue::SupportsMode(item.interval, item.flags & ~DXGI_PRESENT_DO_NOT_WAIT) &&
           timing_->BeginRelease(confirmed_batch.generation);

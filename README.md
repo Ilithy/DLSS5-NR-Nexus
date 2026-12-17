@@ -44,15 +44,18 @@ The Witcher 3 — Velen · Crookback Bog
 <a id="en-features"></a>
 ### What makes Nexus different
 
-- **DLSS Neural Rendering (NR).** Tune lighting, colour and detail in compatible games. Apply NR before or after upscaling, or to the final game image. That last option can work in games without native temporal upscaling; optional optical flow estimates missing game motion. [Processing options](docs/USER_GUIDE.md#en-present)
-- **Layer NR effects and control where they apply.** Use up to four passes on supported paths. Choose the model and look separately for each pass, including A/B with a compatible runtime. Preserve detail in a chosen area with Foveated NR, or use masks to reduce the effect in distant or fast-moving areas. [Passes and stages](docs/USER_GUIDE.md#en-multipass) · [Region masks](docs/USER_GUIDE.md#en-region-mask)
-- **DLSS Super Resolution.** Replace supported FSR or XeSS upscaling with DLSS, or tune the game's native DLSS. Choose a model preset, set the render ratio per game quality mode or use one ratio for all modes, and check the actual input resolution and DLSS version. [Supported inputs and settings](docs/USER_GUIDE.md#en-unified-sr)
-- **Optical-flow DLAA.** Smooth edges at the game's output resolution without upscaling. Nexus estimates motion for compatible games without temporal upscaling or DLAA. [How to enable it](docs/USER_GUIDE.md#en-estimated-guides-and-fg)
-- **Frame generation, with or without built-in support.** Turn it on independently of NR. Choose NVIDIA DLSS MFG, Intel XeSS-FG, NVIDIA VFG or AMD FSR where supported.
-  - With **Nexus FG** input, NVIDIA DLSS MFG can add frame generation on compatible NVIDIA RTX systems in DX11 Bridge, DX12 and Vulkan. Choose the DLSS-G or XeSS-FG model; NVIDIA Streamline paces either.
-  - In compatible **DX12 games with built-in frame generation**, use the game's DLSS-G (Streamline 2), FSR FG, FSR 3.0 FG or XeSS-FG input and let Intel XeSS-FG or NVIDIA DLSS MFG generate the extra frames. [Inputs, engines and setup](docs/USER_GUIDE.md#en-frame-generation)
-- **Balance picture quality and performance.** Set the working resolution of each NR pass or, on compatible paths, let Nexus adjust it toward a target FPS. Press F11 to see FPS, NR GPU cost and whether frame generation is active. [Adaptive resolution](docs/USER_GUIDE.md#en-adaptive-resolution) · [Monitor](docs/USER_GUIDE.md#en-diagnostics)
-- **Save a look and reuse it in other games.** Start with Lite, Balanced or Max, save your settings to a custom slot or the shared library, and export them to share. [Profiles](docs/USER_GUIDE.md#en-presets)
+| Feature | What you can use it for |
+| --- | --- |
+| **DLSS Neural Rendering (NR)** | Tune lighting, colour and detail in compatible games. Apply NR before upscaling (**Render**), after it (**Upscaled**) or to the final image (**Present**). Present can work in games without native temporal upscaling; when game motion is missing, optional NVIDIA or AMD optical flow can estimate it. [Processing options](docs/USER_GUIDE.md#en-present) · [Compatibility](#en-compatibility) |
+| **Multi-pass NR and A/B models** | Set up to four passes on supported paths. Choose the model, look and result controls for each pass, or inherit settings from Pass 1. For example, use a Natural base and add a Cinematic second pass. A compatible NR runtime lets you mix A and B models. [Two-pass example](docs/USER_GUIDE.md#en-two-pass-example) |
+| **Local picture controls** | Use Foveated NR to preserve more detail in a chosen area. Region masks can soften the NR effect in distant or fast-moving areas. [Working resolution and Foveated NR](docs/USER_GUIDE.md#en-resolution) · [Region masks](docs/USER_GUIDE.md#en-region-mask) |
+| **DLSS Super Resolution** | Keep the original upscaler selected in the game and replace supported FSR or XeSS with DLSS, or adjust native DLSS. Choose a model preset, set a render ratio per game quality mode or use one ratio for all, and check the actual render size and DLSS version. [Supported inputs and settings](docs/USER_GUIDE.md#en-unified-sr) |
+| **Optical-flow DLAA** | Smooth edges at the game's output resolution without upscaling. On compatible paths, turn off other temporal upscalers or DLAA and let Nexus estimate motion. [How to enable it](docs/USER_GUIDE.md#en-estimated-guides-and-fg) |
+| **Frame generation: add it or replace the game's engine** | **Add frame generation with Nexus FG.** It can add frames to games without built-in frame generation, even with NR off. Choose compatible Intel XeSS-FG, NVIDIA VFG, AMD FSR or NVIDIA DLSS MFG. On compatible RTX systems, DLSS MFG works on DX11 Bridge, DX12 and Vulkan and lets you choose the DLSS-G or XeSS-FG model. Streamline paces either model.<br>**Replace built-in frame generation on DX12.** Keep the game's DLSS-G (Streamline 2), FSR FG, FSR 3.0 FG or XeSS-FG input and let Intel XeSS-FG or NVIDIA DLSS MFG generate the extra frames. The two multipliers do not stack, and you do not need optical flow estimation. [Inputs, engines and setup](docs/USER_GUIDE.md#en-frame-generation) |
+| **Working resolution per NR pass** | For example, run Pass 1 at 100% and Pass 2 at 67% to reduce the cost of the second pass without changing the game's render resolution. [Working resolution](docs/USER_GUIDE.md#en-resolution) · [x2 edit reuse (experimental, off by default)](docs/USER_GUIDE.md#en-edit-reuse) |
+| **Adaptive NR resolution and dynamic FG multiplier** | Set a target output FPS for compatible NR paths and let Nexus adjust working resolution. For independent Intel XeSS-FG or NVIDIA VFG, the dynamic multiplier can also use a target FPS to pick a multiplier. [Adaptive resolution](docs/USER_GUIDE.md#en-adaptive-resolution) · [Dynamic multiplier](docs/USER_GUIDE.md#en-frame-generation) |
+| **Performance monitor and GPU A/B** | Press **F11** to see FPS, NR GPU cost, per-pass information and frame generation status. Press **F8** to switch views. Use GPU A/B to compare the cost of the same pass at two different working resolutions. [Monitor](docs/USER_GUIDE.md#en-diagnostics) · [GPU A/B](docs/USER_GUIDE.md#en-gpu-ab) |
+| **Presets and a shared library** | Start with Lite, Balanced or Max. Save your setup in one of three custom slots per game, or use the shared library to apply it in other games and export it to share. [Profiles](docs/USER_GUIDE.md#en-presets) |
 
 <a id="en-interface"></a>
 
@@ -312,15 +315,18 @@ NR Nexus 通过 [ReShade](https://reshade.me/) 为兼容游戏提供 NVIDIA DLSS
 <a id="zh-features"></a>
 ### 核心特色
 
-- **DLSS 神经渲染（NR）。** 在兼容游戏中调整光影、色彩和细节。可以在超分前、超分后或最终游戏画面上处理。游戏没有原生时域超分时，也可以用最终画面处理；缺少游戏运动数据时，可开启光流估算。[处理位置与设置](docs/USER_GUIDE.md#zh-present)
-- **叠加画质效果，细调作用区域。** 兼容路径最多支持四层，每层可分别选模型和调整风格，兼容运行库可混用 A／B 模型。用「中心画质优先」可在选定区域保留更多细节，也可用遮罩减弱远处或快速移动区域的 NR 效果。[叠层与阶段](docs/USER_GUIDE.md#zh-multipass) · [区域遮罩](docs/USER_GUIDE.md#zh-region-mask)
-- **DLSS 超分。** 将支持的 FSR 或 XeSS 超分替换为 DLSS，也可调整游戏原生 DLSS。可选模型预设，按游戏画质档位分别设置渲染比例，或让各档共用一个比例，并查看实际渲染分辨率与 DLSS 版本。[支持范围与操作](docs/USER_GUIDE.md#zh-unified-sr)
-- **光流 DLAA。** 在游戏输出分辨率下平滑边缘，不做超分。对于未开启时域超分或 DLAA 的兼容游戏，Nexus 可估算运动来进行抗锯齿。[开启方法](docs/USER_GUIDE.md#zh-estimated-guides-and-fg)
-- **添加补帧，也能换掉游戏自带的补帧引擎。** 关掉 NR 也能补帧，可按兼容性选择 NVIDIA DLSS MFG、Intel XeSS-FG、NVIDIA VFG 或 AMD FSR。
-  - 使用 **Nexus FG** 输入时，NVIDIA DLSS MFG 可在兼容的 NVIDIA RTX 电脑上为 DX11 Bridge、DX12 和 Vulkan 游戏添加补帧。可选 DLSS-G 或 XeSS-FG 模型，均由 NVIDIA Streamline 排帧。
-  - 对于**自带补帧的兼容 DX12 游戏**，可保留游戏的 DLSS-G（Streamline 2）、FSR FG、FSR 3.0 FG 或 XeSS-FG 输入，改由 Intel XeSS-FG 或 NVIDIA DLSS MFG 生成插帧。[输入、引擎与设置](docs/USER_GUIDE.md#zh-frame-generation)
-- **平衡画质与帧率。** 可分别设置各层 NR 的工作分辨率；在兼容路径上，也可设定目标帧率，由 Nexus 自动调整 NR 分辨率。按 F11 查看帧率、NR 的 GPU 开销和补帧状态。[自适应分辨率](docs/USER_GUIDE.md#zh-adaptive-resolution) · [监视器](docs/USER_GUIDE.md#zh-diagnostics)
-- **保存方案，换游戏也能复用。** 可从轻量、均衡或极致方案出发，将调好的设置保存到自定义槽或共享方案库，也能导出分享。[方案管理](docs/USER_GUIDE.md#zh-presets)
+| 能力 | 玩家用途 |
+| --- | --- |
+| **DLSS 神经渲染（NR）** | 在兼容游戏中调整光影、色彩和细节。可在超分前（**Render**）、超分后（**Upscaled**）或最终画面（**Present**）处理。没有原生时域超分的游戏也可尝试 Present；缺少游戏运动数据时，可用 NVIDIA 或 AMD 光流估算。[处理位置与设置](docs/USER_GUIDE.md#zh-present) · [兼容性](#zh-compatibility) |
+| **NR 叠层与 A／B 模型** | 兼容路径最多支持四层。每层可独立选择模型、外观和结果调整，也可沿用第 1 层设置。例如，先用自然风格打底，再叠一层电影风格。兼容的 NR 运行库可混用 A／B 模型。[两层示例](docs/USER_GUIDE.md#zh-two-pass-example) |
+| **局部画质控制** | 用「中心画质优先」在选定区域保留更多细节，也可用区域遮罩减弱远处或快速移动区域的 NR 效果。[工作分辨率与中心画质优先](docs/USER_GUIDE.md#zh-resolution) · [区域遮罩](docs/USER_GUIDE.md#zh-region-mask) |
+| **DLSS 超分** | 游戏内保留原超分选项，可将支持的 FSR 或 XeSS 超分换成 DLSS，也可调整原生 DLSS。可选模型预设，按游戏画质档位分别设置渲染比例，或让各档共用一个比例，并查看实际渲染分辨率与 DLSS 版本。[支持范围与操作](docs/USER_GUIDE.md#zh-unified-sr) |
+| **光流 DLAA** | 在游戏输出分辨率下平滑边缘，不做超分。在兼容路径上关闭其他时域超分或 DLAA，再由 Nexus 估算运动进行抗锯齿。[开启方法](docs/USER_GUIDE.md#zh-estimated-guides-and-fg) |
+| **补帧：为游戏添加，或替换原有引擎** | **用 Nexus FG 添加补帧。** 游戏没有自带补帧也能用，且可以单独开启，不用开 NR。可按兼容性选择 Intel XeSS-FG、NVIDIA VFG、AMD FSR 或 NVIDIA DLSS MFG。兼容 RTX 电脑上的 DLSS MFG 支持 DX11 Bridge、DX12 和 Vulkan，可选 DLSS-G 或 XeSS-FG 模型，均由 Streamline 排帧。<br>**替换 DX12 游戏的原生补帧。** 沿用游戏的 DLSS-G（Streamline 2）、FSR FG、FSR 3.0 FG 或 XeSS-FG 输入，改由 Intel XeSS-FG 或 NVIDIA DLSS MFG 插帧。两套补帧不会叠加，无需开启光流估算。[输入、引擎与设置](docs/USER_GUIDE.md#zh-frame-generation) |
+| **逐层调整 NR 工作分辨率** | 例如第 1 层保持 100%，第 2 层设为 67%，减少第二层的开销，不改变游戏自身的渲染分辨率。[工作分辨率](docs/USER_GUIDE.md#zh-resolution) · [隔帧复用（实验，默认关）](docs/USER_GUIDE.md#zh-edit-reuse) |
+| **NR 自适应分辨率和补帧动态倍率** | 在兼容路径上，设定目标输出帧率后可自动调整 NR 工作分辨率。独立 Intel XeSS-FG 或 NVIDIA VFG 也可按目标帧率自动选择补帧倍率。[自适应分辨率](docs/USER_GUIDE.md#zh-adaptive-resolution) · [动态倍率](docs/USER_GUIDE.md#zh-frame-generation) |
+| **性能监视和 GPU A/B** | 按 **F11** 查看帧率、NR GPU 开销、逐层信息和补帧状态，按 **F8** 切换视图。用 GPU A/B 比较同一层在两种工作分辨率下的开销。[监视器](docs/USER_GUIDE.md#zh-diagnostics) · [GPU A/B](docs/USER_GUIDE.md#zh-gpu-ab) |
+| **预设与共享方案库** | 可从轻量、均衡或极致起步。每个游戏有三个自定义槽；也可将方案存入共享方案库，在其他游戏直接应用，或导出分享。[方案管理](docs/USER_GUIDE.md#zh-presets) |
 
 <a id="zh-interface"></a>
 

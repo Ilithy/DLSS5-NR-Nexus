@@ -1011,7 +1011,9 @@ struct PresentStream {
   // the first that did not).
   uint64_t nr_presents = 0;
   uint64_t native_route_id = 0;
-  reshade::api::command_queue* game_mfg_present_queue = nullptr;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  uintptr_t last_sdk_output_queue = 0;
+#endif
   const void* native_output_identity = nullptr;
   const NVSDK_NGX_Handle* native_fg_handle = nullptr;
   uint64_t native_options_revision = 0;
@@ -7405,7 +7407,8 @@ inline void RunPresentPath(
     reshade::api::command_queue* queue, reshade::api::swapchain* swapchain,
     bool auto_fallback = false, OrdinaryPresentColorTurn color_turn = OrdinaryPresentColorTurn::PRESENT,
     bool* late_gap_named = nullptr, Dx11PreEffectsFallback* dx11_pre_effects = nullptr,
-    uint64_t late_bridge_guide_serial = 0, uint8_t* borrowed_passes = nullptr) {
+    uint64_t late_bridge_guide_serial = 0, uint8_t* borrowed_passes = nullptr,
+    ID3D12CommandQueue* game_mfg_queue = nullptr) {
   const bool borrowed_mfg = (color_turn == OrdinaryPresentColorTurn::GAME_MFG_BEFORE_PRESENT);
   const bool late_bridge = (color_turn == OrdinaryPresentColorTurn::PRE_OVERLAY);
   const bool deferred = late_bridge || color_turn == OrdinaryPresentColorTurn::SDK_FORWARD;
@@ -7417,6 +7420,11 @@ inline void RunPresentPath(
   const auto* off_turn = fg::xefg::CurrentOrdinaryOffPresent();
   auto* const api_device = (swapchain != nullptr ? swapchain->get_device() : nullptr);
   const bool d3d12_output = api_device != nullptr && api_device->get_api() == reshade::api::device_api::d3d12;
+  if (borrowed_mfg && (!d3d12_output || game_mfg_queue == nullptr)) return;
+  const auto d3d12_queue = [&] {
+    return borrowed_mfg ? game_mfg_queue : reinterpret_cast<ID3D12CommandQueue*>(queue->get_native());
+  };
+  const bool has_queue = queue != nullptr || borrowed_mfg;
   const auto owner_attempt = (d3d12_output ? monitor_attempt : fg::xefg::OrdinaryPresentAttempt{});
   auto swapchain_identity = (swapchain != nullptr ? static_cast<uintptr_t>(swapchain->get_native()) : 0);
   auto backbuffer_identity = static_cast<uintptr_t>(backbuffer.handle);
@@ -7547,7 +7555,7 @@ inline void RunPresentPath(
     }
     return;
   }
-  if ((mixed || observes_source_delivery) && queue != nullptr && swapchain != nullptr && swapchain->get_device() != nullptr
+  if ((mixed || observes_source_delivery) && has_queue && swapchain != nullptr && swapchain->get_device() != nullptr
       && swapchain->get_device()->get_api() == reshade::api::device_api::d3d12) {
     RuntimeLock lock(runtime_mutex);
     auto& stream = present_streams[swapchain];
@@ -7561,7 +7569,7 @@ inline void RunPresentPath(
       }
     }
     if (buffers.size() != count || std::ranges::find(buffers, nullptr) != buffers.end()) buffers.clear();
-    auto* native_queue = reinterpret_cast<ID3D12CommandQueue*>(queue->get_native());
+    auto* native_queue = d3d12_queue();
     const void* identity = renodx::utils::directx::NativeIdentity(native_queue);
     renodx::utils::directx::NativeFromReShadeProxy(&native_queue);
     if (stream.mixed_buffers != buffers || stream.mixed_queue != identity) {
@@ -7620,10 +7628,10 @@ inline void RunPresentPath(
       InvalidatePresentBaseFrames(&stream->second);
     }
   }
-  if (adaptive_source_delivery && queue != nullptr && swapchain != nullptr && swapchain->get_device() != nullptr
+  if (adaptive_source_delivery && has_queue && swapchain != nullptr && swapchain->get_device() != nullptr
       && swapchain->get_device()->get_api() == reshade::api::device_api::d3d12) {
     RuntimeLock lock(runtime_mutex);
-    auto* native_queue = reinterpret_cast<ID3D12CommandQueue*>(queue->get_native());
+    auto* native_queue = d3d12_queue();
     renodx::utils::directx::NativeFromReShadeProxy(&native_queue);
     if (const auto stream = present_streams.find(swapchain); stream != present_streams.end()) {
       const auto backbuffer = swapchain->get_current_back_buffer();
@@ -7658,7 +7666,7 @@ inline void RunPresentPath(
     }
     return;
   }
-  if (queue == nullptr || swapchain == nullptr) return;
+  if (!has_queue || swapchain == nullptr) return;
   present_served_ns.store(SteadyNowNs(), std::memory_order_relaxed);
   present_unpresented_evaluates.store(0, std::memory_order_relaxed);
   if (api_device == nullptr) return;
@@ -7902,7 +7910,11 @@ inline void RunPresentPath(
     auto& stream = present_streams[swapchain];
     update_output(stream);
     stream.native_output_identity = reinterpret_cast<const void*>(swapchain_identity);
-    stream.game_mfg_present_queue = queue;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (temporal_backend::xefg_stage_timing::Enabled() && d3d12_output) {
+      stream.last_sdk_output_queue = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(d3d12_queue()));
+    }
+#endif
     if (stream.native_route_id == 0) {
       stream.native_route_id = ++native_route_serial;
     }
@@ -8012,7 +8024,7 @@ inline void RunPresentPath(
   };
   if (mixed) {
     if (!d3d11 && ngx_turn->owns()) {
-      auto* native_queue = reinterpret_cast<ID3D12CommandQueue*>(queue->get_native());
+      auto* native_queue = d3d12_queue();
       renodx::utils::directx::NativeFromReShadeProxy(&native_queue);
       RunMixedPresent(native_queue, queue, stream, back, target);
     } else {
@@ -8060,7 +8072,7 @@ inline void RunPresentPath(
         const ID3D12Fence* own_fence = nullptr;
         {
           std::shared_lock map(queue_completion_mutex);
-          const auto found = queue_completions.find(reinterpret_cast<ID3D12CommandQueue*>(queue->get_native()));
+          const auto found = queue_completions.find(d3d12_queue());
           if (found != queue_completions.end()) {
             own_fence = found->second.fence;
           }
@@ -8323,13 +8335,13 @@ inline void RunPresentPath(
   // tokens on any other queue's fence must already be complete (Cross-queue
   // captures above).  A queue the tracker has not seen submit yet has no
   // fence, so every token is another queue's.
-  auto* native_queue = reinterpret_cast<ID3D12CommandQueue*>(queue->get_native());
+  auto* native_queue = d3d12_queue();
   ClaimedPresentFrame identified;
   // The proof is consumed once, including when Optional cannot use the x2
   // history but can still process this new source on its normal path.
   if (!d3d11 && ordinary_base_frames) {
     renodx::utils::directx::NativeFromReShadeProxy(&native_queue);
-    queue->flush_immediate_command_list();
+    if (queue != nullptr) queue->flush_immediate_command_list();
     identified = IdentifyPresentBaseFrame(native_queue, &stream, back, target);
     if (WantsPresentBaseFrames() && !screenshot::WantsFinalPresent()) {
       const auto& source = stream.temporal_source.pair.current;
@@ -8931,28 +8943,47 @@ inline void RunPresentPath(
 }
 
 struct BorrowedGameMfgPresent {
-  reshade::api::command_queue* queue = nullptr;
+  ID3D12CommandQueue* application_queue = nullptr;
   reshade::api::swapchain* swapchain = nullptr;
   reshade::api::color_space space = reshade::api::color_space::unknown;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  uintptr_t sdk_output_queue = 0;
+#endif
 
-  explicit operator bool() const noexcept { return queue != nullptr && swapchain != nullptr; }
+  explicit operator bool() const noexcept { return application_queue != nullptr && swapchain != nullptr; }
 };
 
-inline BorrowedGameMfgPresent FindBorrowedGameMfgPresent(const output_framerate::OutputIdentity& output, uintptr_t backbuffer) {
+inline BorrowedGameMfgPresent FindBorrowedGameMfgPresent(const output_framerate::OutputIdentity& output,
+    uintptr_t backbuffer, ID3D12CommandQueue* application_queue) {
   RuntimeLock lock(runtime_mutex);
   const auto found = present_streams.find(reinterpret_cast<void*>(output.swapchain));
-  if (found == present_streams.end() || found->second.output != output || found->second.game_mfg_present_queue == nullptr) return {};
+  if (found == present_streams.end() || found->second.output != output || application_queue == nullptr) return {};
   auto* swapchain = reinterpret_cast<reshade::api::swapchain*>(output.swapchain);
   const auto color = swapchain->get_current_back_buffer();
   if (reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(reinterpret_cast<IUnknown*>(color.handle)))
       != backbuffer) return {};
-  return {found->second.game_mfg_present_queue, swapchain, swapchain->get_color_space()};
+  return {application_queue, swapchain, swapchain->get_color_space(),
+#if defined(NR_NEXUS_DEV_CONTROL)
+      found->second.last_sdk_output_queue,
+#endif
+  };
 }
 
 inline uint8_t WriteBorrowedGameMfgPresent(const BorrowedGameMfgPresent& present) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+  namespace trace = temporal_backend::xefg_stage_timing;
+  if (trace::Enabled()) {
+    TraceLoggingWrite(trace::Provider(), "BorrowedGameMfgQueues", TraceLoggingLevel(5),
+        TraceLoggingUInt64(reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(present.application_queue)),
+                           "ApplicationQueue"),
+        TraceLoggingUInt64(present.sdk_output_queue, "ObservedSdkOutputQueue"));
+  }
+#endif
+  // This is the application's pre-SDK render turn. The last ReShade SDK
+  // output callback may belong to a different physical display queue.
   uint8_t passes = 0;
-  RunPresentPath(present.queue, present.swapchain, false, OrdinaryPresentColorTurn::GAME_MFG_BEFORE_PRESENT,
-                 nullptr, nullptr, 0, &passes);
+  RunPresentPath(nullptr, present.swapchain, false, OrdinaryPresentColorTurn::GAME_MFG_BEFORE_PRESENT,
+                 nullptr, nullptr, 0, &passes, present.application_queue);
   return passes;
 }
 

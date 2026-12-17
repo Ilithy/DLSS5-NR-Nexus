@@ -246,7 +246,7 @@ inline bool Begin(const fg::native_options::GameMfgSource& source, UINT flags) n
         || !InstallQueueCompletionHooks(owner->queue.Get())
         || !guides->motion.Ready(owner->queue.Get(), device.Get()) || !guides->depth.Ready(owner->queue.Get(), device.Get())) return false;
     NR_BORROWED_PHASE("present_nr_endpoint_not_current");
-    const auto host = FindBorrowedGameMfgPresent(source.output, source.backbuffer);
+    const auto host = FindBorrowedGameMfgPresent(source.output, source.backbuffer, owner->queue.Get());
     if (!host) return false;
     const auto color_space = (host.space == reshade::api::color_space::hdr10_pq ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
         : host.space == reshade::api::color_space::scrgb ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709

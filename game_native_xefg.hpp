@@ -471,7 +471,8 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
 #endif
     const auto snapshot = [&](ID3D12Resource* source, D3D12_RESOURCE_STATES source_state, size_t destination,
                               bool depth_plane = false) {
-      return CopyInput(list,s.device.Get(),source,source_state,&target.owned[destination],depth_plane
+      // WRL's operator& clears the owned image when converted to ComPtr*.
+      return CopyInput(list,s.device.Get(),source,source_state,std::addressof(target.owned[destination]),depth_plane
 #if defined(NR_NEXUS_DEV_CONTROL)
                        , (timing.begin ? &timing.snapshot_cpu : nullptr)
 #endif

@@ -1493,7 +1493,10 @@ inline void SubmitGameFgGuides(PresentStream& stream, ID3D12CommandQueue* queue,
       || depth_size.Format == DXGI_FORMAT_R32G8X24_TYPELESS;
   const float render_scale_x = frame.motion_to_uv_x * motion.width;
   const float render_scale_y = frame.motion_to_uv_y * motion.height;
+  // The adapter admits positive scale factors. Keep signed-axis protocols
+  // on the canonical conversion that applies their signs to the vectors.
   if (full_render_pair && typed_motion && supported_depth
+      && render_scale_x > 0.f && render_scale_y > 0.f
       && std::isfinite(render_scale_x) && std::isfinite(render_scale_y)) {
     out.xefg_render_guides = RenderGuides{
         .motion = motion, .depth = depth, .scale_x = render_scale_x, .scale_y = render_scale_y};

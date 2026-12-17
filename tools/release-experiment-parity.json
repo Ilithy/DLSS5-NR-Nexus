@@ -686,7 +686,7 @@
         ["temporal/standalone_xefg_present_adapter.hpp", "account_accepted(AcceptedGroupReservation(native), entered, native.physical)"],
         ["temporal/standalone_xefg_present_adapter.hpp", "SelectSourceSettings(owner, settings)"],
         ["temporal/standalone_xefg_dynamic.hpp", "dynamic_fg::Evidence::PHYSICAL"],
-        ["temporal_xefg_pacing_api.hpp", "interpolations >= 2 && interpolations <= MAX_OUTPUT_INTERPOLATIONS"],
+        ["temporal_xefg_pacing_api.hpp", "outputs >= 3 && outputs <= MAX_OUTPUT_INTERPOLATIONS + 1"],
         ["temporal/standalone_xefg_present_adapter.hpp", "owner.handoff->compatible_interpolations + 1"],
         ["temporal/standalone_xefg_present_adapter.hpp", "runtime = sdk::Runtime::Load(options.paths, InitialCompatibilityCapacity("],
         ["temporal/standalone_xefg_present_adapter.hpp", "runtime = sdk::Runtime::Load(options->paths, capacity)"],

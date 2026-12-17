@@ -4,6 +4,7 @@
  */
 #pragma once
 
+#include "../temporal_xefg_pacing_api.hpp"
 #include "standalone_xefg_physical_group.hpp"
 
 #include <algorithm>
@@ -210,6 +211,7 @@ class SoftwareFlipQueue {
   Decision BeforePresent(const Image& image) noexcept {
     const bool first = image.position == 0;
     const bool mode = SupportsMode(image.sync, image.flags);
+    const bool supported_count = standalone_xefg::SupportsSoftwarePacedOutputCount(image.outputs);
     UINT buffers = 0, latency = 0;
     if (first && chain_ && mode) {
       DXGI_SWAP_CHAIN_DESC1 desc{};
@@ -220,7 +222,7 @@ class SoftwareFlipQueue {
         written_latency_ = 0;
       }
       const auto needed = image.outputs - 1;
-      if (mode && CanPace() && !external_latency_ && (image.outputs == 3 || image.outputs == 4) &&
+      if (CanPace() && !external_latency_ && supported_count &&
           image.source && buffers >= needed && latency && latency < needed) {
         if (chain_->SetMaximumFrameLatency(needed) == S_OK) {
           if (!written_latency_) original_latency_ = latency;
@@ -253,7 +255,7 @@ class SoftwareFlipQueue {
       return Decision{.serial = serial_.load(), .bypass = reason,
                       .handoff = (first ? now : 0), .interval = last_interval_};
     };
-    if (!mode || !image.source || (image.outputs != 3 && image.outputs != 4)) {
+    if (!mode || !image.source || !supported_count) {
       return bypass(Bypass::PRESENT_MODE);
     }
     if (!usable_ || !image.copy || failed_ || stop_) return bypass(Bypass::UNAVAILABLE);
@@ -351,7 +353,7 @@ class SoftwareFlipQueue {
     return pending >= latency_ ? latest : 0;
   }
   void PresentAccepted(const Image& image, const Decision& decision, int64_t entry, int64_t returned,
-                       bool reanchor) noexcept {
+                       bool reanchor, bool serial_timed = false) noexcept {
     std::lock_guard lock(mutex_);
     const bool current = image.epoch == last_epoch_ && image.generation == last_generation_;
     if (current && image.source && image.physical != nullptr && decision.gate != 0) {
@@ -359,9 +361,10 @@ class SoftwareFlipQueue {
     }
     if (current && image.source && image.position + 1 < image.outputs) {
       if (!decision.gate && (!decision.serial || decision.serial == serial_.load())) {
-        // A physical bypass can succeed without ever calling BeforePresent.
+        // A small chain can use a serial timer instead of a queue gate.
+        // The timed wait on this exact accepted I is the pacing receipt.
         if (image.sequence > owner_sequence_) SelectOwnerScope(image);
-        PublishOutcome(image, GateOutcome::BYPASSED);
+        PublishOutcome(image, serial_timed ? GateOutcome::PACED : GateOutcome::BYPASSED);
       } else {
         auto& proof = gates_[decision.gate % gates_.size()];
         if (decision.serial == serial_.load() && proof.gate == decision.gate && proof.sequence == image.sequence) {

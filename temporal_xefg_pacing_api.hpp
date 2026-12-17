@@ -25,8 +25,12 @@ enum class PacingAttempt : uint8_t {
   DRIVER_CONFIRMED,
 };
 
+constexpr bool SupportsSoftwarePacedOutputCount(uint32_t outputs) noexcept {
+  return outputs >= 3 && outputs <= MAX_OUTPUT_INTERPOLATIONS + 1;
+}
+
 constexpr bool RequestsNexusSoftwarePacing(PacingMode mode, uint32_t interpolations) noexcept {
-  return mode == PacingMode::NEXUS_SOFTWARE && interpolations >= 2 && interpolations <= MAX_OUTPUT_INTERPOLATIONS;
+  return mode == PacingMode::NEXUS_SOFTWARE && SupportsSoftwarePacedOutputCount(interpolations + 1);
 }
 
 constexpr PacingAdmission ResolvePacingAdmission(PacingMode mode, uint32_t interpolations) noexcept {

@@ -58,7 +58,7 @@ struct Fixture : handoff::Fixture {
 
     const DXGI_SWAP_CHAIN_DESC1 description{
         .Width = 32, .Height = 32, .Format = DXGI_FORMAT_R8G8B8A8_UNORM, .SampleDesc = {1, 0},
-        .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT, .BufferCount = 3,
+        .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT, .BufferCount = fixture.queue_capacity,
         .SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD, .Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT};
     constexpr D3D12_COMMAND_QUEUE_DESC direct{.Type = D3D12_COMMAND_LIST_TYPE_DIRECT};
     if (FAILED(fixture.InitializeFixture(description))
@@ -85,7 +85,7 @@ struct Fixture : handoff::Fixture {
       auto& state = static_cast<Fixture&>(handoff::Fixture::Get(object));
       ++state.latency_reads;
       if (!state.physical_capacity_known.load()) return DXGI_ERROR_UNSUPPORTED;
-      *latency = 3;
+      *latency = state.queue_capacity;
       return S_OK;
     });
     fixture.proxy.Set(20, +[](handoff::cases::Mock::Com* object, HWND* window) -> HRESULT {
@@ -243,6 +243,7 @@ struct Fixture : handoff::Fixture {
   std::atomic<DWORD> first_interpolation_thread{0};
   std::atomic_uint32_t latency_reads{0};
   std::atomic_bool physical_capacity_known{true};
+  UINT queue_capacity = 3;
   bool expect_software_cold = false;
   decltype(sdk::Runtime::xefgSwapChainD3D12InitFromSwapChainDesc) mock_init = nullptr;
   ComPtr<ID3D12CommandQueue> native_producer;
@@ -519,6 +520,7 @@ void RunSoftware(const Check& check) {
   }
   {
     Fixture fixture;
+    fixture.queue_capacity = sdk::MAX_OUTPUT_INTERPOLATIONS + 1;
     const bool started = fixture.Initialize(software_5, handoff::OldCallbacks::CONFIGURED_GROUP, sdk::MAX_OUTPUT_INTERPOLATIONS)
         && fixture.Select(software_5);
     check(started && fixture.Select(software_6) && fixture.Select(software_5),

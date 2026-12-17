@@ -2114,7 +2114,7 @@ class SwapChain final : public IDXGISwapChain4 {
       const bool confirmed_interpolation = high_multiplier && confirmed_position + 1 < confirmed_batch.outputs;
       const bool software_mode = timing_->UsesNexusSoftwarePacing();
       const bool software_group = software_mode && high_multiplier
-          && confirmed_batch.outputs <= standalone_xefg::MAX_OUTPUT_INTERPOLATIONS + 1;
+          && standalone_xefg::SupportsSoftwarePacedOutputCount(confirmed_batch.outputs);
       const bool software_release = software_group && software_ && software_->Available() &&
           SoftwareFlipQueue::SupportsMode(item.interval, item.flags & ~DXGI_PRESENT_DO_NOT_WAIT) &&
           timing_->BeginRelease(confirmed_batch.generation);
@@ -2413,7 +2413,7 @@ class SwapChain final : public IDXGISwapChain4 {
           last_software_accept = returned;
           last_software_generation = image.generation;
         }
-        software_->PresentAccepted(image, decision, entry, returned, backpressured || serial_ready);
+        software_->PresentAccepted(image, decision, entry, returned, backpressured || serial_ready, serial_timed);
       } else if (software_group && confirmed_interpolation && result == S_OK) {
         timing_->RecordPacingOwner(confirmation.pacing_epoch, PacingOwner::UNCONFIRMED);
       }

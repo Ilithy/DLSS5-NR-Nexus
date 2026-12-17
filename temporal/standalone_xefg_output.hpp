@@ -42,6 +42,8 @@
 namespace renodx::addons::dlss5::temporal_backend::standalone_xefg_output {
 using Microsoft::WRL::ComPtr;
 
+inline constexpr auto OUTPUT_OWNER_PROGRESS_BUDGET = std::chrono::milliseconds(50);
+
 inline constexpr GUID PROXY_LIFETIME_DATA{0x7d4deb69, 0xc8f7, 0x40e7, {0x86, 0x0d, 0xe2, 0xe1, 0x98, 0x57, 0x38, 0x03}};
 
 inline int64_t OutputQpc() noexcept {
@@ -676,7 +678,7 @@ class SwapChain final : public IDXGISwapChain4 {
     const auto finished = [this] { return pending_ == 0 && recovered_bases_.empty() && !presenting_; };
     // Only this host's already admitted B can be in flight. The blocking
     // caller has not admitted its next B, and no FG retirement lock is held.
-    const auto settled = work_changed_.wait_for(work, std::chrono::milliseconds(50), [&] {
+    const auto settled = work_changed_.wait_for(work, OUTPUT_OWNER_PROGRESS_BUDGET, [&] {
       return finished() || stopping_ || FAILED(Failure()) || sequence_ != expected_outputs;
     });
     return settled && !stopping_ && SUCCEEDED(Failure()) && finished() && sequence_ == expected_outputs
@@ -1031,10 +1033,22 @@ class SwapChain final : public IDXGISwapChain4 {
       // receiver while the SDK's output thread delivers the rest. Its tail and
       // snapshot room can advance without another application Present.
       const auto wait_begin = OutputQpc();
+      auto budget = std::chrono::nanoseconds(SoftwareFlipQueue::STALL_NS);
+      if (sequence_ < confirmed) {
+        budget = OUTPUT_OWNER_PROGRESS_BUDGET;
+        if (confirmation_count_ != 0) {
+          const auto last = (confirmation_head_ + confirmation_count_ - 1) % confirmations_.size();
+          const auto period = standalone_xefg::sdk_direct::internal::ToNs(confirmations_[last].batch.period);
+          if (period > 0) {
+            budget = (std::min)(budget, std::chrono::nanoseconds(period));
+          }
+        }
+      }
       staged_.WatchSnapshotRoom(outputs, &work_mutex_, &work_changed_);
-      const auto ready = work_changed_.wait_for(lock, std::chrono::nanoseconds(SoftwareFlipQueue::STALL_NS), [&] {
+      const auto ready = work_changed_.wait_for(lock, budget, [&] {
         return !usable() || sequence_ > confirmed
-            || (sequence_ == confirmed && staged_.SnapshotWritable(outputs));
+            || (sequence_ == confirmed && staged_.SnapshotWritable(outputs))
+            || (sequence_ < confirmed && pending_ == 0 && !presenting_);
       });
       staged_.WatchSnapshotRoom(0);
       if (!ready || !usable() || sequence_ != confirmed) return unavailable("software-drain");

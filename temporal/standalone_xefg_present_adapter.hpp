@@ -1189,7 +1189,7 @@ inline bool SelectBase(void* context, const sdk::Settings& settings, UINT flags 
     const bool changes_route_request = requested.interpolations != current.requested.interpolations
         || requested.pacing_mode != current.requested.pacing_mode;
     const bool may_wait_for_tail = (flags & DXGI_PRESENT_DO_NOT_WAIT) == 0
-        && (!handoff.setup.managed_dx11_bridge || !changes_route_request);
+        && (!changes_route_request || (!handoff.setup.managed_dx11_bridge && !owner.window->UsesNexusSoftwareOutput()));
     const auto wait_for_tail_at_interpolations = (may_wait_for_tail ? requested.interpolations : 0);
     if (owner.next_present_id != 0 && !owner.window->NeedsBaseHandoff(true, wait_for_tail_at_interpolations)) {
       const auto& runtime = *handoff.setup.runtime;

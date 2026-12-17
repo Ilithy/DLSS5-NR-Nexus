@@ -3784,12 +3784,18 @@ int RunNativeNgx(const char* project_id_path, bool hot_toggle = false,
     Check(cache_route == "inline" || cache_route == "xefg-record" || cache_route == "render",
           "known NR cache recording route");
     const bool render_cache_test = cache_route == "render";
-    const bool xefg_cache_test = cache_test && cache_route == "xefg-record";
+    const auto* probe_queue = (cost ? std::getenv("NR_NEXUS_TEST_NR_COST_QUEUE") : nullptr);
+    const std::string_view probe = (probe_queue != nullptr ? probe_queue : "");
+    Check(probe.empty() || probe == "compute" || probe == "present-compute" || probe == "present-direct",
+          "known NR cost queue");
+    const bool present_queue_probe = probe.starts_with("present-");
+    const bool on_compute_queue = probe == "compute" || probe == "present-compute";
+    const bool xefg_cache_test = (cache_test && cache_route == "xefg-record") || present_queue_probe;
     const char* cache_format_environment = (cache_test ? std::getenv("NR_NEXUS_TEST_NR_CACHE_FORMAT") : nullptr);
     const std::string cache_format = (cache_cost ? "scrgb"
         : (cache_format_environment != nullptr ? cache_format_environment : "scrgb"));
     Check(cache_format == "scrgb" || cache_format == "pq", "known NR cache source format");
-    const bool pq_cache_test = cache_test && cache_format == "pq";
+    const bool pq_cache_test = (cache_test && cache_format == "pq") || present_queue_probe;
     Check(!pq_cache_test || xefg_cache_test, "PQ cache input requires the production XeFG Record route");
     native_cache_pq = pq_cache_test;
     // Resize reuses public SDK initialization and the real SR owner, without
@@ -3816,10 +3822,8 @@ int RunNativeNgx(const char* project_id_path, bool hot_toggle = false,
     }
     reshade::internal::get_reshade_module_handle(GetModuleHandleW(nullptr));
     addon::addon_module = GetModuleHandleW(nullptr);
-    const auto* probe_queue = (cost ? std::getenv("NR_NEXUS_TEST_NR_COST_QUEUE") : nullptr);
-    Check(probe_queue == nullptr || std::strcmp(probe_queue, "compute") == 0, "known NR cost queue");
     Gpu gpu(true, 8, 8, &D3D12CreateDevice,
-            (probe_queue != nullptr ? D3D12_COMMAND_LIST_TYPE_COMPUTE : D3D12_COMMAND_LIST_TYPE_DIRECT));
+            (on_compute_queue ? D3D12_COMMAND_LIST_TYPE_COMPUTE : D3D12_COMMAND_LIST_TYPE_DIRECT));
     const UINT width = (cost || cache_cost || preparation_cost ? 3840 : (resize_test ? 1920 : 960));
     const UINT height = (cost || cache_cost || preparation_cost ? 2160 : (resize_test ? 1080 : 540));
     const UINT render_width = (cache_cost || preparation_cost ? 2560 : (motion_test ? (resize_test ? 1280 : 640) : width));
@@ -4233,6 +4237,46 @@ int RunNativeNgx(const char* project_id_path, bool hot_toggle = false,
       gpu.Transition(output.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
                      D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     };
+    if (present_queue_probe) {
+      Check(cost_mode == "off", "queue probe uses the unmasked two-Pass Present chain");
+      addon::stack_passes = 2;
+      addon::pass_stage[0] = 0u;
+      constexpr uint32_t sources = 6;
+      auto transfer = gpu.CreateTextureTransfer(cache_color);
+      for (uint32_t frame = 0; frame < sources; ++frame) {
+        native_runtime_results.clear();
+        parameters.Set(NVSDK_NGX_Parameter_Reset, frame == 0 ? 1 : 0);
+        restore_cost_inputs();
+        const auto record = record_xefg();
+        std::cout << "Present queue probe frame=" << frame << " ready=" << record
+                  << " evaluates=" << native_runtime_results.size() << '\n';
+        Check(record && native_runtime_results.size() == 2
+                  && std::ranges::all_of(native_runtime_results, [](auto result) { return NVSDK_NGX_SUCCEED(result); }),
+              "Present queue probe completes exactly two true NGX calls per source");
+        gpu.Transition(cache_color, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        gpu.RecordTextureReadback(cache_color, transfer);
+        gpu.Transition(cache_color, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        gpu.Submit();
+        Check(gpu.fence->GetCompletedValue() >= gpu.serial && SUCCEEDED(gpu.device->GetDeviceRemovedReason()),
+              "Present queue probe output retires on a healthy queue");
+      }
+      const auto pixels = gpu.ReadTexture(transfer);
+      Check(pixels.size() == pq_source_codes.size() * sizeof(uint32_t), "read back exact-size 4K HDR10 target");
+      uint64_t rgb_differences = 0, alpha_differences = 0;
+      for (size_t pixel = 0; pixel < pq_source_codes.size(); ++pixel) {
+        uint32_t actual = 0;
+        std::memcpy(&actual, pixels.data() + pixel * sizeof(actual), sizeof(actual));
+        const uint32_t diff = actual ^ pq_source_codes[pixel];
+        rgb_differences += (diff & 0x3fffffffu) != 0;
+        alpha_differences += (diff >> 30) != 0;
+      }
+      Check(rgb_differences > 0 && alpha_differences == 0, "native two-Pass writeback modifies HDR10 RGB while preserving alpha");
+      addon::fg_service::Release(&cache_stream);
+      std::cout << "PASS isolated Present NR queue=" << (on_compute_queue ? "compute" : "direct")
+                << " sources=" << sources << " passes=2 evidence=NATIVE_GPU+NATIVE_NGX color=HDR10 edited_pixels="
+                << rgb_differences << " alpha_differences=" << alpha_differences << '\n';
+      return 0;
+    }
     nlohmann::json cost_report;
     nlohmann::json cost_prefix = nlohmann::json::array();
     constexpr uint32_t cost_prefix_frames = addon::kContractDebounceFrames + 8;
@@ -9051,7 +9095,7 @@ int RunNativeNgx(const char* project_id_path, bool hot_toggle = false,
       cost_report = {{"schema", "nr-nexus-controlmask-cost-v1"}, {"evidence", "NATIVE_GPU+NATIVE_NGX"},
           {"host_sr", "MOCK no GPU work"}, {"backend", "borrowed-Core"}, {"stage", "Upscaled"},
           {"preset_request", "B"}, {"internal_model", "unknown"}, {"mode", cost_mode},
-          {"d3d12_queue", (probe_queue != nullptr ? "compute" : "direct")},
+          {"d3d12_queue", (on_compute_queue ? "compute" : "direct")},
           {"environment", {{"NR_NEXUS_TEST_CONTROL_MASK_COST_MODE", cost_mode},
               {"mode_defaulted", cost_mode_environment == nullptr}}},
           {"width", width}, {"height", height}, {"color_output_format", "RGBA16F"},

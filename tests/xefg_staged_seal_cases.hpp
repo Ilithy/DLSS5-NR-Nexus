@@ -306,13 +306,15 @@ void Run(const Check& check) {
   }
   {
     namespace sdk = standalone_xefg_handoff_cases::backend::standalone_xefg;
+    namespace staged = standalone_xefg_handoff_cases::backend::standalone_xefg_output;
     namespace sl_fg = sdk::streamline;
     struct HeldStreamline final : sl_fg::Session {
       Fixture* fixture = nullptr;
       std::atomic_bool entered = false;
-      HRESULT Create(IDXGIFactory2*, IUnknown*, HWND window, const DXGI_SWAP_CHAIN_DESC1*,
+      HRESULT Create(IDXGIFactory2*, IUnknown* queue, HWND window, const DXGI_SWAP_CHAIN_DESC1*,
                      const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*, IDXGIOutput*, IDXGISwapChain1** out) noexcept override {
         fixture = reinterpret_cast<Fixture*>(window);
+        if (FAILED(queue->QueryInterface(IID_PPV_ARGS(&fixture->display_queue)))) return E_INVALIDARG;
         return fixture->proxy.Give(reinterpret_cast<void**>(out));
       }
       HRESULT Present(IDXGISwapChain4* chain, UINT interval, UINT flags, const sl_fg::Inputs* inputs,

@@ -3942,9 +3942,10 @@ int RunNativeNgx(const char* project_id_path, bool hot_toggle = false,
           "production loader observes the SDK-initialized public NGX Core");
     {
       std::scoped_lock runtime_lock(addon::runtime_mutex);
-      addon::control_mask_use_core_context = single_stage && !motion_test;
-      addon::SuccessfulSrCoreScope host_sr(single_stage && !motion_test ? gpu.list.Get() : nullptr);
-      if (motion_test) {
+      const bool borrow_host_core = single_stage && !motion_test && !present_queue_probe;
+      addon::control_mask_use_core_context = borrow_host_core;
+      addon::SuccessfulSrCoreScope host_sr(borrow_host_core ? gpu.list.Get() : nullptr);
+      if (motion_test || present_queue_probe) {
         // The public SDK already initialized this device. Exercise normal owned
         // NR slots without invoking the production snippet identity bridge.
         const auto& provider = addon::NgxLoaderView();

@@ -75,7 +75,8 @@ try {
         $env:NR_NEXUS_ADAPTIVE_UI_ONLY = $null
         $env:NR_NEXUS_DEV_CONTROL_ONLY = $null
         $env:NR_NEXUS_MONITOR_SESSION_ONLY = '1'
-        Invoke-TestProcess $menuExecutable $OutputDirectory 'monitor-session'
+        # Focused monitor coverage also reloads real INIs and checks config migrations.
+        Invoke-TestProcess $menuExecutable $OutputDirectory 'monitor-session' -TimeoutMilliseconds 90000
     } else {
         # The complete production matrix renders over 13,000 frames across themes,
         # languages and DPI sizes. Keep its bound separate from focused 45s cases

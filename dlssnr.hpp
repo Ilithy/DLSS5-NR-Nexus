@@ -37171,16 +37171,10 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   if (dlss_controls && mfg_modes) {
     constexpr uint32_t kValues[]{2, 3, 4, 5, 6};
     constexpr const char* kRestart = "The change takes effect after restarting the game.";
-    const auto previous_model = dlss_mfg_model.load();
     ChoiceSetting(text, kSetDlssMfgModel, "NVIDIA DLSS MFG model", panel::kDlssMfgModels, kRestart);
-    const auto model = dlss_mfg_model.load();
-    mfg_modes = std::min<size_t>(mfg_modes, panel::DlssMfgMaxInterpolations(model));
-    if (model != previous_model && dlss_mfg_multiplier.load() > mfg_modes + 1) {
-      kSetDlssMfgMultiplier.Commit(static_cast<float>(mfg_modes + 1));
-    }
     ChoiceSetting(text, kSetDlssMfgMultiplier, kMultiplierLabel, std::span(panel::kDlssMfgMultipliers).first(mfg_modes),
         kRestart, {}, std::span(kValues).first(mfg_modes));
-    if (model == 1) {
+    if (dlss_mfg_model.load() == 1) {
       ToggleSetting(text, kSetXeFGTensorCore, "Tensor Core acceleration (experimental)", kRestart, true);
     }
   } else if (vfg_controls) {
@@ -42565,11 +42559,6 @@ inline void LoadConfiguration() {
       }
     }
     setting->u->store(value, std::memory_order_relaxed);
-  }
-  const auto model_maximum = ui::independent_fg_panel::DlssMfgMaxInterpolations(dlss_mfg_model.load()) + 1;
-  if (dlss_mfg_multiplier.load() > model_maximum) {
-    NoteIniIssue(kSetDlssMfgMultiplier.key, "FG multiplier exceeds the selected DLSS MFG model capacity");
-    dlss_mfg_multiplier.store(model_maximum);
   }
   vulkan_fg_startup_engine.store(independent_dxgi_backend.load(std::memory_order_relaxed), std::memory_order_release);
   dlss_mfg_startup.store({dlss_mfg_model.load(), dlss_mfg_multiplier.load()}, std::memory_order_release);

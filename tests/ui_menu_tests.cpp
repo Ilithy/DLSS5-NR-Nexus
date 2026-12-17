@@ -492,11 +492,14 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
             "explicit AMD uses its Fine and Original defaults when only the estimator was saved");
       check(runtime::kSetDlssMfgModel.Get() == 0.f && runtime::kSetDlssMfgMultiplier.Get() == 3.f,
             "DLSS MFG defaults do not change the existing Intel engine");
-      load_theme_case((section + "UiTheme=cyber_neon\nNRIndependentFGBackend=3\nNRDLSSMFGModel=1\nNRDLSSMFGMultiplier=4\n").c_str(),
-                      ui::ThemeId::CYBER_NEON);
-      const auto dlss = runtime::dlss_mfg_startup.load();
-      check(engine.Get() == 3.f && dlss.model == 1 && dlss.multiplier == 4,
-            "DLSS MFG can use the XeFG model with a separate 4x request");
+      for (const uint32_t multiplier : {5u, 6u}) {
+        const auto config = section + "UiTheme=cyber_neon\nNRIndependentFGBackend=3\nNRDLSSMFGModel=1\nNRDLSSMFGMultiplier="
+            + std::to_string(multiplier) + "\n";
+        load_theme_case(config.c_str(), ui::ThemeId::CYBER_NEON);
+        const auto dlss = runtime::dlss_mfg_startup.load();
+        check(engine.Get() == 3.f && dlss.model == 1 && dlss.multiplier == multiplier,
+              "DLSS MFG preserves the saved XeSS-FG multiplier at startup");
+      }
       std::puts("PASS DLSS MFG engine, model and multiplier load independently");
       const auto old_choices = section + "UiTheme=cyber_neon\nNRIndependentFGBackend=0\nNRMotionEstimator=0\n"
           "NRAmdAnalysisDetail=0\nNRAmdAnalysisSize=0\nNRNvofPreset=1\n";

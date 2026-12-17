@@ -34,7 +34,7 @@ Quick 使用 Cyber Neon／简体中文，包含实际页面的“展开全部／
 
 补帧页的 Quick 场景为 `frame-generation-en` 和 `frame-generation-zh`；被动 F11 场景为 `frame-generation-f11-en` 和 `frame-generation-f11-zh`。夹具通过生产控件修改保存选择、往返页面及改回，并用独立 HUD 回调验证无实显回执时不估填输出。运行状态是隔离的合成输入，不是游戏实显。
 
-`frame-generation-dlss-mfg-en` 和 `frame-generation-dlss-mfg-zh` 通过补帧页把 DLSS MFG 的推理模型和倍率改为 XeSS-FG、4×，核对写盘与本局 DLSS-G 3× 的区分。当前窗口为合成状态。
+`frame-generation-dlss-mfg-en` 和 `frame-generation-dlss-mfg-zh` 通过补帧页确认从 DLSS-G 切到 XeSS-FG 时保留 6×，核对切换 5×／6× 的写盘与本局 DLSS-G 3× 的区分。当前窗口为合成状态。
 
 `frame-generation-vfg-en` 和 `frame-generation-vfg-zh` 是 NVIDIA VFG 的 Quick 场景。估算关闭时，通过补帧页修改并回读倍率和模型。场景用合成 DX12 窗口核对所请求、已保存和本局生效的值，以及缺少 Maxine 运行库时的提示。
 

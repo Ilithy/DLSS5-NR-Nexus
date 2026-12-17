@@ -64,7 +64,7 @@ class PhaseSink final : public streamline::Session {
     scratch.Scaling = DXGI_SCALING_STRETCH;
     scratch.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
     scratch.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
-    scratch.Flags &= ~DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+    scratch.Flags = 0;
     return factory->CreateSwapChainForComposition(writer_.Get(), &scratch, nullptr, output);
   }
 
@@ -148,6 +148,9 @@ class Producer {
 
   xefg_swapchain_result_t Initialize(CreateInfo info, InitializationCapacity* capacity = nullptr) {
     if (info.queue == nullptr || info.factory == nullptr) return XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT;
+    // The real game already owns its monitor mode and driver waitable object.
+    // The scratch receiver exposes slot readiness through the SDK wrapper.
+    info.description.Flags = 0;
     info.settings.pacing_mode = PacingMode::STREAMLINE;
     info.settings.xell_minimum_interval_us = 0;
     info.settings.output_fps = 0;

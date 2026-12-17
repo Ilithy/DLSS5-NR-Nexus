@@ -328,8 +328,8 @@ struct FrontendSlot {
   ComPtr<ID3D12GraphicsCommandList> commands;
   ComPtr<ID3D12Resource> closed_color, converted_color;
   ComPtr<ID3D12DescriptorHeap> conversion_descriptors;
-  ComPtr<ID3D12Fence> reader_fence;
-  uint64_t value = 0, reader_value = 0;
+  ComPtr<ID3D12Fence> reader_fence, edit_fence;
+  uint64_t value = 0, reader_value = 0, edit_value = 0;
   HostGuiLeaseDx12 host_gui;
 };
 
@@ -355,6 +355,8 @@ class FrontendDx12 final : public IDXGISwapChain4 {
   void* window_owner = nullptr;
   ComPtr<ID3D12Fence> fence;
   ComPtr<ID3D12Resource> accepted_color;
+  ComPtr<ID3D12Fence> accepted_edit;
+  uint64_t accepted_edit_value = 0;
   ComPtr<ID3D12RootSignature> conversion_root;
   ComPtr<ID3D12PipelineState> conversion_pipeline;
   std::vector<ComPtr<ID3D12Resource>> application_buffers;
@@ -502,6 +504,8 @@ class FrontendDx12 final : public IDXGISwapChain4 {
     }
     pending_application_color.Reset();
     accepted_color.Reset();
+    accepted_edit.Reset();
+    accepted_edit_value = 0;
     slots.clear();
     application_buffers.clear();
     // The SDK context retains its own COM reference. Release the host's
@@ -576,8 +580,15 @@ class FrontendDx12 final : public IDXGISwapChain4 {
     if (fence == nullptr || fence->GetCompletedValue() == UINT64_MAX) return S_OK;
     const auto result = SealCopy();
     if (FAILED(result)) return result;
-    if (fence->GetCompletedValue() >= submitted_value) return S_OK;
-    return fence->SetEventOnCompletion(submitted_value, nullptr);
+    if (fence->GetCompletedValue() < submitted_value) {
+      if (const auto wait = fence->SetEventOnCompletion(submitted_value, nullptr); FAILED(wait)) return wait;
+    }
+    for (const auto& slot : slots) {
+      if (slot.edit_fence != nullptr && slot.edit_fence->GetCompletedValue() < slot.edit_value) {
+        if (const auto wait = slot.edit_fence->SetEventOnCompletion(slot.edit_value, nullptr); FAILED(wait)) return wait;
+      }
+    }
+    return S_OK;
   }
 
   HRESULT CompleteHostGui(HostGuiLeaseDx12* capture, bool gpu_read) noexcept {
@@ -743,6 +754,8 @@ class FrontendDx12 final : public IDXGISwapChain4 {
     }
     if (xefg_application_buffers != 0) description.BufferCount = xefg_application_buffers;
     accepted_color.Reset();
+    accepted_edit.Reset();
+    accepted_edit_value = 0;
     slots.clear();
     fg_slot_count = std::max(3u, description.BufferCount + 1u);
     const bool has_independent_base = xefg_handoff.select_base != nullptr;
@@ -955,7 +968,8 @@ class FrontendDx12 final : public IDXGISwapChain4 {
       }
 #endif
       CompleteHostGui(&slot.host_gui, true);
-      for (const auto& wait : std::array{std::pair{fence.Get(), slot.value}, std::pair{slot.reader_fence.Get(), slot.reader_value}}) {
+      for (const auto& wait : std::array{std::pair{fence.Get(), slot.value}, std::pair{slot.reader_fence.Get(), slot.reader_value},
+                                        std::pair{slot.edit_fence.Get(), slot.edit_value}}) {
         if (wait.first == nullptr || wait.first->GetCompletedValue() >= wait.second) continue;
         if ((flags & DXGI_PRESENT_DO_NOT_WAIT) != 0) {
           consume_attempt = false;
@@ -969,6 +983,13 @@ class FrontendDx12 final : public IDXGISwapChain4 {
         trace_slot_end = trace::Qpc();
       }
 #endif
+      slot.edit_fence.Reset();
+      slot.edit_value = 0;
+      const bool partial = accepted_color != nullptr && parameters != nullptr
+                           && (parameters->DirtyRectsCount != 0 || parameters->pScrollRect != nullptr);
+      if (partial && accepted_edit != nullptr && accepted_edit->GetCompletedValue() < accepted_edit_value) {
+        if (const auto wait = queue->Wait(accepted_edit.Get(), accepted_edit_value); FAILED(wait)) return wait;
+      }
       unfenced_application.Reset();
       unfenced_physical.Reset();
       parameters_supplied = parameters != nullptr;
@@ -1017,8 +1038,6 @@ class FrontendDx12 final : public IDXGISwapChain4 {
       };
       transition(application.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE);
       transition(slot.closed_color.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
-      const bool partial = accepted_color != nullptr && parameters != nullptr
-                           && (parameters->DirtyRectsCount != 0 || parameters->pScrollRect != nullptr);
       if (partial) {
         transition(accepted_color.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
         slot.commands->CopyResource(slot.closed_color.Get(), accepted_color.Get());
@@ -1114,6 +1133,11 @@ class FrontendDx12 final : public IDXGISwapChain4 {
         trace_resolved = trace::Qpc();
       }
 #endif
+      if (frame.complete_base == slot.closed_color.Get()
+          && frame.producer_fence != nullptr && frame.producer_fence != fence.Get() && frame.producer_value != 0) {
+        slot.edit_fence = frame.producer_fence;
+        slot.edit_value = frame.producer_value;
+      }
       if (nvidia_vfg_output) {
         frame.complete_base = complete_base;
         frame.final_color = complete_base;
@@ -1250,6 +1274,8 @@ class FrontendDx12 final : public IDXGISwapChain4 {
       // earlier base for reconstruction of the next dirty/scrolled frame.
       if (result == S_OK) {
         accepted_color = slots[next_slot].closed_color;
+        accepted_edit = slots[next_slot].edit_fence;
+        accepted_edit_value = slots[next_slot].edit_value;
       }
       ClearPending();
       if (result == S_OK) {
@@ -1442,6 +1468,8 @@ class FrontendDx12 final : public IDXGISwapChain4 {
         ++generation;
       }
       accepted_color.Reset();
+      accepted_edit.Reset();
+      accepted_edit_value = 0;
     }
     const auto recovery = RecoverWindow();
     return FAILED(result) ? result : FAILED(recovery) ? recovery : result;
@@ -1502,6 +1530,8 @@ class FrontendDx12 final : public IDXGISwapChain4 {
     if (SUCCEEDED(result)) {
       if (nvidia_vfg_output) {
         accepted_color.Reset();
+        accepted_edit.Reset();
+        accepted_edit_value = 0;
       }
       std::unique_lock identity_lock(identity_mutex);
       ++generation;
@@ -1572,6 +1602,8 @@ class FrontendDx12 final : public IDXGISwapChain4 {
       ClearPending();
       if (nvidia_vfg_output) {
         accepted_color.Reset();
+        accepted_edit.Reset();
+        accepted_edit_value = 0;
         std::unique_lock identity_lock(identity_mutex);
         ++generation;
       }

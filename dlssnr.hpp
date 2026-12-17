@@ -2675,6 +2675,8 @@ inline bool ExternalIndependentFgGuideFeedEnabled() {
   return independent_dxgi_backend.load(std::memory_order_relaxed) != kNvidiaVfgEngine && EstimatedIndependentFgEnabled();
 }
 inline std::atomic<ui::independent_fg_panel::DlssMfgChoice> dlss_mfg_startup{};
+inline std::atomic_bool dlss_mfg_async_nr_startup{false};
+inline constexpr char kDlssMfgAsyncNrKey[] = "NRDLSSMFGAsyncPresentNR";
 inline std::atomic_uint32_t dlss_mfg_model{0};
 inline std::atomic_uint32_t dlss_mfg_multiplier{3};
 inline std::atomic_uint32_t independent_vfg_multiplier{ui::independent_fg_panel::kDefaultVfgMultiplier};
@@ -32834,7 +32836,8 @@ inline void ServiceDisabledNr() {
   ngx_serial::retirement_armed.store(false, std::memory_order_release);
 }
 
-inline void RunHostPresentColor(reshade::api::command_queue* queue, reshade::api::swapchain* swapchain, bool fg_fallback) {
+inline void RunHostPresentColor(reshade::api::command_queue* queue, reshade::api::swapchain* swapchain, bool fg_fallback,
+                                OrdinaryPresentColorTurn turn = OrdinaryPresentColorTurn::PRESENT) {
   std::optional<fg::xefg::ScopedSourceTemporalColor> temporal_color;
   if (queue != nullptr && swapchain != nullptr && queue->get_device() != nullptr
       && queue->get_device()->get_api() == reshade::api::device_api::d3d12
@@ -32844,7 +32847,7 @@ inline void RunHostPresentColor(reshade::api::command_queue* queue, reshade::api
     temporal_color.emplace(reinterpret_cast<IDXGISwapChain*>(swapchain->get_native()), output);
   }
   RecordStandaloneD3DSource(queue, swapchain, StandaloneSourceTurn::BEFORE_NR);
-  RunPresentPath(queue, swapchain, fg_fallback);
+  RunPresentPath(queue, swapchain, fg_fallback, turn);
   RecordStandaloneD3DSource(queue, swapchain);
 }
 
@@ -32958,7 +32961,7 @@ inline void OnHostOverlayWithPresentColor(reshade::api::effect_runtime* runtime)
         || runtime->get_current_back_buffer() != turn.backbuffer) return;
     // Scene producers are done, but the clean base and ImGui have not been
     // recorded. NR must write the same application buffer at this boundary.
-    RunHostPresentColor(turn.queue, turn.swapchain, turn.auto_fallback);
+    RunHostPresentColor(turn.queue, turn.swapchain, turn.auto_fallback, OrdinaryPresentColorTurn::DX12_HOST_OVERLAY);
   });
   OnHostGuiOverlay(runtime);
 }
@@ -42566,6 +42569,8 @@ inline void LoadConfiguration() {
   }
   vulkan_fg_startup_engine.store(independent_dxgi_backend.load(std::memory_order_relaxed), std::memory_order_release);
   dlss_mfg_startup.store({dlss_mfg_model.load(), dlss_mfg_multiplier.load()}, std::memory_order_release);
+  dlss_mfg_async_nr_startup.store(ReadPresentRestoreRaw(kDlssMfgAsyncNrKey) == std::optional<std::string>{"1"},
+                                  std::memory_order_release);
   for (const auto* setting : {&kSetIndependentVfgDynamic, &kSetIndependentVfgDynamicMaximum, &kSetIndependentFgDynamicTarget,
                               &kSetIndependentXeFGDynamic, &kSetIndependentXeFGDynamicMaximum,
                               &kSetIndependentVfgTargetLimit, &kSetIndependentXeFGTargetLimit}) {

@@ -2363,21 +2363,23 @@ class SwapChain final : public IDXGISwapChain4 {
               }
               if (streamline != nullptr && item.snapshot.has_value()) {
                 std::array<ID3D12Resource*, generated.size()> images{};
-                for (UINT i = 0; i < generated_count; ++i) images[i] = staged_.PendingSnapshot(generated[i]);
-                if (ingress_base) images[0] = staged_.PendingSnapshot(*item.snapshot);
                 // A batch waiting for B when the viewport closed must still deliver B
                 // without reactivating the feature during shutdown.
                 const bool disabled = confirmed_batch.first <= streamline_disabled_through_;
                 const UINT count = disabled ? 0u : (ingress_base ? 1u : generated_count);
                 if (phase_only) {
-                  uint64_t issued_value = (ingress_base != nullptr ? staged_.PendingSnapshotWrite(*item.snapshot) : 0);
-                  for (UINT i = 0; i < generated_count; ++i) {
-                    issued_value = (std::max)(issued_value, staged_.PendingSnapshotWrite(generated[i]));
+                  // The original SDK submits one command list per phase, so
+                  // I1 must not wait for the write of I2 or I3.
+                  std::array<standalone_xefg::streamline::IssuedPhase, generated.size()> phases{};
+                  for (UINT i = 0; i < count; ++i) {
+                    const auto snapshot = (ingress_base != nullptr ? *item.snapshot : generated[i]);
+                    phases[i] = {staged_.PendingSnapshot(snapshot), staged_.PendingSnapshotWrite(snapshot)};
                   }
                   result = streamline->AcceptPhases(disabled ? nullptr : confirmation.inputs.get(),
-                      std::span(images.data(), count),
-                      staged_.SnapshotWriteFence(), issued_value, &delivered);
+                      std::span(phases.data(), count), staged_.SnapshotWriteFence(), &delivered);
                 } else {
+                  for (UINT i = 0; i < generated_count; ++i) images[i] = staged_.PendingSnapshot(generated[i]);
+                  if (ingress_base) images[0] = staged_.PendingSnapshot(*item.snapshot);
                   result = streamline->Present(physical_.Get(), item.interval, flags,
                       disabled ? nullptr : confirmation.inputs.get(), std::span(images.data(), count), &delivered);
                   // A successful flip is irreversible even if the following

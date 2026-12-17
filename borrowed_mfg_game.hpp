@@ -164,7 +164,8 @@ inline ID3D12Resource* ImageForRead(ID3D12GraphicsCommandList* list, uint32_t ph
     }
     if (!frame.phases || frame.phases->count != frame.count || phase_index == 0 || phase_index > frame.phases->count
         || !queue_tracking_active.load(std::memory_order_acquire) || !InstallCommandListStateHooks(list)) return nullptr;
-    if (!submission::RegisterIssuedGpuDependency(list, frame.phases->issued.Get(), frame.phases->value)) return nullptr;
+    const auto& image = frame.phases->images[phase_index - 1];
+    if (!submission::RegisterIssuedGpuDependency(list, frame.phases->issued.Get(), image.ready_value)) return nullptr;
     submission::TrackUse(list, frame.phases.get(), submission::UseKind::kProvider);
 #if defined(NR_NEXUS_DEV_CONTROL)
     namespace trace = temporal_backend::xefg_stage_timing;
@@ -173,10 +174,10 @@ inline ID3D12Resource* ImageForRead(ID3D12GraphicsCommandList* list, uint32_t ph
           TraceLoggingUInt64(frame.source.present, "ApplicationPresent"), TraceLoggingUInt32(phase_index, "Phase"),
           TraceLoggingUInt64(reinterpret_cast<uintptr_t>(list), "ConsumingList"),
           TraceLoggingUInt64(reinterpret_cast<uintptr_t>(frame.phases->issued.Get()), "ProducerFence"),
-          TraceLoggingUInt64(frame.phases->value, "RequestedValue"));
+          TraceLoggingUInt64(image.ready_value, "RequestedValue"));
     }
 #endif
-    return frame.phases->images[phase_index - 1].Get();
+    return image.texture.Get();
   } catch (...) {
     return nullptr;
   }

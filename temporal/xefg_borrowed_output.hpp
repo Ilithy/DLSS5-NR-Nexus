@@ -27,11 +27,15 @@ struct Source {
 struct Phases {
   static constexpr uint32_t MAX_INTERPOLATIONS = 5;
 
+  struct Image {
+    ComPtr<ID3D12Resource> texture;
+    uint64_t ready_value = 0;
+  };
+
   Source source;
   uint32_t count = 0;
-  std::array<ComPtr<ID3D12Resource>, MAX_INTERPOLATIONS> images;
+  std::array<Image, MAX_INTERPOLATIONS> images;
   ComPtr<ID3D12Fence> issued;
-  uint64_t value = 0;
   // The staging pool may reuse these textures only after the consuming
   // submission retires. A returned CPU Present is not a retirement proof.
   ComPtr<ID3D12Fence> retired;
@@ -95,13 +99,13 @@ class PhaseSink final : public streamline::Session {
     changed_.notify_all();
   }
 
-  HRESULT AcceptPhases(const streamline::Inputs* inputs, std::span<ID3D12Resource* const> images,
-                       ID3D12Fence* issued, uint64_t value, streamline::Submission* result) noexcept override {
+  HRESULT AcceptPhases(const streamline::Inputs* inputs, std::span<const streamline::IssuedPhase> images,
+                       ID3D12Fence* issued, streamline::Submission* result) noexcept override {
     if (result == nullptr) return E_POINTER;
     *result = {};
     if (inputs == nullptr || !inputs->frame.enabled || inputs->frame.constants.resetHistory || images.empty()
         || images.size() != inputs->frame.interpolations || images.size() > MaximumInterpolations()) return S_OK;
-    if (issued == nullptr || value == 0) return E_INVALIDARG;
+    if (issued == nullptr) return E_INVALIDARG;
     try {
       std::lock_guard lock(mutex_);
       if (!expected_ || expected_->generation != inputs->frame.source_epoch
@@ -110,14 +114,13 @@ class PhaseSink final : public streamline::Session {
       phases->source = *expected_;
       phases->count = static_cast<uint32_t>(images.size());
       for (size_t i = 0; i < images.size(); ++i) {
-        if (images[i] == nullptr) return S_OK;
+        if (images[i].image == nullptr || images[i].ready_value == 0) return S_OK;
         for (size_t j = 0; j < i; ++j) {
-          if (images[i] == images[j]) return S_OK;
+          if (images[i].image == images[j].image) return S_OK;
         }
-        phases->images[i] = images[i];
+        phases->images[i] = {.texture = images[i].image, .ready_value = images[i].ready_value};
       }
       phases->issued = issued;
-      phases->value = value;
       if (const auto hr = device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&phases->retired)); FAILED(hr)) return hr;
       result->host.input_fence = phases->retired;
       result->host.input_value = 1;

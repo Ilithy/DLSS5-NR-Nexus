@@ -468,6 +468,7 @@ struct PendingSubmission {
 
 #ifdef NR_NEXUS_TEST_SUBMISSION_FAILURE
 inline void (*reservation_fault)(unsigned) = nullptr;
+inline HRESULT (*recorder_wait_override)(ID3D12CommandQueue*,ID3D12Fence*,uint64_t) = nullptr;
 #endif
 
 inline std::vector<PendingSubmission> BeginSubmission(
@@ -974,14 +975,14 @@ inline bool DependOnRecorderWrite(ID3D12CommandList* list, const RecordingStatus
   auto reader = tracked_lists.find(identity);
   if (reader == tracked_lists.end()) return false;
   if (identity == producer.list && reader->second.current == producer.generation) return true;
-  if (producer.completed_healthy && producer.completed_submission_count == 1
+  if (producer.completed_healthy && producer.completed_native_forward && producer.completed_submission_count == 1
       && std::ranges::find(producer.completed_uses,use) != producer.completed_uses.end()) return true;
   const auto writer = tracked_lists.find(producer.list);
   if (writer == tracked_lists.end()) return false;
   const auto found = writer->second.generations.find(producer.generation);
   if (found == writer->second.generations.end()) return false;
   const auto& data = found->second;
-  if (data.unreserved_submissions || data.submissions.size() != 1
+  if (data.unreserved_submissions || data.submissions.size() != 1 || !data.submissions.front().healthy_native_forward
       || std::ranges::find(data.uses,use) == data.uses.end()) return false;
   const auto proof = ReadSubmission(data.submissions.front());
   if (proof.state == SubmissionProofState::kComplete) return true;

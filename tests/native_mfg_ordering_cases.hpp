@@ -146,6 +146,51 @@ inline int Run() {
       recycle(consumer.Get(),consumer_allocator.Get());
       Check(submission::DependOnRecorderWrite(consumer.Get(),*source_write,objects.get()),
             "A successfully retired source needs no new wait");
+      // A successful Signal for an unsafe forward is not a colour receipt.
+      const auto damaged = std::make_unique<int>(10);
+      submission::TrackUse(gpu.list.Get(),damaged.get());
+      const auto damaged_source = submission::ObserveRecording(gpu.list.Get());
+      Check(SUCCEEDED(gpu.list->Close()),"Close failed-forward fixture recording");
+      const auto damaged_pending = submission::BeginSubmission(1,producer_batch);
+      Check(SUCCEEDED(gpu.queue->Signal(start.Get(),2)),"A failed forward can still queue its retirement Signal");
+      submission::CompleteSubmission(damaged_pending,start.Get(),2,{},false);
+      Check(!submission::DependOnRecorderWrite(consumer.Get(),*damaged_source,damaged.get()),
+            "Signal alone never authorizes a forward with unsafe command lists");
+      const auto retire = std::unique_ptr<void,decltype(&CloseHandle)>(CreateEventW(nullptr,FALSE,FALSE,nullptr),CloseHandle);
+      Check(retire != nullptr && SUCCEEDED(start->SetEventOnCompletion(2,retire.get()))
+                && WaitForSingleObject(retire.get(),10000)==WAIT_OBJECT_0,"Retire the actual signaled failed forward");
+      recycle(gpu.list.Get(),gpu.allocator.Get());
+      Check(!submission::DependOnRecorderWrite(consumer.Get(),*damaged_source,damaged.get()),
+            "The retired but unhealthy producer does not authorize the consumer");
+      submission::TrackUse(gpu.list.Get(),objects.get());
+      const auto later_source = submission::ObserveRecording(gpu.list.Get());
+      const auto unblock_later = std::unique_ptr<ID3D12Fence, void (*)(ID3D12Fence*)>(
+          start.Get(), +[](ID3D12Fence* fence) { fence->Signal(3); });
+      Check(SUCCEEDED(gpu.list->Close()) && SUCCEEDED(gpu.queue->Wait(start.Get(),3)),
+            "Hold a healthy producer before forcing its consumer Wait to fail");
+      gpu.queue->ExecuteCommandLists(1,producer_batch);
+      Check(submission::DependOnRecorderWrite(consumer.Get(),*later_source,objects.get()),
+            "A real pending producer again publishes its dependency");
+      submission::TrackUse(consumer.Get(),damaged.get());
+      const auto rejected = submission::ObserveRecording(consumer.Get());
+      Check(SUCCEEDED(consumer->Close()),"Close exact consumer before forcing Wait failure");
+      submission::recorder_wait_override = +[](ID3D12CommandQueue*,ID3D12Fence*,uint64_t) -> HRESULT {
+        return E_FAIL;
+      };
+      other_queue->ExecuteCommandLists(1,consumer_batch);
+      submission::recorder_wait_override = nullptr;
+      Check(SUCCEEDED(other_queue->Signal(finish.Get(),2)) && SUCCEEDED(finish->SetEventOnCompletion(2,completion.get()))
+                && WaitForSingleObject(completion.get(),10000)==WAIT_OBJECT_0,
+            "The unaffected foreign queue still forwards its next work");
+      recycle(consumer.Get(),consumer_allocator.Get());
+      Check(!submission::DependOnRecorderWrite(consumer.Get(),*rejected,damaged.get()),
+            "A consumer rejected after Wait failure never becomes a readable producer");
+      Check(SUCCEEDED(start->Signal(3)), "Release the producer after failed consumer Wait");
+      Check(SUCCEEDED(gpu.queue->Signal(gpu.fence.Get(),++gpu.serial))
+                && SUCCEEDED(gpu.fence->SetEventOnCompletion(gpu.serial,retire.get()))
+                && WaitForSingleObject(retire.get(),10000)==WAIT_OBJECT_0,
+            "The actual producer still drains after consumer failure");
+      recycle(gpu.list.Get(),gpu.allocator.Get());
       std::cout << "PASS native XeSS cross-recording dependency is exact and GPU ordered\n";
     }
     const auto capture = [&](ID3D12GraphicsCommandList* list) {

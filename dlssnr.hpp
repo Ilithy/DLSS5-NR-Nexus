@@ -25621,6 +25621,7 @@ inline void STDMETHODCALLTYPE HookedQueueExecuteCommandLists(
 #endif
   // Recorder producers already queued their signal. Reusing the same queue
   // needs no wait; a different SDK queue consumes its precise GPU fence.
+  std::vector<std::pair<uint64_t,uint64_t>> unordered_recorder_lists;
   if (std::ranges::any_of(pending_submissions, [](const auto& pending) { return !pending.recorder_dependencies.empty(); })) {
     std::shared_lock map(queue_completion_mutex, std::defer_lock);
     const auto* tracker = ResolveSubmitQueueCompletion(queue, &map);
@@ -25628,8 +25629,18 @@ inline void STDMETHODCALLTYPE HookedQueueExecuteCommandLists(
       for (const auto& dependency : pending.recorder_dependencies) {
         if ((tracker && tracker->fence == dependency.fence.fence)
             || dependency.fence->GetCompletedValue() >= dependency.value) continue;
-        if (FAILED(queue->Wait(dependency.fence.fence,dependency.value))) {
-          Log(reshade::log::level::error,"The game XeSS recorder's cross-queue dependency failed");
+        const auto wait = [&] {
+#if defined(NR_NEXUS_TEST_SUBMISSION_FAILURE)
+          if (submission::recorder_wait_override) {
+            return submission::recorder_wait_override(queue,dependency.fence.fence,dependency.value);
+          }
+#endif
+          return queue->Wait(dependency.fence.fence,dependency.value);
+        }();
+        if (FAILED(wait)) {
+          unordered_recorder_lists.emplace_back(pending.list,pending.generation);
+          Log(reshade::log::level::error,"The game XeSS recorder's cross-queue dependency failed; dependent recording not submitted");
+          break;
         }
       }
     }
@@ -25658,8 +25669,25 @@ inline void STDMETHODCALLTYPE HookedQueueExecuteCommandLists(
     // Foreign CB writes and their invalidation share the source's ordering
     // domain, so a draw cannot consume old bytes between these two operations.
     if (observe_camera || observe_foreign) camera_lock = std::unique_lock(camera_order->submit_mutex);
-    const auto forward = reinterpret_cast<QueueExecuteCommandListsFn>(real_queue_execute_command_lists);
-    if (std::ranges::none_of(pending_submissions, [](const auto& pending) { return pending.guide_read != nullptr; })) {
+    const auto real_forward = reinterpret_cast<QueueExecuteCommandListsFn>(real_queue_execute_command_lists);
+    const auto forward = [&](ID3D12CommandQueue* actual, UINT actual_count, ID3D12CommandList* const* actual_lists) {
+      if (unordered_recorder_lists.empty() || !actual_lists || actual_count == std::numeric_limits<UINT>::max()) {
+        real_forward(actual,actual_count,actual_lists);
+        return;
+      }
+      // A failed Wait cannot safely forward the native list containing our
+      // dependent GPU reads. Keep forwarding every other original list.
+      UINT begin = 0;
+      for (UINT index = 0; index < actual_count; ++index) {
+        if (std::ranges::find(unordered_recorder_lists,submission::RecordingIdentity(actual_lists[index]))
+            == unordered_recorder_lists.end()) continue;
+        if (index != begin) real_forward(actual,index-begin,actual_lists+begin);
+        begin=index+1;
+      }
+      if (begin < actual_count) real_forward(actual,actual_count-begin,actual_lists+begin);
+    };
+    if (!unordered_recorder_lists.empty()
+        || std::ranges::none_of(pending_submissions, [](const auto& pending) { return pending.guide_read != nullptr; })) {
       ordered = control_mask_execution::ExecuteOrdered(queue, count, command_lists, forward);
     } else {
       ordered = control_mask_execution::ExecuteOrderedWithKind(queue, count, command_lists,
@@ -25733,8 +25761,8 @@ inline void STDMETHODCALLTYPE HookedQueueExecuteCommandLists(
       });
     }
   }
-  const bool healthy_native_forward = ordered.forward_calls != 0 && ordered.forwarded_lists == count
-      && ordered.unsafe_lists == 0;
+  const bool healthy_native_forward = unordered_recorder_lists.empty()
+      && ordered.forward_calls != 0 && ordered.forwarded_lists == count && ordered.unsafe_lists == 0;
   if (guide_order.begin && ordered.forward_calls == 1 && ordered.recording_order_deviations == 0) {
     guide_order.end = native_guide_queue::NextOperation();
   } else {

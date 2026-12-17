@@ -222,6 +222,7 @@ struct Segment {
   uint64_t benchmark_token = 0;
   BridgeSource bridge_source;
   BridgeClock bridge_clock;
+  uint64_t dx12_present_generation = 0, dx12_present_source = 0;
   AccumulationWork look_work;
 #endif
   adaptive_resolution::Frame adaptive;
@@ -698,7 +699,32 @@ inline bool Publish(const Segment& s, bool log, const void* queue) {
 #if defined(NR_NEXUS_DEV_CONTROL)
   if (s.benchmark_token != 0 && benchmark_observer != nullptr) benchmark_observer(next, s.benchmark_token);
   if (complete && s.pass_count <= kTimerMaxPasses && s.bridge_clock.cpu != 0) {
-    TraceBridgeStages(s, next, q, queue);
+    if (s.bridge_source) {
+      TraceBridgeStages(s, next, q, queue);
+    } else if (s.dx12_present_source != 0) {
+      namespace trace = temporal_backend::xefg_stage_timing;
+      std::array<uint32_t, kTimerMaxPasses> eval_us{};
+      uint32_t evaluation_mask = 0;
+      for (uint32_t pass = 0; pass < s.pass_count; ++pass) {
+        const auto& measured = next.passes[pass];
+        if (measured.state != SampleState::VALID || measured.edit_reused) continue;
+        eval_us[pass] = measured.eval_us;
+        evaluation_mask |= 1u << measured.id;
+      }
+      TraceLoggingWrite(trace::Provider(), "Dx12NrPresentGpuStages", TraceLoggingLevel(5),
+          TraceLoggingUInt64(s.dx12_present_generation, "SourceGeneration"),
+          TraceLoggingUInt64(s.dx12_present_source, "SourceSequence"),
+          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(queue), "Queue"),
+          TraceLoggingUInt64(static_cast<uint64_t>(frequency), "GpuFrequency"),
+          TraceLoggingUInt64(s.bridge_clock.cpu, "CpuCalibration"),
+          TraceLoggingUInt64(s.bridge_clock.gpu, "GpuCalibration"),
+          TraceLoggingUInt64(q[kSlotFrameStart], "GpuBegin"),
+          TraceLoggingUInt64(q[kSlotCopyBackEnd], "GpuEnd"),
+          TraceLoggingUInt32(s.pass_begin, "PassBegin"), TraceLoggingUInt32(s.pass_count, "PassCount"),
+          TraceLoggingUInt32(evaluation_mask, "EvaluationMask"),
+          TraceLoggingUInt32(next.total_us, "TotalUs"),
+          TraceLoggingUInt32Array(eval_us.data(), s.pass_count, "EvaluateUs"));
+    }
   }
 #endif
   if (!DeliveryReady(s)) return false;
@@ -936,6 +962,7 @@ inline bool Begin(
   s.benchmark_token = 0;
   s.bridge_source = {};
   s.bridge_clock = {};
+  s.dx12_present_generation = s.dx12_present_source = 0;
   // The reused query slots must not carry the previous recording's Look receipt.
   s.look_work = {};
 #endif
@@ -1220,7 +1247,7 @@ inline void Poll(bool exact_proofs, bool log) {
               internal::frequency = static_cast<double>(rate);
               measured_queue = queue;
 #if defined(NR_NEXUS_DEV_CONTROL)
-              if (log && s.bridge_source && temporal_backend::xefg_stage_timing::Enabled()
+              if (log && (s.bridge_source || s.dx12_present_source != 0) && temporal_backend::xefg_stage_timing::Enabled()
                   && FAILED(queue->GetClockCalibration(&s.bridge_clock.gpu, &s.bridge_clock.cpu))) {
                 s.bridge_clock = {};
               }

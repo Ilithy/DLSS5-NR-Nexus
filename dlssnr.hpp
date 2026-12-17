@@ -13571,6 +13571,10 @@ inline void BindComparisonContext(const FeatureState& feature, const FeatureStat
   if (present != nullptr) {
 #if defined(NR_NEXUS_DEV_CONTROL)
     segment.bridge_source = present->bridge_timing_source;
+    if (present->temporal_xefg_camera && present->ordinary_attempt && present->temporal_source_generation != 0) {
+      segment.dx12_present_generation = present->temporal_source_generation;
+      segment.dx12_present_source = present->temporal_source_sequence;
+    }
 #endif
     segment.guide_serial = present->guide_serial;
     if (present->domain == present_restore_scope::Domain::PRE_FG_BACKBUFFER) {

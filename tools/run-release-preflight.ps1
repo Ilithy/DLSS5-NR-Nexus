@@ -261,7 +261,7 @@ try {
                     $oldSelectors[$key] = [Environment]::GetEnvironmentVariable($key,'Process')
                     [Environment]::SetEnvironmentVariable($key,$null,'Process')
                 }
-                & (Join-Path $PSScriptRoot 'run-tests.ps1') -Suite ui -DevControlMode Off -SoftwareOnly -UiPreview None -OutputDirectory $uiRoot @compileInputs
+                & (Join-Path $PSScriptRoot 'run-tests.ps1') -Suite ui -SoftwareOnly -UiPreview None -OutputDirectory $uiRoot @compileInputs
             } finally {
                 foreach ($key in $oldSelectors.Keys) { [Environment]::SetEnvironmentVariable($key,$oldSelectors[$key],'Process') }
             }

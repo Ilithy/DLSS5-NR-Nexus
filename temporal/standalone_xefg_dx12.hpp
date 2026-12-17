@@ -904,6 +904,13 @@ class Window {
     if (sleep_result != XELL_RESULT_SUCCESS) {
       return XEFG_SWAPCHAIN_RESULT_ERROR_LATENCY_REDUCTION_UNSUPPORTED;
     }
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (info.streamline_session != nullptr && info.settings.interpolations > 1 && !runtime_->direct_attached) {
+      // Attach the verified observer entirely before the SDK creates its
+      // producer. The virtual receiver does not acquire a driver controller.
+      runtime_->direct_attached = sdk_direct::Attach(runtime_->frame_generation);
+    }
+#endif
     if (info.sdk_native) {
       if (!info.managed_handoff || info.bridge_copy_order != nullptr || info.create_paced_output == nullptr
           || !runtime_->SupportsStagedMultiframe(info.settings.interpolations)) {

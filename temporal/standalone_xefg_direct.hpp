@@ -1181,11 +1181,23 @@ __declspec(noinline) inline bool HookPace(void* presenter, const void* bundle, u
                          , &trace
 #endif
       );
+#if defined(NR_NEXUS_DEV_CONTROL)
+  const auto begin = (!owner && xefg_stage_timing::Enabled() ? Qpc() : 0);
+#endif
   SetLastError(incoming_error);
   // The locked queued-path caller ignores this result. All other calls
   // continue through the original SDK pacing function.
 #if defined(NR_NEXUS_DEV_CONTROL)
   const auto result = skipped ? false : original_pace(presenter, bundle, first_fence, summary, index);
+  if (begin != 0) {
+    const auto outgoing_error = GetLastError();
+    const auto end = Qpc();
+    TraceLoggingWrite(xefg_stage_timing::Provider(), "StandaloneXeFGSdkPaceSpan", TraceLoggingLevel(5),
+        TraceLoggingPointer(presenter, "Presenter"), TraceLoggingPointer(bundle, "Bundle"),
+        TraceLoggingUInt32(index, "SdkIndex"), TraceLoggingInt64(begin, "BeginQpc"),
+        TraceLoggingInt64(end, "EndQpc"), TraceLoggingBool(result, "Result"));
+    SetLastError(outgoing_error);
+  }
   if (trace.batch.batch != 0) {
     const auto outgoing_error = GetLastError();
     const auto& batch = trace.batch;

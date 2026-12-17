@@ -2952,6 +2952,16 @@ inline ID3D12Resource* RunNativePreFg(ID3D12GraphicsCommandList* list,
     const char* tag_input_claim_reason = "not_attempted";
 #endif
     ~ExperimentalDiagnostic() noexcept {
+#if defined(NR_NEXUS_DEV_CONTROL)
+      namespace trace = temporal_backend::xefg_stage_timing;
+      if (TraceLoggingProviderEnabled(trace::Provider(), 5, 0)) {
+        TraceLoggingWrite(trace::Provider(), "NativeFgNrAdmission", TraceLoggingLevel(5),
+            TraceLoggingString(reason, "Reason"),
+            TraceLoggingPointer(handle, "Feature"),
+            TraceLoggingBool(owner != nullptr, "OutputMatched"),
+            TraceLoggingUInt32(recordings[0].model_pass_mask | recordings[1].model_pass_mask, "PassMask"));
+      }
+#endif
       if (!enabled) return;
       try {
         static std::string last_signature;

@@ -219,6 +219,26 @@ struct Batch {
   }
 };
 inline Batch batch;
+#if defined(NR_NEXUS_DEV_CONTROL)
+inline Batch observed_game_batch;
+
+inline void TraceGameGuides(const Lease& owner, uintptr_t backbuffer, uint32_t token) noexcept {
+  GuardHook([&] {
+    RuntimeLock lock(runtime_mutex);
+    observed_game_batch.present_id = token;
+    const auto frame = observed_game_batch.Take(owner, backbuffer);
+    namespace trace = temporal_backend::xefg_stage_timing;
+    TraceLoggingWrite(trace::Provider(), "NativeFgGameProducerGuides", TraceLoggingLevel(5),
+        TraceLoggingUInt64(owner.frontend, "SwapChain"), TraceLoggingUInt64(owner.generation, "OutputGeneration"),
+        TraceLoggingUInt32(static_cast<uint32_t>(owner.context), "Viewport"), TraceLoggingUInt64(backbuffer, "Backbuffer"),
+        TraceLoggingUInt32(token, "FrameToken"), TraceLoggingBool(frame.has_value(), "Complete"),
+        TraceLoggingUInt64(frame ? frame->motion.identity : 0, "Motion"),
+        TraceLoggingUInt64(frame ? frame->depth.identity : 0, "Depth"),
+        TraceLoggingBool(frame && frame->motion.snapshot, "MotionSnapshot"),
+        TraceLoggingBool(frame && frame->depth.snapshot, "DepthSnapshot"));
+  });
+}
+#endif
 
 #if defined(NR_NEXUS_DEV_CONTROL)
 struct Fsr30Diagnostics {
@@ -292,9 +312,16 @@ inline void TracePending(uintptr_t frontend, uint64_t epoch, uint64_t sequence, 
 
 inline void ObserveConstants(uint32_t view, uint32_t index, const sl::Constants& values,
                              const std::optional<StreamlineCameraConstants>& camera, bool success) {
-  const auto owner = fg::input::route.Current();
-  if (owner.source != Source::DLSS_G || owner.context != view) return;
-  auto& frame = batch.For(owner, index);
+  auto owner = fg::input::route.Current();
+  auto* input_batch = &batch;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (!owner) {
+    owner = fg::native_options::internal::GameGuidesLease(view);
+    input_batch = &observed_game_batch;
+  }
+#endif
+  if (!owner || owner.source != Source::DLSS_G || owner.context != view) return;
+  auto& frame = input_batch->For(owner, index);
   frame.parameters.reset();
   frame.prepared = false;
   if (!success || values.structType != sl::Constants::s_structType || values.structVersion < sl::kStructVersion1
@@ -309,12 +336,19 @@ inline void ObserveConstants(uint32_t view, uint32_t index, const sl::Constants&
 
 inline void ObserveTags(uint32_t view, std::optional<uint32_t> index, const sl::ResourceTag* tags,
                         uint32_t count, sl::CommandBuffer* commands) {
-  const auto owner = fg::input::route.Current();
-  if (owner.source != Source::DLSS_G || owner.context != view || tags == nullptr) return;
+  auto owner = fg::input::route.Current();
+  auto* input_batch = &batch;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (!owner) {
+    owner = fg::native_options::internal::GameGuidesLease(view);
+    input_batch = &observed_game_batch;
+  }
+#endif
+  if (!owner || owner.source != Source::DLSS_G || owner.context != view || tags == nullptr) return;
   ComPtr<ID3D12GraphicsCommandList> list;
   list.Attach(NativeStreamlineCommandList(commands));
   RuntimeLock lock(runtime_mutex);
-  auto& frame = batch.For(owner, index);
+  auto& frame = input_batch->For(owner, index);
   for (uint32_t i = 0; i < count; ++i) {
     const auto& tag = tags[i];
     Role role;

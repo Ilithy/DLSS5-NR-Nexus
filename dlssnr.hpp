@@ -29483,6 +29483,9 @@ inline void OnInitDevice(reshade::api::device* device) {
     }
   }
   fg::native_options::Configure(OnNativeFgOptions, OnNativePresentObserved);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  fg::native_options::internal::observe_game_guides.store(&native_fg_input::TraceGameGuides, std::memory_order_release);
+#endif
   if (!temporal_backend::standalone_xefg::streamline::Host::PrivateOnly()) fg::native_options::Poll();
   // The Direct3D 11 bridge's own private device (ReShade wraps it like any
   // other): not a D3D12 game, so none of the D3D12 half below applies.
@@ -29554,6 +29557,9 @@ inline void OnInitDevice(reshade::api::device* device) {
 inline void OnInitSwapchain(reshade::api::swapchain* swapchain, bool /*resize*/) {
   ConfigureOrdinaryPresentOwner();
   fg::native_options::Configure(OnNativeFgOptions, OnNativePresentObserved);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  fg::native_options::internal::observe_game_guides.store(&native_fg_input::TraceGameGuides, std::memory_order_release);
+#endif
   if (!temporal_backend::standalone_xefg::streamline::Host::PrivateOnly()) fg::native_options::Poll();
   fg::xefg::Configure(fg_service::Service, fg_service::PrepareCapture, fg_service::Retire,
       fg_service::Requested, present_block_hudless.load(std::memory_order_relaxed),

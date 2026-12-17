@@ -72,6 +72,27 @@ struct GameMfgOptions {
   std::unordered_map<uint32_t, GameMfgViewport> viewports;
 };
 static GameMfgOptions game_mfg_options;
+#if defined(NR_NEXUS_DEV_CONTROL)
+using ObserveGameGuides = void (*)(const input::Lease&, uintptr_t, uint32_t) noexcept;
+static std::atomic<ObserveGameGuides> observe_game_guides{nullptr};
+
+inline input::Lease GameGuidesLease(std::optional<uint32_t> viewport = std::nullopt,
+                                   output_framerate::OutputIdentity output = {}) noexcept {
+  if (observe_game_guides.load(std::memory_order_acquire) == nullptr || !temporal_backend::xefg_stage_timing::Enabled()) return {};
+  std::shared_lock lock(game_mfg_options.mutex, std::try_to_lock);
+  if (!lock.owns_lock()) return {};
+  input::Lease lease;
+  for (const auto& [view, state] : game_mfg_options.viewports) {
+    if ((viewport && view != *viewport) || (output && output != state.output) || !state.output
+        || !state.controlled || *state.controlled <= 1 || !state.submitted
+        || state.forwarded_mode == static_cast<uint32_t>(sl::DLSSGMode::eOff)) continue;
+    if (lease) return {};
+    lease = {.source = input::Source::DLSS_G, .frontend = state.output.swapchain,
+             .context = view, .generation = state.output.generation};
+  }
+  return lease;
+}
+#endif
 static std::atomic_bool stopped{false};
 static std::atomic_bool decisions_ready{false};
 static std::atomic_uint64_t native_create_generation{0};
@@ -374,6 +395,11 @@ struct PresentDecisionScope {
             TraceLoggingBool(source.available, "TokenClaimed"), TraceLoggingString(source.reason, "Reason"),
             TraceLoggingBool(application_frame.has_value(), "ApplicationTagClaimed"),
             TraceLoggingBool(application_tags_conflicting, "ConflictingTag"));
+        if (output_identity && source.available && sdk_back_buffer != 0) {
+          const auto lease = GameGuidesLease(std::nullopt, output_identity);
+          const auto observe = observe_game_guides.load(std::memory_order_acquire);
+          if (lease && observe != nullptr) observe(lease, sdk_back_buffer, source.frame);
+        }
       }
 #endif
       callback = present_observed.load(std::memory_order_acquire);

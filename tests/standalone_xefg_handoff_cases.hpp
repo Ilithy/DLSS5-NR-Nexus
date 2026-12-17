@@ -2035,7 +2035,7 @@ inline int RunNativeFactoryOwnershipCase() {
     std::array<backend::WindowReceiptDx12, 5> accepted{};
     size_t accepted_count = 0;
     ID3D12Fence* publish_color = nullptr;
-    bool color_fence_only = false;
+    bool color_fence_only = false, host_base = false;
     bool withdraw_edit = false, fresh_after_withdrawal = false;
     ComPtr<ID3D12Resource> withdrawn_color;
   } bound{fixture, *physical, base_writer, &old_sdk_writer};
@@ -2049,7 +2049,7 @@ inline int RunNativeFactoryOwnershipCase() {
           .create = +[](const backend::CreateWindowDx12* info, void** owner, IDXGISwapChain4** output) noexcept {
             auto* state = static_cast<BoundSdk*>(info->observer_context);
             const backend::XeFGHandoffDx12 handoff{
-                .select_base = +[](void*) noexcept { return false; }};
+                .select_base = +[](void* owner) noexcept { return static_cast<BoundSdk*>(owner)->host_base; }};
             const staged::ResizeBuffersRouteDx12 route{
                 .begin = +[](void* context) noexcept {
                   auto& sdk = *static_cast<BoundSdk*>(context);
@@ -2371,8 +2371,46 @@ inline int RunNativeFactoryOwnershipCase() {
     if (!check(frontend.Present(0, 0) == S_OK && bound.fresh_after_withdrawal
                    && bound.accepted_count == accepted_before_failure + 1,
                "retry uses fresh color storage even while the failed editor could still hold the old slot")) return 1;
-    bound.color_fence_only = false;
     std::cout << "PASS edited Present1 scroll and unpublished color isolation evidence=WARP+MOCK\n";
+
+    bound.host_base = true;
+    ComPtr<ID3D12Fence> fallback_edit;
+    if (!check(SUCCEEDED(fixture.graphics_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fallback_edit))),
+               "use a distinct editor point for the host physical B")) return 1;
+    bound.publish_color = fallback_edit.Get();
+    const bool fallback_submitted = frontend.Present(0, 0) == S_OK && bound.publish_color == nullptr
+        && SUCCEEDED(fixture.application_queue->Signal(graphics_end.Get(), 2));
+    const bool fallback_observed = fallback_submitted
+        && SUCCEEDED(graphics_end->SetEventOnCompletion(2, graphics_event.get()));
+    const auto before_fallback = (fallback_observed ? WaitForSingleObject(graphics_event.get(), 25) : WAIT_FAILED);
+    const auto release_fallback = fallback_edit->Signal(1);
+    const auto after_fallback = (fallback_observed ? WaitForSingleObject(graphics_event.get(), 10000) : WAIT_FAILED);
+    if (!check(before_fallback == WAIT_TIMEOUT && release_fallback == S_OK && after_fallback == WAIT_OBJECT_0
+                   && SUCCEEDED(fixture.graphics_device->GetDeviceRemovedReason()),
+               "host fallback queues the same edited B onto its physical producer before the base present")) return 1;
+    bound.color_fence_only = bound.host_base = false;
+
+    static unsigned adopted_reads = 0;
+    static ID3D12Resource* adopted_surface = nullptr;
+    adopted_reads = 0;
+    adopted_surface = nullptr;
+    const dxgi::MaterializeBufferDx12 materialize =
+        +[](IDXGISwapChain4*, ID3D12CommandQueue*, ID3D12Resource* source, UINT) noexcept {
+          ++adopted_reads;
+          adopted_surface = source;
+        };
+    UINT mode_size = sizeof(uint32_t);
+    uint32_t mode = UINT32_MAX;
+    const UINT current_index = frontend.GetCurrentBackBufferIndex();
+    ComPtr<ID3D12Resource> other, current;
+    if (!check(frontend.GetPrivateData(dxgi::MATERIALIZE_EXPOSED_DX12_BUFFER, &mode_size, &mode) == S_OK && mode == 0
+                   && frontend.SetPrivateData(dxgi::MATERIALIZE_EXPOSED_DX12_BUFFER, sizeof(materialize), &materialize) == S_OK
+                   && frontend.GetPrivateData(dxgi::MATERIALIZE_EXPOSED_DX12_BUFFER, &mode_size, &mode) == S_OK && mode == 1
+                   && frontend.GetBuffer((current_index + 1) % description.BufferCount, IID_PPV_ARGS(&other)) == S_OK
+                   && adopted_reads == 0 && frontend.GetBuffer(current_index, IID_PPV_ARGS(&current)) == S_OK
+                   && adopted_reads == 1 && adopted_surface == current.Get(),
+               "only an already bound current application buffer is offered to materialization before GetBuffer returns")) return 1;
+    std::cout << "PASS edited host B and late GetBuffer ownership evidence=WARP+MOCK\n";
   }
   if (!check(physical->ChangeWriter(&old_sdk_writer, nullptr), "release the retired SDK writer")) return 1;
   sdk_chain.Reset();

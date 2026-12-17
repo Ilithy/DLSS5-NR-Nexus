@@ -823,6 +823,29 @@ inline void ObserveNativeFeatureCreated() noexcept {
   internal::native_create_generation.fetch_add(1, std::memory_order_release);
 }
 
+inline bool LastNativeCreateFromGameMfg() noexcept {
+  const auto provider = temporal_backend::sl_game::Lookup(temporal_backend::sl_game::GENERATION);
+  if (!provider) return false;
+  std::scoped_lock lock(internal::native_create_mutex);
+  const auto& origin = internal::native_create_origin;
+  const auto identity = detour_guard::ImageIdentity(provider);
+  return identity != 0 && std::any_of(origin.images.begin(), origin.images.begin() + origin.count,
+      [&](const auto& entry) { return entry.module == provider && entry.identity == identity; });
+}
+
+inline output_framerate::OutputIdentity UniqueControlledGameMfgOutput(uintptr_t device) {
+  std::shared_lock lock(internal::game_mfg_options.mutex);
+  output_framerate::OutputIdentity output;
+  for (const auto& [_, options] : internal::game_mfg_options.viewports) {
+    if (!options.submitted || !options.controlled || !*options.controlled
+        || options.forwarded_mode == static_cast<uint32_t>(sl::DLSSGMode::eOff)
+        || !options.output || options.output.device != device) continue;
+    if (output && output != options.output) return {};
+    output = options.output;
+  }
+  return output;
+}
+
 inline bool HasNativeFeatureCreate() noexcept {
   return internal::native_create_generation.load(std::memory_order_acquire) != 0;
 }

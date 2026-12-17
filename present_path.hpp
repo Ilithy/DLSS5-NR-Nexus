@@ -4866,6 +4866,19 @@ inline uint64_t PresentColourVersion(PresentStream& stream, const void* backbuff
 #include "fg_native.hpp"
 #include "game_native_xefg.hpp"
 
+inline void ObserveNativeGameXeFGCreate(const NVSDK_NGX_Handle* handle, ID3D12GraphicsCommandList* list) {
+  if (!native_game_xefg::active || !list || !fg::native_options::LastNativeCreateFromGameMfg()) return;
+  native_game_xefg::CreatedFeature feature;
+  if (FAILED(list->GetDevice(IID_PPV_ARGS(&feature.device)))) return;
+  feature.output = fg::native_options::ActivePresentOutput();
+  native_game_xefg::created_features.insert_or_assign(handle,std::move(feature));
+}
+
+inline void ReleaseNativeGameXeFG(const NVSDK_NGX_Handle* handle) {
+  native_game_xefg::created_features.erase(handle);
+  native_game_xefg::Release(handle);
+}
+
 inline std::optional<NVSDK_NGX_Result> TryNativeGameXeFG(ID3D12GraphicsCommandList* list,
     const NVSDK_NGX_Handle* handle, const NVSDK_NGX_Parameter* parameters, const NativePreFgBindings& prepared,
     const output_framerate::OutputIdentity& owner) {
@@ -4893,6 +4906,15 @@ inline std::optional<NVSDK_NGX_Result> TryNativeGameXeFG(ID3D12GraphicsCommandLi
   }
   if (!output) output = presenting;
   if (!output) output = output_framerate::NativeFeatureOutput(reinterpret_cast<uintptr_t>(handle));
+  if (const auto feature = native_game_xefg::created_features.find(handle);
+      feature != native_game_xefg::created_features.end()) {
+    const auto device = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(feature->second.device.Get()));
+    const auto bound = feature->second.output;
+    if (!output && bound && output_framerate::NativeSwapchain(bound)) output = bound;
+    if (!output) output = fg::native_options::UniqueControlledGameMfgOutput(device);
+    if (output && (output.device != device || (bound && bound != output))) output = {};
+    if (output) feature->second.output = output;
+  }
   if (!output) {
     native_game_xefg::ExplainAdmission("unbound game DLSS-G feature and backbuffer");
     return {};

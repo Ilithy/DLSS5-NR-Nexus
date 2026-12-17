@@ -23298,6 +23298,8 @@ inline void RestoreNativePreFg(ID3D12GraphicsCommandList* command_list,
 // Native stream storage follows these wrappers; release must retire its
 // models before a game can reuse the source handle identity.
 inline void OnNativeFgFeatureReleased(const NVSDK_NGX_Handle* handle);
+inline void ObserveNativeGameXeFGCreate(const NVSDK_NGX_Handle* handle, ID3D12GraphicsCommandList* list);
+inline void ReleaseNativeGameXeFG(const NVSDK_NGX_Handle* handle);
 // Game-owned DX12 FG sits after native NR recording and before the original NGX call.
 inline std::optional<NVSDK_NGX_Result> TryNativeGameXeFG(ID3D12GraphicsCommandList* list,
     const NVSDK_NGX_Handle* handle, const NVSDK_NGX_Parameter* parameters, const NativePreFgBindings& prepared,
@@ -23567,6 +23569,7 @@ inline bool ForgetSourceHandleLocked(const NVSDK_NGX_Handle* handle) {
   }
 #endif
   OnNativeFgFeatureReleased(handle);
+  ReleaseNativeGameXeFG(handle);
   if (last_source_plan.source_handle == handle) {
     last_source_plan.source_released = true;
     stage_source_rr.store(false, std::memory_order_relaxed);
@@ -23784,6 +23787,9 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedCreateFeatureSlot(
   }
   RuntimeLock lock(runtime_mutex);
   RegisterCreatedFeatureLocked(*output_handle, feature, parameters, nullptr, sr_binding);
+  if (feature == NVSDK_NGX_Feature_FrameGeneration && source_call) {
+    ObserveNativeGameXeFGCreate(*output_handle, command_list);
+  }
   return result;
 }
 

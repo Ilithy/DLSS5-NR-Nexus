@@ -78,6 +78,11 @@ struct Session {
 };
 
 inline std::unordered_map<const NVSDK_NGX_Handle*, std::unique_ptr<Session>> sessions;
+struct CreatedFeature {
+  ComPtr<ID3D12Device> device;
+  output_framerate::OutputIdentity output;
+};
+inline std::unordered_map<const NVSDK_NGX_Handle*, CreatedFeature> created_features;
 // A disconnected owner may leave a replayable recording pinned at unload.
 inline auto& retiring = *new std::vector<std::unique_ptr<Session>>;
 inline output_framerate::OutputIdentity recorded_output;
@@ -104,6 +109,7 @@ inline void Shutdown() {
     retiring.push_back(std::move(session));
   }
   sessions.clear();
+  created_features.clear();
   Collect();
   if (!retiring.empty() || !active) return;
   activation.Retire();

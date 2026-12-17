@@ -104,6 +104,50 @@ inline int Run() {
       const renodx::addons::dlss5::RuntimeLock lock(native::runtime_mutex);
       native::PruneCompletedSubmissionUses();
     };
+    {
+      // The SDK may record each interpolation on another list or queue.
+      // Retain the exact producer and hold its real queue at a known fence.
+      const auto objects = std::make_unique<int>(9);
+      const D3D12_COMMAND_QUEUE_DESC queue_desc{.Type = D3D12_COMMAND_LIST_TYPE_DIRECT};
+      ComPtr<ID3D12CommandQueue> other_queue;
+      ComPtr<ID3D12Fence> start, finish;
+      Check(SUCCEEDED(gpu.device->CreateCommandQueue(&queue_desc, IID_PPV_ARGS(&other_queue)))
+                && SUCCEEDED(gpu.device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&start)))
+                && SUCCEEDED(gpu.device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&finish))),
+            "Create two explicit native XeSS dependency fences");
+      const auto reader_recording = submission::RecordingIdentity(consumer.Get());
+      Check(reader_recording.first != 0,"Observe separate consumer recording");
+      submission::TrackUse(gpu.list.Get(),objects.get());
+      const auto source_write = submission::ObserveRecording(gpu.list.Get());
+      Check(source_write && submission::DependOnRecorderWrite(gpu.list.Get(),*source_write,objects.get())
+                && !submission::DependOnRecorderWrite(consumer.Get(),*source_write,objects.get()),
+            "Only one recording may read the unsubmitted source snapshot");
+      const auto unblock = std::unique_ptr<ID3D12Fence, void (*)(ID3D12Fence*)>(
+          start.Get(), +[](ID3D12Fence* fence) { fence->Signal(1); });
+      Check(SUCCEEDED(gpu.list->Close()) && SUCCEEDED(gpu.queue->Wait(start.Get(),1)),
+            "Hold the real tracked producer queue after Close");
+      ID3D12CommandList* producer_batch[]{gpu.list.Get()};
+      gpu.queue->ExecuteCommandLists(1,producer_batch);
+      Check(submission::DependOnRecorderWrite(consumer.Get(),*source_write,objects.get()),
+            "A forwarded source under a real queued Signal admits one cross-queue dependency");
+      submission::TrackUse(consumer.Get(),objects.get());
+      Check(SUCCEEDED(consumer->Close()), "Close consumer over its exact D3D12 dependency");
+      ID3D12CommandList* consumer_batch[]{consumer.Get()};
+      other_queue->ExecuteCommandLists(1,consumer_batch);
+      Check(SUCCEEDED(other_queue->Signal(finish.Get(),1)) && finish->GetCompletedValue()==0,
+            "A consumer queue cannot complete ahead of the held producer");
+      const auto completion = std::unique_ptr<void,decltype(&CloseHandle)>(CreateEventW(nullptr,FALSE,FALSE,nullptr),CloseHandle);
+      Check(completion != nullptr && SUCCEEDED(finish->SetEventOnCompletion(1,completion.get()))
+                && WaitForSingleObject(completion.get(),30)==WAIT_TIMEOUT,
+            "The foreign source really waits on the producer fence on GPU");
+      Check(SUCCEEDED(start->Signal(1)) && WaitForSingleObject(completion.get(),10000)==WAIT_OBJECT_0,
+            "Releasing the real producer fence allows the dependent GPU queue to complete");
+      recycle(gpu.list.Get(),gpu.allocator.Get());
+      recycle(consumer.Get(),consumer_allocator.Get());
+      Check(submission::DependOnRecorderWrite(consumer.Get(),*source_write,objects.get()),
+            "A successfully retired source needs no new wait");
+      std::cout << "PASS native XeSS cross-recording dependency is exact and GPU ordered\n";
+    }
     const auto capture = [&](ID3D12GraphicsCommandList* list) {
       auto image = gpu.CreateTextureTransfer(backbuffer.Get());
       const D3D12_TEXTURE_COPY_LOCATION source{.pResource = backbuffer.Get(), .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};

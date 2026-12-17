@@ -4284,7 +4284,7 @@ inline uint32_t ComposePresentPreFg(ID3D12GraphicsCommandList* command_list,
     uint32_t width, height, mode, stats_offset, serial;
     float epsilon;
     uint32_t pass, hud_limit, residual, ui_x, ui_y;
-  } constants{static_cast<uint32_t>(back_desc.Width), back_desc.Height, mode,
+  } constants{static_cast<uint32_t>(back_desc.Width), back_desc.Height, (generated ? mode + 3u : mode),
               static_cast<uint32_t>(stats_offset), serial, kPresentPreFgEpsilon, 0u,
               static_cast<uint32_t>(kPresentPreFgHudShare * static_cast<float>(back_desc.Width)
                                     * static_cast<float>(back_desc.Height)),

@@ -207,12 +207,15 @@ inline int Run() {
       auto generated = gpu.Texture();
       auto alpha = gpu.Texture(8,8,DXGI_FORMAT_R8_UNORM);
       auto copied_output = gpu.Texture();
+      auto legacy_output = gpu.Texture();
       ComPtr<ID3D12Resource> direct_output;
       Check(native::CreateScratchTexture(gpu.device.Get(),8,8,DXGI_FORMAT_R8G8B8A8_UNORM,
                 D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 direct_output.GetAddressOf(),L"native FG test direct colour"),"Create direct output UAV");
       gpu.Write(generated.Get(),181);
       gpu.Write(alpha.Get(),97);
+      gpu.Write(legacy_output.Get(),64);
+      gpu.Transition(legacy_output.Get(),D3D12_RESOURCE_STATE_COMMON,NATIVE_INPUT_STATE);
       gpu.Transition(generated.Get(),D3D12_RESOURCE_STATE_COMMON,NATIVE_INPUT_STATE);
       gpu.Transition(alpha.Get(),D3D12_RESOURCE_STATE_COMMON,NATIVE_INPUT_STATE);
       const native::NativeFgUiWindow ui{alpha.Get(),{0,0,8,8},true};
@@ -225,6 +228,11 @@ inline int Run() {
               "Record exact alpha through scratch and direct SDK output");
       }
       Check(written_directly && !copied_directly,"Only the actual compatible SDK UAV removes the copy");
+      parameters.Set(NVSDK_NGX_DLSSG_Parameter_UIAlpha,alpha.Get());
+      Check(native::ComposePresentPreFg(gpu.list.Get(),&parameters,legacy_output.Get(),hudless.Get(),
+                legacy_output->GetDesc(),NATIVE_INPUT_STATE,generated.Get(),&ui) == 0,
+            "Record the unmodified legacy exact-alpha shader for comparison");
+      parameters.Set(NVSDK_NGX_DLSSG_Parameter_UIAlpha,static_cast<ID3D12Resource*>(nullptr));
       const auto read_color = [&](const native::NativeFgCompositeTarget& target) {
         auto copy = gpu.CreateTextureTransfer(target.image);
         const D3D12_TEXTURE_COPY_LOCATION source{.pResource=target.image,.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
@@ -237,10 +245,12 @@ inline int Run() {
       };
       auto reference = read_color(copied);
       auto optimized = read_color(direct);
+      auto legacy = read_color({legacy_output.Get(),NATIVE_INPUT_STATE});
       Check(SUCCEEDED(gpu.list->Close()),"Close direct composition test with independent results");
       execute(gpu.list.Get());
       const auto expected = gpu.ReadTexture(reference);
-      Check(expected == gpu.ReadTexture(optimized) && expected != std::vector<uint8_t>(256,181),
+      Check(expected == gpu.ReadTexture(optimized) && expected == gpu.ReadTexture(legacy)
+                && expected != std::vector<uint8_t>(256,181),
             "Direct output preserves every pixel of the original exact-alpha composition");
       recycle(gpu.list.Get(),gpu.allocator.Get());
       std::cout << "PASS native XeSS direct SDK UAV preserves exact alpha pixel output" << std::endl;

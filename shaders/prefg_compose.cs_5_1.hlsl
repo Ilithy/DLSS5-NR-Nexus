@@ -78,6 +78,25 @@ groupshared uint coarse_pixels;
 
 [numthreads(16, 16, 1)]
 void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIndex) {
+  // Generated frames have an exact game UI plane. They never estimate a
+  // difference mask or publish statistics, so no group rendezvous is needed.
+  if (Mode >= 3) {
+    const uint2 position = dispatch_id.xy;
+    if (all(position < Size)) {
+      const float4 back = Back.Load(int3(position, 0));
+      const float4 ui = Ui.Load(int3(position + uint2(UiBaseX, UiBaseY), 0));
+      const float alpha = saturate(Mode == 3 ? ui.r : ui.a);
+      if (alpha >= 1.0) {
+        Output[position] = back;
+      } else {
+        const float4 hudless = Hudless.Load(int3(position, 0));
+        const float4 enhanced = Enhanced.Load(int3(position, 0));
+        Output[position] = float4(back.rgb + (1.0 - alpha) * (enhanced.rgb - hudless.rgb), back.a);
+      }
+    }
+    return;
+  }
+
   if (group_index == 0) {
     hud_pixels = 0;
     coarse_pixels = 0;

@@ -4207,14 +4207,17 @@ inline uint32_t ComposePresentPreFg(ID3D12GraphicsCommandList* command_list,
         + "\ncompose.observed_statistics_serial=" + std::to_string(compose.read_serial)
         + "\ncompose.statistics_source=current_dispatch_private_readback\n");
   }
+  // The generated exact-alpha branch never reads or writes statistics. A
+  // null descriptor keeps that pass independent of the shared masked compositor.
+  auto* stats_uav = (generated != nullptr ? nullptr : compose.stats);
   compose.slot_mode[set] = static_cast<uint8_t>(mode);
   submission::TrackUse(command_list, &compose.slot_mode[set]);
   for (const void* object :
        {static_cast<const void*>(compose.heap),
         static_cast<const void*>(dispatch_output),
-        static_cast<const void*>(compose.stats),
-        static_cast<const void*>(compose.zero),
-        static_cast<const void*>(compose.readback)}) {
+        static_cast<const void*>(stats_uav),
+        static_cast<const void*>(stats_uav != nullptr ? compose.zero : nullptr),
+        static_cast<const void*>(stats_uav != nullptr ? compose.readback : nullptr)}) {
     submission::TrackUse(command_list, object);
   }
   const D3D12_CPU_DESCRIPTOR_HANDLE cpu_start = compose.heap->GetCPUDescriptorHandleForHeapStart();
@@ -4245,7 +4248,7 @@ inline uint32_t ComposePresentPreFg(ID3D12GraphicsCommandList* command_list,
   uav.Format = DXGI_FORMAT_R32_TYPELESS;
   uav.Buffer.NumElements = kPresentPreFgStatsWords * kPresentPreFgComposeSets;
   uav.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
-  device->CreateUnorderedAccessView(compose.stats, nullptr, &uav,
+  device->CreateUnorderedAccessView(stats_uav, nullptr, &uav,
                                     DescriptorHeapSlot(cpu_start, base + 5, compose.descriptor_size));
 
   const uint64_t stats_offset = sizeof(uint32_t) * kPresentPreFgStatsWords * set;
@@ -4256,10 +4259,8 @@ inline uint32_t ComposePresentPreFg(ID3D12GraphicsCommandList* command_list,
                                    sizeof(uint32_t) * kPresentPreFgStatsWords);
     Transition(command_list, compose.stats, D3D12_RESOURCE_STATE_COPY_DEST,
                D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-  } else {
-    // Keep the unused UAV descriptor in a valid state even though the shader's
-    // runtime mode skips all statistics accesses.
-    Transition(command_list, compose.stats, D3D12_RESOURCE_STATE_COMMON,
+  } else if (stats_uav != nullptr) {
+    Transition(command_list, stats_uav, D3D12_RESOURCE_STATE_COMMON,
                D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
   }
   ID3D12DescriptorHeap* heaps[] = {compose.heap};
@@ -4315,8 +4316,8 @@ inline uint32_t ComposePresentPreFg(ID3D12GraphicsCommandList* command_list,
     }
     Transition(command_list, compose.stats, D3D12_RESOURCE_STATE_COPY_SOURCE,
                D3D12_RESOURCE_STATE_COMMON);
-  } else {
-    Transition(command_list, compose.stats, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+  } else if (stats_uav != nullptr) {
+    Transition(command_list, stats_uav, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                D3D12_RESOURCE_STATE_COMMON);
   }
 

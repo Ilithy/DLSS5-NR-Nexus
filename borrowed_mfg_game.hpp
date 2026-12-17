@@ -111,6 +111,11 @@ inline void RememberFeature(const NVSDK_NGX_Handle* handle, ID3D12GraphicsComman
     MEMORY_BASIC_INFORMATION mapping{};
     return pc && VirtualQuery(pc, &mapping, sizeof(mapping)) != 0 && mapping.AllocationBase == game;
   });
+#if defined(NR_NEXUS_DEV_CONTROL)
+  Log(reshade::log::level::info, game_call
+      ? "Borrowed game MFG: original Streamline NGX feature recognized"
+      : "Borrowed game MFG: FG create did not originate in the registered game module");
+#endif
   if (!game_call) return;
   ComPtr<ID3D12Device> device;
   if (FAILED(list->GetDevice(IID_PPV_ARGS(&device)))) return;
@@ -157,23 +162,47 @@ inline ID3D12Resource* ImageForRead(ID3D12GraphicsCommandList* list, uint32_t ph
 }
 
 inline bool Begin(const fg::native_options::GameMfgSource& source, UINT flags) noexcept {
+#if defined(NR_NEXUS_DEV_CONTROL)
+  const char* decision = "in_flight_or_temporary_output";
+  struct Report {
+    const fg::native_options::GameMfgSource& source;
+    const char*& decision;
+    ~Report() {
+      namespace trace = temporal_backend::xefg_stage_timing;
+      if (trace::Enabled()) {
+        TraceLoggingWrite(trace::Provider(), "BorrowedGameMfgBegin", TraceLoggingLevel(5),
+            TraceLoggingUInt64(source.present, "ApplicationPresent"), TraceLoggingUInt32(source.token, "Token"),
+            TraceLoggingString(decision, "Decision"));
+      }
+    }
+  } report{source, decision};
+#define NR_BORROWED_PHASE(decision_text) decision = decision_text
+#else
+#define NR_BORROWED_PHASE(decision_text)
+#endif
   try {
     if (current.output || !source.output || !source.chain || (flags & DXGI_PRESENT_DO_NOT_WAIT) != 0) return false;
+    NR_BORROWED_PHASE("game_options_unavailable");
     const auto chosen = fg::native_options::GameMfgAppliedMultiplier(source.output);
     if (!chosen || *chosen < 2 || *chosen > phase::Phases::MAX_INTERPOLATIONS + 1) return false;
+    NR_BORROWED_PHASE("exact_game_guides_unavailable");
     const auto guides = native_fg_input::TakeGameGuides(source.guides, source.backbuffer, source.token);
     if (!guides || !guides->parameters->camera) return false;
+    NR_BORROWED_PHASE("motion_scale_unavailable");
     const auto& params = *guides->parameters;
     if (!std::isfinite(params.scale_x) || !std::isfinite(params.scale_y) || params.scale_x == 0.f || params.scale_y == 0.f
         || params.scale_x == sl::INVALID_FLOAT || params.scale_y == sl::INVALID_FLOAT) return false;
+    NR_BORROWED_PHASE("original_swapchain_interface_unavailable");
     ComPtr<IDXGISwapChain4> screen;
     HWND window = nullptr;
     DXGI_SWAP_CHAIN_DESC1 desc{};
     if (FAILED(source.chain->QueryInterface(IID_PPV_ARGS(&screen))) || FAILED(screen->GetHwnd(&window)) || window == nullptr
         || FAILED(screen->GetDesc1(&desc)) || desc.Width == 0 || desc.Height == 0 || desc.SampleDesc.Count != 1) return false;
+    NR_BORROWED_PHASE("original_backbuffer_mismatch");
     ComPtr<ID3D12Resource> backbuffer;
     if (FAILED(screen->GetBuffer(screen->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&backbuffer)))
         || reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(backbuffer.Get())) != source.backbuffer) return false;
+    NR_BORROWED_PHASE("application_queue_or_feature_missing");
     std::shared_ptr<Output> owner;
     const NVSDK_NGX_Handle* handle = nullptr;
     int slot = -1;
@@ -192,23 +221,29 @@ inline bool Begin(const fg::native_options::GameMfgSource& source, UINT flags) n
         slot = binding.slot;
       }
     }
+    NR_BORROWED_PHASE("original_ngx_feature_unavailable");
     if (handle == nullptr || edited_handle.load(std::memory_order_acquire) != nullptr) return false;
+    NR_BORROWED_PHASE("retirement_slots_busy");
     owner->PruneReads();
     const auto reader = std::ranges::find(owner->readers, nullptr);
     if (reader == owner->readers.end()) return false;
     const auto reader_slot = static_cast<size_t>(reader - owner->readers.begin());
+    NR_BORROWED_PHASE("queue_or_tag_proof_unavailable");
     ComPtr<ID3D12Device> device;
     if (FAILED(owner->queue->GetDevice(IID_PPV_ARGS(&device)))
         || reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(device.Get())) != source.output.device
         || !InstallQueueCompletionHooks(owner->queue.Get())
         || !guides->motion.Ready(owner->queue.Get(), device.Get()) || !guides->depth.Ready(owner->queue.Get(), device.Get())) return false;
+    NR_BORROWED_PHASE("present_nr_endpoint_not_current");
     const auto host = FindBorrowedGameMfgPresent(source.output, source.backbuffer);
     if (!host) return false;
     const auto color_space = (host.space == reshade::api::color_space::hdr10_pq ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
         : host.space == reshade::api::color_space::scrgb ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
                                                         : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+    NR_BORROWED_PHASE("producer_previously_rejected");
     if (owner->initialization_failed) return false;
     if (owner->producer == nullptr) {
+      NR_BORROWED_PHASE("original_factory_unavailable");
       ComPtr<IDXGIFactory2> factory;
       if (FAILED(screen->GetParent(IID_PPV_ARGS(&factory)))) return false;
       std::shared_ptr<temporal_backend::client::Module> module;
@@ -220,11 +255,13 @@ inline bool Begin(const fg::native_options::GameMfgSource& source, UINT flags) n
       const sdk::RuntimePaths paths{.frame_generation = module->assets / INDEPENDENT_XEFG_DX12_DLL,
           .low_latency = module->assets / INDEPENDENT_XELL_DX12_DLL, .admit = &fg::xefg::AdmitStandaloneImages,
           .tensor_fatbin = standalone_xefg_tensor_core.load() ? module->assets / L"xefg_cuda_layers.fatbin" : std::filesystem::path{}};
+      NR_BORROWED_PHASE("intel_runtime_unavailable");
       auto runtime = sdk::Runtime::Load(paths, sdk::compatibility::CapacityFor((std::max)(2u, *chosen - 1)));
       if (!runtime) {
         owner->initialization_failed = true;
         return false;
       }
+      NR_BORROWED_PHASE("scratch_receiver_rejected");
       auto producer = std::make_unique<phase::Producer>();
       const auto initialized = producer->Initialize({.runtime = std::move(runtime), .queue = owner->queue.Get(),
           .factory = factory.Get(), .window = window, .description = desc, .color_space = color_space,
@@ -241,6 +278,7 @@ inline bool Begin(const fg::native_options::GameMfgSource& source, UINT flags) n
       owner->producer = std::move(producer);
       owner->depth_inverted = params.inverted;
       owner->motion_jittered = params.jittered;
+      NR_BORROWED_PHASE("ngx_provider_setup_failed");
       owner->provider = std::make_unique<sdk::streamline::Provider>();
       if (!owner->provider->Initialize(device.Get(), +[](IUnknown* object) noexcept -> const void* {
             return renodx::utils::directx::NativeIdentity(object);
@@ -250,8 +288,10 @@ inline bool Begin(const fg::native_options::GameMfgSource& source, UINT flags) n
         return false;
       }
     }
+    NR_BORROWED_PHASE("ngx_feature_binding_unavailable");
     if (owner->provider == nullptr || owner->depth_inverted != params.inverted || owner->motion_jittered != params.jittered
         || !owner->provider->AdoptExisting(handle, slot)) return false;
+    NR_BORROWED_PHASE("present_nr_writeback_unavailable");
     uint8_t nr_passes = 0;
     if (enabled.load(std::memory_order_relaxed) && PresentHookServes(false)) {
       nr_passes = WriteBorrowedGameMfgPresent(host);
@@ -289,21 +329,27 @@ inline bool Begin(const fg::native_options::GameMfgSource& source, UINT flags) n
         .handle = handle, .slot = slot, .count = *chosen - 1, .reader_slot = reader_slot,
         .deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(18)};
     sdk::Receipt receipt;
+    NR_BORROWED_PHASE("intel_source_submission_failed");
     if (owner->producer->Submit(current.source, frame, &receipt)) {
+      NR_BORROWED_PHASE("seed_or_unconfirmed_intel_output");
       owner->previous_ns = now;
       owner->previous_present = source.present;
       if (!frame.constants.resetHistory && receipt.resources_tagged && receipt.sdk_present.framesPresented == *chosen) {
+        NR_BORROWED_PHASE("phase_provider_begin");
         current.bound = owner->provider->Begin({.sequence = source.present, .interpolations = current.count,
             .state = D3D12_RESOURCE_STATE_COMMON, .get_image = &ImageForRead, .read_context = &current});
       }
     }
     return true;
+  NR_BORROWED_PHASE("exception");
   } catch (...) {
     if (current.output != nullptr) return true;  // The matching End still retires this owned frame.
     edited_handle.store(nullptr, std::memory_order_release);
     return false;
   }
 }
+
+#undef NR_BORROWED_PHASE
 
 inline void End(const fg::native_options::GameMfgSource&, HRESULT result, bool handled) noexcept {
   if (!current.output) return;

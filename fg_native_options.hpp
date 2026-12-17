@@ -436,7 +436,17 @@ struct PresentDecisionScope {
     const auto frame = frame_source::CurrentFrame(native_swapchain, NowNs());
     if (!frame.available || (application_frame && application_frame->index != frame.frame)) return {};
     const auto lease = GameGuidesLease(std::nullopt, output_identity);
-    if (!lease) return {};
+    if (!lease) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+      namespace trace = temporal_backend::xefg_stage_timing;
+      if (trace::Enabled()) {
+        TraceLoggingWrite(trace::Provider(), "BorrowedGameMfgBegin", TraceLoggingLevel(5),
+            TraceLoggingUInt64(present_call, "ApplicationPresent"), TraceLoggingUInt32(frame.frame, "Token"),
+            TraceLoggingString("game_options_lease_unavailable", "Decision"));
+      }
+#endif
+      return {};
+    }
     const GameMfgSource source{swapchain, output_identity, present_call, sdk_back_buffer, frame.frame, lease};
     return begin(source, flags) ? std::pair{source, end} : std::pair<GameMfgSource, GameMfgEnd>{};
   }

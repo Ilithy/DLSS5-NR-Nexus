@@ -223,6 +223,9 @@ struct Segment {
   BridgeSource bridge_source;
   BridgeClock bridge_clock;
   uint64_t dx12_present_generation = 0, dx12_present_source = 0;
+  uint64_t native_xefg_source = 0;
+  uint32_t native_xefg_phase = 0;
+  bool native_xefg_wrote_real = false;
   AccumulationWork look_work;
 #endif
   adaptive_resolution::Frame adaptive;
@@ -467,6 +470,9 @@ inline void PublishCompleted(const Stats& sample, uint32_t pass_begin, uint32_t 
 }
 
 inline void Reject(const Segment& s, SampleState state) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (s.native_xefg_phase != 0) return;
+#endif
   if (s.measure && s.adaptive.session != nullptr && state != SampleState::PENDING && DeliveryReady(s)) {
     s.adaptive.session->ObserveGpu({.generation = s.adaptive.generation,
         .frame = s.adaptive.application_frame, .sequence = s.sequence,
@@ -567,6 +573,20 @@ inline bool Publish(const Segment& s, bool log, const void* queue) {
     Reject(s, SampleState::DISCARDED);
     return false;
   }
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (s.native_xefg_phase != 0) {
+    namespace trace = temporal_backend::xefg_stage_timing;
+    if ((s.written & 0x1f) != 0x1f || !std::is_sorted(q,q+5) || !trace::Enabled()) return false;
+    TraceLoggingWrite(trace::Provider(),"GameNativeXeFgPhaseGpu",TraceLoggingLevel(5),
+        TraceLoggingUInt64(s.native_xefg_source,"Frame"),TraceLoggingUInt32(s.native_xefg_phase,"Phase"),
+        TraceLoggingBool(s.native_xefg_wrote_real,"CopiedReal"),
+        TraceLoggingUInt64(reinterpret_cast<uintptr_t>(queue),"Queue"),
+        TraceLoggingUInt64(static_cast<uint64_t>(frequency),"Frequency"),
+        TraceLoggingUInt64(q[0],"Begin"),TraceLoggingUInt64(q[1],"Snapshots"),
+        TraceLoggingUInt64(q[2],"Model"),TraceLoggingUInt64(q[3],"Hud"),TraceLoggingUInt64(q[4],"Tail"));
+    return true;
+  }
+#endif
   const double inv = 1000000.0 / frequency;  // ticks -> microseconds
   const auto delta_us = [&](uint32_t a, uint32_t b) -> uint32_t {
     if ((s.written >> a & 1) == 0 || (s.written >> b & 1) == 0 || q[b] <= q[a]) {
@@ -963,6 +983,9 @@ inline bool Begin(
   s.bridge_source = {};
   s.bridge_clock = {};
   s.dx12_present_generation = s.dx12_present_source = 0;
+  s.native_xefg_source = 0;
+  s.native_xefg_phase = 0;
+  s.native_xefg_wrote_real = false;
   // The reused query slots must not carry the previous recording's Look receipt.
   s.look_work = {};
 #endif
@@ -995,6 +1018,17 @@ inline bool Begin(
   return true;
 }
 
+#if defined(NR_NEXUS_DEV_CONTROL)
+inline bool BeginNativeXeFgPhase(ID3D12GraphicsCommandList* list, ID3D12Device* device,
+                                 uint32_t width, uint32_t height, uint64_t frame, uint32_t phase) {
+  if (internal::current.active || !Begin(list,device,"xefg",width,height)) return false;
+  auto& sample = internal::segments[internal::current.idx];
+  sample.native_xefg_source = frame;
+  sample.native_xefg_phase = phase;
+  return true;
+}
+#endif
+
 inline void SetPass(uint32_t pass, uint32_t id, uint32_t model, uint32_t width,
                     uint32_t height, uint32_t output_width, uint32_t output_height, SpatialWork spatial = {}) {
   if (!internal::current.active || pass >= kTimerMaxPasses) return;
@@ -1013,6 +1047,16 @@ inline void Mark(ID3D12GraphicsCommandList* command_list, uint32_t slot) {
   if (slot >= s.count) s.count = slot + 1;
   s.written |= uint64_t{1} << slot;
 }
+
+#if defined(NR_NEXUS_DEV_CONTROL)
+inline void MarkNativeXeFgTail(ID3D12GraphicsCommandList* list, bool copied_real) {
+  if (!internal::current.active) return;
+  auto& sample = internal::segments[internal::current.idx];
+  if (sample.native_xefg_phase == 0) return;
+  sample.native_xefg_wrote_real = copied_real;
+  Mark(list,4);
+}
+#endif
 
 inline void MarkEditReuse(ID3D12GraphicsCommandList* command_list, uint32_t pass) {
   if (!internal::current.active || pass >= kTimerMaxPasses) return;

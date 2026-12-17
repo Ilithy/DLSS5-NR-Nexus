@@ -252,6 +252,20 @@ inline void ExplainAdmission(const char* reason) {
 }
 
 #if defined(NR_NEXUS_DEV_CONTROL)
+struct ScopedPhaseGpuTiming {
+  ID3D12GraphicsCommandList* list;
+  bool active = false;
+  void Mark(uint32_t stage) const {
+    if (active) gpu_timers::Mark(list,stage);
+  }
+  void Tail(bool copied_real) const {
+    if (active) gpu_timers::MarkNativeXeFgTail(list,copied_real);
+  }
+  ~ScopedPhaseGpuTiming() {
+    if (active) gpu_timers::End(list);
+  }
+};
+
 struct ScopedPhaseCpuTiming {
   const std::pair<uint64_t,uint64_t> recording;
   const uint32_t count, phase;
@@ -387,6 +401,11 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
   constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
   constexpr auto output_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
   constexpr auto producer_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  const ScopedPhaseGpuTiming gpu{list,timing.begin && frame_id != 0 && frame_id % 4 == 0
+      && gpu_timers::BeginNativeXeFgPhase(list,s.device.Get(),static_cast<uint32_t>(base_desc.Width),
+                                         base_desc.Height,frame_id,phase)};
+#endif
   if (phase == 1) {
     // If admission declines this phase, the caller may only use native NGX
     // for this whole group. Invalidate our pair rather than borrowing a frame
@@ -548,6 +567,7 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
   }
 #if defined(NR_NEXUS_DEV_CONTROL)
   timing.dependencies=timing.Now();
+  gpu.Mark(1);
 #endif
   const auto finish = [&]() -> std::optional<NVSDK_NGX_Result> {
     if (real && real != base) fg_service::CopyColor(list,real,output_state,base,read);
@@ -556,6 +576,9 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
       submission::TrackUse(list,s.flags.Get());
       list->CopyBufferRegion(flags,0,s.flags.Get(),s.skip_generation ? 4 : 0,4);
     }
+#if defined(NR_NEXUS_DEV_CONTROL)
+    gpu.Tail(real && real != base);
+#endif
     ++s.expected;
     if (phase == count) s.paired = !s.invalid && s.source_rendered && enable;
     return NVSDK_NGX_Result_Success;
@@ -582,6 +605,7 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
   s.model_recording=submission::ObserveRecording(list);
 #if defined(NR_NEXUS_DEV_CONTROL)
   timing.model=timing.Now();
+  gpu.Mark(2);
 #endif
   if (current.hud) {
     const NativeFgUiWindow layer{current.owned[4].Get(),
@@ -606,6 +630,7 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
 #if defined(NR_NEXUS_DEV_CONTROL)
   timing.composition=timing.Now();
   timing.generated=true;
+  gpu.Mark(3);
 #endif
   ++s.phases_recorded;
   if (phase == count) {

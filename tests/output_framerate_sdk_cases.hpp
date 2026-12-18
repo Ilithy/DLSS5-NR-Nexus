@@ -39,6 +39,23 @@ inline void Run() {
               && raised.pacing_mode == sdk::PacingMode::STREAMLINE && lowered.pacing_mode == sdk::PacingMode::STREAMLINE,
           "the managed Streamline writer receives live changes while a fixed API keeps its startup value");
   }
+  {
+    namespace native_mfg = renodx::addons::dlss5::temporal_backend::dlss_mfg;
+    native_mfg::LiveRate selection;
+    Check(selection.Select(3, 3, 4) == 3, "private NVIDIA takes the configured 3x for a fresh source");
+    selection.status.delivered = 3;
+    Check(selection.Select(4, 3, 4) == 4, "a new private source can request 4x without rebuilding the window");
+    selection.Refuse(4);
+    Check(selection.Select(4, 3, 4) == 3 && selection.status.refused == 4,
+          "private NVIDIA keeps 3x after a legal-range SDK rejection and does not repeat 4x");
+    Check(selection.Select(5, 3, 4) == 5 && selection.status.refused == 0,
+          "a new in-range request clears the preceding rejection");
+    selection.status.delivered = 5;
+    Check(selection.Select(6, 3, 4) == 5 && selection.status.refused == 6,
+          "the runtime maximum keeps the last actually delivered private rate");
+    Check(selection.Select(2, 3, 4) == 2 && selection.status.refused == 0,
+          "private NVIDIA downshifts without resetting the delivery owner");
+  }
   auto& now_ns = native_adapter::test_now_ns;
   now_ns = 10'000'000'000;
   constexpr uintptr_t owner = 0xAF001;

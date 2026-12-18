@@ -1156,8 +1156,7 @@ inline void PollReflexTranslation(bool output = false) {
   const bool native_translation = native_reflex::active.load(std::memory_order_acquire)
                                   && input::route.Selected() == input::Source::DLSS_G;
 #if defined(NR_NEXUS_DEV_CONTROL)
-  const bool observe_sleep = input::route.Selected() == input::Source::DLSS_G
-                             && temporal_backend::xefg_stage_timing::Enabled()
+  const bool observe_sleep = temporal_backend::xefg_stage_timing::Enabled()
                              && temporal_backend::xefg_stage_timing::GameReflexObservationEnabled();
 #else
   constexpr bool observe_sleep = false;
@@ -1185,7 +1184,16 @@ inline void PollReflexTranslation(bool output = false) {
         reflex_sleep.observation_only.store(!output && !native_translation, std::memory_order_release);
 #endif
         size_t failed = 0;
-        detour_guard::AttachAll(REFLEX_SLEEP_HOOKS, &failed);
+        [[maybe_unused]] const auto attached = detour_guard::AttachAll(REFLEX_SLEEP_HOOKS, &failed);
+#if defined(NR_NEXUS_DEV_CONTROL)
+        if (observe_sleep && !output && !native_translation) {
+          namespace trace = temporal_backend::xefg_stage_timing;
+          TraceLoggingWrite(trace::Provider(), "NativeFgReflexObservationAttached", TraceLoggingLevel(5),
+              TraceLoggingUInt32(static_cast<uint32_t>(attached), "HooksAttached"),
+              TraceLoggingUInt32(static_cast<uint32_t>(failed), "HooksFailed"),
+              TraceLoggingUInt64(trace::Qpc(), "AttachedQpc"));
+        }
+#endif
       }
     }
   }

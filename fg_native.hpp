@@ -4203,6 +4203,7 @@ inline ID3D12Resource* RunNativePreFg(ID3D12GraphicsCommandList* list,
     *bindings = {};
     bindings->backbuffer = backbuffer;
     bindings->renderer_hud = std::move(renderer_hud);
+    bindings->observed_output = proved_output;
     bindings->original_backbuffer = stream.cached->original_backbuffer;
     bindings->backbuffer_region = backbuffer_region;
     bindings->list = list;

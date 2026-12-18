@@ -73,6 +73,7 @@ struct Session {
   ComPtr<ID3D12PipelineState> renderer_pipeline;
   std::vector<std::unique_ptr<Slot>> slots;
   size_t source_capacity = 3;
+  output_framerate::OutputIdentity capacity_output;
   Slot* current = nullptr;
   Slot* previous = nullptr;
   uint64_t bases_prepared = 0, groups_recorded = 0, phases_recorded = 0, direct_composites = 0;
@@ -419,17 +420,6 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
     if (phase != 1) return {};
     auto value = std::make_unique<Session>();
     if (FAILED(list->GetDevice(IID_PPV_ARGS(&value->device)))) return {};
-    // The game's physical chain specifies its buffering depth. The previous
-    // retained source can outlive the next B, so allow one additional slot,
-    // allocating only when real outstanding recordings require it.
-    if (const auto native = output_framerate::NativeSwapchain(owner)) {
-      ComPtr<IDXGISwapChain> swapchain;
-      DXGI_SWAP_CHAIN_DESC desc{};
-      if (SUCCEEDED(reinterpret_cast<IUnknown*>(native)->QueryInterface(IID_PPV_ARGS(&swapchain)))
-          && SUCCEEDED(swapchain->GetDesc(&desc)) && desc.BufferCount <= DXGI_MAX_SWAP_CHAIN_BUFFERS) {
-        value->source_capacity = std::max<size_t>(3, size_t(desc.BufferCount)+1);
-      }
-    }
     found = sessions.emplace(handle,std::move(value)).first;
   }
   auto& s = *found->second;
@@ -455,6 +445,24 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
     ExplainAdmission("NGX command list device does not own the admitted game output");
     if (phase == 1) { s.bypass = true; s.paired = false; return {}; }
     return failed();
+  }
+  if (phase == 1) {
+    const auto capacity_owner = (owner ? owner : prepared.observed_output);
+    const auto device = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(caller_device.Get()));
+    if (capacity_owner && capacity_owner != s.capacity_output && capacity_owner.device == device) {
+      if (const auto native = output_framerate::NativeSwapchain(capacity_owner)) {
+        ComPtr<IDXGISwapChain> swapchain;
+        DXGI_SWAP_CHAIN_DESC desc{};
+        if (SUCCEEDED(reinterpret_cast<IUnknown*>(native)->QueryInterface(IID_PPV_ARGS(&swapchain)))
+            && SUCCEEDED(swapchain->GetDesc(&desc)) && desc.BufferCount != 0
+            && desc.BufferCount <= DXGI_MAX_SWAP_CHAIN_BUFFERS) {
+          // Keep the previous source in addition to the physical ring. A
+          // higher budget allows demand allocation, never eager recreation.
+          s.source_capacity = std::max(s.source_capacity, size_t(desc.BufferCount) + 1);
+          s.capacity_output = capacity_owner;
+        }
+      }
+    }
   }
   unsigned long long frame_id = 0;
   parameters->Get(NVSDK_NGX_DLSSG_Parameter_BackbufferFrameID, &frame_id);

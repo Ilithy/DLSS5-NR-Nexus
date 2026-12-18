@@ -23285,6 +23285,7 @@ namespace native_renderer { struct Snapshot; }
 // Native pre-FG bindings retain the original inputs until the SDK evaluate returns.
 struct NativePreFgBindings {
   std::shared_ptr<native_renderer::Snapshot> renderer_hud;
+  output_framerate::OutputIdentity observed_output;
   struct ColorBinding {
     Microsoft::WRL::ComPtr<ID3D12Resource> original;
     Microsoft::WRL::ComPtr<ID3D12Resource> replacement;

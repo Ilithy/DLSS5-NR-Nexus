@@ -40,6 +40,21 @@ int main(int argc, char** argv) {
   if (failures == compatibility_begin) {
     std::cout << "PASS standalone XeFG locked image fingerprints evidence=CPU\n";
   }
+  using OutputEvidence = renodx::addons::dlss5::temporal_backend::standalone_xefg::streamline::Session::OutputEvidence;
+  const auto evidence_begin = failures;
+  OutputEvidence window, replacement;
+  check(window.Generated() == 0 && window.Multiplier() == 0, "no Vulkan rate before an actual private delivery");
+  window.Confirm(3);
+  check(window.Generated() == 2 && window.Multiplier() == 3, "actual Vulkan 3x adds two generated images");
+  window.Confirm(4);
+  check(window.Generated() == 5 && window.Multiplier() == 4, "the same window grows from 3x to 4x");
+  window.Confirm(3);
+  check(window.Generated() == 7 && window.Multiplier() == 3
+            && replacement.Generated() == 0 && replacement.Multiplier() == 0,
+        "downshift uses the latest actual group and does not seed a different Vulkan window");
+  if (failures == evidence_begin) {
+    std::cout << "PASS Vulkan XeSS private Streamline live output counter evidence=CPU\n";
+  }
   const auto physical_clock_begin = failures;
   standalone_xefg_owner_cases::RunDynamicExternalLimit(check);
   standalone_xefg_owner_cases::RunDynamicWorkload(check);

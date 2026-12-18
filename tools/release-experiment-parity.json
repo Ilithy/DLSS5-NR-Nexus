@@ -959,8 +959,8 @@
         ["game_native_xefg.hpp", "submission::DependOnRecorderWrite"],
         ["temporal/game_xefg_recording_dx12.hpp", "class Recorder {"],
         ["temporal/vk_window.hpp", "VulkanMfg::Supported(adjusted, *owner)"],
-        ["temporal/vk_dlss_mfg.hpp", "create.functions.create = &CreateStandaloneDlssMfg<false, Resolve>;"],
-        ["temporal/vk_dlss_mfg.hpp", "if (frame.generated) delivered_.generated += interpolations_;"]
+        ["temporal/vk_dlss_mfg.hpp", "create.functions.create = &CreateStandaloneDlssMfg<false, Resolve, true>;"],
+        ["temporal/vk_dlss_mfg.hpp", "if (rate_output_ != nullptr) counts->generated = rate_output_->Generated();"]
       ],
       "cases": [
         {

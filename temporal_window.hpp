@@ -858,7 +858,8 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
         actual.dlss_game_multiplier_live = !native_xefg
             || native_game_xefg::capacity.load(std::memory_order_acquire) == native_game_xefg::kLiveCapacity;
         actual.dlss_game_multiplier_accepted = accepted;
-        actual.dlss_game_multiplier_refused = (applied ? applied->refused_multiplier : 0u);
+        actual.dlss_game_multiplier_refused = (applied ? applied->refused_multiplier
+                                                       : fg::native_options::GameMfgRejectedMultiplier(output));
         actual.enabled = (accepted ? std::optional(*accepted > 1) : std::nullopt);
         actual.generation_scheduled = accepted && *accepted > 1 && schedule.declared_multiplier >= 2;
         actual.generated_submitted = accepted && *accepted > 1 && schedule.source == output_framerate::Source::NATIVE_STATE

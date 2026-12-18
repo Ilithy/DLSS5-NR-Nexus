@@ -608,6 +608,10 @@ inline sl::DLSSGOptions ControlledGameMfgOptions(const sl::DLSSGOptions& origina
   return options;
 }
 
+inline bool RejectedGameMfgRate(sl::Result result) noexcept {
+  return result == sl::Result::eErrorInvalidParameter || result == sl::Result::eErrorFeatureNotSupported;
+}
+
 inline void PublishNativeMfgOptions(uint32_t view, const sl::DLSSGOptions& options,
                                     const output_framerate::OutputIdentity& entered_output) {
   output_framerate::ObserveNativeOptions(view, options.structVersion, static_cast<uint32_t>(options.mode),
@@ -679,6 +683,11 @@ static sl::Result HookedSetOptions(const sl::ViewportHandle& viewport, const sl:
   auto result = state.real(viewport, *forwarded);
 #endif
   if (requested && cacheable && result != sl::Result::eOk) {
+    if (*requested > 1 && forwarded->mode == sl::DLSSGMode::eOn && controlled_output && RejectedGameMfgRate(result)) {
+      auto& saved = game_mfg_options.viewports[view];
+      saved.refused_output = controlled_output;
+      saved.refused_multiplier = *requested;
+    }
     // Unsupported requests must not disable the game's existing feature.
     result = state.real(viewport, options);
     forwarded = &options;
@@ -779,8 +788,7 @@ inline void UpdateGameMfgBeforePresent(IDXGISwapChain* swapchain, UINT flags) no
     } else {
       const auto result = state.real(sl::ViewportHandle(selected_view), applied);
       if (result != sl::Result::eOk) {
-        if (*desired > 1 && applied.mode == sl::DLSSGMode::eOn
-            && (result == sl::Result::eErrorInvalidParameter || result == sl::Result::eErrorFeatureNotSupported)) {
+        if (*desired > 1 && applied.mode == sl::DLSSGMode::eOn && RejectedGameMfgRate(result)) {
           saved.refused_output = output;
           saved.refused_multiplier = *desired;
         }
@@ -878,6 +886,17 @@ inline std::optional<AppliedGameMfgOptions> ReadGameMfgAppliedOptions(const outp
     .history_epoch = saved.history_epoch,
     .refused_multiplier = (saved.refused_output == output ? saved.refused_multiplier : 0u),
   };
+}
+
+inline uint32_t GameMfgRejectedMultiplier(const output_framerate::OutputIdentity& output) {
+  if (!output_framerate::IsCurrentOutput(output)) return 0;
+  const auto view = output_framerate::NativeViewport(output);
+  std::shared_lock lock(internal::game_mfg_options.mutex);
+  const auto& viewports = internal::game_mfg_options.viewports;
+  const auto entry = (view ? viewports.find(*view) : std::ranges::find_if(viewports, [&](const auto& pair) {
+    return pair.second.refused_output == output && pair.second.refused_multiplier != 0;
+  }));
+  return (entry != viewports.end() && entry->second.refused_output == output ? entry->second.refused_multiplier : 0u);
 }
 
 inline std::optional<uint32_t> GameMfgAppliedMultiplier(const output_framerate::OutputIdentity& output) {

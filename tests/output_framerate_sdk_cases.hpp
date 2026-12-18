@@ -166,7 +166,8 @@ inline void Run() {
     native_adapter::UpdateGameMfgBeforePresent(proxy.Get(), 0);
     const auto refused = fg::native_options::ReadGameMfgAppliedOptions(output);
     Check(sdk_options_calls == calls_after_refusal && refused && refused->multiplier == 4
-              && refused->refused_multiplier == 6 && refused->history_epoch == initial->history_epoch,
+              && refused->refused_multiplier == 6 && refused->history_epoch == initial->history_epoch
+              && fg::native_options::GameMfgRejectedMultiplier(output) == 6,
           "an unchanged refusal preserves the old output without retrying every Present");
     requested_game_multiplier = 5;
     native_adapter::UpdateGameMfgBeforePresent(proxy.Get(), 0);

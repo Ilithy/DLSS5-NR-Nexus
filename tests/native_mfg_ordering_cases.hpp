@@ -329,6 +329,12 @@ inline int Run() {
       // The SDK may record each interpolation on another list or queue.
       // Retain the exact producer and hold its real queue at a known fence.
       const auto objects = std::make_unique<int>(9);
+      // The recorder uses the same opaque marker for a Slot and for every later read of it.
+      const auto slot_recordings = [&] {
+        return submission::InspectRecordedWork([&](uint64_t, uint64_t, const submission::Generation& generation) {
+          return std::ranges::find(generation.uses, objects.get()) != generation.uses.end();
+        }, nullptr);
+      };
       const D3D12_COMMAND_QUEUE_DESC queue_desc{.Type = D3D12_COMMAND_LIST_TYPE_DIRECT};
       ComPtr<ID3D12CommandQueue> other_queue;
       ComPtr<ID3D12Fence> start, finish;
@@ -361,10 +367,26 @@ inline int Run() {
       Check(completion != nullptr && SUCCEEDED(finish->SetEventOnCompletion(1,completion.get()))
                 && WaitForSingleObject(completion.get(),30)==WAIT_TIMEOUT,
             "The foreign source really waits on the producer fence on GPU");
+      Check(slot_recordings() == submission::RecordedWork::kPending && !submission::ResourceReleasable(objects.get()),
+            "A slot read in flight cannot be recycled");
       Check(SUCCEEDED(start->Signal(1)) && WaitForSingleObject(completion.get(),10000)==WAIT_OBJECT_0,
             "Releasing the real producer fence allows the dependent GPU queue to complete");
-      recycle(gpu.list.Get(),gpu.allocator.Get());
-      recycle(consumer.Get(),consumer_allocator.Get());
+      Check(slot_recordings() == submission::RecordedWork::kReplayable && !submission::ResourceReleasable(objects.get()),
+            "Fence completion is not enough while either borrowed list can still replay");
+      Check(SUCCEEDED(gpu.allocator->Reset()) && SUCCEEDED(gpu.list->Reset(gpu.allocator.Get(), nullptr)),
+            "Discard the producer recording after its completed GPU work");
+      Check(slot_recordings() == submission::RecordedWork::kReplayable && !submission::ResourceReleasable(objects.get()),
+            "Resetting only the producer does not release a slot still read by another list");
+      Check(SUCCEEDED(consumer_allocator->Reset()) && SUCCEEDED(consumer->Reset(consumer_allocator.Get(), nullptr)),
+            "Discard the final reading recording");
+      Check(slot_recordings() == submission::RecordedWork::kComplete && !submission::ResourceReleasable(objects.get()),
+            "Completed nonreplayable recordings can still be in live_uses before prune");
+      {
+        const renodx::addons::dlss5::RuntimeLock lock(native::runtime_mutex);
+        native::PruneCompletedSubmissionUses();
+      }
+      Check(submission::ResourceReleasable(objects.get()), "Existing retirement reclaims the closed same-slot uses");
+      std::puts("PASS native XeSS slot retirement: pending, replayable, complete before prune, reclaimed after prune");
       Check(submission::DependOnRecorderWrite(consumer.Get(),*source_write,objects.get()),
             "A successfully retired source needs no new wait");
       // A successful Signal for an unsafe forward is not a colour receipt.

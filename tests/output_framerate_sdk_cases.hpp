@@ -41,15 +41,25 @@ inline void Run() {
   {
     const auto original = native_adapter::state.real;
     static uint32_t requested_game_multiplier = 4;
+    static uint32_t sdk_options_calls = 0;
     requested_game_multiplier = 4;
-    native_adapter::state.real = +[](const sl::ViewportHandle&, const sl::DLSSGOptions&) { return sl::Result::eOk; };
+    sdk_options_calls = 0;
+    native_adapter::state.real = +[](const sl::ViewportHandle&, const sl::DLSSGOptions&) {
+      ++sdk_options_calls;
+      return sl::Result::eOk;
+    };
     static bool accepted_late_present = false;
+    static bool writes_startup_receipt = false;
     accepted_late_present = false;
+    writes_startup_receipt = false;
     fg::native_options::ConfigureGameMfg(+[](IDXGISwapChain*) noexcept -> std::optional<uint32_t> {
       return accepted_late_present ? std::optional(requested_game_multiplier) : std::nullopt;
     }, +[](IDXGISwapChain*, const rate::OutputIdentity&, fg::native_options::GameMfgPresentPhase phase)
         noexcept -> std::optional<uint32_t> {
-      if (phase == fg::native_options::GameMfgPresentPhase::ACCEPTED) accepted_late_present = true;
+      if (phase == fg::native_options::GameMfgPresentPhase::ACCEPTED) {
+        if (!writes_startup_receipt) return std::nullopt;
+        accepted_late_present = true;
+      }
       return requested_game_multiplier;
     });
     constexpr uint32_t untagged_view = 77;
@@ -82,6 +92,18 @@ inline void Run() {
     rate::ReleaseNativeViewport(untagged_view);
     rate::DestroyPresentOutput(other_owner);
     native_adapter::UpdateGameMfgBeforePresent(proxy.Get(), 0);
+    Check(!accepted_late_present && fg::native_options::GameMfgAppliedMultiplier(output) == 4,
+          "a missing startup receipt does not undo options already accepted by the SDK");
+    requested_game_multiplier = 0;
+    native_adapter::UpdateGameMfgBeforePresent(proxy.Get(), 0);
+    Check(!accepted_late_present && fg::native_options::GameMfgAppliedMultiplier(output) == 0,
+          "the proved output can turn Off even if recording its startup receipt failed");
+    requested_game_multiplier = 4;
+    native_adapter::UpdateGameMfgBeforePresent(proxy.Get(), 0);
+    const auto calls_after_apply = sdk_options_calls;
+    writes_startup_receipt = true;
+    native_adapter::UpdateGameMfgBeforePresent(proxy.Get(), 0);
+    Check(sdk_options_calls == calls_after_apply, "retry only the failed startup receipt, not the SDK options");
     Check(accepted_late_present && fg::native_options::GameMfgAppliedMultiplier(output) == 4
               && !rate::NativeViewportOutput(untagged_view) && rate::NativeBindingGeneration(output) == binding,
           "the game writer accepts 4x without binding an untagged viewport to NR");

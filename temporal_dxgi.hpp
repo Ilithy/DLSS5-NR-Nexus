@@ -163,10 +163,9 @@ struct InternalCreationScope {
   }
 };
 
-inline void RecordUnwrappedStartup(IDXGISwapChain* chain, const StartupReceipt& startup) {
-  if (chain != nullptr && startup.outcome != StartupOutcome::UNKNOWN) {
-    chain->SetPrivateData(INDEPENDENT_STARTUP_INFO, sizeof(startup), &startup);
-  }
+inline bool RecordUnwrappedStartup(IDXGISwapChain* chain, const StartupReceipt& startup) {
+  return chain != nullptr && startup.outcome != StartupOutcome::UNKNOWN
+      && SUCCEEDED(chain->SetPrivateData(INDEPENDENT_STARTUP_INFO, sizeof(startup), &startup));
 }
 
 inline HRESULT STDMETHODCALLTYPE FactoryCreateHwndHook(IDXGIFactory2* factory, IUnknown* device, HWND window,

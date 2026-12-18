@@ -727,7 +727,7 @@ inline void UpdateGameMfgBeforePresent(IDXGISwapChain* swapchain, UINT flags) no
           || (entry->second.output && entry->second.output != output)) return;
       lock.unlock();
       desired = late(swapchain, output, GameMfgPresentPhase::PREPARE);
-      if (!desired || *desired < 2 || !output_framerate::IsCurrentOutput(output)
+      if (!desired || *desired == 1 || !output_framerate::IsCurrentOutput(output)
           || output_framerate::NativeViewport(output) != official_view) return;
       lock.lock();
       entry = find_options();
@@ -736,20 +736,24 @@ inline void UpdateGameMfgBeforePresent(IDXGISwapChain* swapchain, UINT flags) no
       if (entry == game_mfg_options.viewports.end() || entry->first != selected_view
           || entry->second.requested.mode == sl::DLSSGMode::eOff
           || (entry->second.output && entry->second.output != output)) return;
-      adopted = true;
+      if (*desired == 0 && (entry->second.output != output || !entry->second.controlled)) return;
+      adopted = *desired != 0;
     }
     auto& saved = entry->second;
     if (saved.output && (saved.output.swapchain != output.swapchain || saved.output.device != output.device)) return;
     // An app may set its mode before the first tag establishes the viewport
     // binding. Apply that preserved request on its first known Present.
-    if (saved.output == output && saved.controlled == desired && saved.submitted) return;
     applied = ControlledGameMfgOptions(saved.requested, *desired);
-    if (state.real(sl::ViewportHandle(selected_view), applied) != sl::Result::eOk) return;
-    SaveAppliedGameMfgOptions(saved, output, desired, applied);
+    if (saved.output == output && saved.controlled == desired && saved.submitted) {
+      // Options may have been applied while the swapchain receipt was not.
+      // Retry only the missing receipt; don't reset the game SDK's state.
+      if (!adopted) return;
+    } else {
+      if (state.real(sl::ViewportHandle(selected_view), applied) != sl::Result::eOk) return;
+      SaveAppliedGameMfgOptions(saved, output, desired, applied);
+    }
   }
-  if (adopted) {
-    late(swapchain, output, GameMfgPresentPhase::ACCEPTED);
-  }
+  if (adopted && !late(swapchain, output, GameMfgPresentPhase::ACCEPTED)) return;
   // The game's Present proves which swapchain may receive options, not
   // which resources its viewport tagged. Use the saved control association
   // for the UI, without enrolling unbound HUDless tags in NR ownership.

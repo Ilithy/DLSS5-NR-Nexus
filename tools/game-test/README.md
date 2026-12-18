@@ -117,7 +117,7 @@ python -B tools/game-test/nvidia_pc_latency.py <运行目录> --ocr <本地 OCR.
 
 ## 通用大转镜采集
 
-《女鬼桥》DX11 和 DX12 的 `continue` 均须在同一窗口确认实际 API 与存档检查点。已进入自带验收脚本核准的世界场景时，可直接用 `-CaptureScript tools/game-test/camera_sweep.py`。例如：
+《女鬼桥》DX11 和 DX12 的 `continue` 均须在同一窗口确认实际 API 与存档检查点。指定采集脚本时，即使未启用 FSR 2，`scene.json` 也会分别记录本次 Present 日志中的 `api` 和启动参数指定的 `expected_api`。转镜采集要求实测 API 与目标一致。已进入自带验收脚本核准的世界场景时，可直接用 `-CaptureScript tools/game-test/camera_sweep.py`。例如：
 
 ```powershell
 ./tools/game-test/run-steam-game.ps1 -Game stray -Scene dead-city -CaptureScript tools/game-test/camera_sweep.py -CaptureSeconds 15

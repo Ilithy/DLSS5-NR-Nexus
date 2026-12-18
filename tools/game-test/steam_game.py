@@ -683,7 +683,7 @@ class SteamSession(runner.Session):
                 self.window, self.out, bridge_curse_scene.load_references(directory, fsr2=fsr2),
                 time.monotonic() + self.cfg["load_timeout"], self.event, fsr2=fsr2)
             self.status["save_load"] = "bridge_curse_checkpoint_confirmed"
-            if fsr2:
+            if fsr2 or self.cfg.get("capture_script"):
                 scene["api"] = bridge_curse_scene.present_api(self.window)
                 scene["expected_api"] = "d3d" + self.cfg["steam_args"][0][-2:]
             runner.dump(self.out / "scene.json", dict(time=runner.stamp(), identity=self.window, **scene))

@@ -93,6 +93,26 @@ class SteamLaunchTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "requires the Bridge Curse continue"):
                 steam_game.resolve_target(SimpleNamespace(game=game, scene=scene, bridge_curse_fsr2=True))
 
+    def test_bridge_curse_capture_records_present_api_without_fsr2(self):
+        for api in ("11", "12"):
+            session = SimpleNamespace(
+                cfg=dict(steam_scene="continue", steam_args=["-dx" + api], load_timeout=30,
+                         reference_dir=".", capture_script="camera_sweep.py"),
+                out=Path("."), window={"pid": 42}, status={}, event=None,
+                activate=lambda: None, verify_module=lambda: None, capture_hold=lambda: None)
+            with (
+                patch.object(steam_game.bridge_curse_scene, "load_references"),
+                patch.object(steam_game.bridge_curse_scene, "navigate", return_value={"evidence": "known_checkpoint"}),
+                patch.object(steam_game.bridge_curse_scene, "present_api", return_value="d3d" + api) as probe,
+                patch.object(steam_game.runner, "dump") as write,
+            ):
+                steam_game.SteamSession.smoke(session)
+            probe.assert_called_once_with(session.window)
+            receipt = write.call_args.args[1]
+            self.assertEqual(receipt["api"], "d3d" + api)
+            self.assertEqual(receipt["expected_api"], receipt["api"])
+            self.assertEqual(receipt["evidence"], "known_checkpoint")
+
     def test_expired_launch_still_checks_for_late_owned_child(self):
         with project_temporary_directory() as temporary:
             out = Path(temporary)

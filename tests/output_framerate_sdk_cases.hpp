@@ -140,9 +140,18 @@ inline void Run() {
     Check(last_sdk_frames == 5 && fg::native_options::GameMfgAppliedMultiplier(output) == 4,
           "rejected live request keeps the old accepted multiplier");
     sdk_reject = false;
+    const auto calls_after_refusal = sdk_options_calls;
+    native_adapter::UpdateGameMfgBeforePresent(proxy.Get(), 0);
+    const auto refused = fg::native_options::ReadGameMfgAppliedOptions(output);
+    Check(sdk_options_calls == calls_after_refusal && refused && refused->multiplier == 4
+              && refused->refused_multiplier == 6 && refused->history_epoch == initial->history_epoch,
+          "an unchanged refusal preserves the old output without retrying every Present");
+    requested_game_multiplier = 5;
+    native_adapter::UpdateGameMfgBeforePresent(proxy.Get(), 0);
+    requested_game_multiplier = 6;
     native_adapter::UpdateGameMfgBeforePresent(proxy.Get(), 0);
     const auto raised = fg::native_options::ReadGameMfgAppliedOptions(output);
-    Check(raised && raised->multiplier == 6 && raised->history_epoch == initial->history_epoch
+    Check(raised && raised->multiplier == 6 && raised->refused_multiplier == 0 && raised->history_epoch == initial->history_epoch
               && last_sdk_frames == 5,
           "6x takes effect on the same output without throwing away the previous source");
     requested_game_multiplier = 2;

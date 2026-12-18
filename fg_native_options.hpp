@@ -71,6 +71,8 @@ struct GameMfgViewport {
   uint32_t forwarded_mode = 0, forwarded_frames = 0;
   uint64_t history_epoch = 0;
   std::optional<uint32_t> controlled;
+  output_framerate::OutputIdentity refused_output;
+  uint32_t refused_multiplier = 0;
   bool submitted = false;
 };
 struct GameMfgOptions {
@@ -641,12 +643,23 @@ static sl::Result HookedSetOptions(const sl::ViewportHandle& viewport, const sl:
     }
   }
   Microsoft::WRL::ComPtr<IDXGISwapChain> native_chain;
-  const auto requested = (control && native_output != 0
+  auto requested = (control && native_output != 0
       && SUCCEEDED(reinterpret_cast<IUnknown*>(native_output)->QueryInterface(IID_PPV_ARGS(&native_chain)))
           ? control(native_chain.Get()) : std::nullopt);
   const auto bytes = (keep_options || ticket ? ProbeOptionsBytes(options.structVersion) : 0);
   // A game may submit its options before the first output can be adopted.
   const bool cacheable = keep_options && !ticket && bytes != 0 && options.next == nullptr;
+  if (requested && cacheable) {
+    if (const auto previous = game_mfg_options.viewports.find(view); previous != game_mfg_options.viewports.end()) {
+      auto& saved = previous->second;
+      if (saved.refused_output == controlled_output && saved.refused_multiplier == *requested
+          && options.mode != sl::DLSSGMode::eOff) {
+        requested = saved.controlled;
+      } else {
+        saved.refused_multiplier = 0;
+      }
+    }
+  }
   sl::DLSSGOptions copy;
   if (bytes != 0) {
     std::memcpy(&copy, &options, bytes);
@@ -752,6 +765,10 @@ inline void UpdateGameMfgBeforePresent(IDXGISwapChain* swapchain, UINT flags) no
     }
     auto& saved = entry->second;
     if (saved.output && (saved.output.swapchain != output.swapchain || saved.output.device != output.device)) return;
+    if (saved.refused_multiplier != 0) {
+      if (saved.refused_output == output && saved.refused_multiplier == *desired) return;
+      saved.refused_multiplier = 0;
+    }
     // An app may set its mode before the first tag establishes the viewport
     // binding. Apply that preserved request on its first known Present.
     applied = ControlledGameMfgOptions(saved.requested, *desired);
@@ -760,7 +777,15 @@ inline void UpdateGameMfgBeforePresent(IDXGISwapChain* swapchain, UINT flags) no
       // Retry only the missing receipt; don't reset the game SDK's state.
       if (!adopted) return;
     } else {
-      if (state.real(sl::ViewportHandle(selected_view), applied) != sl::Result::eOk) return;
+      const auto result = state.real(sl::ViewportHandle(selected_view), applied);
+      if (result != sl::Result::eOk) {
+        if (*desired > 1 && applied.mode == sl::DLSSGMode::eOn
+            && (result == sl::Result::eErrorInvalidParameter || result == sl::Result::eErrorFeatureNotSupported)) {
+          saved.refused_output = output;
+          saved.refused_multiplier = *desired;
+        }
+        return;
+      }
       SaveAppliedGameMfgOptions(saved, output, desired, applied);
     }
   }
@@ -835,6 +860,7 @@ inline void ConfigureGameMfg(GameMfgMultiplier control, GameMfgPresent present =
 struct AppliedGameMfgOptions {
   uint32_t multiplier;
   uint64_t history_epoch;
+  uint32_t refused_multiplier = 0;
 };
 
 inline std::optional<AppliedGameMfgOptions> ReadGameMfgAppliedOptions(const output_framerate::OutputIdentity& output) {
@@ -850,6 +876,7 @@ inline std::optional<AppliedGameMfgOptions> ReadGameMfgAppliedOptions(const outp
   return AppliedGameMfgOptions{
     .multiplier = (saved.forwarded_mode == static_cast<uint32_t>(sl::DLSSGMode::eOff) ? 0u : saved.forwarded_frames + 1),
     .history_epoch = saved.history_epoch,
+    .refused_multiplier = (saved.refused_output == output ? saved.refused_multiplier : 0u),
   };
 }
 

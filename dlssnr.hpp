@@ -37697,7 +37697,9 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
       ImGui::TextWrapped("%s · %ux", panel::kDlssMfgModels.at(actual.dlss->model), actual.dlss->multiplier);
     }
     const auto requested = dlss_mfg_multiplier.load();
-    if (!actual.dlss || (actual.dlss_game_multiplier_live
+    if (actual.dlss_game_multiplier_live && actual.dlss_game_multiplier_refused == requested) {
+      ImGui::TextWrapped("%s %ux: %s", ui::Tr(kMultiplierLabel), requested, ui::Tr("Unsupported"));
+    } else if (!actual.dlss || (actual.dlss_game_multiplier_live
         && (actual.dlss->multiplier != requested || actual.dlss_game_multiplier_accepted != requested))) {
       ImGui::TextUnformatted(ui::Tr("Pending confirmation"));
     }

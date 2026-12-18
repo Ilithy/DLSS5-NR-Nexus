@@ -183,6 +183,7 @@ struct Runtime {
   bool generated_displayed = false;
   std::optional<DlssMfgChoice> dlss;
   std::optional<uint32_t> dlss_game_multiplier_accepted;
+  uint32_t dlss_game_multiplier_refused = 0;
   bool dlss_game_streamline = false;
   bool dlss_game_multiplier_live = false;
   std::optional<uint32_t> vfg_loaded_model;

@@ -431,6 +431,20 @@ struct PresentDecisionScope {
               application_back_buffer, NowNs(), &application_tags_conflicting);
         }
       }
+#if defined(NR_NEXUS_DEV_CONTROL)
+      namespace timing = temporal_backend::xefg_stage_timing;
+      if (timing::Enabled() && (sdk_back_buffer != 0 || !output_identity)) {
+        TraceLoggingWrite(timing::Provider(), "NativeFgXeFGPresentIdentity", TraceLoggingLevel(5),
+            TraceLoggingUInt64(native_swapchain, "SdkSwapchain"),
+            TraceLoggingUInt64(output_identity.swapchain, "Output"),
+            TraceLoggingUInt64(output_identity.device, "Device"),
+            TraceLoggingUInt64(output_identity.generation, "OutputGeneration"),
+            TraceLoggingUInt64(binding_generation, "BindingGeneration"),
+            TraceLoggingUInt64(sdk_back_buffer, "SdkBackbuffer"),
+            TraceLoggingUInt64(present_call, "SdkPresentCall"),
+            TraceLoggingUInt64(physical_call, "PhysicalPresentCall"));
+      }
+#endif
       callback = present_observed.load(std::memory_order_acquire);
       if (callback != nullptr) {
         callback(swapchain, flags, PresentPhase::SDK_BEGIN);

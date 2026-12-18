@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <memory>
 #include <span>
+#include <string_view>
 #include <utility>
 
 #include "standalone_xefg_output_factory.hpp"
@@ -134,20 +135,7 @@ class Session : public standalone_xefg_output::PresentationProxy {
     const auto& recorded = submission->provider;
     // The native model has no staged Intel images to protect from a late
     // callback. A missing phase invalidates this report, not future inference.
-    if (!provider.NativeInference()) {
-      const bool refused_count = live_multiplier_.load(std::memory_order_relaxed) && bound && result == S_OK
-          && !receipt.enabled && std::string_view(receipt.stage) == "slDLSSGSetOptions"
-          && (receipt.activation_result == sl::Result::eErrorInvalidParameter
-              || receipt.activation_result == sl::Result::eErrorFeatureNotSupported)
-          && !recorded.incomplete && recorded.rejected == 0 && recorded.evaluations == 0;
-      if (refused_count) {
-        // The rejected rate sent just B and retained no staged callback.
-        // Let the managed writer request its last confirmed rate again.
-        rejected_interpolations_.store(batch.interpolations);
-      } else {
-        CompleteProvider(requested, bound, recorded, receipt);
-      }
-    }
+    if (!provider.NativeInference()) CompleteProvider(requested, bound, recorded, receipt, result, batch.interpolations);
     submission->interpolated = result == S_OK && receipt.enabled && receipt.status == 0
         && receipt.result == sl::Result::eOk && receipt.state_valid && receipt.presented == batch.interpolations + 1
         && recorded.feature_bound && !recorded.incomplete
@@ -187,7 +175,19 @@ class Session : public standalone_xefg_output::PresentationProxy {
   // real NGX Release. Stop generating on this session, but never replay an
   // accepted base or classify an ordinary reset / base-only group as a fault.
   void CompleteProvider(bool requested, bool bound, const ProviderReceipt& receipt,
-                        const Receipt& presentation = {}) noexcept {
+                        const Receipt& presentation = {}, HRESULT result = E_PENDING,
+                        uint32_t interpolations = 0) noexcept {
+    const bool refused_count = live_multiplier_.load(std::memory_order_relaxed) && bound && result == S_OK
+        && interpolations != 0 && !presentation.enabled && std::string_view(presentation.stage) == "slDLSSGSetOptions"
+        && (presentation.activation_result == sl::Result::eErrorInvalidParameter
+            || presentation.activation_result == sl::Result::eErrorFeatureNotSupported)
+        && !receipt.incomplete && receipt.rejected == 0 && receipt.evaluations == 0;
+    if (refused_count) {
+      // The rejected rate sent just B and retained no staged callback.
+      // Let the managed writer request its last confirmed rate again.
+      rejected_interpolations_.store(interpolations);
+      return;
+    }
     // A refused drain or enable can still present B with zero evaluations.
     // Only these calls decide activation. Busy tokens and invalid per-frame
     // guides can recover on the next source, as can a memory warning.

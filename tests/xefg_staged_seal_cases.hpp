@@ -693,6 +693,18 @@ void Run(const Check& check) {
                                                   .result = failure, .activation_result = failure});
     check(activation.Unavailable(), "a failed DLSS-G activation suspends generation even after B was accepted");
   }
+  {
+    const sdk::streamline::Receipt refused{.presented = 1, .tagged = true, .state_valid = true,
+        .result = sl::Result::eErrorInvalidParameter, .activation_result = sl::Result::eErrorInvalidParameter,
+        .stage = "slDLSSGSetOptions"};
+    Session live;
+    live.EnableLiveMultiplier(true);
+    live.CompleteProvider(true, true, {}, refused, S_OK, 4);
+    check(!live.Unavailable() && live.TakeRejectedInterpolations() == 4 && live.TakeRejectedInterpolations() == 0,
+        "a refused live rate that sent only B yields one recoverable refusal");
+    live.CompleteProvider(true, true, {.incomplete = true}, refused, S_OK, 4);
+    check(live.Unavailable(), "a late-provider hazard remains a terminal failure");
+  }
   const auto session = std::make_shared<Session>();
   // Hold B inside physical Present until SelectBase has applied the requested
   // count and released the owner lock. This avoids timing the handoff wait.
@@ -725,5 +737,19 @@ void Run(const Check& check) {
   check(owner.window != nullptr && owner.window->StagedPresenter() != nullptr && fixture.creations == 1
             && handoff.setup.retained_output->CanPresent(owner.window->StagedPresenter()) && fixture.presented == attempts.size(),
         "the replacement owns the same chain with exactly one host B per selection");
+  if (owner.window == nullptr || owner.window->StagedPresenter() == nullptr) return;
+  auto* old_writer = owner.window->StagedPresenter();
+  std::atomic_bool submission_held = false, release_submission = false;
+  std::thread blocker([&] {
+    auto lock = handoff.setup.retained_output->LockSubmission();
+    submission_held.store(lock.owns_lock());
+    Await([&] { return release_submission.load(); });
+  });
+  const bool held = Await([&] { return submission_held.load(); });
+  const bool moved = held && owner.window->TryHandoffTo(handoff.base.Get(), nullptr, true, true);
+  release_submission.store(true);
+  blocker.join();
+  check(held && !moved && handoff.setup.retained_output->CanPresent(old_writer),
+        "DO_NOT_WAIT leaves the old writer untouched while the actual physical submission lock is held");
 }
 }  // namespace xefg_staged_seal_cases

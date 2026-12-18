@@ -673,10 +673,7 @@ inline bool CreateTemporalSwapchain(void*, const vulkan_backend::Device* device,
       const auto old = PresentWindowFor(device->device, info->oldSwapchain);
       if (old && old->mfg) {
         std::unique_lock calls(old->calls);
-        if (!old->mfg->Retire()) {
-          *result = VK_ERROR_DEVICE_LOST;
-          return true;
-        }
+        old->mfg->Retire();
         adjusted.oldSwapchain = VK_NULL_HANDLE;
       }
     }
@@ -745,7 +742,7 @@ inline bool CreateTemporalSwapchain(void*, const vulkan_backend::Device* device,
         }
       }
       Log(window->mfg ? reshade::log::level::info : reshade::log::level::warning,
-          std::format("Vulkan DLSS MFG: surface={} attached={} startup={} format={} flags={} sharing={} hdr_shared_drawable={}",
+          std::format("Vulkan DLSS MFG: surface={} attached={} startup={} format={} flags={} sharing={} hdr_shared_transfer={}",
               hwnd != nullptr, window->mfg != nullptr, static_cast<unsigned>(window->fg_startup), static_cast<int>(info->imageFormat),
               info->flags, static_cast<int>(info->imageSharingMode), window->mfg && window->mfg->UsesSharedColor()));
     } else if (window->module != nullptr) {

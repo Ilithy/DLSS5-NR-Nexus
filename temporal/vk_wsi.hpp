@@ -13,7 +13,6 @@ struct NativeWsiDevice {
   std::unordered_map<std::string_view, PFN_vkVoidFunction> other;
   temporal::vulkan::BorrowedPrimaryQueues borrowed_primary;  // native_wsi_mutex
   DlaaLoaderContext sr_loader;
-  std::mutex acquire_queue_calls;
   std::atomic_bool sr_loader_ready{false};
   HMODULE sr_observed_since_creation = nullptr;
   bool sr_worker_available = false;
@@ -382,25 +381,6 @@ inline void ReleaseNativeWsiDevice(VkDevice device, const std::shared_ptr<Native
   native_wsi_hooks.clear();
 }
 
-inline VkResult VKAPI_CALL SubmitCompanionQueue(VkQueue queue, uint32_t count, const VkSubmitInfo* submit, VkFence fence) {
-  const auto owner = NativeWsiDeviceFor(queue);
-  if (!owner || !owner->dispatch.submit) return VK_ERROR_INITIALIZATION_FAILED;
-  std::unique_lock lock(owner->acquire_queue_calls, std::defer_lock);
-  if (queue == owner->dispatch.acquire_queue) lock.lock();
-  return owner->dispatch.submit(queue, count, submit, fence);
-}
-
-inline VkResult VKAPI_CALL IdleCompanionQueue(VkQueue queue) {
-  const auto owner = NativeWsiDeviceFor(queue);
-  if (!owner) return VK_ERROR_INITIALIZATION_FAILED;
-  const auto& vk = owner->dispatch;
-  const auto idle = reinterpret_cast<PFN_vkQueueWaitIdle>(vk.device_proc(vk.device, "vkQueueWaitIdle"));
-  if (!idle) return VK_ERROR_EXTENSION_NOT_PRESENT;
-  std::unique_lock lock(owner->acquire_queue_calls, std::defer_lock);
-  if (queue == vk.acquire_queue) lock.lock();
-  return idle(queue);
-}
-
 inline PFN_vkVoidFunction VKAPI_CALL NativeDeviceProc(VkDevice device, const char* name) {
   const auto owner = NativeWsiDeviceFor(device);
   if (owner == nullptr || name == nullptr) return nullptr;
@@ -431,10 +411,7 @@ inline PFN_vkVoidFunction VKAPI_CALL NativeDeviceProc(VkDevice device, const cha
   if (std::strcmp(name, "vkGetSwapchainImagesKHR") == 0) return reinterpret_cast<PFN_vkVoidFunction>(dispatch.get_images);
   if (std::strcmp(name, "vkAcquireNextImageKHR") == 0) return reinterpret_cast<PFN_vkVoidFunction>(dispatch.acquire);
   if (std::strcmp(name, "vkAcquireNextImage2KHR") == 0) return reinterpret_cast<PFN_vkVoidFunction>(dispatch.acquire2);
-  if (std::strcmp(name, "vkQueueSubmit") == 0)
-    return dispatch.submit ? reinterpret_cast<PFN_vkVoidFunction>(&SubmitCompanionQueue) : nullptr;
-  if (std::strcmp(name, "vkQueueWaitIdle") == 0)
-    return reinterpret_cast<PFN_vkVoidFunction>(&IdleCompanionQueue);
+  if (std::strcmp(name, "vkQueueSubmit") == 0) return reinterpret_cast<PFN_vkVoidFunction>(dispatch.submit);
   if (std::strcmp(name, "vkQueuePresentKHR") == 0) return reinterpret_cast<PFN_vkVoidFunction>(dispatch.present);
   if (std::strcmp(name, "vkSetHdrMetadataEXT") == 0) return reinterpret_cast<PFN_vkVoidFunction>(dispatch.set_hdr);
   if (std::strcmp(name, "vkGetDeviceQueue") == 0) return reinterpret_cast<PFN_vkVoidFunction>(dispatch.get_queue);

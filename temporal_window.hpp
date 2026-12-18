@@ -3769,11 +3769,10 @@ inline temporal_backend::WindowResult CreateStandaloneDlssMfg(
       if (info->observer_context == nullptr) return WindowResult::INVALID_INPUT;
       evidence = *static_cast<decltype(evidence)*>(info->observer_context);
     }
-    const bool live_rate = VulkanBridge || fg::input::route.Selected() == fg::input::Source::NEXUS;
-    const auto initial_multiplier = (live_rate ? dlss_mfg_multiplier.load(std::memory_order_relaxed)
-                                               : dlss_mfg_startup.load(std::memory_order_acquire).multiplier);
-    auto window = std::make_unique<dlss_mfg::Window>(session, Resolve, initial_multiplier - 1,
-        (live_rate ? +[]() noexcept { return dlss_mfg_multiplier.load(std::memory_order_relaxed); } : nullptr),
+    // The installed writer owns the rate independently of the selected game-input adapter.
+    auto window = std::make_unique<dlss_mfg::Window>(session, Resolve,
+        dlss_mfg_multiplier.load(std::memory_order_relaxed) - 1,
+        +[]() noexcept { return dlss_mfg_multiplier.load(std::memory_order_relaxed); },
         std::move(evidence));
     auto native = *info;
     renodx::utils::directx::NativeFromReShadeProxy(&native.queue);

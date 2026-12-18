@@ -23659,6 +23659,10 @@ inline std::string GameCreateFailureNote(NVSDK_NGX_Result result) {
 
 inline thread_local uint32_t ngx12_call_depth = 0;
 
+// A private Streamline shutdown must not run after a game SR create has
+// succeeded but before its NGX handle has become visible to retirement.
+inline std::shared_mutex dx12_source_create_admission;
+
 // Keep the query on the same API and Core that just created this native
 // feature, under its NGX turn. Other loaded copies can use different models.
 inline void ConfirmNativeSrRuntime(sr::Binding& binding, HMODULE module, bool core) {
@@ -23706,6 +23710,10 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedCreateFeatureSlot(
   // A plugin copy forwarding into the core copy re-enters here on this
   // thread; the outermost entry records the create once (NgxNesting).
   const NgxNesting nesting(&ngx12_call_depth);
+  std::shared_lock source_admission(dx12_source_create_admission, std::defer_lock);
+  if (nesting.outermost && (feature == kFeatureDlss || feature == kFeatureDlssd)) {
+    source_admission.lock();
+  }
   if (!callback_scope || !nesting.outermost) {
     const NVSDK_NGX_Result result = real(command_list, feature, parameters, output_handle);
     // PLAN_SETUP_MATRIX.md F3, observe-only: a create that lands while a
@@ -27464,7 +27472,8 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedReleaseFeatureSlot(NVSDK_NGX_Handle* ha
       }
       if (create_contracts.contains(handle)) {
         const auto game = temporal_backend::sl_game::game.load(std::memory_order_acquire);
-        if (game && game->images[temporal_backend::sl_game::COMMON]) {
+        if ((game && game->images[temporal_backend::sl_game::COMMON])
+            || temporal_backend::standalone_xefg::streamline::Host::PrivateOnly()) {
           ++game_dlss_releases_in_flight;
           game_dlss_release = true;
         }

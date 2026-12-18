@@ -3591,8 +3591,8 @@ class NexusStreamlineSession final : public temporal_backend::standalone_xefg::s
   // process NGX core, including DLSS handles still held by the game's SL.
   static bool NeedsGameCoreLocked() noexcept {
     const auto game = temporal_backend::sl_game::game.load(std::memory_order_acquire);
-    return game && game->images[temporal_backend::sl_game::COMMON]
-        && (game_dlss_releases_in_flight || !create_contracts.empty());
+    return game_dlss_releases_in_flight != 0
+        || (game && game->images[temporal_backend::sl_game::COMMON] && !create_contracts.empty());
   }
 
   static std::shared_ptr<Session> TakeRetiring() noexcept {
@@ -3623,6 +3623,12 @@ class NexusStreamlineSession final : public temporal_backend::standalone_xefg::s
       provider.Close();
       attached_ = false;
     }
+    std::unique_lock source_admission(dx12_source_create_admission, std::defer_lock);
+    std::optional<ngx_serial::PresentTurn> close_turn;
+    if (reuse && ngx12_call_depth == 0 && ngx_serial::depth == 0 && source_admission.try_lock()) {
+      close_turn.emplace(true, ngx_serial::kPresentWait.zero());
+    }
+    bool early_close = false;
     {
       RuntimeLock lock(runtime_mutex);
       const bool nr_drain = teardown_pending.load(std::memory_order_acquire) || teardown_owned.load(std::memory_order_acquire);
@@ -3632,8 +3638,9 @@ class NexusStreamlineSession final : public temporal_backend::standalone_xefg::s
       // An unused private core must shut down with its drained output, not
       // from ReShade's D3D12 device destructor. Keep reuse only while an
       // existing NGX consumer still needs the initialized core.
-      if (reuse && !nr_drain && (nr_core_in_use || !create_contracts.empty()
-          || game_dlss_releases_in_flight != 0 || ngx_serial::inside.load(std::memory_order_acquire) != 0)) {
+      early_close = reuse && !nr_drain && close_turn && close_turn->owns()
+          && !nr_core_in_use && create_contracts.empty() && game_dlss_releases_in_flight == 0;
+      if (reuse && !nr_drain && !early_close) {
         keep_alive_ = weak_from_this().lock();
         if (!keep_alive_) return E_UNEXPECTED;
         idle_ = this;
@@ -3648,8 +3655,12 @@ class NexusStreamlineSession final : public temporal_backend::standalone_xefg::s
         return S_OK;
       }
     }
+    if (!early_close) {
+      close_turn.reset();
+      if (source_admission.owns_lock()) source_admission.unlock();
+    }
     const auto closed = Session::Close();
-    if (reuse) {
+    if (early_close) {
       Log(SUCCEEDED(closed) ? reshade::log::level::info : reshade::log::level::error,
           SUCCEEDED(closed) ? "Private Streamline closed at output retirement"
                             : "Private Streamline shutdown failed at output retirement");

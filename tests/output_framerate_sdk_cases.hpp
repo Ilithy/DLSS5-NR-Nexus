@@ -22,8 +22,9 @@ struct ReflexFrameToken final : sl::FrameToken {
 
 inline void Run() {
   {
-    namespace adapter = temporal_backend::standalone_xefg_present;
-    namespace sdk = temporal_backend::standalone_xefg;
+    namespace adapter = renodx::addons::dlss5::temporal_backend::standalone_xefg_present;
+    namespace sdk = renodx::addons::dlss5::temporal_backend::standalone_xefg;
+    namespace runtime = renodx::addons::dlss5::internal;
     adapter::Owner writer;
     writer.options.require_streamline = true;
     writer.options.settings = {.interpolations = 2, .pacing_mode = sdk::PacingMode::STREAMLINE};

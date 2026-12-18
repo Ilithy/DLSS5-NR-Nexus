@@ -1330,7 +1330,12 @@ class Window {
       // the next source boundary instead of waiting in the game Present.
       auto submission = physical_output_->LockSubmission(nonblocking);
       if (nonblocking && physical_output_->ManagedHandoff() && !submission.owns_lock()) return false;
-      if (direct_controller_ != nullptr && !direct_controller_->TryQuiesce()) return false;
+      if (direct_controller_ != nullptr && !direct_controller_->TryQuiesce(&output_retiring_)) {
+        if (output_retiring_) {
+          direct_pacing_owner_ = PacingOwner::UNCONFIRMED;
+        }
+        return false;
+      }
       if (!physical_output_->ChangeWriter(this, replacement)) return false;
       output_retiring_ = true;
       direct_pacing_owner_ = PacingOwner::UNCONFIRMED;

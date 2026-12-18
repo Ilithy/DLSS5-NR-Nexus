@@ -205,7 +205,9 @@ class Gate {
       return false;
     }
     retiring_ = true;
-    frame_witness_.Stop();
+    if (wait_for_gpu) {
+      frame_witness_.Stop();
+    }
     CancelPending();
     while (worker_.joinable()) {
       if (FAILED(device_->GetDeviceRemovedReason())) return true;
@@ -584,7 +586,7 @@ class Controller {
 
   bool Quiesce() noexcept { return Quiesce(true); }
 
-  bool TryQuiesce() noexcept { return Quiesce(false); }
+  bool TryQuiesce(bool* sealed = nullptr) noexcept { return Quiesce(false, sealed); }
 
   // The relay holds the physical submission lock across preparation and
   // transfer, so another callback cannot install a gate between the two.
@@ -603,22 +605,22 @@ class Controller {
     }
     if (!transfer()) return false;
     if (bound_ && !retired_) {
-      StopAdmissionLocked();
+      StopAdmissionLocked(!nonblocking);
     }
     return true;
   }
 
  private:
-  void StopAdmissionLocked() noexcept {
+  void StopAdmissionLocked(bool flush_gate = true) noexcept {
     retired_ = true;
     eligible_ = false;
     application_source_ = {};
     relay_owner_ = PacingOwner::UNCONFIRMED;
-    ClearClock();
+    ClearClock(flush_gate);
     batch_.reset();
   }
 
-  bool Quiesce(bool wait_for_gpu) noexcept {
+  bool Quiesce(bool wait_for_gpu, bool* sealed = nullptr) noexcept {
     {
       std::unique_lock lock(mutex_, std::defer_lock);
       if (wait_for_gpu) {
@@ -628,8 +630,9 @@ class Controller {
       }
       if (!bound_) return true;
       if (!retired_) {
-        StopAdmissionLocked();
+        StopAdmissionLocked(wait_for_gpu);
       }
+      if (sealed != nullptr) *sealed = true;
     }
     const bool gate_retired = gate_.Retire(wait_for_gpu);
     std::unique_lock lock(mutex_, std::defer_lock);
@@ -1065,7 +1068,7 @@ class Controller {
     return {.gate = value, .attempt = PacingAttempt::DRIVER_NOT_CONFIRMED};
   }
 
-  void ClearClock() noexcept {
+  void ClearClock(bool flush_gate = true) noexcept {
     source_handoffs_.Invalidate();
     last_first_ = 0;
     last_return_ = 0;
@@ -1073,7 +1076,11 @@ class Controller {
     last_frame_ = 0;
     period_ = 0;
     last_gate_pending_ = false;
-    gate_.Flush();
+    // Runtime retirement already cancels the gate. The worker can release its
+    // observer instead of taking its swapchain lock in DO_NOT_WAIT Present.
+    if (flush_gate) {
+      gate_.Flush();
+    }
   }
 
   void ReturnToSdk() noexcept {

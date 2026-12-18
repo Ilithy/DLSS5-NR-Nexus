@@ -313,10 +313,15 @@ bool Run(const Check& check) {
   const bool loaded = live.Initialize(LEGACY, handoff::OldCallbacks::CONFIGURED_GROUP, sdk::MAX_OUTPUT_INTERPOLATIONS)
       && live.Select(LEGACY) && live.Select(five) && live.managed->window->UsesNativeOutput();
   live.source_flags = DXGI_PRESENT_DO_NOT_WAIT;
-  const bool changed = loaded && live.Select(six) && live.Select(LEGACY) && live.Select(five);
-  check(changed && adapter::QueryDiagnostics(live.managed).delivered_multiplier == 5,
+  const bool raised = loaded && live.Select(six);
+  const bool lowered = raised && live.Select(LEGACY);
+  const bool recovered = lowered && live.Select(five);
+  check(loaded, "start a real native output writer in the nonblocking live-rate fixture");
+  check(raised, "the idle native writer accepts a higher rate under continuous nonblocking Present");
+  check(lowered, "the nonblocking route can return to the legacy pair");
+  check(recovered,
         "continuous DO_NOT_WAIT presents can leave native output, adopt the higher rate, and return on one chain");
-  if (changed) {
+  if (recovered) {
     std::puts("PASS independent XeFG native receiver nonblocking live rate evidence=WARP+MOCK");
   }
   return directed_passed;

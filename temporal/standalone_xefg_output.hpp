@@ -854,7 +854,9 @@ class SwapChain final : public IDXGISwapChain4 {
       }
       relay_sources_.clear();
     }
-    staged_.StopAdmission();
+    if (!nonblocking) {
+      staged_.StopAdmission();
+    }
     next->work_changed_.notify_all();
     return true;
   }

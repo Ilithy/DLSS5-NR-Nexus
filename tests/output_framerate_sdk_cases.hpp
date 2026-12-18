@@ -21,6 +21,23 @@ struct ReflexFrameToken final : sl::FrameToken {
 };
 
 inline void Run() {
+  {
+    namespace adapter = temporal_backend::standalone_xefg_present;
+    namespace sdk = temporal_backend::standalone_xefg;
+    adapter::Owner writer;
+    writer.options.require_streamline = true;
+    writer.options.settings = {.interpolations = 2, .pacing_mode = sdk::PacingMode::STREAMLINE};
+    const auto saved = runtime::dlss_mfg_multiplier.exchange(5);
+    const auto fixed = runtime::RequestedStandaloneXeFGSettings(&writer);
+    writer.options.live_multiplier = true;
+    const auto raised = runtime::RequestedStandaloneXeFGSettings(&writer);
+    runtime::dlss_mfg_multiplier.store(2);
+    const auto lowered = runtime::RequestedStandaloneXeFGSettings(&writer);
+    runtime::dlss_mfg_multiplier.store(saved);
+    Check(fixed.interpolations == 2 && raised.interpolations == 4 && lowered.interpolations == 1
+              && raised.pacing_mode == sdk::PacingMode::STREAMLINE && lowered.pacing_mode == sdk::PacingMode::STREAMLINE,
+          "the managed Streamline writer receives live changes while a fixed API keeps its startup value");
+  }
   auto& now_ns = native_adapter::test_now_ns;
   now_ns = 10'000'000'000;
   constexpr uintptr_t owner = 0xAF001;

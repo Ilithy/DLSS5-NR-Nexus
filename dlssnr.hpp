@@ -2660,9 +2660,9 @@ inline bool EffectiveNativeDlaaEnabled() {
   return TemporalGuideEstimationEnabled() && native_dlaa_enabled.load(std::memory_order_relaxed) != 0;
 }
 inline std::atomic_uint32_t independent_dxgi_backend{defaults::kIndependentDxgiBackend};
-// Vulkan reserves its queues and surface hooks during startup. A newly
-// saved engine cannot replace that pipeline until the next process.
-inline std::atomic_uint32_t vulkan_fg_startup_engine{defaults::kIndependentDxgiBackend};
+// Vulkan reserves queues at startup. DX12 native recording must also
+// honor the engine selected for this process, not a pending restart choice.
+inline std::atomic_uint32_t independent_fg_startup_engine{defaults::kIndependentDxgiBackend};
 inline constexpr uint32_t kDlssMfgEngine = static_cast<uint32_t>(ui::independent_fg_panel::Engine::NVIDIA_DLSS_MFG);
 inline constexpr uint32_t kNvidiaVfgEngine = static_cast<uint32_t>(ui::independent_fg_panel::Engine::NVIDIA_VFG);
 
@@ -42660,7 +42660,7 @@ inline void LoadConfiguration() {
     }
     setting->u->store(value, std::memory_order_relaxed);
   }
-  vulkan_fg_startup_engine.store(independent_dxgi_backend.load(std::memory_order_relaxed), std::memory_order_release);
+  independent_fg_startup_engine.store(independent_dxgi_backend.load(std::memory_order_relaxed), std::memory_order_release);
   dlss_mfg_startup.store({dlss_mfg_model.load(), dlss_mfg_multiplier.load()}, std::memory_order_release);
   for (const auto* setting : {&kSetIndependentVfgDynamic, &kSetIndependentVfgDynamicMaximum, &kSetIndependentFgDynamicTarget,
                               &kSetIndependentXeFGDynamic, &kSetIndependentXeFGDynamicMaximum,

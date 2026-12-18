@@ -706,7 +706,7 @@ inline bool CreateTemporalSwapchain(void*, const vulkan_backend::Device* device,
     using Startup = temporal_dxgi::StartupOutcome;
     using Companion = temporal_backend::client::CompanionStatus;
     if (independent_fg_enabled.load(std::memory_order_relaxed) != 0
-        && (vulkan_fg_startup_engine.load(std::memory_order_acquire) == kNvidiaVfgEngine
+        && (independent_fg_startup_engine.load(std::memory_order_acquire) == kNvidiaVfgEngine
             || fg::input::route.Selected() != fg::input::Source::NEXUS)) {
       window->fg_startup = Startup::UNSUPPORTED;
     } else if (!VulkanFgRequested()) {
@@ -720,7 +720,7 @@ inline bool CreateTemporalSwapchain(void*, const vulkan_backend::Device* device,
     } else if (window->module != nullptr &&
         (device->present_queue == VK_NULL_HANDLE || device->acquire_queue == VK_NULL_HANDLE)) {
       window->fg_startup = Startup::UNSUPPORTED;
-    } else if (window->module != nullptr && vulkan_fg_startup_engine.load(std::memory_order_acquire) == kDlssMfgEngine) {
+    } else if (window->module != nullptr && independent_fg_startup_engine.load(std::memory_order_acquire) == kDlssMfgEngine) {
       const auto owner = NativeWsiDeviceFor(device->device);
       const auto hwnd = SurfaceHwnd(device->instance, info->surface);
       window->fg_startup = Startup::UNSUPPORTED;

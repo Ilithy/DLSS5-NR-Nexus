@@ -665,7 +665,7 @@ inline void* InstallNativeWsiEntry(const char* name, void* entry, bool* observed
 }
 
 inline bool VulkanFgRequested() noexcept {
-  return vulkan_fg_startup_engine.load(std::memory_order_acquire) == kDlssMfgEngine
+  return independent_fg_startup_engine.load(std::memory_order_acquire) == kDlssMfgEngine
       ? fg::input::route.Selected() == fg::input::Source::NEXUS && EffectiveIndependentFgEnabled()
       : EstimatedIndependentFgEnabled();
 }
@@ -1004,7 +1004,7 @@ inline void InstallContextHooks(HMODULE host = nullptr) {
     active_vulkan_host = layer;
   }
   context_hooks_installed = true;
-  if (vulkan_fg_startup_engine.load(std::memory_order_acquire) == kDlssMfgEngine && VulkanFgRequested()) {
+  if (independent_fg_startup_engine.load(std::memory_order_acquire) == kDlssMfgEngine && VulkanFgRequested()) {
     for (const auto& hook : kSurfaceHooks) *hook.real = reinterpret_cast<void*>(real_layer_gipa(nullptr, hook.name));
     if (real_create_surface && real_destroy_surface
         && detour_guard::AttachAll(kSurfaceHooks, &failed) != std::size(kSurfaceHooks)) {

@@ -144,12 +144,12 @@
     check(set(fg_engine.key, mfg)["ok"] && set(fg_engine.key, 4u)["reason"] == "invalid_value",
           "FG engine uses the same persisted selection and range as the menu");
     runtime::LoadConfiguration();
-    check(runtime::vulkan_fg_startup_engine.load() == mfg && set(fg_engine.key, 0u)["ok"]
+    check(runtime::independent_fg_startup_engine.load() == mfg && set(fg_engine.key, 0u)["ok"]
               && fg_engine.Get() == 0.f && runtime::ReadPresentRestoreRaw(fg_engine.key) == "0"
-              && runtime::vulkan_fg_startup_engine.load() == mfg,
+              && runtime::independent_fg_startup_engine.load() == mfg,
           "selecting AMD FSR for restart must not replace the current Vulkan DLSS MFG engine");
     runtime::LoadConfiguration();
-    check(runtime::vulkan_fg_startup_engine.load() == 0u, "a new Vulkan launch adopts the newly saved engine");
+    check(runtime::independent_fg_startup_engine.load() == 0u, "a new Vulkan launch adopts the newly saved engine");
     configuration_fixture::use_cache = false;
     configuration_fixture::cache.clear();
     std::puts("PASS VFG development control setting");

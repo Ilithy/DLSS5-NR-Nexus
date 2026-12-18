@@ -4908,7 +4908,8 @@ inline void ReleaseNativeGameXeFG(const NVSDK_NGX_Handle* handle) {
 inline std::optional<NVSDK_NGX_Result> TryNativeGameXeFG(ID3D12GraphicsCommandList* list,
     const NVSDK_NGX_Handle* handle, const NVSDK_NGX_Parameter* parameters, const NativePreFgBindings& prepared,
     const void* source_identity, const output_framerate::OutputIdentity& owner) {
-  if (dlss_mfg_startup.load(std::memory_order_acquire).model != 1) return {};
+  if (independent_fg_startup_engine.load(std::memory_order_acquire) != kDlssMfgEngine
+      || dlss_mfg_startup.load(std::memory_order_acquire).model != 1) return {};
   RuntimeLock lock(runtime_mutex);
   uint32_t phase = 1;
   GetUIntIfPresent(parameters, NVSDK_NGX_DLSSG_Parameter_MultiFrameIndex, &phase);

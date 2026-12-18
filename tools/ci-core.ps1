@@ -80,7 +80,7 @@ function Resume-CoreParityFinalization {
     $tree = (& git --no-optional-locks -C $Repository rev-parse "$previous^{tree}").Trim()
     $changed = @(& git --no-optional-locks -C $Repository diff --name-only $previous $CurrentContext.commit)
     if ($LASTEXITCODE -ne 0 -or $tree -cne $prior.sourceTree -or @($changed | Where-Object {
-        $_ -cnotin @('tools/ci-core.ps1','tools/check-release-experiment-parity.ps1','tools/release-all-resume.ps1','tools/run-release-preflight.ps1')
+        $_ -cnotin @('README.md','tools/ci-core.ps1','tools/check-release-experiment-parity.ps1','tools/release-all-resume.ps1','tools/run-release-preflight.ps1')
     }).Count -or @(git --no-optional-locks -C $Repository status --porcelain=v1 --untracked-files=all).Count) { return }
 
     $setup = Get-Content -LiteralPath (Join-Path (Split-Path -Parent $PriorDirectory) 'all-origin.json') -Raw | ConvertFrom-Json -AsHashtable

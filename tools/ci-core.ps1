@@ -6,7 +6,9 @@ param(
     [hashtable]$ReusableSuites = @{},
     [hashtable]$ReusableIndependentCases = @{},
     [string]$ResumeFrom,
-    [string]$UiRefreshOriginCommit
+    [string]$UiRefreshOriginCommit,
+    [string]$PartialAllCheckpoint,
+    [hashtable]$PartialAllSetup = @{}
 )
 
 $ErrorActionPreference = 'Stop'
@@ -15,6 +17,7 @@ $repo = Split-Path $PSScriptRoot -Parent
 . (Join-Path $repo 'tests/test-support.ps1')
 . (Join-Path $PSScriptRoot 'check-release-experiment-parity.ps1')
 . (Join-Path $PSScriptRoot 'release-ui-cache.ps1')
+. (Join-Path $PSScriptRoot 'release-all-resume.ps1')
 $OutputDirectory = Initialize-TestOutput $OutputDirectory
 $previousCl = $env:CL
 $outcome = 'Failed'
@@ -150,6 +153,11 @@ try {
             return @{off=$Off;on=$On}
         } catch { Write-Host ('Re-running {0}: {1}' -f $Suite,$_.Exception.Message) }
     }
+    $partialAll = $null
+    $partialVerified = @{}
+    if ($PartialAllCheckpoint) {
+        $partialAll = Get-ReleaseAllResumeOrigin $PartialAllCheckpoint $repo $PartialAllSetup
+    }
     $ordinary = @{}
     $reusedSuites = [ordered]@{}
     $priorOrdinary = @{}
@@ -179,9 +187,17 @@ try {
             $state = Get-Content -LiteralPath $marker -Raw | ConvertFrom-Json -AsHashtable
             $result = Get-Content -LiteralPath $resultPath -Raw | ConvertFrom-Json -AsHashtable
             $identity = $result['buildIdentity']
+            $buildEvidenceContext = $buildContext
+            $sourceMatched = $state.sourceCommit -ceq $summary.sourceCommit
+            if (!$sourceMatched -and $partialAll -and $state.sourceCommit -ceq $partialAll.commit -and
+                $directory -ieq (Read-ReleaseAllPassedSuite $partialAll $suite $partialVerified)) {
+                $priorTree = (& git --no-optional-locks -C $repo rev-parse "$($partialAll.commit)^{tree}").Trim()
+                $buildEvidenceContext = Get-ReleaseUiPriorBuildContext $buildContext @{commit=$partialAll.commit;tree=$priorTree}
+                $sourceMatched = $true
+            }
             $explicitOff = $suite -notin $explicitOffSuites -or
                 ($identity -and $identity.mode -ceq 'Off' -and $identity.softwareOnly -eq $true -and
-                    ($identity.source | ConvertTo-Json -Depth 5 -Compress) -ceq ($buildContext | ConvertTo-Json -Depth 5 -Compress))
+                    ($identity.source | ConvertTo-Json -Depth 5 -Compress) -ceq ($buildEvidenceContext | ConvertTo-Json -Depth 5 -Compress))
             if ($uiPriorContext -and $state.sourceCommit -ceq $uiPriorContext.commit -and $suite -in $explicitOffSuites) {
                 $on = if ($previousDev[$suite]) { $previousDev[$suite] } else { Join-Path $ResumeFrom "dev-suites/$suite" }
                 $pair = Read-UiUnchangedPair $suite $directory $on
@@ -192,7 +208,7 @@ try {
                     break
                 }
             }
-            if ($state.status -ceq 'Passed' -and $state.sourceCommit -ceq $summary.sourceCommit -and
+            if ($state.status -ceq 'Passed' -and $sourceMatched -and
                 $result.suite -ceq $suite -and $result.build -ceq 'passed' -and $result.run -ceq 'passed' -and $explicitOff) {
                 $manifest = Get-Content -LiteralPath $inputsPath -Raw | ConvertFrom-Json -AsHashtable -NoEnumerate
                 $inputChanged = @($manifest | Where-Object {

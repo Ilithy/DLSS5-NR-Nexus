@@ -9,6 +9,7 @@ param(
     [string]$BuildProject = (Join-Path (Split-Path $PSScriptRoot -Parent) 'build/dlss5.vcxproj'),
     [string]$OutputDirectory = (Join-Path (Split-Path $PSScriptRoot -Parent) ('tmp/tests/' + [guid]::NewGuid().ToString('N'))),
     [string]$VcVars64,
+    [string]$ResumeSoftwareAll,
     [string]$DetoursLibrary,
     [string]$PythonExecutable,
     [ValidateSet('Auto','Quick','Full','None')][string]$UiPreview = 'Auto',
@@ -104,6 +105,7 @@ $sources = [ordered]@{
 $executionPolicySuites = @('edit-reuse-policy','present-frame-policy','capability-policy')
 $dependencyCheckedSuites = $executionPolicySuites + @('adaptive-resolution')
 $macroSuites = @('fg-native','look-motion-ring','bridge-motion','dx11-present-native','adaptive-resolution','vulkan-control-mask','update','update-lifecycle','lastgasp','temporal-guides','temporal-submission','standalone-camera','standalone-xefg','standalone-vfg','temporal-media','temporal-opti-ffx','temporal-ffx-vulkan','sr-policy','sr-driver','sr-provider-resolution','sr-ffx-dx12','sr-ffx-vk','sr-fsr2-dx12','sr-fsr2-dx11','sr-fsr2-vk','sr-fsr3-dx11','sr-xess-dx12','sr-xess-vk')
+$isAllRequest = $Suite.Count -eq 1 -and $Suite[0] -ceq 'all'
 if ($Suite -contains 'all') {
     $Suite = @($sources.Keys | Where-Object { $_ -notin @('vulkan-look-accumulation','dx11-present-native') -or $Suite -contains $_ })
 }
@@ -287,6 +289,23 @@ if (@($Suite | Where-Object { $_ -in $productionHeaderSuites }).Count -gt 0) {
     } | Select-Object -First 1
     if (-not $productionNgx) { throw 'Use the current Release build project containing the production NGX link input.' }
 }
+$partialAll = $null
+$partialVerified = @{}
+$partialSuites = [ordered]@{}
+if ($ResumeSoftwareAll) {
+    if (!$isAllRequest -or !$SoftwareOnly -or $DevControlMode -cne 'Off' -or $BuildOnly -or
+        $UiPreview -cne 'None' -or $RetentionMode -cne 'Standard' -or $NativeCase.Count -or $BridgeCase.Count -or
+        $SourceRoot -ine $repositoryRoot -or $HostRoot -ine (Join-Path $repositoryRoot '.local/renodx') -or
+        $PSBoundParameters.ContainsKey('VcVars64') -or $PSBoundParameters.ContainsKey('DetoursLibrary')) {
+        throw 'Partial All resume is only for the standard ordinary Software All invocation.'
+    }
+    . (Join-Path $PSScriptRoot 'release-ui-cache.ps1')
+    . (Join-Path $PSScriptRoot 'release-all-resume.ps1')
+    $partialAll = Get-ReleaseAllResumeOrigin $ResumeSoftwareAll $repositoryRoot @{
+        BuildProject=$BuildProject;ShaderIncludeDirectory=$ShaderIncludeDirectory
+        PythonExecutable=$PythonExecutable;VulkanIncludeDirectory=$VulkanIncludeDirectory
+    }
+}
 $vulkanGpuSuites = @('vulkan-control-mask','vulkan-look-accumulation')
 # The FFX and FSR 2 fixtures share dispatch code across APIs. The Vulkan
 # provider fixtures use mock resources and run under -SoftwareOnly.
@@ -312,8 +331,17 @@ $includes = @($SourceRoot, "$HostRoot/src", "$HostRoot/src/addons/dlss5",
     "$HostRoot/external/Detours/src", "$HostRoot/external/reshade", "$HostRoot/external/Streamline/include")
 if ($VulkanIncludeDirectory) { $includes += $VulkanIncludeDirectory }
 $libraries = @($DetoursLibrary,'uuid.lib','advapi32.lib','d3d11.lib','d3d12.lib','dxgi.lib','dxguid.lib')
+function Use-CompletedReleaseSuite([string]$Name) {
+    $source = Read-ReleaseAllPassedSuite $partialAll $Name $partialVerified
+    if (!$source) { return $false }
+    $partialSuites[$Name] = $source
+    @{checkpoint=[IO.Path]::GetFullPath($ResumeSoftwareAll);suites=$partialSuites} | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $OutputDirectory 'resumed-suites.json') -Encoding utf8
+    Write-Host "Software All reused previously passed $Name from $source"
+    return $true
+}
 foreach ($item in $Suite) {
     $directory = Join-Path $OutputDirectory $item
+    if ($partialAll -and $item -cne 'presets' -and (Use-CompletedReleaseSuite $item)) { continue }
     if ($item -in @('update','update-lifecycle')) {
         $updateEntry = if ($item -eq 'update') { 'run-update-tests.ps1' } else { 'run-update-lifecycle-tests.ps1' }
         $updateInputs = @{}
@@ -332,9 +360,15 @@ foreach ($item in $Suite) {
         continue
     }
     if ($item -eq 'presets') {
-        & (Join-Path $testRoot 'run-preset-store-tests.ps1') -SourceRoot $SourceRoot -HostRoot $HostRoot -OutputDirectory $directory -VcVars64 $VcVars64
-        & (Join-Path $testRoot 'run-profile-store-tests.ps1') -SourceRoot $SourceRoot -HostRoot $HostRoot -OutputDirectory (Join-Path $OutputDirectory 'profiles') -VcVars64 $VcVars64
-        & (Join-Path $testRoot 'run-preset-dialog-tests.ps1') -OutputDirectory (Join-Path $OutputDirectory 'preset-dialog') -VcVars64 $VcVars64
+        if (!$partialAll -or !(Use-CompletedReleaseSuite 'presets')) {
+            & (Join-Path $testRoot 'run-preset-store-tests.ps1') -SourceRoot $SourceRoot -HostRoot $HostRoot -OutputDirectory $directory -VcVars64 $VcVars64
+        }
+        if (!$partialAll -or !(Use-CompletedReleaseSuite 'profiles')) {
+            & (Join-Path $testRoot 'run-profile-store-tests.ps1') -SourceRoot $SourceRoot -HostRoot $HostRoot -OutputDirectory (Join-Path $OutputDirectory 'profiles') -VcVars64 $VcVars64
+        }
+        if (!$partialAll -or !(Use-CompletedReleaseSuite 'preset-dialog')) {
+            & (Join-Path $testRoot 'run-preset-dialog-tests.ps1') -OutputDirectory (Join-Path $OutputDirectory 'preset-dialog') -VcVars64 $VcVars64
+        }
         continue
     }
     if ($item -in @('report','config','constants','lifecycle','ui','dev-control')) {

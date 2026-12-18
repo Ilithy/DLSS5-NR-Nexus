@@ -218,6 +218,13 @@ try {
                 RetentionMode='Standard';DevControlMode='Off'}
             if ($PythonExecutable) { $arguments.PythonExecutable = $PythonExecutable }
             if ($VulkanIncludeDirectory) { $arguments.VulkanIncludeDirectory = $VulkanIncludeDirectory }
+            if ($ResumeFrom -and $sameSetup -and $resumeAll -eq (Join-Path $ResumeFrom 'all')) {
+                $oldMarker = Join-Path $resumeAll 'artifact-lifecycle.json'
+                if ((Test-Path -LiteralPath $oldMarker -PathType Leaf) -and
+                    (Get-Content -LiteralPath $oldMarker -Raw | ConvertFrom-Json -AsHashtable).status -ceq 'Failed') {
+                    $arguments.ResumeSoftwareAll = $ResumeFrom
+                }
+            }
             & (Join-Path $PSScriptRoot 'run-tests.ps1') @arguments @compileInputs
         }
         $allState = Get-Content (Join-Path $all 'artifact-lifecycle.json') -Raw | ConvertFrom-Json -AsHashtable
@@ -226,10 +233,19 @@ try {
         # actual code and dependencies, including uncommitted fixture fixes.
         & git --no-optional-locks -C $repo diff --quiet $allState.sourceCommit $source -- tools/run-tests.ps1 tests/test-support.ps1
         if ($LASTEXITCODE -ne 0) { throw 'Suite all runner changed; run a fresh all precheck.' }
+        $partialAllSuites = @{}
+        $partialAllCheckpoint = $null
+        $partialAllRecord = Join-Path $all 'resumed-suites.json'
+        if (Test-Path -LiteralPath $partialAllRecord -PathType Leaf) {
+            $partial = Get-Content -LiteralPath $partialAllRecord -Raw | ConvertFrom-Json -AsHashtable
+            $partialAllSuites = $partial.suites
+            $partialAllCheckpoint = $partial.checkpoint
+        }
         $uiOrigin = $null
-        $originalUi = Join-Path $all 'ui'
+        $originalUi = if ($partialAllSuites['ui']) { $partialAllSuites['ui'] } else { Join-Path $all 'ui' }
         $uiDirectory = $originalUi
-        $originalFg = Join-Path $all 'fg-native'
+        $originalFg = if ($partialAllSuites['fg-native']) { $partialAllSuites['fg-native'] } else { Join-Path $all 'fg-native' }
+        $bridgeDirectory = if ($partialAllSuites['bridge-motion']) { $partialAllSuites['bridge-motion'] } else { Join-Path $all 'bridge-motion' }
         $fgDirectory = $originalFg
         if (!$RefreshFg -and $resumeFg -and $all -eq $resumeAll) {
             Assert-TestArtifactPath $resumeFg
@@ -282,6 +298,10 @@ try {
                 (!$differentUi -or ($_.DirectoryName -ne $originalUi -and
                     !$_.DirectoryName.StartsWith($originalUi + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)))
         })
+        foreach ($dir in $partialAllSuites.Values) {
+            Assert-TestArtifactPath $dir
+            $inputFiles += @(Get-ChildItem -LiteralPath $dir -Filter '*inputs.json' -File -Recurse)
+        }
         if ($differentFg) { $inputFiles += Get-Item (Join-Path $fgDirectory 'inputs.json') }
         if ($differentUi) { $inputFiles += @(Get-ChildItem -LiteralPath $uiDirectory -Filter '*inputs.json' -File -Recurse) }
         foreach ($file in $inputFiles) {
@@ -330,14 +350,15 @@ try {
                 }
             }
         }
-        $summary['allEvidence'] = @{directory=$all;sourceCommit=$allState.sourceCommit;reused=[bool]$ReuseAllOutputDirectory;verifiedInputs=$verified.Count;checkoutLineEndingsOnly=@($checkoutEquivalent.Keys);fgDirectory=$fgDirectory;refreshedFg=[bool]$RefreshFg;uiDirectory=$uiDirectory;refreshedUi=[bool]$RefreshUi;uiRefreshOrigin=$uiOrigin}
+        $summary['allEvidence'] = @{directory=$all;sourceCommit=$allState.sourceCommit;reused=[bool]$ReuseAllOutputDirectory;verifiedInputs=$verified.Count;checkoutLineEndingsOnly=@($checkoutEquivalent.Keys);fgDirectory=$fgDirectory;refreshedFg=[bool]$RefreshFg;uiDirectory=$uiDirectory;refreshedUi=[bool]$RefreshUi;uiRefreshOrigin=$uiOrigin;resumedSuites=$partialAllSuites}
         $required = @('report','ui','presets','unicode-input','branding','native','sdr-policy','lastgasp',
             'hdr-policy','scope','config','constants','control-mask','control-mask-execution','vulkan-control-mask',
             'fg-xefg','fg-native','lifecycle','bridge-motion','stage-plan','edit-reuse-policy',
             'present-frame-policy','capability-policy','adaptive-resolution','copy-slots')
         $reusableSuites = @{}
         foreach ($suite in $required) {
-            $directory = if ($suite -eq 'fg-native') { $fgDirectory } elseif ($suite -eq 'ui') { $uiDirectory } else { Join-Path $all $suite }
+            $directory = if ($suite -eq 'fg-native') { $fgDirectory } elseif ($suite -eq 'ui') { $uiDirectory }
+                elseif ($partialAllSuites[$suite]) { $partialAllSuites[$suite] } else { Join-Path $all $suite }
             $state = Get-Content (Join-Path $directory 'artifact-lifecycle.json') -Raw | ConvertFrom-Json -AsHashtable
             if ($state.status -ne 'Passed' -or ($suite -ceq 'ui' -and $differentUi -and $state.sourceCommit -cne $source)) {
                 throw "Suite did not complete at the expected source: $suite"
@@ -347,6 +368,10 @@ try {
                 $reusableSuites[$suite] = $directory
             }
         }
+        foreach ($suite in @('update','update-lifecycle')) {
+            $reusableSuites[$suite] = Join-Path $all $suite
+        }
+        foreach ($suite in $partialAllSuites.Keys) { $reusableSuites[$suite] = $partialAllSuites[$suite] }
         $vulkan = $checks | Where-Object name -EQ 'all/vulkan-control-mask'
         $vulkan.status = 'NotRun'
         $vulkan['reason'] = 'Build passed; execution requires native Vulkan GPU/loader.'
@@ -359,7 +384,7 @@ try {
         }
         $extra = Initialize-TestOutput (Join-Path $OutputDirectory 'independent')
         $plan = @($nativeCases | ForEach-Object { @{name="fg/$_";log="fg-$_";exe=(Join-Path $fgDirectory 'fg_native_tests.exe');arguments=@("--$_");evidence=$(if ($_ -eq 'source-lifecycle') {'CPU'} else {'WARP+MOCK'})} })
-        $plan += @($bridgeCases | ForEach-Object { @{name="bridge/$_";log="bridge-$_";exe=(Join-Path $all 'bridge-motion/d3d11_bridge_motion_tests.exe');arguments=@('--warp',"--$_");evidence='WARP+MOCK'} })
+        $plan += @($bridgeCases | ForEach-Object { @{name="bridge/$_";log="bridge-$_";exe=(Join-Path $bridgeDirectory 'd3d11_bridge_motion_tests.exe');arguments=@('--warp',"--$_");evidence='WARP+MOCK'} })
         foreach ($case in $plan) { $checks.Add(@{name=$case.name;status='NotRun';reason='not reached';evidence=$case.evidence}) }
         $reusableCases = @{}
         $runnerHashes = @((Get-FileHash -LiteralPath $PSCommandPath).Hash,
@@ -432,7 +457,9 @@ try {
         }
         $core = Join-Path $OutputDirectory 'ci-core'
         & (Join-Path $PSScriptRoot 'ci-core.ps1') -OutputDirectory $core -ReusableSuites $reusableSuites `
-            -ReusableIndependentCases $reusableCases -UiRefreshOriginCommit $(if ($uiOrigin) { $uiOrigin.commit }) -ResumeFrom $(if ($ResumeFrom) { Join-Path $ResumeFrom "ci-core" }) @compileInputs
+            -ReusableIndependentCases $reusableCases -UiRefreshOriginCommit $(if ($uiOrigin) { $uiOrigin.commit }) `
+            -PartialAllCheckpoint $partialAllCheckpoint -PartialAllSetup $setup `
+            -ResumeFrom $(if ($ResumeFrom) { Join-Path $ResumeFrom "ci-core" }) @compileInputs
         $corePath = Join-Path $core 'result.json'
         $coreResult = Get-Content -LiteralPath $corePath -Raw | ConvertFrom-Json -AsHashtable
         $tree = (& git --no-optional-locks -C $repo rev-parse 'HEAD^{tree}').Trim()

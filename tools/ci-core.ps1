@@ -189,11 +189,13 @@ try {
             $identity = $result['buildIdentity']
             $buildEvidenceContext = $buildContext
             $sourceMatched = $state.sourceCommit -ceq $summary.sourceCommit
+            $verifiedPartialSuite = $false
             if (!$sourceMatched -and $partialAll -and $state.sourceCommit -ceq $partialAll.commit -and
                 $directory -ieq (Read-ReleaseAllPassedSuite $partialAll $suite $partialVerified)) {
                 $priorTree = (& git --no-optional-locks -C $repo rev-parse "$($partialAll.commit)^{tree}").Trim()
                 $buildEvidenceContext = Get-ReleaseUiPriorBuildContext $buildContext @{commit=$partialAll.commit;tree=$priorTree}
                 $sourceMatched = $true
+                $verifiedPartialSuite = $true
             }
             $explicitOff = $suite -notin $explicitOffSuites -or
                 ($identity -and $identity.mode -ceq 'Off' -and $identity.softwareOnly -eq $true -and
@@ -211,9 +213,9 @@ try {
             if ($state.status -ceq 'Passed' -and $sourceMatched -and
                 $result.suite -ceq $suite -and $result.build -ceq 'passed' -and $result.run -ceq 'passed' -and $explicitOff) {
                 $manifest = Get-Content -LiteralPath $inputsPath -Raw | ConvertFrom-Json -AsHashtable -NoEnumerate
-                $inputChanged = @($manifest | Where-Object {
+                $inputChanged = @(if (!$verifiedPartialSuite) { $manifest | Where-Object {
                     (Get-FileHash -LiteralPath $_.path).Hash -cne $_.sha256
-                })
+                } })
                 if (@($manifest).Count -and !$inputChanged.Count) {
                     # A targeted provider or Auto run shares the XeFG executable
                     # but does not exercise all registered output paths.

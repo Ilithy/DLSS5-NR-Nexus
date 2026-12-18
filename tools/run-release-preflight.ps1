@@ -45,6 +45,7 @@ Set-StrictMode -Version Latest
 $repo = Split-Path $PSScriptRoot -Parent
 . (Join-Path $repo 'tests/test-support.ps1')
 . (Join-Path $PSScriptRoot 'release-ui-cache.ps1')
+. (Join-Path $PSScriptRoot 'release-all-resume.ps1')
 
 function Archive-NativeExecutable([string]$Directory) {
     $Directory = [IO.Path]::GetFullPath($Directory)
@@ -235,11 +236,13 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'Suite all runner changed; run a fresh all precheck.' }
         $partialAllSuites = @{}
         $partialAllCheckpoint = $null
+        $partialAllOrigin = $null
         $partialAllRecord = Join-Path $all 'resumed-suites.json'
         if (Test-Path -LiteralPath $partialAllRecord -PathType Leaf) {
             $partial = Get-Content -LiteralPath $partialAllRecord -Raw | ConvertFrom-Json -AsHashtable
             $partialAllSuites = $partial.suites
             $partialAllCheckpoint = $partial.checkpoint
+            $partialAllOrigin = Get-ReleaseAllResumeOrigin $partialAllCheckpoint $repo $setup
         }
         $uiOrigin = $null
         $originalUi = if ($partialAllSuites['ui']) { $partialAllSuites['ui'] } else { Join-Path $all 'ui' }
@@ -293,6 +296,7 @@ try {
         $differentUi = $uiDirectory -ne $originalUi
         $verified = @{}
         $checkoutEquivalent = @{}
+        $partialManifestPaths = @{}
         $inputFiles = @(Get-ChildItem -LiteralPath $all -Filter '*inputs.json' -File -Recurse | Where-Object {
             (!$differentFg -or $_.DirectoryName -ne $originalFg) -and
                 (!$differentUi -or ($_.DirectoryName -ne $originalUi -and
@@ -300,7 +304,12 @@ try {
         })
         foreach ($dir in $partialAllSuites.Values) {
             Assert-TestArtifactPath $dir
-            $inputFiles += @(Get-ChildItem -LiteralPath $dir -Filter '*inputs.json' -File -Recurse)
+            $unchangedSource = Read-ReleaseAllPassedSuite $partialAllOrigin (Split-Path $dir -Leaf) $verified
+            if (!$unchangedSource -or $unchangedSource -ine $dir) { throw "Unusable resumed All suite: $dir" }
+            foreach ($manifest in Get-ChildItem -LiteralPath $dir -Filter '*inputs.json' -File -Recurse) {
+                $partialManifestPaths[$manifest.FullName] = $true
+                $inputFiles += $manifest
+            }
         }
         if ($differentFg) { $inputFiles += Get-Item (Join-Path $fgDirectory 'inputs.json') }
         if ($differentUi) { $inputFiles += @(Get-ChildItem -LiteralPath $uiDirectory -Filter '*inputs.json' -File -Recurse) }
@@ -313,6 +322,8 @@ try {
                     $verified[$inputRecord.path] = (Get-FileHash -LiteralPath $inputRecord.path).Hash
                 }
                 if ($verified[$inputRecord.path] -ne $inputRecord.sha256) {
+                    if ($partialManifestPaths[$file.FullName] -and $inputRecord.path -ieq $partialAllOrigin.runnerPath -and
+                        $inputRecord.sha256 -in $partialAllOrigin.runnerHashes) { continue }
                     # A branch checkout can turn the same committed LF input
                     # into CRLF. Accept only these exact blob-derived bytes;
                     # external dependencies and other changes still fail.

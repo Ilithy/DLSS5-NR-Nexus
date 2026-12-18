@@ -32,18 +32,37 @@ function Get-ReleaseAllResumeOrigin {
     if ($compiled.buildIdentity.source.commit -cne $previous -or $compiled.buildIdentity.mode -cne 'Off' -or
         $compiled.buildIdentity.softwareOnly -ne $true) { throw 'The prior All compiler receipt is not ordinary Software.' }
     Assert-ReleaseUiCompilerIdentity $compiled.buildIdentity (Get-ReleaseUiCompilerIdentity)
-    return @{path=$all;commit=$previous}
+    # Only the reviewed opt-in resume wiring may differ in the previous
+    # run-tests manifest; do not exempt subsequent changes to that runner.
+    $activation = [string](& git --no-optional-locks -C $Repository log -1 --diff-filter=A --format=%H HEAD -- tools/release-all-resume.ps1)
+    $runnerHashes = @()
+    if ($activation -cmatch '^[0-9a-f]{40}$') {
+        & git --no-optional-locks -C $Repository diff --quiet $activation HEAD -- tools/run-tests.ps1
+        $newRunnerMatches = $LASTEXITCODE -eq 0
+        & git --no-optional-locks -C $Repository diff --quiet $previous "$activation^" -- tools/run-tests.ps1
+        if ($newRunnerMatches -and $LASTEXITCODE -eq 0) {
+            $blob = @(& git --no-optional-locks -C $Repository show "${previous}:tools/run-tests.ps1")
+            if ($LASTEXITCODE -eq 0 -and $blob.Count) {
+                $text = ($blob -join "`n") + "`n"
+                $runnerHashes = @($text,$text.Replace("`n","`r`n") | ForEach-Object {
+                    [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($_)))
+                })
+            }
+        }
+    }
+    return @{path=$all;commit=$previous;runnerPath=(Join-Path $Repository 'tools/run-tests.ps1');runnerHashes=$runnerHashes}
 }
 
 function Test-ReleaseAllManifestInputs {
-    param([object[]]$Inputs, [hashtable]$Verified)
+    param([object[]]$Inputs, [hashtable]$Verified, [hashtable]$Origin)
     if (!$Inputs.Count) { return $false }
     foreach ($entry in $Inputs) {
         $path = [string]$entry.path
         if (![IO.Path]::IsPathFullyQualified($path) -or [string]$entry.sha256 -cnotmatch '^[0-9a-fA-F]{64}$' -or
             !(Test-Path -LiteralPath $path -PathType Leaf)) { return $false }
         if (!$Verified.ContainsKey($path)) { $Verified[$path] = (Get-FileHash -LiteralPath $path).Hash }
-        if ($Verified[$path] -ine $entry.sha256) { return $false }
+        if ($Verified[$path] -ine $entry.sha256 -and !($Origin -and $path -ieq $Origin.runnerPath -and
+            $entry.sha256 -in $Origin.runnerHashes)) { return $false }
     }
     return $true
 }
@@ -66,7 +85,7 @@ function Read-ReleaseAllPassedSuite {
         foreach ($manifest in $manifests) {
             $data = Get-Content -LiteralPath $manifest.FullName -Raw | ConvertFrom-Json -AsHashtable -NoEnumerate
             $entries = if ($data -is [Collections.IDictionary]) { $data['inputs'] } else { $data }
-            if (!(Test-ReleaseAllManifestInputs @($entries) $Verified)) { return }
+            if (!(Test-ReleaseAllManifestInputs @($entries) $Verified $Origin)) { return }
         }
         if ($Suite -ceq 'ui') { Assert-ReleaseUiSuiteReceipts $directory }
         $result = Join-Path $directory 'result.json'

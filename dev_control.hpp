@@ -1683,6 +1683,7 @@ inline Json Execute(const Json& request) {
     }
     applied = preset_ui::ReadSetting(key) == value;
   } else if (is_foveated_layout || setting == &kSetIndependentDxgiBackend || setting == &kSetXeFGInterpolations || setting == &kSetXeFGHighMultiplierPacing
+             || setting == &kSetDlssMfgMultiplier
              || setting == &kSetIndependentVfgMultiplier || setting == &kSetIndependentFgOutputFps
              || setting == &kSetIndependentVfgDynamic || setting == &kSetIndependentVfgDynamicMaximum
              || setting == &kSetIndependentFgDynamicTarget

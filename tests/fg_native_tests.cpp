@@ -983,6 +983,47 @@ int main(int argc, char** argv) {
     return run_edit_reuse_case([] {
       try {
         reshade::internal::get_reshade_module_handle(GetModuleHandleW(nullptr));
+        // Check live-rate policy for the output owners supplied by the full add-on host.
+        {
+          namespace adapter = renodx::addons::dlss5::temporal_backend::standalone_xefg_present;
+          namespace sdk = renodx::addons::dlss5::temporal_backend::standalone_xefg;
+          namespace runtime = renodx::addons::dlss5::internal;
+          adapter::Owner writer;
+          writer.options.require_streamline = true;
+          writer.options.settings = {.interpolations = 2, .pacing_mode = sdk::PacingMode::STREAMLINE};
+          const auto saved = runtime::dlss_mfg_multiplier.exchange(5);
+          const auto fixed = runtime::RequestedStandaloneXeFGSettings(&writer);
+          writer.options.live_multiplier = true;
+          const auto raised = runtime::RequestedStandaloneXeFGSettings(&writer);
+          runtime::dlss_mfg_multiplier.store(2);
+          const auto lowered = runtime::RequestedStandaloneXeFGSettings(&writer);
+          runtime::dlss_mfg_multiplier.store(saved);
+          Check(fixed.interpolations == 2 && raised.interpolations == 4 && lowered.interpolations == 1
+                    && raised.pacing_mode == sdk::PacingMode::STREAMLINE && lowered.pacing_mode == sdk::PacingMode::STREAMLINE,
+                "the managed Streamline writer receives live changes while a fixed API keeps its startup value");
+        }
+        {
+          namespace native_mfg = renodx::addons::dlss5::temporal_backend::dlss_mfg;
+          native_mfg::LiveRate selection;
+          Check(selection.Select(3, 3, 4) == 3, "private NVIDIA takes the configured 3x for a fresh source");
+          selection.Refuse(3);
+          Check(selection.Select(3, 3, 4) == 0 && selection.status.refused == 3,
+                "a denied startup rate without an accepted output keeps B without trying the same rate each frame");
+          Check(selection.Select(2, 3, 4) == 2 && selection.status.refused == 0,
+                "a new legal rate can recover after a cold startup refusal");
+          selection.status.delivered = 3;
+          Check(selection.Select(4, 3, 4) == 4, "a new private source can request 4x without rebuilding the window");
+          selection.Refuse(4);
+          Check(selection.Select(4, 3, 4) == 3 && selection.status.refused == 4,
+                "private NVIDIA keeps 3x after a legal-range SDK rejection and does not repeat 4x");
+          Check(selection.Select(5, 3, 4) == 5 && selection.status.refused == 0,
+                "a new in-range request clears the preceding rejection");
+          selection.status.delivered = 5;
+          Check(selection.Select(6, 3, 4) == 5 && selection.status.refused == 6,
+                "the runtime maximum keeps the last actually delivered private rate");
+          Check(selection.Select(2, 3, 4) == 2 && selection.status.refused == 0,
+                "private NVIDIA downshifts without resetting the delivery owner");
+        }
         output_framerate_sdk_cases::Run();
         return 0;
       } catch (const std::exception& error) {

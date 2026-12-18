@@ -49,9 +49,11 @@ constexpr std::optional<int> ResetTarget(Page page) {
 inline constexpr char kDlssMfgModelKey[] = "NRDLSSMFGModel";
 inline constexpr char kDlssMfgMultiplierKey[] = "NRDLSSMFGMultiplier";
 inline constexpr std::array kDlssMfgModels{"DLSS-G", "XeSS-FG"};
+inline constexpr std::array kDlssMfgModelDisplayOrder{1u, 0u};
+inline constexpr uint32_t kDefaultDlssMfgModel = kDlssMfgModelDisplayOrder.front();
 inline constexpr std::array kDlssMfgMultipliers{"2x", "3x", "4x", "5x", "6x"};
 struct DlssMfgChoice {
-  uint32_t model = 0;
+  uint32_t model = kDefaultDlssMfgModel;
   uint32_t multiplier = 3;
 };
 inline constexpr char kVfgMultiplierKey[] = "NRIndependentVFGMultiplier";

@@ -460,8 +460,13 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
       const auto& nvof_preset = runtime::kSetNvofPreset;
       const auto check_defaults = [&] {
         const auto nvof = runtime::RequestedTemporalNvof();
-        check(engine.Get() == 1.f && engine.fallback == 1.f && motion.Get() == 1.f && motion.fallback == 1.f,
-              "missing backend preferences select XeSS-FG and NVIDIA Optical Flow for startup and reset");
+        check(engine.Get() == 3.f && engine.fallback == 3.f
+                  && runtime::independent_fg_startup_engine.load() == 3u && motion.Get() == 1.f && motion.fallback == 1.f,
+              "missing backend preferences select DLSS MFG and NVIDIA Optical Flow for startup and reset");
+        check(runtime::kSetDlssMfgModel.Get() == 1.f && runtime::kSetDlssMfgModel.fallback == 1.f
+                  && runtime::dlss_mfg_startup.load().model == 1u
+                  && runtime::kSetDlssMfgMultiplier.Get() == 3.f,
+              "missing DLSS MFG settings select XeSS-FG at 3x");
         check(amd_detail.Get() == 1.f && amd_detail.fallback == 1.f && amd_size.Get() == 2.f && amd_size.fallback == 2.f
                   && nvof_preset.Get() == 0.f && nvof_preset.fallback == 0.f,
               "missing tuning selects AMD Fine and Original and NVOF Quality");
@@ -490,8 +495,21 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
                 && default_amd.quality == temporal::AmdAnalysisQuality::FINE
                 && default_amd.size == temporal::AmdAnalysisSize::ORIGINAL_SOURCE,
             "explicit AMD uses its Fine and Original defaults when only the estimator was saved");
-      check(runtime::kSetDlssMfgModel.Get() == 0.f && runtime::kSetDlssMfgMultiplier.Get() == 3.f,
-            "DLSS MFG defaults do not change the existing Intel engine");
+      {
+        namespace panel = ui::independent_fg_panel;
+        check(panel::kDlssMfgModelDisplayOrder == std::array{1u, 0u}
+                  && std::string_view(panel::kDlssMfgModels[0]) == "DLSS-G"
+                  && std::string_view(panel::kDlssMfgModels[1]) == "XeSS-FG",
+              "put XeSS-FG first without renumbering the two stored model IDs");
+        for (uint32_t saved_engine = 0; saved_engine <= 3; ++saved_engine) {
+          const auto config = section + "UiTheme=cyber_neon\nNRIndependentFGBackend="
+              + std::to_string(saved_engine) + "\nNRDLSSMFGModel=0\n";
+          load_theme_case(config.c_str(), ui::ThemeId::CYBER_NEON);
+          check(runtime::independent_fg_startup_engine.load() == saved_engine
+                    && runtime::dlss_mfg_startup.load().model == 0u,
+                "a saved engine ID and the explicitly saved NVIDIA model survive the new defaults");
+        }
+      }
       for (const uint32_t multiplier : {5u, 6u}) {
         const auto config = section + "UiTheme=cyber_neon\nNRIndependentFGBackend=3\nNRDLSSMFGModel=1\nNRDLSSMFGMultiplier="
             + std::to_string(multiplier) + "\n";
@@ -561,7 +579,7 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
               "the XeSS-FG model preserves the 6x request without changing the other engines");
         load_theme_case((section + "UiTheme=cyber_neon\nNRIndependentFGBackend=2.5\n"
                           "NRIndependentVFGMultiplier=1\nNRIndependentVFGModel=3\n").c_str(), ui::ThemeId::CYBER_NEON);
-        check(engine.Get() == 1.f && vfg_multiplier.Get() == 2.f && vfg_model.Get() == 1.f,
+        check(engine.Get() == 3.f && vfg_multiplier.Get() == 2.f && vfg_model.Get() == 1.f,
               "invalid saved engine, VFG multiplier and model values fall back to their defaults");
         const auto& driver = runtime::kSetVfgPreferDriver;
         const auto driver_index = runtime::IndependentTemporalParameterIndex(driver.key);

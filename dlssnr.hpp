@@ -2320,7 +2320,7 @@ inline constexpr uint32_t kHookPoint = 0;
 // a capture matches the present, neutral ones otherwise), 1 = Required (no
 // capture, no NR), 2 = Never (neutral guides always).
 inline constexpr uint32_t kPresentGuides = 0;
-inline constexpr uint32_t kIndependentDxgiBackend = static_cast<uint32_t>(ui::independent_fg_panel::Engine::INTEL_XEFG);
+inline constexpr uint32_t kIndependentDxgiBackend = static_cast<uint32_t>(ui::independent_fg_panel::Engine::NVIDIA_DLSS_MFG);
 inline constexpr uint32_t kMotionEstimator = 1u;  // NVIDIA Optical Flow
 inline constexpr uint32_t kAmdAnalysisDetail = static_cast<uint32_t>(temporal_backend::AmdAnalysisQuality::FINE);
 inline constexpr uint32_t kAmdAnalysisSize = static_cast<uint32_t>(temporal_backend::AmdAnalysisSize::ORIGINAL_SOURCE);
@@ -2679,7 +2679,7 @@ inline bool ExternalIndependentFgGuideFeedEnabled() {
   return independent_dxgi_backend.load(std::memory_order_relaxed) != kNvidiaVfgEngine && EstimatedIndependentFgEnabled();
 }
 inline std::atomic<ui::independent_fg_panel::DlssMfgChoice> dlss_mfg_startup{};
-inline std::atomic_uint32_t dlss_mfg_model{0};
+inline std::atomic_uint32_t dlss_mfg_model{ui::independent_fg_panel::kDefaultDlssMfgModel};
 inline std::atomic_uint32_t dlss_mfg_multiplier{3};
 inline std::atomic_uint32_t independent_vfg_multiplier{ui::independent_fg_panel::kDefaultVfgMultiplier};
 inline std::atomic_uint32_t independent_vfg_model{ui::independent_fg_panel::kDefaultVfgModel};
@@ -34234,7 +34234,8 @@ inline constexpr Setting kSetIndependentFg{
 inline constexpr Setting kSetFgInput{
     fg::input::kKey, &requested_fg_input, 0u, SettingEffect::kNone};
 inline constexpr Setting kSetDlssMfgModel{
-    ui::independent_fg_panel::kDlssMfgModelKey, &dlss_mfg_model, 0u, SettingEffect::kNone};
+    ui::independent_fg_panel::kDlssMfgModelKey, &dlss_mfg_model,
+    ui::independent_fg_panel::kDefaultDlssMfgModel, SettingEffect::kNone};
 inline constexpr Setting kSetDlssMfgMultiplier{
     ui::independent_fg_panel::kDlssMfgMultiplierKey, &dlss_mfg_multiplier, 3u, SettingEffect::kNone};
 inline constexpr Setting kSetIndependentDxgiBackend{
@@ -37125,14 +37126,14 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
       names[count] = panel::EngineLabel(engine);
       ids[count++] = static_cast<uint32_t>(engine);
     };
+    if (mfg_modes) add(panel::Engine::NVIDIA_DLSS_MFG);
     if (vulkan_output) {
       add(panel::Engine::AMD_FSR);
       // Legacy Vulkan profiles stored the DXGI Intel default but always used FSR.
-      if (settings.engine.requested == static_cast<uint32_t>(panel::Engine::INTEL_XEFG)) ids[0] = settings.engine.requested;
+      if (settings.engine.requested == static_cast<uint32_t>(panel::Engine::INTEL_XEFG)) ids[count - 1] = settings.engine.requested;
     } else {
       add(panel::Engine::INTEL_XEFG);
     }
-    if (mfg_modes) add(panel::Engine::NVIDIA_DLSS_MFG);
     if (!vulkan_output && !game_input) {
       add(panel::Engine::NVIDIA_VFG);
       add(panel::Engine::AMD_FSR);
@@ -37294,7 +37295,9 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   if (dlss_controls && mfg_modes) {
     constexpr uint32_t kValues[]{2, 3, 4, 5, 6};
     constexpr const char* kRestart = "The change takes effect after restarting the game.";
-    ChoiceSetting(text, kSetDlssMfgModel, "NVIDIA DLSS MFG model", panel::kDlssMfgModels, kRestart);
+    constexpr auto kModelOrder = panel::kDlssMfgModelDisplayOrder;
+    constexpr std::array kModelNames{panel::kDlssMfgModels[kModelOrder[0]], panel::kDlssMfgModels[kModelOrder[1]]};
+    ChoiceSetting(text, kSetDlssMfgModel, "NVIDIA DLSS MFG model", kModelNames, kRestart, {}, kModelOrder);
     ChoiceSetting(text, kSetDlssMfgMultiplier, kMultiplierLabel, std::span(panel::kDlssMfgMultipliers).first(mfg_modes),
         (actual.dlss_game_multiplier_live || private_live) ? nullptr : kRestart,
         {}, std::span(kValues).first(mfg_modes));

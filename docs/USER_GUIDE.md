@@ -119,7 +119,7 @@ At startup, with unsupported variants or when required inputs such as depth are 
 Use [Optical flow estimation](#en-present) to supply missing motion or run Nexus DLAA. It starts off when your configuration has no saved choice.
 
 - **Estimate inputs for NR.** In **NR Nexus → Quality → Processing & compatibility**, select **Present** as the NR processing location, and set **Depth and motion → Optional** (the default). This helps games without native upscaling use Present NR. On compatible DX11 Bridge, DX12 and Vulkan paths, Nexus prefers matching game data and can fill in missing motion and depth separately. See [Location and Present](#en-present) for the depth options. In **Diagnostics → Resources & compatibility → Depth and motion**, check how often the game data, neutral inputs and estimates were used.
-- **Turn on independent frame generation.** Open **NR Nexus → Frame generation** and enable **Independent frame generation**. Choose AMD FSR or, on eligible DX11 Bridge and DX12 windows, Intel XeSS-FG or [NVIDIA VFG](#en-nvidia-vfg). VFG can run with optical flow estimation off. Vulkan uses AMD FSR by default. You can also choose **NVIDIA DLSS MFG** on compatible DX11 Bridge, DX12 and Vulkan windows. Restart after enabling it for a window created without it or switching engines. Then check **Current owner**, **Current window** and **FG engine → This window**. The feature starts off and can run with NR off. With the default Nexus FG input, existing game or external frame generation retains control. [Frame generation controls](#en-frame-generation)
+- **Turn on independent frame generation.** Open **NR Nexus → Frame generation** and enable **Independent frame generation**. Choose AMD FSR or, on eligible DX11 Bridge and DX12 windows, Intel XeSS-FG or [NVIDIA VFG](#en-nvidia-vfg). VFG can run with optical flow estimation off. New profiles select **NVIDIA DLSS MFG** with the **XeSS-FG** model on compatible DX11 Bridge, DX12 and Vulkan windows. If this engine is unavailable, choose an engine supported by your system, such as AMD FSR on Vulkan. Restart after enabling it for a window created without it or switching engines. Then check **Current owner**, **Current window** and **FG engine → This window**. The feature starts off and can run with NR off. With the default Nexus FG input, existing game or external frame generation retains control. [Frame generation controls](#en-frame-generation)
 - **Smooth edges with Nexus DLAA.** Under **Quality → Processing & compatibility**, turn on **DLAA (Estimated Motion)** for a compatible game after disabling other temporal upscaling and DLAA. Nexus DLAA starts off and uses the current output resolution. It can run with NR and independent FG off. Use the bundled DLSS SR DLL described under [installation](#en-install).
 
 ### Everyday controls
@@ -146,7 +146,7 @@ Use **Frame generation** as its own tab. It separates saved settings from the en
 
 **Menus and pre-rendered cutscenes.** Nexus independent frame generation can also work in these scenes when estimated optical flow can use the frames the game presents. This was observed in Mafia: Definitive Edition. Press **F11** to check whether frame generation is active in your scene.
 
-Compatible DX11 Bridge and DX12 windows default to **Intel XeSS-FG**. Vulkan defaults to **AMD FSR**, which needs optical flow estimation. **NVIDIA DLSS MFG** can instead use matching motion and depth from the game’s upscaler, or estimate them when needed. Independent frame generation starts off.
+New profiles select **NVIDIA DLSS MFG** with the **XeSS-FG** model. Existing saved choices stay in effect. Choose another supported engine if DLSS MFG is unavailable; on Vulkan, the alternative is **AMD FSR**, which needs optical flow estimation. **NVIDIA DLSS MFG** can instead use matching motion and depth from the game’s upscaler, or estimate them when needed. Independent frame generation starts off.
 
 **NVIDIA DLSS MFG.** Select it under **FG engine**, then choose **DLSS-G** or **XeSS-FG** as the model. Both models support 2×–6× where the GPU, driver and DLSS-G runtime allow it; the default is 3× (two extra frames per rendered frame). Restart after selecting the engine or model. Once the output is active, compatible DX11 Bridge, DX12 and Vulkan paths can change **FG multiplier** during play. DX11 Bridge and Vulkan use **Nexus FG**; DX12 also supports the game inputs below. **This window** shows the last confirmed model and rate. It may show a pending change or briefly display only base frames during the switch.
 
@@ -895,7 +895,7 @@ Nexus 适配了 DX11 下特定的 FSR 3.1.2 和 3.1.4 SDK 接口。Vulkan 下的
 需要补足运动矢量或使用 Nexus DLAA 时，开启[光流估算](#zh-present)。配置中没有保存此项时，默认关闭。
 
 - **为 NR 估算缺失输入。** 在 **NR Nexus → 画质 → 处理与兼容性**将 NR 处理位置选为 **Present**，再将 **深度与运动**设为**可选**（默认）。这让没有原生超分技术的兼容游戏也能用上 Present NR。在兼容的 DX11 Bridge、DX12 和 Vulkan 路径上，Nexus 优先使用与当前帧匹配的游戏数据，也可分别补足缺失的运动和深度。深度档位见[处理位置与 Present](#zh-present)。到 **诊断 → 资源与兼容性 → 深度与运动**可查看游戏数据、中性输入和估算各用了多少帧。
-- **开启独立补帧。** 打开 **NR Nexus → 补帧**，开启**独立帧生成**。可选 AMD FSR；兼容的 DX11 Bridge 和 DX12 窗口也可选 Intel XeSS-FG 或 [NVIDIA VFG](#zh-nvidia-vfg)。VFG 无需开启光流估算。Vulkan 默认使用 AMD FSR。还可在兼容的 DX11 Bridge、DX12 和 Vulkan 窗口选择 **NVIDIA DLSS MFG**。为原先未启用补帧的窗口开启，或更换后端时，需重启游戏。随后查看**当前呈现者**、**当前窗口**和**补帧引擎 → 本局**。独立补帧默认关闭，关闭 NR 时也能使用。使用默认的 Nexus FG 输入时，已有的游戏或外部补帧继续负责出画。[补帧控件](#zh-frame-generation)
+- **开启独立补帧。** 打开 **NR Nexus → 补帧**，开启**独立帧生成**。可选 AMD FSR；兼容的 DX11 Bridge 和 DX12 窗口也可选 Intel XeSS-FG 或 [NVIDIA VFG](#zh-nvidia-vfg)。VFG 无需开启光流估算。新配置默认选 **NVIDIA DLSS MFG** 的 **XeSS-FG** 模型，适用于兼容的 DX11 Bridge、DX12 和 Vulkan 窗口。此引擎不可用时，请改选系统支持的引擎，例如 Vulkan 下的 AMD FSR。为原先未启用补帧的窗口开启，或更换后端时，需重启游戏。随后查看**当前呈现者**、**当前窗口**和**补帧引擎 → 本局**。独立补帧默认关闭，关闭 NR 时也能使用。使用默认的 Nexus FG 输入时，已有的游戏或外部补帧继续负责出画。[补帧控件](#zh-frame-generation)
 - **用 Nexus DLAA 平滑边缘。** 在兼容游戏中关闭其他时域超分和 DLAA，再到 **画质 → 处理与兼容性**开启 **DLAA（估算运动）**。它默认关闭，以当前输出分辨率处理，关掉 NR 和独立补帧也能使用。按[安装步骤](#zh-install)准备随包的 DLSS SR DLL。
 
 ### 日常操作
@@ -922,7 +922,7 @@ Nexus 适配了 DX11 下特定的 FSR 3.1.2 和 3.1.4 SDK 接口。Vulkan 下的
 
 **菜单和预渲染过场。** 在兼容的呈现路径中，独立补帧可用估算光流处理菜单和预渲染过场。《Mafia: Definitive Edition》的菜单和预渲染过场已实测可补帧；可按 **F11** 查看当前场景的补帧状态。
 
-兼容的 DX11 Bridge 和 DX12 窗口默认使用 **Intel XeSS-FG**。Vulkan 默认使用 **AMD FSR**，需要开启光流估算。**NVIDIA DLSS MFG** 可以使用游戏超分提供的同帧运动矢量和深度；缺少输入时可开启估算。独立补帧默认关闭。
+新配置默认选 **NVIDIA DLSS MFG** 的 **XeSS-FG** 模型，已保存的选择不变。DLSS MFG 不可用时请选择其他兼容引擎；Vulkan 下可选择 **AMD FSR**，需要开启光流估算。**NVIDIA DLSS MFG** 可以使用游戏超分提供的同帧运动矢量和深度；缺少输入时可开启估算。独立补帧默认关闭。
 
 **NVIDIA DLSS MFG。** 在**补帧引擎**选 NVIDIA DLSS MFG，再选 **DLSS-G** 或 **XeSS-FG** 模型。显卡、驱动和 DLSS-G 运行库支持时，两者均可选 2×–6×，默认 3×（每帧插两张）。改选引擎或模型后重启游戏；输出生效后，可在兼容的 DX11 Bridge、DX12 和 Vulkan 路径中直接调整**补帧倍率**。DX11 Bridge 和 Vulkan 使用 **Nexus FG**，DX12 也支持下文的游戏原生输入。**本局**显示已确认的模型和倍率；切换中可能显示待确认，或短暂只显示基础帧。
 

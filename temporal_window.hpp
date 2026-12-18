@@ -852,8 +852,9 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
       if (shared_dlss_mfg) {
         const auto accepted = fg::native_options::GameMfgAppliedMultiplier(output);
         const auto schedule = output_framerate::Read(output, now);
-        actual.dlss_native_xefg_multiplier_live =
-            dlss_mfg_startup.load(std::memory_order_acquire).model == 1;
+        const bool native_xefg = dlss_mfg_startup.load(std::memory_order_acquire).model == 1;
+        actual.dlss_native_xefg_multiplier_live = native_xefg
+            && native_game_xefg::capacity.load(std::memory_order_acquire) == native_game_xefg::kLiveCapacity;
         if (actual.dlss_native_xefg_multiplier_live) actual.dlss_game_multiplier_accepted = accepted;
         actual.enabled = (accepted ? std::optional(*accepted > 1) : std::nullopt);
         actual.generation_scheduled = accepted && *accepted > 1 && schedule.declared_multiplier >= 2;
@@ -862,7 +863,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
         actual.generated_displayed = false;
         actual.consumed_input = (actual.generation_scheduled || actual.generated_submitted
             ? std::optional(fg::input::Source::DLSS_G) : std::nullopt);
-        if (actual.dlss_native_xefg_multiplier_live) {
+        if (native_xefg) {
           const bool direct = native_game_xefg::recorded_output == output && native_game_xefg::recorded_ns != 0
               && now >= native_game_xefg::recorded_ns && now - native_game_xefg::recorded_ns < 750'000'000;
           actual.dlss.reset();
@@ -4248,7 +4249,9 @@ inline HRESULT CreateIndependentDxgi(
             || size != sizeof(receipt) || receipt.outcome != Startup::GAME_DLSS_MFG) return std::nullopt;
         if (!IndependentFgEnabledForEngine(kDlssMfgEngine)) return 0u;
         const auto installed = dlss_mfg_startup.load(std::memory_order_acquire);
-        return installed.model == 1 ? dlss_mfg_multiplier.load(std::memory_order_relaxed) : installed.multiplier;
+        return installed.model == 1
+                && native_game_xefg::capacity.load(std::memory_order_acquire) == native_game_xefg::kLiveCapacity
+            ? dlss_mfg_multiplier.load(std::memory_order_relaxed) : installed.multiplier;
       }, +[](IDXGISwapChain* chain, const output_framerate::OutputIdentity& output,
               fg::native_options::GameMfgPresentPhase phase) noexcept -> std::optional<uint32_t> {
         if (!chain || !output_framerate::IsCurrentOutput(output)
@@ -4270,7 +4273,9 @@ inline HRESULT CreateIndependentDxgi(
           return std::nullopt;
         }
         const auto model = dlss_mfg_startup.load(std::memory_order_acquire);
-        return model.model == 1 ? dlss_mfg_multiplier.load(std::memory_order_relaxed) : model.multiplier;
+        return model.model == 1
+                && native_game_xefg::capacity.load(std::memory_order_acquire) == native_game_xefg::kLiveCapacity
+            ? dlss_mfg_multiplier.load(std::memory_order_relaxed) : model.multiplier;
       });
     }
     // An upstream FG provider can reach the native factory through ReShade's
@@ -4334,12 +4339,13 @@ inline HRESULT CreateIndependentDxgi(
               || std::any_of(stack.begin(), stack.begin() + depth, from_streamline))
           && fg::native_options::GameHasMfgProvider()) {
         if (!native_dlss) {
+          const auto request = dlss_mfg_startup.load(std::memory_order_acquire).multiplier;
           RuntimeLock runtime_lock(runtime_mutex);
           const auto tensor_asset = (standalone_xefg_tensor_core.load(std::memory_order_relaxed)
               ? module->assets / L"xefg_cuda_layers.fatbin" : std::filesystem::path{});
           if (!fg::PinRuntimeCallback() || !native_game_xefg::Prepare(
                   module->assets / INDEPENDENT_XEFG_DX12_DLL, module->assets / INDEPENDENT_XELL_DX12_DLL,
-                  tensor_asset, native_game_xefg::kLiveCapacity)) {
+                  tensor_asset, request - 1)) {
             return decline(Startup::MISSING_COMPONENTS);
           }
         }

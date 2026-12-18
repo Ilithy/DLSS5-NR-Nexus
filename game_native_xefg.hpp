@@ -14,13 +14,12 @@ inline HMODULE image = nullptr;
 inline HMODULE low_latency_image = nullptr;
 inline compatibility::Activation activation;
 inline bool active = false;
-inline uint32_t capacity = 0;
+inline std::atomic_uint32_t capacity{0};
 inline std::filesystem::path tensor_asset;
 inline constexpr uint32_t kLiveCapacity = compatibility::MAX_INTERPOLATIONS;
 
 inline bool Prepare(const std::filesystem::path& source_fg, const std::filesystem::path& source_ll,
                     std::filesystem::path acceleration_asset, uint32_t interpolations) {
-  const auto target = compatibility::CapacityFor(interpolations);
   if (active) return interpolations <= capacity;
   if (image || low_latency_image || interpolations == 0) return false;
   const auto fg_path = source_fg.lexically_normal().make_preferred();
@@ -33,13 +32,19 @@ inline bool Prepare(const std::filesystem::path& source_fg, const std::filesyste
   image = LoadLibraryExW(fg_path.c_str(), nullptr, flags);
   if (image && low_latency_image && fg::xefg::AdmitStandaloneImages(
           fg_path.c_str(), ll_path.c_str(), image, low_latency_image, nullptr)) {
-    const bool admitted = (interpolations > 1
-        ? activation.Install(image, low_latency_image, fg_path, ll_path, target) == compatibility::State::ENABLED
-        : compatibility::MatchesImage(image, fg_path, compatibility::XEFG_IMAGE));
-    if (admitted) {
-      capacity = std::max(target, 1u);
+    uint32_t prepared = 0;
+    const auto activation_state = activation.Install(image, low_latency_image, fg_path, ll_path, kLiveCapacity);
+    if (activation_state == compatibility::State::ENABLED) {
+      prepared = kLiveCapacity;
+    } else if (interpolations == 1 && !compatibility::HasUnrestoredImage()
+               && compatibility::MatchesImage(image, fg_path, compatibility::XEFG_IMAGE)) {
+      // The original fixed 2x route does not need the compatibility edits.
+      prepared = 1;
+    }
+    if (prepared != 0) {
       tensor_asset = std::move(acceleration_asset);
       active = true;
+      capacity.store(prepared, std::memory_order_release);
       return true;
     }
   }

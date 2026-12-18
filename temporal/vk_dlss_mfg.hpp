@@ -17,6 +17,8 @@ class VulkanMfg {
     VkDeviceMemory memory = VK_NULL_HANDLE;
     VkCommandBuffer export_commands = VK_NULL_HANDLE;
     VkCommandBuffer acquire_commands = VK_NULL_HANDLE;
+    VkFence export_complete = VK_NULL_HANDLE;
+    bool export_pending = false;
     std::unique_ptr<vulkan_backend::SharedBuffer> color;
     ComPtr<ID3D12Resource> shared_color;
     ComPtr<ID3D12CommandAllocator> allocator;
@@ -38,6 +40,12 @@ class VulkanMfg {
 
   ~VulkanMfg() {
     Retire();
+    ReleaseVulkan();
+  }
+
+  void ReleaseVulkan() noexcept {
+    if (vulkan_released_) return;
+    vulkan_released_ = true;
     const auto device = interop_.native.device;
     if (identity_) destroy_swapchain_(device, identity_, nullptr);
     if (identity_surface_) destroy_surface_(interop_.native.instance, identity_surface_, nullptr);
@@ -51,9 +59,12 @@ class VulkanMfg {
     if (acquire_pool_) destroy_pool_(device, acquire_pool_, nullptr);
     if (pool_) destroy_pool_(device, pool_, nullptr);
     for (auto& slot : slots_) {
+      if (slot.export_complete) destroy_fence_(device, slot.export_complete, nullptr);
       if (slot.image) destroy_image_(device, slot.image, nullptr);
       if (slot.memory) interop_.free_memory(device, slot.memory, nullptr);
     }
+    ready_.reset();
+    shared_retired_.reset();
     if (event_) CloseHandle(event_);
   }
 
@@ -143,7 +154,12 @@ class VulkanMfg {
         .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
         .usage = info.imageUsage | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT};
     slots_.resize(std::max(3u, info.minImageCount));
-    if (hdr && format_ == VK_FORMAT_A2B10G10R10_UNORM_PACK32 && !image.flags && get(queue_idle_, "vkQueueWaitIdle")
+    PFN_vkCreateFence create_fence{};
+    const VkFenceCreateInfo fence_info{.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    if (hdr && format_ == VK_FORMAT_A2B10G10R10_UNORM_PACK32 && !image.flags && device->GetNodeCount() == 1
+        && get(create_fence, "vkCreateFence") && get(destroy_fence_, "vkDestroyFence")
+        && get(wait_fences_, "vkWaitForFences") && get(reset_fences_, "vkResetFences")
+        && get(queue_idle_, "vkQueueWaitIdle")
         && create_pool(native.device, &pi, nullptr, &acquire_pool_) == VK_SUCCESS) {
       auto acquire_info = ai;
       acquire_info.commandPool = acquire_pool_;
@@ -151,7 +167,8 @@ class VulkanMfg {
         auto shared_retired = std::make_unique<vulkan_backend::SharedFence>(&interop_);
         if (std::ranges::all_of(slots_, [&](Slot& slot) {
               return CreateSharedImage(image, raster, create_image, requirements, bind, slot)
-                  && allocate(native.device, &acquire_info, &slot.acquire_commands) == VK_SUCCESS;
+                  && allocate(native.device, &acquire_info, &slot.acquire_commands) == VK_SUCCESS
+                  && create_fence(native.device, &fence_info, nullptr, &slot.export_complete) == VK_SUCCESS;
             })) {
           retired_ = shared_retired->dx12;
           shared_retired_ = std::move(shared_retired);
@@ -163,6 +180,7 @@ class VulkanMfg {
         destroy_pool_(native.device, acquire_pool_, nullptr);
         acquire_pool_ = VK_NULL_HANDLE;
         for (auto& slot : slots_) {
+          if (slot.export_complete) destroy_fence_(native.device, slot.export_complete, nullptr);
           if (slot.image) destroy_image_(native.device, slot.image, nullptr);
           if (slot.memory) interop_.free_memory(native.device, slot.memory, nullptr);
           slot = {};
@@ -228,6 +246,12 @@ class VulkanMfg {
 
   bool Drain() noexcept {
     if (!queue_ || !retired_) return true;
+    if (shared_retired_) {
+      for (const auto& slot : slots_) {
+        if (slot.export_pending
+            && wait_fences_(interop_.native.device, 1, &slot.export_complete, VK_TRUE, UINT64_MAX) != VK_SUCCESS) return false;
+      }
+    }
     const auto final = ++sequence_;
     if (FAILED(queue_->Signal(retired_.Get(), final))) return false;
     return SUCCEEDED(retired_->SetEventOnCompletion(final, nullptr));
@@ -235,16 +259,19 @@ class VulkanMfg {
 
   bool Retire() noexcept {
     if (!frontend_) return true;
-    const bool drained = Drain();
+    accepting_ = false;
     if (shared_retired_ && exposed_) {
-      if (!drained && SUCCEEDED(interop_.dx12->GetDeviceRemovedReason())) return false;
-      const auto idle = [&](VkQueue queue) {
-        const auto result = queue_idle_(queue);
-        return result == VK_SUCCESS || result == VK_ERROR_DEVICE_LOST;
-      };
-      if (!idle(interop_.native.acquire_queue)
-          || ((!drained || unretired_release_) && !idle(interop_.native.game_queue))) return false;
+      const auto idle = queue_idle_(interop_.native.acquire_queue);
+      if (idle != VK_SUCCESS && idle != VK_ERROR_DEVICE_LOST) return false;
+      for (const auto& slot : slots_) {
+        if (!slot.export_pending || idle == VK_ERROR_DEVICE_LOST) continue;
+        const auto result = wait_fences_(interop_.native.device, 1, &slot.export_complete, VK_TRUE, UINT64_MAX);
+        if (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST) return false;
+      }
+      vulkan_retired_ = true;
     }
+    const bool drained = Drain();
+    if (!drained && shared_retired_ && SUCCEEDED(interop_.dx12->GetDeviceRemovedReason())) return false;
     frontend_.Reset();
     NexusStreamlineSession::EndDevice(interop_.dx12.Get());
     return true;
@@ -254,8 +281,12 @@ class VulkanMfg {
     auto* self = static_cast<VulkanMfg*>(proxy);
     // Terminal queue errors without device removal give no completion proof.
     // Keep the interop resources alive rather than free objects still in use.
-    if (self->Retire()) delete self;
-    else Log(reshade::log::level::error, "Vulkan DLSS MFG: interop retirement failed; retaining in-flight resources");
+    if (self->Retire()) {
+      delete self;
+    } else {
+      if (self->vulkan_retired_) self->ReleaseVulkan();
+      Log(reshade::log::level::error, "Vulkan DLSS MFG: interop retirement failed; retaining in-flight resources");
+    }
   }
 
   VkResult Images(uint32_t* count, VkImage* images) const noexcept {
@@ -270,7 +301,7 @@ class VulkanMfg {
 
   VkResult Acquire(uint64_t timeout, VkSemaphore semaphore, VkFence fence, uint32_t* index) noexcept {
     std::lock_guard lock(acquire_);
-    if (!frontend_ || !index) return VK_ERROR_OUT_OF_DATE_KHR;
+    if (!frontend_ || !accepting_ || !index) return VK_ERROR_OUT_OF_DATE_KHR;
     RECT current{};
     if (!GetClientRect(window_, &current)) return VK_ERROR_SURFACE_LOST_KHR;
     if (!EqualRect(&client_, &current)) return VK_ERROR_OUT_OF_DATE_KHR;
@@ -300,6 +331,17 @@ class VulkanMfg {
     // The reserved queue signals the application's acquire objects. No
     // acquisition or present on the private ICD metadata surface.
     auto& slot = slots_[selected];
+    if (slot.export_pending) {
+      const auto elapsed = (GetTickCount64() - start) * 1'000'000u;
+      const auto remaining = timeout == UINT64_MAX ? timeout : timeout - std::min(timeout, elapsed);
+      const auto ready = wait_fences_(interop_.native.device, 1, &slot.export_complete, VK_TRUE, remaining);
+      if (ready != VK_SUCCESS) return ready == VK_TIMEOUT && !timeout ? VK_NOT_READY : ready;
+      if (reset_fences_(interop_.native.device, 1, &slot.export_complete) != VK_SUCCESS) {
+        accepting_ = false;
+        return VK_ERROR_DEVICE_LOST;
+      }
+      slot.export_pending = false;
+    }
     constexpr VkPipelineStageFlags stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
     constexpr uint64_t binary_value = 0;
     const VkD3D12FenceSubmitInfoKHR values{.sType = VK_STRUCTURE_TYPE_D3D12_FENCE_SUBMIT_INFO_KHR,
@@ -331,7 +373,7 @@ class VulkanMfg {
   }
 
   VkResult Present(VkQueue queue, const VkPresentInfoKHR& request, Frame& frame, bool enable) {
-    if (!frontend_ || request.swapchainCount != 1 || !request.pImageIndices
+    if (!frontend_ || !accepting_ || request.swapchainCount != 1 || !request.pImageIndices
         || *request.pImageIndices >= slots_.size() || queue != interop_.native.game_queue) return VK_ERROR_OUT_OF_DATE_KHR;
     auto& slot = slots_[*request.pImageIndices];
     const auto value = ++sequence_;
@@ -387,14 +429,19 @@ class VulkanMfg {
         .waitSemaphoreCount = request.waitSemaphoreCount, .pWaitSemaphores = request.pWaitSemaphores,
         .pWaitDstStageMask = stages.data(), .commandBufferCount = 1, .pCommandBuffers = &command,
         .signalSemaphoreCount = 1, .pSignalSemaphores = &ready_->semaphore};
-    const auto result = submit_(queue, 1, &transfer, VK_NULL_HANDLE);
+    const auto result = submit_(queue, 1, &transfer, slot.export_complete);
     if (result != VK_SUCCESS) return result;
-    unretired_release_ = shared_retired_ != nullptr;
-    if (FAILED(queue_->Wait(ready_->dx12.Get(), value))) return VK_ERROR_DEVICE_LOST;
+    slot.export_pending = shared_retired_ != nullptr;
+    if (FAILED(queue_->Wait(ready_->dx12.Get(), value))) {
+      accepting_ = false;
+      return VK_ERROR_DEVICE_LOST;
+    }
     ID3D12CommandList* lists[]{list};
     queue_->ExecuteCommandLists(1, lists);
-    if (FAILED(queue_->Signal(retired_.Get(), value))) return VK_ERROR_DEVICE_LOST;
-    unretired_release_ = false;
+    if (FAILED(queue_->Signal(retired_.Get(), value))) {
+      accepting_ = false;
+      return VK_ERROR_DEVICE_LOST;
+    }
     {
       std::lock_guard lock(acquire_);
       slot.consumed = value;
@@ -608,6 +655,10 @@ class VulkanMfg {
   std::unique_ptr<vulkan_backend::SharedFence> shared_retired_;
   VkCommandPool acquire_pool_ = VK_NULL_HANDLE;
   PFN_vkQueueWaitIdle queue_idle_ = nullptr;
+  PFN_vkDestroyFence destroy_fence_ = nullptr;
+  PFN_vkWaitForFences wait_fences_ = nullptr;
+  PFN_vkResetFences reset_fences_ = nullptr;
+
   VkCommandPool pool_ = VK_NULL_HANDLE;
   PFN_vkDestroyCommandPool destroy_pool_ = nullptr;
   PFN_vkDestroyImage destroy_image_ = nullptr;
@@ -631,7 +682,9 @@ class VulkanMfg {
   std::mutex acquire_, counters_;
   vulkan_backend::SdkPresentCounts delivered_;
   bool exposed_ = false;
-  bool unretired_release_ = false;
+  bool accepting_ = true;
+  bool vulkan_retired_ = false;
+  bool vulkan_released_ = false;
   uint64_t sequence_ = 0;
   UINT sync_ = 0;
   uint32_t interpolations_ = 0;

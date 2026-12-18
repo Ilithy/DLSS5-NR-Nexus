@@ -37673,15 +37673,18 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   restart(status.enable_restart, "Independent frame generation");
   restart(status.engine_restart, "FG engine");
   restart(settings.input.NeedsRestart(), "FG input");
-  if (actual.dlss_native_xefg_multiplier_live) {
+  if (actual.dlss_native_xefg) {
     ui::RowLabel("NVIDIA DLSS MFG model");
     if (actual.dlss) {
       ImGui::TextWrapped("%s · %ux", panel::kDlssMfgModels.at(1), actual.dlss->multiplier);
     }
-    if (!actual.dlss || actual.dlss->multiplier != dlss_mfg_multiplier.load()
-        || actual.dlss_game_multiplier_accepted != dlss_mfg_multiplier.load()) {
+    const auto requested = dlss_mfg_multiplier.load();
+    if (!actual.dlss || (actual.dlss_native_xefg_multiplier_live
+        && (actual.dlss->multiplier != requested || actual.dlss_game_multiplier_accepted != requested))) {
       ImGui::TextUnformatted(ui::Tr("Pending confirmation"));
     }
+    restart(!actual.dlss_native_xefg_multiplier_live
+            && dlss_mfg_startup.load(std::memory_order_acquire).multiplier != requested, kMultiplierLabel);
     restart(dlss_mfg_model.load() != 1, "NVIDIA DLSS MFG model");
   } else if (actual.owner == panel::Owner::NEXUS_DLSS_MFG && actual.dlss) {
     const auto& installed = *actual.dlss;

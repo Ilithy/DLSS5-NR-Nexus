@@ -4257,21 +4257,9 @@ inline ID3D12Resource* RunNativePreFg(ID3D12GraphicsCommandList* list,
       if (now >= next_sleep_sample) {
         next_sleep_sample = now + 2'000'000'000;
         ++sleep_samples;
-        ComPtr<ID3D12Device> source_device;
-        const auto result = list->GetDevice(IID_PPV_ARGS(&source_device));
-        if (SUCCEEDED(result)) {
-          const temporal_backend::standalone_vfg::DisplayVrrProbe probe;
-          const auto state = probe.ReadSleepStatus(source_device.Get());
-          const auto luid = source_device->GetAdapterLuid();
-          DWORD foreground = 0;
-          GetWindowThreadProcessId(GetForegroundWindow(), &foreground);
-          TraceLoggingWrite(reflex_timing::Provider(), "NativeFgReflexDriverSleepStatus", TraceLoggingLevel(5),
-              TraceLoggingInt32(state.result, "NvapiResult"), TraceLoggingBool(state.low_latency, "DriverLowLatency"),
-              TraceLoggingBool(state.game_sleep, "GameSleepObserved"), TraceLoggingBool(state.driver_vsync, "DriverVsync"),
-              TraceLoggingUInt32(state.interval_us, "IntervalUs"),
-              TraceLoggingUInt32(luid.LowPart, "AdapterLow"), TraceLoggingInt32(luid.HighPart, "AdapterHigh"),
-              TraceLoggingBool(foreground == GetCurrentProcessId(), "ForegroundProcess"),
-              TraceLoggingUInt32(sleep_samples, "Sample"));
+        Microsoft::WRL::ComPtr<ID3D12Device> source_device;
+        if (SUCCEEDED(list->GetDevice(IID_PPV_ARGS(&source_device)))) {
+          fg::native_options::QueueDriverSleepRead(std::move(source_device), sleep_samples);
         }
       }
     }

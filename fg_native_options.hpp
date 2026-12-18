@@ -35,6 +35,7 @@
 #include "temporal/streamline_game.hpp"
 #if defined(NR_NEXUS_DEV_CONTROL)
 #include "temporal/dev_xefg_stage_timing.hpp"
+#include "temporal/standalone_vfg_display_vrr.hpp"
 #endif
 #include "lastgasp.hpp"
 #include "output_framerate.hpp"
@@ -78,6 +79,16 @@ struct GameMfgOptions {
   uint64_t next_history_epoch = 0;
 };
 static GameMfgOptions game_mfg_options;
+
+#if defined(NR_NEXUS_DEV_CONTROL)
+struct DriverSleepRead {
+  Microsoft::WRL::ComPtr<ID3D12Device> device;
+  uint64_t source_qpc;
+  uint32_t sample;
+};
+static std::shared_mutex driver_sleep_read_mutex;
+static std::optional<DriverSleepRead> pending_driver_sleep_read;
+#endif
 
 // Called under the options lock, only after the original SDK accepts the options.
 inline void SaveAppliedGameMfgOptions(GameMfgViewport& saved, const output_framerate::OutputIdentity& output,
@@ -1053,6 +1064,14 @@ inline void Stop() noexcept {
   fg_output_probe::StopNative();
 #endif
   internal::stopped.store(true, std::memory_order_release);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  std::optional<internal::DriverSleepRead> abandoned_sleep_read;
+  {
+    std::unique_lock lock(internal::driver_sleep_read_mutex);
+    abandoned_sleep_read.swap(internal::pending_driver_sleep_read);
+  }
+  abandoned_sleep_read.reset();
+#endif
   input::Expose(input::Source::DLSS_G, false);
   output_framerate::ReleaseNative();
   frame_source::Stop();
@@ -1319,6 +1338,16 @@ inline bool PrepareOutputReflex() {
   return internal::reflex_sleep.sleep != nullptr && internal::reflex_sleep.options != nullptr;
 }
 
+#if defined(NR_NEXUS_DEV_CONTROL)
+inline void QueueDriverSleepRead(Microsoft::WRL::ComPtr<ID3D12Device> device, uint32_t sample) noexcept {
+  std::unique_lock lock(internal::driver_sleep_read_mutex);
+  if (!internal::stopped.load(std::memory_order_acquire) && !internal::pending_driver_sleep_read) {
+    internal::pending_driver_sleep_read = internal::DriverSleepRead{.device = std::move(device),
+        .source_qpc = temporal_backend::xefg_stage_timing::Qpc(), .sample = sample};
+  }
+}
+#endif
+
 // Call outside DllMain and without the host's runtime lock: discovery takes
 // the loader lock, and AttachAll owns the existing Detours transaction lock.
 // Only a real Present can choose a DLSS-G image after Streamline initialization.
@@ -1326,6 +1355,32 @@ inline bool PrepareOutputReflex() {
 inline void Poll(ActiveOptions (*active_options_lookup)() noexcept = nullptr) {
   if (internal::stopped.load(std::memory_order_acquire)
       || internal::options_changed.load(std::memory_order_acquire) == nullptr) return;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  namespace reflex_timing = temporal_backend::xefg_stage_timing;
+  if (reflex_timing::Enabled() && reflex_timing::GameReflexObservationEnabled()) {
+    std::optional<internal::DriverSleepRead> request;
+    {
+      std::unique_lock lock(internal::driver_sleep_read_mutex);
+      request.swap(internal::pending_driver_sleep_read);
+    }
+    if (request && !internal::stopped.load(std::memory_order_acquire)) {
+      // NVAPI module initialization and release are outside the runtime and
+      // options locks. The retained device is exactly the game's source list.
+      const temporal_backend::standalone_vfg::DisplayVrrProbe probe;
+      const auto state = probe.ReadSleepStatus(request->device.Get());
+      const auto luid = request->device->GetAdapterLuid();
+      DWORD foreground = 0;
+      GetWindowThreadProcessId(GetForegroundWindow(), &foreground);
+      TraceLoggingWrite(reflex_timing::Provider(), "NativeFgReflexDriverSleepStatus", TraceLoggingLevel(5),
+          TraceLoggingInt32(state.result, "NvapiResult"), TraceLoggingBool(state.low_latency, "DriverLowLatency"),
+          TraceLoggingBool(state.game_sleep, "GameSleepObserved"), TraceLoggingBool(state.driver_vsync, "DriverVsync"),
+          TraceLoggingUInt32(state.interval_us, "IntervalUs"),
+          TraceLoggingUInt32(luid.LowPart, "AdapterLow"), TraceLoggingInt32(luid.HighPart, "AdapterHigh"),
+          TraceLoggingBool(foreground == GetCurrentProcessId(), "ForegroundProcess"),
+          TraceLoggingUInt64(request->source_qpc, "SourceQpc"), TraceLoggingUInt32(request->sample, "Sample"));
+    }
+  }
+#endif
   // The borrowed reference can be released only after dropping state.mutex.
   internal::OptionsImage active_image;
   internal::ImageReference common_image(nullptr, FreeLibrary);

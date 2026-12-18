@@ -37274,12 +37274,16 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   };
   constexpr char kMultiplierLabel[] = "FG multiplier";
   constexpr const char* kMultipliers[] = {"2x", "3x", "4x", "5x", "6x", "7x", "8x"};
+  const bool private_xefg_live = !vulkan_output && actual.owner == panel::Owner::NEXUS_DLSS_MFG
+      && !actual.dlss_native_xefg && actual.dlss && actual.dlss->model == 1
+      && intel && intel->streamline_hosted;
   if (dlss_controls && mfg_modes) {
     constexpr uint32_t kValues[]{2, 3, 4, 5, 6};
     constexpr const char* kRestart = "The change takes effect after restarting the game.";
     ChoiceSetting(text, kSetDlssMfgModel, "NVIDIA DLSS MFG model", panel::kDlssMfgModels, kRestart);
     ChoiceSetting(text, kSetDlssMfgMultiplier, kMultiplierLabel, std::span(panel::kDlssMfgMultipliers).first(mfg_modes),
-        actual.dlss_native_xefg_multiplier_live ? nullptr : kRestart, {}, std::span(kValues).first(mfg_modes));
+        (actual.dlss_native_xefg_multiplier_live || private_xefg_live) ? nullptr : kRestart,
+        {}, std::span(kValues).first(mfg_modes));
     if (dlss_mfg_model.load() == 1) {
       ToggleSetting(text, kSetXeFGTensorCore, "Tensor Core acceleration (experimental)", kRestart, true);
     }
@@ -37690,14 +37694,18 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     const auto& installed = *actual.dlss;
     const bool used = actual.first_color_read_submitted && actual.generation_scheduled && actual.consumed_input
         && (installed.model == 0 || vulkan_output || (intel && intel->pacing_owner == temporal_backend::PacingOwner::STREAMLINE));
+    const auto submitted = (private_xefg_live && intel->settings.last_sdk_count_valid
+        ? std::optional(intel->settings.last_sdk_interpolations + 1) : std::nullopt);
     ui::RowLabel("NVIDIA DLSS MFG model");
-    if (used) {
-      ImGui::TextWrapped("%s · %ux · Streamline", panel::kDlssMfgModels.at(installed.model), installed.multiplier);
-    } else {
+    if (used && (!private_xefg_live || submitted)) {
+      ImGui::TextWrapped("%s · %ux · Streamline", panel::kDlssMfgModels.at(installed.model),
+                         submitted.value_or(installed.multiplier));
+    }
+    if (!used || (private_xefg_live && submitted != dlss_mfg_multiplier.load())) {
       ImGui::TextUnformatted(ui::Tr("Pending confirmation"));
     }
     restart(installed.model != dlss_mfg_model.load(), "NVIDIA DLSS MFG model");
-    restart(installed.multiplier != dlss_mfg_multiplier.load(), kMultiplierLabel);
+    restart(!private_xefg_live && installed.multiplier != dlss_mfg_multiplier.load(), kMultiplierLabel);
     if (installed.model == 1 && intel) {
       restart(intel->tensor_requested != (kSetXeFGTensorCore.Get() != 0.f), "Tensor Core acceleration (experimental)");
     }

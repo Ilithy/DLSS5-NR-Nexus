@@ -116,6 +116,7 @@ struct Options {
   sdk::tensor::NativeInterface native_interface = nullptr;
   bool streamline_presentation = false;
   bool require_streamline = false;
+  bool live_multiplier = false;
   bool queue_after_game_render = false;
   std::shared_ptr<sdk::streamline::Session> streamline_session;
 };

@@ -3434,7 +3434,11 @@ inline temporal_backend::standalone_xefg::Settings RequestedStandaloneXeFGSettin
   using temporal_backend::standalone_xefg::PacingMode;
   if (context != nullptr) {
     const auto& options = static_cast<temporal_backend::standalone_xefg_present::Owner*>(context)->options;
-    if (options.require_streamline) return options.settings;
+    if (options.require_streamline) {
+      auto settings = options.settings;
+      if (options.live_multiplier) settings.interpolations = dlss_mfg_multiplier.load(std::memory_order_relaxed) - 1;
+      return settings;
+    }
   }
   const auto dynamic = ConfiguredXeFGDynamic();
   const auto cap = ConfiguredIndependentFgOutputFps();
@@ -3811,7 +3815,7 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
     StandaloneXeFGHandoff handoff, bool dlss_mfg,
     temporal_backend::standalone_xefg_output::BridgeCopyOrder* dx11_copy_order = nullptr,
     temporal_backend::standalone_xefg_present::ResolveInputs resolve = &ResolveStandaloneXeFGInputs,
-    bool native_render_queue = false) noexcept {
+    bool native_render_queue = false, bool live_multiplier = false) noexcept {
   using namespace temporal_backend;
   const bool managed_handoff = handoff == StandaloneXeFGHandoff::DX11 || handoff == StandaloneXeFGHandoff::DX12;
   const bool dx11 = handoff == StandaloneXeFGHandoff::DX11 || handoff == StandaloneXeFGHandoff::DX11_LEGACY;
@@ -3832,8 +3836,10 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
     };
     temporal_dxgi::BindXeFGApplicationLatencyFn bind_application_latency = nullptr;
     const bool pace_output = standalone_xefg_present_pacing.load(std::memory_order_relaxed);
+    const auto fixed_multiplier = (dlss_mfg && live_multiplier ? dlss_mfg_multiplier.load(std::memory_order_relaxed)
+        : dlss_mfg_startup.load(std::memory_order_acquire).multiplier);
     const auto settings = dlss_mfg
-        ? standalone_xefg::Settings{.interpolations = dlss_mfg_startup.load(std::memory_order_acquire).multiplier - 1,
+        ? standalone_xefg::Settings{.interpolations = fixed_multiplier - 1,
                                     .pacing_mode = standalone_xefg::PacingMode::STREAMLINE}
         : RequestedStandaloneXeFGSettings();
     if (pace_output || managed_handoff || settings.interpolations > 1) {
@@ -3965,6 +3971,7 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
           .streamline_presentation = dlss_mfg || (fg::input::route.Selected() != fg::input::Source::DLSS_G
               && standalone_xefg_streamline.load(std::memory_order_relaxed)),
           .require_streamline = dlss_mfg,
+          .live_multiplier = live_multiplier,
           .queue_after_game_render = dlss_mfg && native_render_queue};
     if (dlss_mfg) {
       if (!managed_handoff || !bind_application_latency) return WindowResult::INVALID_INPUT;
@@ -4066,7 +4073,7 @@ inline temporal_backend::WindowResult CreateStandaloneXeFGForOutput(
   auto* const copy_order = (dx11 && standalone_xefg_dx11_copy_order.load(std::memory_order_relaxed)
                                 ? &bridge.xefg_copy_order : nullptr);
   return CreateStandaloneXeFG(window, owner, output, Handoff, DlssMfg, copy_order, &ResolveStandaloneXeFGInputs,
-                             Handoff == StandaloneXeFGHandoff::DX12);
+                             Handoff == StandaloneXeFGHandoff::DX12, DlssMfg);
 }
 
 inline constexpr temporal_backend::WindowFunctionsDx12 kStandaloneXeFGWindowFunctions{

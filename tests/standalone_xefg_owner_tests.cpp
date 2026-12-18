@@ -196,15 +196,24 @@ int main(int argc, char** argv) {
             "fallback primes one base then queues the matching interpolation pair");
       const auto actual = adapter::QueryDiagnostics(context);
       const auto stats = static_cast<adapter::Owner*>(context)->window->TensorStatistics();
-      check(actual.tensor_requested == tensor && !actual.tensor_active && stats.launches == 0 && stats.submitted_launches == 0
+      const bool preserved = actual.tensor_requested == tensor && !actual.tensor_active && stats.launches == 0 && stats.submitted_launches == 0
                 && (!tensor || std::string_view(stats.status) == "fatbin_missing")
                 && actual.streamline_requested && !actual.streamline_hosted
                 && actual.pacing_owner != backend::PacingOwner::STREAMLINE
                 && actual.settings.requested.pacing_mode == sdk::PacingMode::INTEL_SDK
                 && actual.settings.xell_minimum_interval_us == options.settings.xell_minimum_interval_us
                 && actual.settings.applied_interpolations == 2 && actual.sdk_frames_queued == 4
-                && mock.present_calls == 2 && mock.tags.size() == 6,
-            "Tensor Off and missing fatbin preserve input tags, 3x Intel output, and saved XeLL timing");
+                && mock.present_calls == 2 && mock.tags.size() == 6;
+      if (!preserved) {
+        std::cerr << "Tensor fallback: selected=" << tensor << " requested=" << actual.tensor_requested
+                  << " active=" << actual.tensor_active << " status=" << stats.status << " launches=" << stats.launches
+                  << "/" << stats.submitted_launches << " streamline=" << actual.streamline_requested << "/"
+                  << actual.streamline_hosted << " owner=" << static_cast<unsigned>(actual.pacing_owner)
+                  << " mode=" << static_cast<unsigned>(actual.settings.requested.pacing_mode)
+                  << " interval=" << actual.settings.xell_minimum_interval_us << " I=" << actual.settings.applied_interpolations
+                  << " queued=" << actual.sdk_frames_queued << " calls=" << mock.present_calls << " tags=" << mock.tags.size() << "\n";
+      }
+      check(preserved, "Tensor Off and missing fatbin preserve input tags, 3x Intel output, and saved XeLL timing");
     }
     output.Reset();
     check(adapter::TryDestroy(context) && mock.fg_destroys == 1 && mock.ll_destroys == 1,

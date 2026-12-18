@@ -699,7 +699,10 @@ class Adapter {
     try {
       auto execution = std::make_shared<internal::Execution>();
       execution->native = native;
-      if (!execution->kernels.Initialize(execution->Resolve(device), fatbin_file)) return false;
+      if (!execution->kernels.Initialize(execution->Resolve(device), fatbin_file)) {
+        failure_ = {.status = execution->kernels.Status(), .driver_result = execution->kernels.DriverResult()};
+        return false;
+      }
       device_.Attach(new internal::ComputeDevice(device, execution));
       execution_ = std::move(execution);
       return true;
@@ -725,7 +728,7 @@ class Adapter {
   ID3D12Device* Device() const noexcept { return device_.Get(); }
   ID3D12CommandQueue* Queue() const noexcept { return queue_.Get(); }
   Statistics Stats() const noexcept {
-    if (!execution_) return {};
+    if (!execution_) return failure_;
     std::shared_lock lock(execution_->mutex);
     auto stats = execution_->stats;
     stats.status = execution_->kernels.Status();
@@ -736,9 +739,11 @@ class Adapter {
     queue_.Reset();
     device_.Reset();
     execution_.reset();
+    failure_ = {};
   }
 
  private:
+  Statistics failure_;
   std::shared_ptr<internal::Execution> execution_;
   Microsoft::WRL::ComPtr<ID3D12Device> device_;
   Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue_;

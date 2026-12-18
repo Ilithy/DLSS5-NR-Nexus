@@ -852,6 +852,9 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
       if (shared_dlss_mfg) {
         const auto accepted = fg::native_options::GameMfgAppliedMultiplier(output);
         const auto schedule = output_framerate::Read(output, now);
+        actual.dlss_native_xefg_multiplier_live =
+            dlss_mfg_startup.load(std::memory_order_acquire).model == 1;
+        if (actual.dlss_native_xefg_multiplier_live) actual.dlss_game_multiplier_accepted = accepted;
         actual.enabled = (accepted ? std::optional(*accepted > 1) : std::nullopt);
         actual.generation_scheduled = accepted && *accepted > 1 && schedule.declared_multiplier >= 2;
         actual.generated_submitted = accepted && *accepted > 1 && schedule.source == output_framerate::Source::NATIVE_STATE
@@ -859,11 +862,15 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
         actual.generated_displayed = false;
         actual.consumed_input = (actual.generation_scheduled || actual.generated_submitted
             ? std::optional(fg::input::Source::DLSS_G) : std::nullopt);
-        if (accepted && *accepted > 1) {
+        if (actual.dlss_native_xefg_multiplier_live) {
           const bool direct = native_game_xefg::recorded_output == output && native_game_xefg::recorded_ns != 0
-              && now >= native_game_xefg::recorded_ns && now - native_game_xefg::recorded_ns < 750'000'000
-              && native_game_xefg::recorded_multiplier == *accepted;
-          actual.dlss = panel::DlssMfgChoice{.model = direct ? 1u : 0u, .multiplier = *accepted};
+              && now >= native_game_xefg::recorded_ns && now - native_game_xefg::recorded_ns < 750'000'000;
+          actual.dlss.reset();
+          if (direct) {
+            actual.dlss = panel::DlssMfgChoice{.model = 1, .multiplier = native_game_xefg::recorded_multiplier};
+          }
+        } else if (accepted && *accepted > 1) {
+          actual.dlss = panel::DlssMfgChoice{.model = 0, .multiplier = *accepted};
         }
       }
     }

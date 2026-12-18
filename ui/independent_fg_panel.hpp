@@ -182,6 +182,8 @@ struct Runtime {
   bool generated_submitted = false;
   bool generated_displayed = false;
   std::optional<DlssMfgChoice> dlss;
+  std::optional<uint32_t> dlss_game_multiplier_accepted;
+  bool dlss_native_xefg_multiplier_live = false;
   std::optional<uint32_t> vfg_loaded_model;
   std::optional<uint32_t> vfg_applied_multiplier;
   std::optional<temporal_backend::VfgDynamicStatusDxgi> vfg_dynamic;

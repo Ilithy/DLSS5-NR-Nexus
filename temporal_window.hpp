@@ -3626,11 +3626,18 @@ class NexusStreamlineSession final : public temporal_backend::standalone_xefg::s
     std::unique_lock source_admission(dx12_source_create_admission, std::defer_lock);
     std::optional<ngx_serial::PresentTurn> close_turn;
     if (reuse && ngx12_call_depth == 0 && ngx_serial::depth == 0 && source_admission.try_lock()) {
-      close_turn.emplace(true, ngx_serial::kPresentWait.zero());
+      close_turn.emplace(true, std::chrono::milliseconds{0});
     }
     bool early_close = false;
     {
-      RuntimeLock lock(runtime_mutex);
+      RuntimeTryLock lock(runtime_mutex);
+      if (!lock.owns_lock()) {
+        // An existing runtime callback may itself be between entering the
+        // create hook and taking source admission. Never wait in that order.
+        close_turn.reset();
+        if (source_admission.owns_lock()) source_admission.unlock();
+        lock.lock();
+      }
       const bool nr_drain = teardown_pending.load(std::memory_order_acquire) || teardown_owned.load(std::memory_order_acquire);
       const bool nr_core_in_use = parameter_runtime_via_core.load() || std::ranges::any_of(retired_nr_features,
           [](const RetiredNrFeature& feature) { return feature.via_core; });
@@ -3661,6 +3668,8 @@ class NexusStreamlineSession final : public temporal_backend::standalone_xefg::s
     }
     const auto closed = Session::Close();
     if (early_close) {
+      close_turn.reset();
+      source_admission.unlock();
       Log(SUCCEEDED(closed) ? reshade::log::level::info : reshade::log::level::error,
           SUCCEEDED(closed) ? "Private Streamline closed at output retirement"
                             : "Private Streamline shutdown failed at output retirement");

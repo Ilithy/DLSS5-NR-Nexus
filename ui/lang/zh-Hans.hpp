@@ -2694,6 +2694,7 @@ inline constexpr Translation kZhHans[] = {
     {"FG input", "补帧输入"},
     {"Nexus FG uses game or estimated motion and depth. For a native input, enable the matching FG in the game and restart.", "Nexus FG 使用游戏提供或估算的运动矢量和深度。选择游戏原生输入时，请在游戏内开启对应的补帧功能并重启游戏。"},
     {"FG engine", "补帧引擎"},
+    {"DLSS MFG is unavailable. Select a compatible engine.", "DLSS MFG 不可用，请选择兼容引擎。"},
     {"Requested", "已请求"},
     {"This window", "本局"},
     {"Unconfirmed", "未确认"},

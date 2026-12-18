@@ -37118,6 +37118,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
       }
     }
   }
+  constexpr auto* kDlssMfgUnavailable = "DLSS MFG is unavailable. Select a compatible engine.";
   if (!external && (!vulkan_output || !game_input)) {
     std::array<const char*, 4> names{};
     std::array<uint32_t, 4> ids{};
@@ -37139,7 +37140,9 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
       add(panel::Engine::AMD_FSR);
     }
     ChoiceSetting(text, kSetIndependentDxgiBackend, "FG engine", std::span(names).first(count),
-        "The change takes effect after restarting the game.", {}, std::span(ids).first(count));
+        (!mfg_modes && settings.engine.requested == kDlssMfgEngine)
+            ? kDlssMfgUnavailable : "The change takes effect after restarting the game.",
+        {}, std::span(ids).first(count));
   }
   settings.engine.requested = independent_dxgi_backend.load(std::memory_order_relaxed);
   if (vulkan_output) {
@@ -37698,7 +37701,8 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   } else {
     draw_saved("FG switch", settings.enabled, actual.enabled ? (*actual.enabled ? "On" : "Off") : "Unconfirmed");
     draw_saved("FG engine", settings.engine,
-        actual.installed_engine ? panel::EngineLabel(*actual.installed_engine) : "Unconfirmed");
+        actual.installed_engine ? panel::EngineLabel(*actual.installed_engine)
+        : dlss_controls && !mfg_modes ? kDlssMfgUnavailable : "Unconfirmed");
   }
   const auto restart = [&](bool required, const char* item) {
     if (!required) return;

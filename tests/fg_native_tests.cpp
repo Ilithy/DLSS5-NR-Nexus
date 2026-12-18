@@ -936,6 +936,7 @@ void PublishOriginalFgRuntimeMock() {
 #endif
 #include "nr_edit_reuse_native_cases.hpp"
 #include "native_mfg_ordering_cases.hpp"
+#include "private_streamline_retirement_cases.hpp"
 #include "native_renderer_source_cases.hpp"
 #if defined(NR_NEXUS_DEV_CONTROL) && defined(NR_NEXUS_TEST_XEFG_PRESENT_PROBE)
 #include "nr_xefg_present_probe_cases.hpp"
@@ -1050,6 +1051,9 @@ int main(int argc, char** argv) {
   }
   if (argc == 2 && std::strcmp(argv[1], "--foveated-native-prefg") == 0) {
     return run_edit_reuse_case(+[] { return nr_edit_reuse_native_cases::Run(true); });
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--private-streamline-retirement") == 0) {
+    return run_edit_reuse_case(private_streamline_retirement_cases::Run, "CPU+MOCK");
   }
   if (argc == 2 && std::strcmp(argv[1], "--native-mfg-ordering") == 0) {
     return run_edit_reuse_case(native_mfg_ordering_cases::Run);

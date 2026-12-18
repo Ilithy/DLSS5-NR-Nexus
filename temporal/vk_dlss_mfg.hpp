@@ -284,7 +284,10 @@ class VulkanMfg {
     if (self->Retire()) {
       delete self;
     } else {
-      if (self->vulkan_retired_) self->ReleaseVulkan();
+      if (self->vulkan_retired_) {
+        self->failed_ready_ = self->ready_->dx12;
+        self->ReleaseVulkan();
+      }
       Log(reshade::log::level::error, "Vulkan DLSS MFG: interop retirement failed; retaining in-flight resources");
     }
   }
@@ -650,6 +653,7 @@ class VulkanMfg {
   std::vector<Slot> slots_;
   ComPtr<ID3D12CommandQueue> queue_;
   ComPtr<ID3D12Fence> retired_;
+  ComPtr<ID3D12Fence> failed_ready_;
   ComPtr<IDXGISwapChain4> frontend_;
   std::unique_ptr<vulkan_backend::SharedFence> ready_;
   std::unique_ptr<vulkan_backend::SharedFence> shared_retired_;

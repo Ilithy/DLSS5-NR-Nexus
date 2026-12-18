@@ -13,6 +13,7 @@
 #include <string_view>
 #include <utility>
 
+#include "dlss_mfg_live_rate.hpp"
 #include "standalone_xefg_present_adapter.hpp"
 
 namespace renodx::addons::dlss5::temporal_backend::dlss_mfg {
@@ -21,34 +22,6 @@ using Microsoft::WRL::ComPtr;
 namespace sdk = standalone_xefg;
 namespace sl_output = standalone_xefg::streamline;
 namespace guides = standalone_xefg_present;
-
-inline constexpr GUID LIVE_RATE_DXGI{0xd8a26831, 0x1a60, 0x4c25, {0xa2, 0x9f, 0xf7, 0xfc, 0x3a, 0x42, 0xc0, 0x0f}};
-
-struct LiveRateStatus {
-  uint32_t delivered = 0;
-  uint32_t refused = 0;
-  bool operator==(const LiveRateStatus&) const = default;
-};
-
-struct LiveRate {
-  uint32_t requested = 0;
-  LiveRateStatus status{};
-
-  uint32_t Select(uint32_t next, uint32_t startup, uint32_t maximum) noexcept {
-    if (next < 2) return (status.delivered != 0 ? status.delivered : startup);
-    if (next != requested) {
-      requested = next;
-      status.refused = 0;
-      if (next - 1 > maximum) status.refused = next;
-    }
-    if (status.refused != 0) return status.delivered;
-    return requested;
-  }
-
-  void Refuse(uint32_t multiplier) noexcept {
-    if (multiplier == requested) status.refused = multiplier;
-  }
-};
 
 // The DXGI frontend already copies each completed base into the current
 // physical buffer. Unlike the Intel provider, the NVIDIA model does not need

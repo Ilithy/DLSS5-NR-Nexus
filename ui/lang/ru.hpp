@@ -149,6 +149,7 @@ inline constexpr Translation kRu[] = {
     {"Medium", "Средний"},
     {"High", "Высокий"},
     {"NVIDIA VFG uses consecutive color frames. Restart the game after enabling it for the first time.", "NVIDIA VFG использует последовательные цветные кадры. Перезапустите игру после первого включения."},
+    {"The NVIDIA VFG model requires Nexus FG input and a compatible DirectX window.", "Для модели NVIDIA VFG нужны вход Nexus FG и совместимое окно DirectX."},
     {"NVIDIA VFG supports DirectX 12 with SDR, HDR10 or scRGB.", "NVIDIA VFG поддерживает DirectX 12 с SDR, HDR10 или scRGB."},
     {"Extract the full package with NVIDIA VFG and restart the game.", "Распакуйте полный пакет с NVIDIA VFG и перезапустите игру."},
     {"This device does not support NVIDIA VFG.", "Это устройство не поддерживает NVIDIA VFG."},

@@ -23,6 +23,7 @@
 #include <fstream>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <shared_mutex>
 #include <utility>
@@ -30,8 +31,10 @@
 
 #include "../version.h"
 #include "standalone_camera_geometry.hpp"
+#include "standalone_xefg_virtual_camera.hpp"
 #include "streamline_game.hpp"
 #include "standalone_xefg_compatibility.hpp"
+#include "xefg_streamline_color_tags.hpp"
 
 #if defined(NR_NEXUS_DEV_CONTROL)
 #include "dev_xefg_stage_timing.hpp"
@@ -61,6 +64,8 @@ struct Frame {
   bool motion_jittered = false;
   bool motion_dilated = false;
   bool enabled = false;
+  // Only an external provider with a complete set of generated images can opt in.
+  bool color_only = false;
 };
 
 struct Receipt {
@@ -245,6 +250,36 @@ class Host {
     }
   }
 
+  // DLSS-G still requires both tags when an external model supplies every
+  // interpolated image. The provider never samples these resources. Retain
+  // them until SL shutdown, including across output recreation.
+  HRESULT PrepareColorOnly() noexcept {
+    if (!initialized_ || !device_) return E_UNEXPECTED;
+    if (color_tags_.Rejected()) return E_FAIL;
+    if (tag_motion_ && tag_depth_) return S_OK;
+    const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT, .CreationNodeMask = 1, .VisibleNodeMask = 1};
+    const auto create = [&](DXGI_FORMAT format, ComPtr<ID3D12Resource>& image) {
+      const D3D12_RESOURCE_DESC desc{.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                                     .Width = 1, .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1,
+                                     .Format = format, .SampleDesc = {1, 0}};
+      return device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+          D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&image));
+    };
+    ComPtr<ID3D12Resource> motion, depth;
+    if (const auto hr = create(DXGI_FORMAT_R16G16_FLOAT, motion); FAILED(hr)) return hr;
+    if (const auto hr = create(DXGI_FORMAT_R32_FLOAT, depth); FAILED(hr)) return hr;
+    try {
+      color_tags_.Publish(motion.Get(), depth.Get());
+    } catch (const std::bad_alloc&) {
+      return E_OUTOFMEMORY;
+    }
+    tag_motion_ = std::move(motion);
+    tag_depth_ = std::move(depth);
+    return S_OK;
+  }
+
+  bool ColorOnlyRejected() const noexcept { return color_tags_.Rejected(); }
+
   // An SL instance belongs to a device, not to a resolution. Drop the old
   // output references while keeping its token counter and loaded plugins.
   void DetachOutput() noexcept {
@@ -336,7 +371,7 @@ class Host {
       receipt->present_end_qpc = end.QuadPart;
       return result;
     };
-    if (!frame.enabled && frame.source_epoch == 0 && frame.source_sequence == 0) {
+    if (!frame.enabled && !frame.color_only && frame.source_epoch == 0 && frame.source_sequence == 0) {
       const auto result = Disable();
       if (FAILED(result)) {
         receipt->result = result_;
@@ -407,7 +442,7 @@ class Host {
       // A marker failure is local to this token. Keep the next source's
       // independent early Sleep intact while sending only this base.
       const bool paced = interval && interval->simulation_start.has_value();
-      if (FAILED(paced ? DisableInterpolation() : Disable())) return E_FAIL;
+      if (FAILED((paced || frame.color_only) ? DisableInterpolation() : Disable())) return E_FAIL;
       hr = present();
       return hr;
     }
@@ -424,8 +459,12 @@ class Host {
     sl::float4x4 camera_world{};
     sl::Constants constants{};
     const auto tag = [&] {
-      if (frame.present_id == 0 || frame.source_sequence == 0 || frame.source_epoch == 0 || !frame.camera_valid
-          || frame.motion.texture == nullptr || frame.depth.texture == nullptr
+      constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+      const auto motion_input = frame.color_only ? Texture{tag_motion_.Get(), read} : frame.motion;
+      const auto depth_input = frame.color_only ? Texture{tag_depth_.Get(), read} : frame.depth;
+      if (frame.present_id == 0 || frame.source_sequence == 0 || frame.source_epoch == 0
+          || (!frame.color_only && !frame.camera_valid) || !motion_input.texture || !depth_input.texture
+          || (frame.color_only && (frame.motion.texture || frame.depth.texture || frame.hudless.texture || frame.ui.texture))
           || !std::isfinite(frame.constants.jitterOffsetX) || !std::isfinite(frame.constants.jitterOffsetY)
           || !std::isfinite(frame.constants.motionVectorScaleX) || !std::isfinite(frame.constants.motionVectorScaleY)) {
         return check("frame_inputs", sl::Result::eErrorInvalidParameter);
@@ -450,15 +489,20 @@ class Host {
                 .height = (image.extent.y ? image.extent.y : height)};
       };
       auto base = extent(frame.base, buffer.Get());
-      auto motion = extent(frame.motion, frame.motion.texture);
-      auto depth = extent(frame.depth, frame.depth.texture);
+      auto motion = extent(motion_input, motion_input.texture);
+      auto depth = extent(depth_input, depth_input.texture);
       if (!base || !motion || !depth || !motion.isSameRes(depth)) {
         return check("input_extent", sl::Result::eErrorInvalidParameter);
       }
       namespace geometry = standalone_camera_source::internal;
       standalone_camera_source::Matrix view{}, projection{};
-      std::ranges::copy(frame.constants.viewMatrix, view.begin());
-      std::ranges::copy(frame.constants.projectionMatrix, projection.begin());
+      if (frame.color_only) {
+        view = standalone_xefg_camera::VirtualCamera::VIEW;
+        projection = standalone_xefg_camera::VirtualCamera::Projection(static_cast<uint32_t>(color.Width), color.Height);
+      } else {
+        std::ranges::copy(frame.constants.viewMatrix, view.begin());
+        std::ranges::copy(frame.constants.projectionMatrix, projection.begin());
+      }
       const auto perspective = geometry::ReadPerspectiveProjection(projection);
       if (!perspective || !geometry::IsRigidView(view, geometry::ViewHandedness::ALLOW_CHANGE)
           || !std::ranges::all_of(projection, [](float value) { return std::isfinite(value); })
@@ -484,8 +528,9 @@ class Host {
       constants.jitterOffset = {frame.constants.jitterOffsetX, frame.constants.jitterOffsetY};
       // Nexus motion is in normalized UV. Its XeFG scale expresses pixels in
       // the complete output raster, including when guides are lower resolution.
-      constants.mvecScale = {frame.constants.motionVectorScaleX / static_cast<float>(color.Width),
-                             frame.constants.motionVectorScaleY / static_cast<float>(color.Height)};
+      constants.mvecScale = frame.color_only ? sl::float2{1.f, 1.f}
+          : sl::float2{frame.constants.motionVectorScaleX / static_cast<float>(color.Width),
+                       frame.constants.motionVectorScaleY / static_cast<float>(color.Height)};
       constants.depthInverted = (frame.inverted_depth ? sl::eTrue : sl::eFalse);
       constants.cameraMotionIncluded = sl::eTrue;
       constants.motionVectors3D = sl::eFalse;
@@ -506,8 +551,8 @@ class Host {
         sl::matrixMul(constants.clipToPrevClip, clip_to_previous, previous_projection_);
         sl::matrixFullInvert(constants.prevClipToClip, constants.clipToPrevClip);
       }
-      sl::Resource depth_resource{sl::ResourceType::eTex2d, frame.depth.texture, static_cast<uint32_t>(frame.depth.state)};
-      sl::Resource motion_resource{sl::ResourceType::eTex2d, frame.motion.texture, static_cast<uint32_t>(frame.motion.state)};
+      sl::Resource depth_resource{sl::ResourceType::eTex2d, depth_input.texture, static_cast<uint32_t>(depth_input.state)};
+      sl::Resource motion_resource{sl::ResourceType::eTex2d, motion_input.texture, static_cast<uint32_t>(motion_input.state)};
       sl::Resource hudless{sl::ResourceType::eTex2d, frame.hudless.texture, static_cast<uint32_t>(frame.hudless.state)};
       sl::Resource ui{sl::ResourceType::eTex2d, frame.ui.texture, static_cast<uint32_t>(frame.ui.state)};
       constexpr auto lifetime = sl::ResourceLifecycle::eValidUntilPresent;
@@ -596,7 +641,7 @@ class Host {
     } else {
       previous_sequence_ = 0;
       if (receipt->enabled && (!receipt->state_valid || receipt->status != 0)) {
-        if (FAILED(Disable())) check(stage_, result_);
+        if (FAILED(frame.color_only ? DisableInterpolation() : Disable())) check(stage_, result_);
         if (receipt->result == sl::Result::eOk) receipt->stage = "dlssg_status";
       }
     }
@@ -619,6 +664,9 @@ class Host {
       initialized_ = false;
     }
     ngx_device_.store(nullptr, std::memory_order_release);
+    color_tags_.Reset();
+    tag_motion_.Reset();
+    tag_depth_.Reset();
     device_.Reset();
     if (module_ != nullptr) FreeLibrary(std::exchange(module_, nullptr));
     active_ = maximum_ = minimum_size_ = 0;
@@ -782,6 +830,8 @@ class Host {
   static inline std::atomic<ID3D12Device*> ngx_device_{nullptr};
   HMODULE module_ = nullptr;
   ComPtr<ID3D12Device> device_;
+  ComPtr<ID3D12Resource> tag_motion_, tag_depth_;
+  ColorOnlyTags color_tags_;
   ComPtr<IDXGIFactory2> factory_;
   bool reserved_ = false, initialized_ = false, reflex_enabled_ = false;
   bool resources_in_use_ = false;

@@ -23,7 +23,8 @@ class AsyncWindow {
 
   HRESULT Initialize(ID3D12CommandQueue* producer, ID3D12CommandQueue* output, IDXGISwapChain4* chain,
                      DXGI_COLOR_SPACE_TYPE space, const wchar_t* sdk_directory, void (*run_worker)(Worker&) = nullptr,
-                     ID3D12CommandQueue* meter_queue = nullptr, ID3D12Device* graphics_context_device = nullptr);
+                     ID3D12CommandQueue* meter_queue = nullptr, ID3D12Device* graphics_context_device = nullptr,
+                     std::shared_ptr<standalone_xefg::streamline::Session> session = {});
   WindowResult Prepare(const WindowFrameDx12& frame, WindowReceiptDx12* receipt);
   HRESULT Present(UINT sync, UINT flags, WindowReceiptDx12* receipt) noexcept;
   void Disable() noexcept;
@@ -125,7 +126,7 @@ class AsyncWindow {
     dynamic_fg::Goal goal;
   };
 
-  static HRESULT WaitForFence(ID3D12Fence* fence, uint64_t value) noexcept;
+  HRESULT WaitForFence(ID3D12Fence* fence, uint64_t value) const noexcept;
   HRESULT Copy(Snapshot& destination, ID3D12Resource* source, D3D12_RESOURCE_STATES state, Slot& slot) noexcept;
   HRESULT Execute(Slot& slot) noexcept;
   size_t Reclaim() noexcept;
@@ -154,6 +155,7 @@ class AsyncWindow {
   HRESULT Drain() noexcept;
 
   Window output_;
+  sl_output::Session* session_ = nullptr;
 
   ComPtr<ID3D12Device> device_;
   ComPtr<ID3D12CommandQueue> producer_, physical_;
@@ -170,6 +172,7 @@ class AsyncWindow {
   Slot* presenting_ = nullptr;
   uint64_t copy_value_ = 0, read_value_ = 0, intake_count_ = 0;
   HRESULT transfer_error_ = S_OK;
+  HRESULT resize_drain_ = S_OK;
   bool stop_ = false, reset_requested_ = false, model_reset_requested_ = false;
   std::atomic_bool draining_{false};
   std::atomic<const Window::QueuedBase*> queued_base_{nullptr};
@@ -197,7 +200,8 @@ class AsyncWindow {
 inline HRESULT AsyncWindow::Initialize(ID3D12CommandQueue* producer, ID3D12CommandQueue* output, IDXGISwapChain4* chain,
                                        DXGI_COLOR_SPACE_TYPE space, const wchar_t* sdk_directory,
                                        void (*run_worker)(Worker&), ID3D12CommandQueue* meter_queue,
-                                       ID3D12Device* graphics_context_device) {
+                                       ID3D12Device* graphics_context_device,
+                                       std::shared_ptr<standalone_xefg::streamline::Session> session) {
   producer_ = producer;
   physical_ = output;
   chain_ = chain;
@@ -223,7 +227,7 @@ inline HRESULT AsyncWindow::Initialize(ID3D12CommandQueue* producer, ID3D12Comma
   device_->CreateCommandQueue(&model_desc, IID_PPV_ARGS(&model_queue));
   result = output_.Initialize(output, chain, space, sdk_directory, run_worker,
                               (model_queue != nullptr ? model_queue.Get() : producer), displayed_reads_.Get(), meter_queue,
-                              graphics_context_device);
+                              graphics_context_device, session);
   if (FAILED(result)) return result;
   UpdateSourceSurface(space);
   source_timer_.reset(CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
@@ -243,6 +247,7 @@ inline HRESULT AsyncWindow::Initialize(ID3D12CommandQueue* producer, ID3D12Comma
     if (model_thread_.joinable()) model_thread_.join();
     return E_FAIL;
   }
+  session_ = output_.AdoptStreamline();
   if (output_.HasCopyPackQueue()) {
     // Missing optional private data leaves the frontend on its snapshot path.
     chain_->SetPrivateData(NVIDIA_VFG_DX11_CLEAN_BORROW, sizeof(NVIDIA_VFG_DX11_CLEAN_BORROW_VERSION),
@@ -251,7 +256,8 @@ inline HRESULT AsyncWindow::Initialize(ID3D12CommandQueue* producer, ID3D12Comma
   return S_OK;
 }
 
-inline HRESULT AsyncWindow::WaitForFence(ID3D12Fence* fence, uint64_t value) noexcept {
+inline HRESULT AsyncWindow::WaitForFence(ID3D12Fence* fence, uint64_t value) const noexcept {
+  if (session_ != nullptr) return WaitForStreamlineRead(fence, value);
   const auto completed = fence->GetCompletedValue();
   if (completed == UINT64_MAX) return DXGI_ERROR_DEVICE_REMOVED;
   return completed >= value ? S_OK : fence->SetEventOnCompletion(value, nullptr);
@@ -587,9 +593,19 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
   }
   if (staged_ == nullptr) return DXGI_ERROR_INVALID_CALL;
   auto& slot = *staged_;
-  const auto run = SelectSourceRun(slot.frame, output_.OutputSettings());
+  const auto intake_settings = output_.OutputSettings();
+  const auto run = SelectSourceRun(slot.frame, intake_settings);
+  // Leave Reflex's fallback interval to the display worker when this call
+  // may return WAS_STILL_DRAWING. A rejected intake cannot own a new Sleep.
+  auto* session = (slot.frame.enabled && intake_settings.enabled && (flags & DXGI_PRESENT_DO_NOT_WAIT) == 0
+                   && slot.frame.source_epoch != 0 && slot.frame.source_sequence != 0
+                       ? session_ : nullptr);
   if (!slot.base_closed) {
     lock.unlock();
+    if (session != nullptr) {
+      session->BeginFrame(slot.frame.source_epoch, slot.frame.source_sequence, false);
+      session->BeginSubmit(slot.frame.source_epoch, slot.frame.source_sequence);
+    }
     // Bridge has now enqueued B's dependency even when the clean scene was
     // available during Prepare. Stage it while the preceding B can still be
     // on the worker, and retain this copy across a nonblocking intake retry.
@@ -734,6 +750,13 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
 #endif
   source_cadence_ = (budget_candidate ? source : SourceCadence{});
   wake_.notify_all();
+  if (session != nullptr) {
+    // Start the next simulation before the application samples input. The
+    // display worker may be submitting this group while Reflex sleeps.
+    lock.unlock();
+    if (source.sequence != UINT64_MAX) session->BeginFrame(source.epoch, source.sequence + 1);
+    return S_OK;
+  }
   Clock::time_point source_wait_began;
   if (!nonblocking && limit_source && deadline != Clock::time_point{}) {
     // The B is already owned by the backend. Time since the previous return
@@ -1202,6 +1225,9 @@ inline void AsyncWindow::Consume() noexcept {
           bool base_attempted = false;
           result = output_.Present(slot.sync, slot.flags & ~DXGI_PRESENT_DO_NOT_WAIT, &receipt, &base_attempted, &backpressure);
           if (base_attempted && result != DXGI_ERROR_WAS_STILL_DRAWING) break;
+          // A failed SL handoff can close this group before its physical
+          // call. Never retry a closed B or report it as an attempted flip.
+          if (session_ != nullptr && FAILED(result) && !output_.HasPendingBase()) break;
         }
       } catch (...) {
         result = E_FAIL;
@@ -1396,6 +1422,7 @@ inline HRESULT AsyncWindow::Drain() noexcept {
 inline void AsyncWindow::BeginResize() noexcept {
   const auto result = Drain();
   std::scoped_lock lock(mutex_);
+  resize_drain_ = result;
   if (SUCCEEDED(result)) {
     reuse_source_storage_ = false;
     retained_storage_ = {};
@@ -1408,6 +1435,7 @@ inline void AsyncWindow::BeginResize() noexcept {
 
 inline WindowResult AsyncWindow::EndResize(DXGI_COLOR_SPACE_TYPE space) noexcept {
   std::scoped_lock lock(mutex_);
+  if (FAILED(resize_drain_)) return WindowResult::FAILED;
   const auto result = output_.EndResize(space);
   source_cadence_ = {};
   source_feedback_ = {};

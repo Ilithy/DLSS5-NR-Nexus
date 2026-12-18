@@ -631,17 +631,18 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
               cadence.headline_rate.reset();
             }
             cadence.independent_frontend = stream->second.temporal_registered_frontend;
-            const bool dlss_mfg = stream->second.temporal_fg_ui.owner == ui::independent_fg_panel::Owner::NEXUS_DLSS_MFG;
-            cadence.independent_xefg = dlss_mfg || stream->second.temporal_fg_ui.owner == ui::independent_fg_panel::Owner::NEXUS_XEFG;
-            cadence.independent_vfg = stream->second.temporal_fg_ui.owner == ui::independent_fg_panel::Owner::NEXUS_VFG;
+            const auto& actual = stream->second.temporal_fg_ui;
+            const bool dlss_mfg = actual.owner == ui::independent_fg_panel::Owner::NEXUS_DLSS_MFG;
+            const bool vfg_streamline = actual.UsesVfgStreamline();
+            cadence.independent_xefg = (dlss_mfg && !vfg_streamline) || actual.owner == ui::independent_fg_panel::Owner::NEXUS_XEFG;
+            cadence.independent_vfg = vfg_streamline || actual.owner == ui::independent_fg_panel::Owner::NEXUS_VFG;
             const auto& vfg = stream->second.temporal_vfg_status;
             const auto vfg_generation = (cadence.independent_vfg && vfg ? vfg->generation : 0);
             if (cadence.vfg.generation != vfg_generation) {
               cadence.headline_rate.reset();
             }
-            const auto& actual = stream->second.temporal_fg_ui;
-            const bool dynamic_vfg = cadence.independent_vfg && independent_vfg_dynamic.load(std::memory_order_relaxed) != 0;
-            const auto multiplier = (dynamic_vfg ? actual.vfg_applied_multiplier.value_or(0)
+            const bool dynamic_vfg = cadence.independent_vfg && !dlss_mfg && independent_vfg_dynamic.load(std::memory_order_relaxed) != 0;
+            const auto multiplier = (vfg_streamline || dynamic_vfg ? actual.vfg_applied_multiplier.value_or(0)
                 : vfg_generation != 0 && vfg->availability == temporal_backend::VfgAvailability::READY
                     && vfg->generated_presents != 0 ? vfg->multiplier : 0);
             cadence.vfg = {vfg_generation, stream->second.temporal_fg_status_ns, multiplier};

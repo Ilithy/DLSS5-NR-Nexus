@@ -2665,22 +2665,34 @@ inline std::atomic_uint32_t independent_dxgi_backend{defaults::kIndependentDxgiB
 inline std::atomic_uint32_t independent_fg_startup_engine{defaults::kIndependentDxgiBackend};
 inline constexpr uint32_t kDlssMfgEngine = static_cast<uint32_t>(ui::independent_fg_panel::Engine::NVIDIA_DLSS_MFG);
 inline constexpr uint32_t kNvidiaVfgEngine = static_cast<uint32_t>(ui::independent_fg_panel::Engine::NVIDIA_VFG);
-
-inline bool IndependentFgEnabledForEngine(uint32_t engine) {
-  return engine == kNvidiaVfgEngine ? independent_fg_enabled.load(std::memory_order_relaxed) != 0
-                                  : EffectiveIndependentFgEnabled();
-}
-
-inline bool RequestedIndependentFgEnabled() {
-  return IndependentFgEnabledForEngine(independent_dxgi_backend.load(std::memory_order_relaxed));
-}
-
-inline bool ExternalIndependentFgGuideFeedEnabled() {
-  return independent_dxgi_backend.load(std::memory_order_relaxed) != kNvidiaVfgEngine && EstimatedIndependentFgEnabled();
-}
 inline std::atomic<ui::independent_fg_panel::DlssMfgChoice> dlss_mfg_startup{};
 inline std::atomic_uint32_t dlss_mfg_model{ui::independent_fg_panel::kDefaultDlssMfgModel};
 inline std::atomic_uint32_t dlss_mfg_multiplier{3};
+
+inline bool UsesVfgGenerator(uint32_t engine) {
+  return engine == kNvidiaVfgEngine || (engine == kDlssMfgEngine
+      && dlss_mfg_startup.load(std::memory_order_acquire).model == ui::independent_fg_panel::kDlssMfgVfgModel);
+}
+
+inline bool RequestedVfgGenerator() {
+  const auto engine = independent_dxgi_backend.load(std::memory_order_relaxed);
+  return engine == kNvidiaVfgEngine || (engine == kDlssMfgEngine
+      && dlss_mfg_model.load(std::memory_order_relaxed) == ui::independent_fg_panel::kDlssMfgVfgModel);
+}
+
+inline bool IndependentFgEnabledForEngine(uint32_t engine) {
+  return UsesVfgGenerator(engine) ? independent_fg_enabled.load(std::memory_order_relaxed) != 0
+                                 : EffectiveIndependentFgEnabled();
+}
+
+inline bool RequestedIndependentFgEnabled() {
+  return RequestedVfgGenerator() ? independent_fg_enabled.load(std::memory_order_relaxed) != 0
+                                 : EffectiveIndependentFgEnabled();
+}
+
+inline bool ExternalIndependentFgGuideFeedEnabled() {
+  return !RequestedVfgGenerator() && EstimatedIndependentFgEnabled();
+}
 inline std::atomic_uint32_t independent_vfg_multiplier{ui::independent_fg_panel::kDefaultVfgMultiplier};
 inline std::atomic_uint32_t independent_vfg_model{ui::independent_fg_panel::kDefaultVfgModel};
 inline std::atomic_uint32_t independent_vfg_dynamic{0};
@@ -26639,6 +26651,14 @@ inline void ObserveSrBenchmarkResult(control_mask_capture::benchmark::Scope* sco
 }
 #endif
 
+// The private SL host can outlive an NR reset. Never pass its placeholder
+// tags to a native feature, even while ordinary NR hooks are draining.
+inline auto RejectUnboundStreamlineTags(ID3D12GraphicsCommandList* list,
+                                         const NVSDK_NGX_Parameter* parameters) noexcept {
+  return temporal_backend::standalone_xefg::streamline::Provider::Unbound(
+      list, parameters, (static_cast<std::size_t>(kCmdSlotMax) + 1) * sizeof(void*));
+}
+
 template <int Slot>
 inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureSlot(
     ID3D12GraphicsCommandList* command_list,
@@ -26657,6 +26677,9 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureSlot(
             const NgxRuntimeCommandScope runtime_scope;
             return real(command_list, handle, parameters, callback);
           })) return *result;
+  if (!InsideDirectCall() && !inside_game_evaluate_wrapper) {
+    if (const auto rejected = RejectUnboundStreamlineTags(command_list, parameters)) return *rejected;
+  }
   CallbackScope callback_scope;
   if (!callback_scope) {
     ResumeTeardownFromDrain(command_list);
@@ -27099,6 +27122,9 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureCSlot(
             const NgxRuntimeCommandScope runtime_scope;
             return real(command_list, handle, parameters, callback);
           })) return *result;
+  if (!InsideDirectCall() && !inside_game_evaluate_wrapper) {
+    if (const auto rejected = RejectUnboundStreamlineTags(command_list, parameters)) return *rejected;
+  }
   if (control_mask_use_core_context.load() && inside_game_evaluate_wrapper) {
     const NgxRuntimeCommandScope runtime_scope;
     return real(command_list, handle, parameters, callback);
@@ -31999,11 +32025,11 @@ inline void EmitTelemetry(int64_t now_ns, bool force = false,
       line << " queued_outputs=" << facts.sdk_frames_queued << " not_displayed_measurement=1]";
     }
   }
-  if (independent_dxgi_backend.load(std::memory_order_relaxed) == kNvidiaVfgEngine
-      && RequestedIndependentFgEnabled()) {
+  if (RequestedVfgGenerator() && RequestedIndependentFgEnabled()) {
     const PresentStream* current = nullptr;
     for (const auto& [_, stream] : present_streams) {
-      if (stream.temporal_fg_ui.installed_engine == ui::independent_fg_panel::Engine::NVIDIA_VFG
+      if ((stream.temporal_fg_ui.installed_engine == ui::independent_fg_panel::Engine::NVIDIA_VFG
+              || stream.temporal_fg_ui.UsesVfgStreamline())
           && (current == nullptr || stream.application_time_ns > current->application_time_ns)) {
         current = &stream;
       }
@@ -37087,6 +37113,8 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   }
   using Input = fg::input::Source;
   const bool dx12_output = display_device && display_device->get_api() == reshade::api::device_api::d3d12;
+  constexpr auto* kVfgHelp = "NVIDIA VFG uses consecutive color frames. Restart the game after enabling it for the first time.";
+  const auto requested_dlss_model = dlss_mfg_model.load(std::memory_order_relaxed);
   settings.input.creation_locked = true;
   settings.input.adopted = static_cast<uint32_t>(fg::input::route.Selected());
   const auto available = fg::input::available.load(std::memory_order_acquire);
@@ -37097,14 +37125,16 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     for (uint32_t i = 0; i <= fg::input::kLastSource; ++i) {
       const auto source = static_cast<Input>(i);
       if (!AllowsFgInput(source)
-          || !panel::SupportsInput(source, dx12_output, static_cast<panel::Engine>(settings.engine.requested), available)) {
+          || !panel::SupportsInput(source, dx12_output, static_cast<panel::Engine>(settings.engine.requested),
+                                   available, requested_dlss_model)) {
         continue;
       }
       names[count] = panel::InputLabel(source);
       ids[count++] = i;
     }
     ChoiceSetting(text, kSetFgInput, "FG input", std::span(names).first(count),
-        "Nexus FG uses game or estimated motion and depth. For a native input, enable the matching FG in the game and restart.",
+        RequestedVfgGenerator() ? kVfgHelp
+            : "Nexus FG uses game or estimated motion and depth. For a native input, enable the matching FG in the game and restart.",
         {}, std::span(ids).first(count));
   }
   settings.input.requested = requested_fg_input.load(std::memory_order_relaxed);
@@ -37165,21 +37195,31 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   const bool xefg_controls = !external && settings_engine == panel::Engine::INTEL_XEFG;
   const bool dlss_controls = !external && settings_engine == panel::Engine::NVIDIA_DLSS_MFG;
   const bool fsr_controls = !external && settings_engine == panel::Engine::AMD_FSR;
+  const bool vfg_mfg_available = !game_input
+      && (!display_device || dx12_output || display_device->get_api() == reshade::api::device_api::d3d11);
+  const bool vfg_mfg_requested = dlss_controls && requested_dlss_model == panel::kDlssMfgVfgModel;
+  const bool incompatible_vfg = vfg_mfg_requested && !vfg_mfg_available;
   const auto window_engine = actual.installed_engine.value_or(
       actual.vfg_failure ? panel::Engine::NVIDIA_VFG : requested_engine);
-  const bool vfg_for_window = !external && !vulkan_output && window_engine == panel::Engine::NVIDIA_VFG;
-  const bool native_only = !game_input && !estimation && (xefg_controls || dlss_controls || (fsr_controls && !vulkan_output));
-  const bool fg_toggle_available = game_input
-      ? panel::SupportsInputRoute(static_cast<Input>(settings.input.requested), dx12_output, settings_engine)
-      : (estimation || vfg_controls || vfg_for_window || native_only);
-  ImGui::BeginDisabled(!fg_toggle_available || (dlss_controls && !mfg_modes && !settings.enabled.requested));
+  const bool vfg_for_window = !external && !vulkan_output
+      && (window_engine == panel::Engine::NVIDIA_VFG || actual.UsesVfgStreamline()
+          || (!actual.installed_engine && vfg_mfg_requested && vfg_mfg_available));
+  const bool native_only = !game_input && !estimation
+      && (xefg_controls || (dlss_controls && !vfg_mfg_requested) || (fsr_controls && !vulkan_output));
+  const bool fg_toggle_available = (game_input
+      ? panel::SupportsInputRoute(static_cast<Input>(settings.input.requested), dx12_output, settings_engine, requested_dlss_model)
+      : (estimation || vfg_controls || vfg_mfg_requested || vfg_for_window || native_only));
+  ImGui::BeginDisabled(incompatible_vfg ? !settings.enabled.requested
+      : !fg_toggle_available || (dlss_controls && !mfg_modes && !settings.enabled.requested));
   ToggleSetting(text, kSetIndependentFg, game_input ? "Frame generation"
       : external ? "Provide inputs to external FG" : "Independent frame generation",
-      vfg_controls ? "NVIDIA VFG uses consecutive color frames. Restart the game after enabling it for the first time."
-                   : "Use game motion and depth when available. Restart the game after enabling frame generation for the first time.",
+      vfg_controls || vfg_mfg_requested ? kVfgHelp
+          : "Use game motion and depth when available. Restart the game after enabling frame generation for the first time.",
       false, native_only ? panel::kNativeFgRequest : 1u);
   ImGui::EndDisabled();
-  if (!fg_toggle_available && !game_input) {
+  if (incompatible_vfg) {
+    ImGui::TextWrapped("%s", text.Tr("The NVIDIA VFG model requires Nexus FG input and a compatible DirectX window."));
+  } else if (!fg_toggle_available && !game_input) {
     ImGui::TextWrapped("%s", text.Tr("Enable optical flow estimation to use independent frame generation."));
   } else if (native_only) {
     ImGui::TextWrapped("%s", text.Tr("With estimation off, only frames with game motion and depth can generate extra frames."));
@@ -37293,28 +37333,48 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   };
   constexpr char kMultiplierLabel[] = "FG multiplier";
   constexpr const char* kMultipliers[] = {"2x", "3x", "4x", "5x", "6x", "7x", "8x"};
+  const auto draw_vfg_model = [&](bool installed) {
+    ChoiceSetting(text, kSetIndependentVfgModel, "NVIDIA VFG model", panel::kVfgModelNames, nullptr);
+    const auto model_label = [](std::optional<uint32_t> model) {
+      return ui::Tr(model && *model < panel::kVfgModelNames.size() ? panel::kVfgModelNames[*model] : "Unconfirmed");
+    };
+    const auto loaded = (installed ? actual.vfg_loaded_model : std::nullopt);
+    const auto requested = independent_vfg_model.load(std::memory_order_relaxed);
+    draw_setting_status(model_label(requested), model_label(settings.vfg_model.confirmed), model_label(loaded));
+    return loaded == requested;
+  };
   temporal_backend::dlss_mfg::LiveRateStatus dxgi_nvidia_rate;
   UINT rate_bytes = sizeof(dxgi_nvidia_rate);
   auto* native_chain = (!vulkan_output && runtime != nullptr ? reinterpret_cast<IDXGISwapChain*>(runtime->get_native()) : nullptr);
   const bool private_nvidia_live = actual.owner == panel::Owner::NEXUS_DLSS_MFG && !actual.dlss_game_streamline
-      && actual.dlss && actual.dlss->model == 0 && native_chain != nullptr
+      && actual.dlss && (actual.dlss->model == 0 || actual.UsesVfgStreamline()) && native_chain != nullptr
       && native_chain->GetPrivateData(temporal_backend::dlss_mfg::LIVE_RATE_DXGI, &rate_bytes, &dxgi_nvidia_rate) == S_OK
       && rate_bytes == sizeof(dxgi_nvidia_rate);
   const bool private_xefg_live = actual.owner == panel::Owner::NEXUS_DLSS_MFG
       && !actual.dlss_game_streamline && actual.dlss && actual.dlss->model == 1
       && intel && intel->streamline_hosted;
   const bool private_live = vk_mfg_live_rate || private_nvidia_live || private_xefg_live;
+  const bool vfg_group = actual.UsesVfgStreamline() && actual.generated_submitted && actual.vfg_applied_multiplier.value_or(0) > 1
+      && vfg_pacing.owner == temporal_backend::PacingOwner::STREAMLINE
+      && (!private_nvidia_live || dxgi_nvidia_rate.delivered == actual.vfg_applied_multiplier);
+  bool vfg_model_pending = false;
   if (dlss_controls && mfg_modes) {
     constexpr uint32_t kValues[]{2, 3, 4, 5, 6};
     constexpr const char* kRestart = "The change takes effect after restarting the game.";
     constexpr auto kModelOrder = panel::kDlssMfgModelDisplayOrder;
-    constexpr std::array kModelNames{panel::kDlssMfgModels[kModelOrder[0]], panel::kDlssMfgModels[kModelOrder[1]]};
-    ChoiceSetting(text, kSetDlssMfgModel, "NVIDIA DLSS MFG model", kModelNames, kRestart, {}, kModelOrder);
+    constexpr std::array kModelNames{panel::kDlssMfgModels[kModelOrder[0]], panel::kDlssMfgModels[kModelOrder[1]],
+                                     panel::kDlssMfgModels[kModelOrder[2]]};
+    const auto model_count = (vfg_mfg_available || vfg_mfg_requested ? kModelNames.size() : kModelNames.size() - 1);
+    ChoiceSetting(text, kSetDlssMfgModel, "NVIDIA DLSS MFG model", std::span(kModelNames).first(model_count),
+                  kRestart, {}, std::span(kModelOrder).first(model_count));
     ChoiceSetting(text, kSetDlssMfgMultiplier, kMultiplierLabel, std::span(panel::kDlssMfgMultipliers).first(mfg_modes),
         (actual.dlss_game_multiplier_live || private_live) ? nullptr : kRestart,
         {}, std::span(kValues).first(mfg_modes));
-    if (dlss_mfg_model.load() == 1) {
+    const auto model = dlss_mfg_model.load(std::memory_order_relaxed);
+    if (model == 1) {
       ToggleSetting(text, kSetXeFGTensorCore, "Tensor Core acceleration (experimental)", kRestart, true);
+    } else if (model == panel::kDlssMfgVfgModel) {
+      vfg_model_pending = !draw_vfg_model(vfg_group);
     }
   } else if (vfg_controls) {
     constexpr uint32_t kVfgMultiplierValues[] = {panel::kMinVfgMultiplier, 3u, 4u, 5u, 6u, 7u, panel::kMaxVfgMultiplier};
@@ -37427,16 +37487,10 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
       ui::RowLabel("Current pacing");
       ImGui::TextUnformatted(ui::Tr(nexus_paced ? "Nexus pacing" : "Unconfirmed"));
     }
-    ChoiceSetting(text, kSetIndependentVfgModel, "NVIDIA VFG model", panel::kVfgModelNames, nullptr);
-    const auto model_label = [](std::optional<uint32_t> model) {
-      return ui::Tr(model && *model < panel::kVfgModelNames.size() ? panel::kVfgModelNames[*model] : "Unconfirmed");
-    };
-    const auto loaded_model = (vfg_installed ? actual.vfg_loaded_model : std::nullopt);
-    const auto requested_model = independent_vfg_model.load(std::memory_order_relaxed);
-    draw_setting_status(model_label(requested_model), model_label(settings.vfg_model.confirmed), model_label(loaded_model));
+    const bool model_applied = draw_vfg_model(vfg_installed);
     if (vfg_installed && settings.enabled.requested != 0 && status.progress != panel::Progress::UNAVAILABLE
         && (wants_dynamic ? !actual.vfg_dynamic || actual.vfg_dynamic->applied != actual.vfg_dynamic->desired
-                          : applied_multiplier != requested_multiplier || loaded_model != requested_model)) {
+                          : applied_multiplier != requested_multiplier || !model_applied)) {
       ImGui::TextWrapped("%s", ui::Tr("Pending confirmation"));
     }
   } else if (xefg_controls) {
@@ -37739,14 +37793,15 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   } else if (actual.owner == panel::Owner::NEXUS_DLSS_MFG && actual.dlss) {
     const auto& installed = *actual.dlss;
     const bool used = actual.first_color_read_submitted && actual.generation_scheduled && actual.consumed_input
-        && (installed.model == 0 || vulkan_output || (intel && intel->pacing_owner == temporal_backend::PacingOwner::STREAMLINE));
+        && (installed.model == panel::kDlssMfgVfgModel ? vfg_group
+            : installed.model == 0 || vulkan_output || (intel && intel->pacing_owner == temporal_backend::PacingOwner::STREAMLINE));
     const auto submitted_rate = (vk_mfg_live_rate ? vk_mfg_submitted_rate
         : private_nvidia_live ? dxgi_nvidia_rate.delivered : (intel ? intel->streamline_submitted_multiplier : 0u));
     const auto submitted = (private_live && submitted_rate != 0 ? std::optional(submitted_rate) : std::nullopt);
     ui::RowLabel("NVIDIA DLSS MFG model");
     if (used && (!private_live || submitted)) {
-      ImGui::TextWrapped("%s · %ux · Streamline", panel::kDlssMfgModels.at(installed.model),
-                         submitted.value_or(installed.multiplier));
+      ImGui::TextWrapped("%s · %ux · Streamline", ui::Tr(panel::kDlssMfgModels.at(installed.model)),
+                         vfg_group ? *actual.vfg_applied_multiplier : submitted.value_or(installed.multiplier));
     }
     const auto requested = dlss_mfg_multiplier.load();
     const bool private_refused = private_live && (vk_mfg_live_rate ? vk_mfg_rejected_rate == requested
@@ -37755,7 +37810,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
             && intel->settings.interpolation_state == temporal_backend::standalone_xefg::SettingState::SDK_REJECTED));
     if (private_refused) {
       ImGui::TextWrapped("%s %ux: %s", ui::Tr(kMultiplierLabel), requested, ui::Tr("Unsupported"));
-    } else if (!used || (private_live && submitted != requested)) {
+    } else if (!used || (private_live && submitted != requested) || (vfg_group && vfg_model_pending)) {
       ImGui::TextUnformatted(ui::Tr("Pending confirmation"));
     }
     restart(installed.model != dlss_mfg_model.load(), "NVIDIA DLSS MFG model");
@@ -37791,9 +37846,11 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   }
   DrawTemporalParameterSaveStatus(std::span(independent_fg_saved.parameters).subspan<kMotionPersistenceCount>(),
       settings.enabled.awaiting_disk || settings.engine.awaiting_disk || settings.input.awaiting_disk
+          || settings.dlss_model.awaiting_disk || settings.dlss_multiplier.awaiting_disk
           || settings.xefg_single_color.awaiting_disk
           || settings.hook_policy.awaiting_disk || settings.vfg_multiplier.awaiting_disk || settings.vfg_model.awaiting_disk,
       settings.enabled.save_failed || settings.engine.save_failed || settings.input.save_failed
+          || settings.dlss_model.save_failed || settings.dlss_multiplier.save_failed
           || settings.xefg_single_color.save_failed
           || settings.hook_policy.save_failed || settings.vfg_multiplier.save_failed || settings.vfg_model.save_failed);
   const auto reported = output_framerate::Read(output, now);

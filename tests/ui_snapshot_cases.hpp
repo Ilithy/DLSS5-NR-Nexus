@@ -51,6 +51,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       scenarios.push_back({.id = "frame-generation-dlss-mfg" + suffix, .page = static_cast<int>(fg_panel::Page::FRAME_GENERATION),
                            .action = "frame-generation-dlss-mfg", .language = language,
                            .width = (language == 14 ? 620.f : 760.f), .font = 24.f});
+      scenarios.push_back({.id = "frame-generation-dlss-mfg-vfg" + suffix, .page = static_cast<int>(fg_panel::Page::FRAME_GENERATION),
+                           .action = "frame-generation-dlss-mfg-vfg", .language = language,
+                           .width = (language == 14 ? 620.f : 760.f), .font = 24.f});
       scenarios.push_back({.id = "frame-generation-f11" + suffix, .page = static_cast<int>(fg_panel::Page::FRAME_GENERATION),
                            .action = "frame-generation-f11", .language = language});
       scenarios.push_back({.id = "motion-estimator" + suffix, .action = "motion-estimator", .language = language,
@@ -397,7 +400,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     const bool edit_reuse_snapshot = scenario.action == "edit-reuse-enabled";
     const bool updates_snapshot = scenario.action.starts_with("updates-");
     const bool fg_panel_snapshot = scenario.action == "frame-generation-restart";
-    const bool fg_dlss_mfg_snapshot = scenario.action == "frame-generation-dlss-mfg";
+    const bool fg_mfg_vfg_snapshot = scenario.action == "frame-generation-dlss-mfg-vfg";
+    const bool fg_dlss_mfg_snapshot = fg_mfg_vfg_snapshot || scenario.action == "frame-generation-dlss-mfg";
     const bool fg_vfg_snapshot = scenario.action == "frame-generation-vfg";
     const bool fg_monitor_snapshot = scenario.action == "frame-generation-f11";
     const bool fg_motion_snapshot = scenario.action == "motion-estimator";
@@ -480,6 +484,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     runtime::ui_menu_page = (fg_panel_snapshot ? static_cast<int>(fg_panel::Page::QUALITY) : scenario.page);
     struct UnboundDxgiChain final : IDXGISwapChain {
       unsigned live_rate_reads = 0;
+      std::optional<renodx::addons::dlss5::temporal_backend::dlss_mfg::LiveRateStatus> rate;
       HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
         if (out == nullptr) return E_POINTER;
         *out = nullptr;
@@ -493,9 +498,14 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       ULONG STDMETHODCALLTYPE Release() override { return 1; }
       HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID, UINT, const void*) override { return E_NOTIMPL; }
       HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID, const IUnknown*) override { return E_NOTIMPL; }
-      HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID key, UINT*, void*) override {
+      HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID key, UINT* bytes, void* data) override {
         if (key == renodx::addons::dlss5::temporal_backend::dlss_mfg::LIVE_RATE_DXGI) {
           ++live_rate_reads;
+          if (rate && data && bytes && *bytes >= sizeof(*rate)) {
+            *bytes = sizeof(*rate);
+            std::memcpy(data, &*rate, sizeof(*rate));
+            return S_OK;
+          }
         }
         return DXGI_ERROR_NOT_FOUND;
       }
@@ -565,7 +575,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         : fg_dlss_mfg_snapshot ? static_cast<float>(fg_panel::Engine::NVIDIA_DLSS_MFG)
         : fg_vfg_snapshot ? static_cast<float>(fg_panel::Engine::NVIDIA_VFG) : static_cast<float>(fg_panel::Engine::AMD_FSR));
     const std::array requested_fg_settings{1.f, fixture_engine, (nvof_requested ? 1.f : 0.f), 960.f, 0.f, 50.f,
-                                          (fg_panel_snapshot || fg_vfg_snapshot ? 0.f : 1.f),
+                                          (fg_panel_snapshot || fg_vfg_snapshot || fg_mfg_vfg_snapshot ? 0.f : 1.f),
                                           runtime::kSetIndependentVfgMultiplier.fallback, runtime::kSetIndependentVfgModel.fallback,
                                           0.f, runtime::kSetIndependentVfgDynamicMaximum.fallback, 0.f,
                                           0.f, runtime::kSetIndependentXeFGDynamicMaximum.fallback, 0.f, 0.f,
@@ -1961,6 +1971,57 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       fit_settings_page();
       interaction = "production OnOverlay, ImGui navigation, FG switch, engine and live multiplier, isolated INI readback; "
                     "synthetic AMD-owned DX12 window, no generation or display evidence";
+    } else if (fg_mfg_vfg_snapshot) {
+      fit_settings_page();
+      const auto* window = find("open_fg_diagnostics").window;
+      choose_setting(window, runtime::kSetDlssMfgModel, "NVIDIA VFG");
+      fit_settings_page();
+      check(wait_for_fg_disk(2u, &fg_panel::Settings::dlss_model)
+                && !runtime::TemporalGuideEstimationEnabled() && runtime::RequestedIndependentFgEnabled()
+                && shows_temporal_text(ui::Tr("NVIDIA VFG model")) && !shows_temporal_text(ui::Tr("Frame pacing"))
+                && !shows_temporal_text(ui::Tr("Maximum FG multiplier")) && !shows_temporal_text(ui::Tr("FG output FPS limit")),
+            "DLSS MFG exposes VFG quality without standalone pacing, dynamic multiplier or Nexus cap settings");
+      choose_setting(window, runtime::kSetDlssMfgMultiplier, "6x");
+      choose_setting(window, runtime::kSetIndependentVfgModel, "High");
+      check(wait_for_fg_disk(2u, &fg_panel::Settings::vfg_model)
+                && wait_for_fg_disk(6u, &fg_panel::Settings::dlss_multiplier)
+                && runtime::kSetIndependentVfgMultiplier.Get() == 2.f,
+            "changing VFG quality preserves both independent multiplier settings");
+      {
+        namespace backend = renodx::addons::dlss5::temporal_backend;
+        const auto* key = reinterpret_cast<const void*>(fg_runtime->output.swapchain);
+        const auto current = std::string(ui::Tr("NVIDIA VFG")) + " · 4x · Streamline";
+        {
+          renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+          auto& stream = runtime::present_streams.at(key);
+          auto& active = stream.temporal_fg_ui;
+          active.dlss = fg_panel::DlssMfgChoice{fg_panel::kDlssMfgVfgModel, 3};
+          active.first_color_read_submitted = active.generation_scheduled = active.generated_submitted = true;
+          active.consumed_input = renodx::addons::dlss5::fg::input::Source::NEXUS;
+          active.vfg_loaded_model = 2;
+          active.vfg_applied_multiplier = 4;
+          stream.temporal_fg_status_ns = runtime::SteadyNowNs();
+        }
+        fg_native->rate = backend::dlss_mfg::LiveRateStatus{.delivered = 4, .refused = 6};
+        fit_settings_page();
+        check(!shows_temporal_text(current), "a multiplier alone cannot confirm Streamline pacing");
+        {
+          renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+          auto& stream = runtime::present_streams.at(key);
+          stream.temporal_vfg_pacing = {.generation = 1, .owner = backend::PacingOwner::STREAMLINE};
+          stream.temporal_fg_status_ns = runtime::SteadyNowNs();
+        }
+        settle();
+        check(shows_temporal_text(current)
+                  && shows_temporal_text(std::string(ui::Tr("FG multiplier")) + " 6x: " + ui::Tr("Unsupported")),
+              "the panel shows the confirmed VFG group while reporting a higher refused request");
+        choose_setting(window, runtime::kSetDlssMfgMultiplier, "4x");
+        fg_native->rate->refused = 0;
+        check(wait_for_fg_disk(4u, &fg_panel::Settings::dlss_multiplier), "DLSS MFG VFG saves the supported multiplier");
+        fit_settings_page();
+        check(shows_temporal_text(current), "the active Streamline VFG group remains visible after the multiplier change");
+      }
+      interaction = "DLSS MFG VFG, estimation Off, High quality and 4x saved, synthetic Streamline group";
     } else if (fg_dlss_mfg_snapshot) {
       fit_settings_page();
       check(fg_native && fg_native->live_rate_reads != 0,
@@ -3287,6 +3348,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       entry["checks"]["xefg_multiplier_live_clicks_and_ini"] = true;
       entry["frame_generation"] = {{"synthetic", true}, {"saved_engine", "Intel XeSS-FG"},
                                      {"current_engine", "AMD FSR"}, {"xefg_multiplier", 3}, {"observed_display", false}};
+    } else if (fg_mfg_vfg_snapshot) {
+      entry["checks"]["dlss_mfg_vfg_color_only_quality_and_group"] = true;
     } else if (fg_dlss_mfg_snapshot) {
       entry["checks"]["dlss_mfg_model_and_multiplier_live_choices"] = true;
     } else if (fg_vfg_snapshot) {
@@ -3715,6 +3778,34 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       check(vfg_monitor != nullptr && std::ranges::any_of(rendered_text, [&](const auto& text) {
         return text.window == vfg_monitor && text.text == ui::Tr("FG");
       }), "the Frame Generation card keeps its own title");
+
+      const fg_panel::DlssMfgChoice mfg_vfg{fg_panel::kDlssMfgVfgModel, 5u};
+      const auto saved_mfg = runtime::dlss_mfg_startup.exchange(mfg_vfg);
+      const auto saved_dynamic_vfg = runtime::independent_vfg_dynamic.exchange(1);
+      {
+        renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+        auto& active = runtime::present_streams.at(owner_key).temporal_fg_ui;
+        active.owner = fg_panel::Owner::NEXUS_DLSS_MFG;
+        active.installed_engine = fg_panel::Engine::NVIDIA_DLSS_MFG;
+        active.dlss = mfg_vfg;
+      }
+      const auto publish_vfg_group = [&](uint64_t generation) {
+        const backend::VfgPacingDxgi pacing{.generation = generation, .owner = backend::PacingOwner::STREAMLINE};
+        runtime::PublishIndependentWindowFrame(reinterpret_cast<uintptr_t>(calls.frontend), calls.generation,
+            {.result = backend::WindowResult::WARMING}, S_OK, {}, 0., -1, 0, nullptr, &vfg, nullptr, nullptr, &pacing);
+        settle();
+      };
+      publish_vfg_group(vfg.generation + 1);
+      check(runtime::monitor_snapshot.monitor.summary.fg == ui::Tr("Pending confirmation")
+                && runtime::monitor_snapshot.monitor.fg_pacing_owner == backend::PacingOwner::UNCONFIRMED,
+            "a stale Streamline group cannot confirm VFG from its cumulative counter");
+      publish_vfg_group(vfg.generation);
+      check(runtime::monitor_snapshot.monitor.summary.fg == "3x"
+                && runtime::monitor_snapshot.monitor.output_rates.vfg_applied_multiplier == 3u
+                && runtime::monitor_snapshot.monitor.fg_pacing_owner == backend::PacingOwner::STREAMLINE,
+            "F11 uses the current VFG group even with a different DLSS MFG request and standalone Dynamic enabled");
+      runtime::independent_vfg_dynamic.store(saved_dynamic_vfg);
+      runtime::dlss_mfg_startup.store(saved_mfg);
 
       runtime::monitor_requested = saved_monitor_requested;
       independent_hud_fixture = saved_hud_fixture;

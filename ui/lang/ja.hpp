@@ -149,6 +149,7 @@ inline constexpr Translation kJa[] = {
     {"Medium", "中"},
     {"High", "高"},
     {"NVIDIA VFG uses consecutive color frames. Restart the game after enabling it for the first time.", "NVIDIA VFG は連続するカラーフレームを使用します。初めて有効にした後はゲームを再起動してください。"},
+    {"The NVIDIA VFG model requires Nexus FG input and a compatible DirectX window.", "NVIDIA VFG モデルには、Nexus FG 入力と対応する DirectX ウィンドウが必要です。"},
     {"NVIDIA VFG supports DirectX 12 with SDR, HDR10 or scRGB.", "NVIDIA VFG は DirectX 12 の SDR、HDR10、scRGB に対応しています。"},
     {"Extract the full package with NVIDIA VFG and restart the game.", "NVIDIA VFG を含む完全版パッケージを展開し、ゲームを再起動してください。"},
     {"This device does not support NVIDIA VFG.", "このデバイスは NVIDIA VFG に対応していません。"},

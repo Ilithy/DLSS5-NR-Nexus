@@ -31,6 +31,7 @@ struct Inputs {
   Frame frame;
   std::array<ComPtr<ID3D12Resource>, 2> guides;
   standalone_xefg_output::BaseFrame retained_base;
+  std::span<const D3D12_PLACED_SUBRESOURCE_FOOTPRINT> footprints{};
 
   bool Record(ID3D12Device* device, ID3D12GraphicsCommandList* commands, const Frame& source) noexcept {
     frame = source;
@@ -86,7 +87,11 @@ class Session : public standalone_xefg_output::PresentationProxy {
  public:
   explicit Session(bool ordered_snapshot_queue = false) noexcept : ordered_snapshot_queue_(ordered_snapshot_queue) {}
   bool UsesOrderedSnapshotQueue() const noexcept { return ordered_snapshot_queue_; }
-  bool Unavailable() const noexcept { return unavailable_.load(std::memory_order_acquire); }
+  virtual bool Supports(const DXGI_SWAP_CHAIN_DESC1& description, DXGI_COLOR_SPACE_TYPE color_space,
+                        uint32_t interpolations) const noexcept {
+    return host.Supports(description, color_space, interpolations);
+  }
+  bool Unavailable() const noexcept { return unavailable_.load(std::memory_order_acquire) || host.ColorOnlyRejected(); }
   struct OutputEvidence {
     uint64_t Generated() const noexcept { return submitted_.load(std::memory_order_relaxed) >> 4; }
     uint32_t Multiplier() const noexcept { return static_cast<uint32_t>(submitted_.load(std::memory_order_relaxed) & 15u); }
@@ -141,28 +146,36 @@ class Session : public standalone_xefg_output::PresentationProxy {
   virtual HRESULT Present(IDXGISwapChain4* chain, UINT interval, UINT flags, const Inputs* inputs,
                           std::span<ID3D12Resource* const> images, Submission* submission) noexcept {
     *submission = {};
-    Frame frame = (inputs != nullptr && !Unavailable() ? inputs->frame : Frame{});
+    Frame frame = inputs ? inputs->frame : Frame{};
+    const bool unavailable = Unavailable();
     ProviderBatch batch{.sequence = frame.source_sequence, .interpolations = frame.interpolations,
                         .state = D3D12_RESOURCE_STATE_COMMON, .reset = frame.constants.resetHistory != 0};
     if (provider.NativeInference()) {
-      if (!images.empty()) frame.enabled = false;
+      if (!images.empty() || frame.color_only) frame.enabled = false;
     } else if (images.size() != batch.interpolations || images.size() > batch.images.size()) {
       frame.enabled = false;
     } else {
       std::ranges::copy(images, batch.images.begin());
+      if (frame.color_only) batch.footprints = inputs->footprints;
     }
-    // Do not enable NVIDIA inference when an XeFG batch cannot be bound.
-    const bool requested = frame.enabled;
+    // Never enable NVIDIA inference for an unbound external batch.
+    const bool requested = frame.enabled && !unavailable;
     const bool bound = requested && provider.Begin(batch);
-    if (requested && !bound) frame = {};
+    if (unavailable || (requested && !bound)) {
+      // Preserve the VFG source until the writer has retired earlier reads.
+      if (frame.color_only) frame.enabled = false;
+      else frame = {};
+    }
     auto& receipt = submission->host;
     const auto result = host.Present(chain, interval, flags, frame, &receipt);
     if (bound) submission->provider = provider.End(!receipt.enabled ? 1 : receipt.state_valid ? receipt.presented : 0);
     const auto& recorded = submission->provider;
-    // The native model has no staged Intel images to protect from a late
+    // The native model has no staged external images to protect from a late
     // callback. A missing phase invalidates this report, not future inference.
-    if (!provider.NativeInference()) CompleteProvider(requested, bound, recorded, receipt, result, batch.interpolations);
-    submission->interpolated = result == S_OK && receipt.enabled && receipt.status == 0
+    if (!provider.NativeInference()) {
+      CompleteProvider(requested, bound, recorded, receipt, result, batch.interpolations, frame.color_only);
+    }
+    submission->interpolated = result == S_OK && receipt.enabled && receipt.status == 0 && !host.ColorOnlyRejected()
         && receipt.result == sl::Result::eOk && receipt.state_valid && receipt.presented == batch.interpolations + 1
         && recorded.feature_bound && !recorded.incomplete
         && recorded.rejected == 0 && recorded.disabled == 0 && recorded.evaluations != 0
@@ -186,6 +199,8 @@ class Session : public standalone_xefg_output::PresentationProxy {
           TraceLoggingBool(receipt.reset, "Reset"), TraceLoggingUInt32(receipt.presented, "Reported"),
           TraceLoggingInt32(static_cast<int32_t>(receipt.result), "SlResult"), TraceLoggingString(receipt.stage, "Stage"),
           TraceLoggingBool(provider.NativeInference(), "NativeDLSSG"),
+          TraceLoggingBool(frame.color_only, "ColorOnly"),
+          TraceLoggingBool(!batch.footprints.empty(), "PackedOutput"),
           TraceLoggingBool(recorded.feature_bound, "FeatureBound"), TraceLoggingUInt64(recorded.backbuffer_frame_id, "FrameId"),
           TraceLoggingBool(recorded.incomplete, "Incomplete"), TraceLoggingBool(submission->interpolated, "Confirmed"),
           TraceLoggingUInt32(recorded.evaluations, "Evaluations"), TraceLoggingUInt32(recorded.recorded_mask, "RecordedMask"),
@@ -205,7 +220,7 @@ class Session : public standalone_xefg_output::PresentationProxy {
   // accepted base or classify an ordinary reset / base-only group as a fault.
   void CompleteProvider(bool requested, bool bound, const ProviderReceipt& receipt,
                         const Receipt& presentation = {}, HRESULT result = E_PENDING,
-                        uint32_t interpolations = 0) noexcept {
+                        uint32_t interpolations = 0, bool defer_release = false) noexcept {
     const bool refused_count = live_multiplier_.load(std::memory_order_relaxed) && bound && result == S_OK
         && interpolations != 0 && !presentation.enabled && std::string_view(presentation.stage) == "slDLSSGSetOptions"
         && (presentation.activation_result == sl::Result::eErrorInvalidParameter
@@ -224,7 +239,9 @@ class Session : public standalone_xefg_output::PresentationProxy {
                                    && presentation.activation_result != sl::Result::eWarnOutOfVRAM;
     if (!failed_activation && (!requested || bound) && !receipt.incomplete && receipt.rejected == 0) return;
     unavailable_.store(true, std::memory_order_release);
-    Disable();
+    // The VFG writer records the GPU read fences after Present returns.
+    // It explicitly disables this session once those reads have retired.
+    if (!defer_release) Disable();
   }
 
  private:

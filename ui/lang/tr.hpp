@@ -149,6 +149,7 @@ inline constexpr Translation kTr[] = {
     {"Medium", "Orta"},
     {"High", "Yüksek"},
     {"NVIDIA VFG uses consecutive color frames. Restart the game after enabling it for the first time.", "NVIDIA VFG ardışık renk karelerini kullanır. İlk kez etkinleştirdikten sonra oyunu yeniden başlatın."},
+    {"The NVIDIA VFG model requires Nexus FG input and a compatible DirectX window.", "NVIDIA VFG modeli için Nexus FG girişi ve uyumlu bir DirectX penceresi gerekir."},
     {"NVIDIA VFG supports DirectX 12 with SDR, HDR10 or scRGB.", "NVIDIA VFG, DirectX 12'de SDR, HDR10 veya scRGB'yi destekler."},
     {"Extract the full package with NVIDIA VFG and restart the game.", "NVIDIA VFG içeren tam paketi arşivden çıkarın ve oyunu yeniden başlatın."},
     {"This device does not support NVIDIA VFG.", "Bu cihaz NVIDIA VFG'yi desteklemiyor."},

@@ -48,8 +48,9 @@ constexpr std::optional<int> ResetTarget(Page page) {
 
 inline constexpr char kDlssMfgModelKey[] = "NRDLSSMFGModel";
 inline constexpr char kDlssMfgMultiplierKey[] = "NRDLSSMFGMultiplier";
-inline constexpr std::array kDlssMfgModels{"DLSS-G", "XeSS-FG"};
-inline constexpr std::array kDlssMfgModelDisplayOrder{1u, 0u};
+inline constexpr uint32_t kDlssMfgVfgModel = 2u;
+inline constexpr std::array kDlssMfgModels{"DLSS-G", "XeSS-FG", "NVIDIA VFG"};
+inline constexpr std::array kDlssMfgModelDisplayOrder{1u, 0u, kDlssMfgVfgModel};
 inline constexpr uint32_t kDefaultDlssMfgModel = kDlssMfgModelDisplayOrder.front();
 inline constexpr std::array kDlssMfgMultipliers{"2x", "3x", "4x", "5x", "6x"};
 struct DlssMfgChoice {
@@ -193,6 +194,10 @@ struct Runtime {
   std::optional<temporal_backend::VfgDynamicStatusDxgi> vfg_dynamic;
   std::optional<VfgFailure> vfg_failure;
   std::optional<VfgOutputLimitObservation> vfg_output_limit;
+
+  bool UsesVfgStreamline() const {
+    return owner == Owner::NEXUS_DLSS_MFG && !dlss_game_streamline && dlss && dlss->model == kDlssMfgVfgModel;
+  }
 };
 
 struct Rate {
@@ -270,15 +275,17 @@ constexpr const char* InputLabel(fg::input::Source source) {
   return "Unconfirmed";
 }
 
-constexpr bool SupportsInputRoute(fg::input::Source source, bool dx12, Engine engine) {
+constexpr bool SupportsInputRoute(fg::input::Source source, bool dx12, Engine engine,
+                                  uint32_t dlss_model = kDefaultDlssMfgModel) {
   return source == fg::input::Source::NEXUS
-      || (dx12 && (engine == Engine::INTEL_XEFG || engine == Engine::NVIDIA_DLSS_MFG)
+      || (dx12 && (engine == Engine::INTEL_XEFG || (engine == Engine::NVIDIA_DLSS_MFG && dlss_model != kDlssMfgVfgModel))
           && static_cast<uint32_t>(source) <= fg::input::kLastSource);
 }
 
-constexpr bool SupportsInput(fg::input::Source source, bool dx12, Engine engine, uint32_t available) {
+constexpr bool SupportsInput(fg::input::Source source, bool dx12, Engine engine, uint32_t available,
+                             uint32_t dlss_model = kDefaultDlssMfgModel) {
   return source == fg::input::Source::NEXUS
-      || (SupportsInputRoute(source, dx12, engine) && (available & (1u << static_cast<uint32_t>(source))) != 0);
+      || (SupportsInputRoute(source, dx12, engine, dlss_model) && (available & (1u << static_cast<uint32_t>(source))) != 0);
 }
 
 constexpr const char* EngineLabel(Engine engine) {

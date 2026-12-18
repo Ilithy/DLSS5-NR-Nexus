@@ -665,7 +665,9 @@ inline void* InstallNativeWsiEntry(const char* name, void* entry, bool* observed
 }
 
 inline bool VulkanFgRequested() noexcept {
-  return independent_fg_startup_engine.load(std::memory_order_acquire) == kDlssMfgEngine
+  const auto engine = independent_fg_startup_engine.load(std::memory_order_acquire);
+  if (UsesVfgGenerator(engine)) return false;
+  return engine == kDlssMfgEngine
       ? fg::input::route.Selected() == fg::input::Source::NEXUS && EffectiveIndependentFgEnabled()
       : EstimatedIndependentFgEnabled();
 }

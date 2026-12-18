@@ -395,6 +395,7 @@ class FrontendDx12 final : public IDXGISwapChain4 {
 
  public:
   bool initialized = false;
+  backend::WindowResult creation_failure = backend::WindowResult::FAILED;
 
   static DXGI_COLOR_SPACE_TYPE DefaultVfgColorSpace(DXGI_FORMAT format) noexcept {
     return (format == DXGI_FORMAT_R16G16B16A16_FLOAT ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
@@ -420,7 +421,11 @@ class FrontendDx12 final : public IDXGISwapChain4 {
         window.color_space = color_space;
       }
       exclusive = window.fullscreen != nullptr && !window.fullscreen->Windowed;
-      if (functions.create(&window, &window_owner, &swapchain) != backend::WindowResult::READY) return;
+      const auto created = functions.create(&window, &window_owner, &swapchain);
+      if (created != backend::WindowResult::READY) {
+        if (require_nvidia_vfg) creation_failure = created;
+        return;
+      }
       if (swapchain == nullptr) return;
       uint32_t vfg_version = 0;
       UINT vfg_size = sizeof(vfg_version);
@@ -1660,7 +1665,7 @@ inline backend::WindowResult CreateFrontend(const CreateFrontendDx12* info, void
   *output = nullptr;
   try {
     auto frontend = std::make_unique<FrontendDx12>(*info, require_nvidia_vfg);
-    if (!frontend->initialized) return backend::WindowResult::FAILED;
+    if (!frontend->initialized) return frontend->creation_failure;
     *owner = frontend.get();
     *output = frontend.release();
     return backend::WindowResult::READY;

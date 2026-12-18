@@ -157,6 +157,7 @@ int main(int argc, char** argv) {
       return 0;
     }
     standalone_vfg_window_cases::Run(&gpu, window.get());
+    std::cout << "PASS standalone NVIDIA VFG Streamline evidence=WARP+MOCK color-only complete-group base-only retirement\n";
 #if defined(NR_NEXUS_DEV_CONTROL)
     constexpr int dev = 1;
 #else

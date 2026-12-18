@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "../detour_guard.hpp"
+#include "../temporal/dlss_mfg_live_rate.hpp"
 #include "../temporal/standalone_vfg_pacing.hpp"
 #include "../temporal/standalone_vfg_window.hpp"
 #include "../temporal/vfg_endpoint_dx12.hpp"
@@ -35,6 +36,7 @@
 #undef NR_NEXUS_TEMPORAL_DXGI_TEST_DIRECT
 #endif
 #include "d3d12_test_gpu.hpp"
+#include "standalone_vfg_streamline_cases.hpp"
 
 namespace standalone_vfg_window_cases {
 namespace backend = renodx::addons::dlss5::temporal_backend;
@@ -297,9 +299,19 @@ struct WorkerScript {
   std::binary_semaphore release{0};
   std::chrono::milliseconds first_phase_prepare_delay{}, first_phase_delay{};
   bool withhold_phases = false, hold_publication = false, forced_release = false;
-  bool continuous = false;
+  bool continuous = false, restore_surface = false;
+  size_t bank_count = 0;
+  std::array<std::shared_ptr<vfg::Batch>, backend::vfg::OUTPUT_BANK_COUNT> banks;
   std::atomic_bool publish_continuous_phases{false};
   HRESULT retirement_result = E_PENDING;
+
+  // Called under the worker lock. The 2x fixture preloads a different
+  // single-phase image for each bank, while 3x uses two images in one bank.
+  size_t NextBank() const noexcept {
+    size_t index = 0;
+    while (index < bank_count && banks[index] && !worker->CanReuseOutput(*banks[index])) ++index;
+    return index;
+  }
 };
 
 inline std::atomic<std::shared_ptr<WorkerScript>> worker_script;
@@ -320,13 +332,38 @@ inline void RunWorker(vfg::Worker& worker) {
   script->worker = &worker;
   script->ready.set_value();
   if (script->continuous) {
+    const auto original_surface = worker.request.surface;
     uint64_t registered_input = 0, ready_value = 0;
     while (true) {
-      worker.wake.wait(lock, [&] { return worker.stopping || !worker.jobs.empty(); });
+      worker.wake.wait(lock, [&] {
+        return worker.stopping || !worker.jobs.empty() || (script->restore_surface && worker.request.enabled
+            && worker.images == nullptr && worker.request.surface == original_surface);
+      });
       if (worker.stopping) break;
+      if (worker.jobs.empty()) {
+        // The rejected resize returned to the layout of our preloaded images.
+        worker.images = script->images;
+        worker.availability = backend::VfgAvailability::READY;
+        worker.wake.notify_all();
+        continue;
+      }
+      if (script->bank_count != 0 && worker.jobs.front()->output_closed.load()) {
+        worker.jobs.front()->Finish(true);
+        worker.jobs.pop_front();
+        worker.wake.notify_all();
+        continue;
+      }
+      const auto bank = script->NextBank();
+      if (script->bank_count != 0 && bank == script->bank_count) {
+        worker.wake.wait_for(lock, 1ms);
+        continue;
+      }
       const auto batch = std::move(worker.jobs.front());
       worker.jobs.pop_front();
       worker.active_batch = batch;
+      if (script->bank_count != 0) {
+        script->banks[bank] = batch;
+      }
       lock.unlock();
       const auto input = worker.WaitForInput(script->images->input_ready.Get(), *batch, &registered_input);
       lock.lock();
@@ -334,7 +371,7 @@ inline void RunWorker(vfg::Worker& worker) {
           && !batch->cancelled.load(std::memory_order_acquire) && !batch->output_closed.load(std::memory_order_acquire)) {
         uint32_t mask = 0;
         for (auto phase = batch->FirstPhase(); phase < batch->EndPhase(); ++phase) {
-          batch->outputs[phase - 1] = script->outputs[phase - 1];
+          batch->outputs[phase - 1] = script->outputs[bank + phase - 1];
           batch->ready_values[phase - 1] = ++ready_value;
           mask |= 1u << phase;
         }
@@ -460,6 +497,7 @@ struct Case {
   std::binary_semaphore* generated_entered = nullptr;
   std::future<std::shared_ptr<vfg::Batch>>* phase_before_present = nullptr;
   std::exception_ptr capture_error;
+  std::shared_ptr<StreamlineSession> streamline;
 };
 
 using NativePresent = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain4*, UINT, UINT);
@@ -1507,6 +1545,9 @@ inline void RunAsyncIntake(d3d12_test::Gpu* gpu, HWND hwnd, bool change_attempt 
 inline ComPtr<IDXGISwapChain4> OpenFrontend(Case* test, HWND window, DXGI_COLOR_SPACE_TYPE requested_space = SDR_SPACE) {
   auto description = DESCRIPTION;
   description.Format = test->format;
+  if (test->streamline != nullptr) {
+    description.Flags = 0;
+  }
   const dxgi::CreateFrontendDx12 create{
       .window = {.queue = test->gpu->queue.Get(), .factory = test->gpu->factory.Get(),
                  .window = window, .description = &description, .color_space = requested_space},
@@ -1516,10 +1557,15 @@ inline ComPtr<IDXGISwapChain4> OpenFrontend(Case* test, HWND window, DXGI_COLOR_
               ComPtr<IDXGIFactory2> factory;
               ComPtr<IDXGISwapChain1> native;
               auto& physical = active->physical;
+              auto output_description = *info->description;
+              if (active->streamline != nullptr) {
+                output_description.Flags |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+              }
               if (FAILED(info->factory->QueryInterface(IID_PPV_ARGS(&factory)))
-                  || FAILED(factory->CreateSwapChainForHwnd(info->queue, info->window, info->description,
+                  || FAILED(factory->CreateSwapChainForHwnd(info->queue, info->window, &output_description,
                         info->fullscreen, nullptr, &native))
                   || FAILED(native.As(&physical))
+                  || (active->streamline != nullptr && FAILED(NexusTemporalBindXeFGApplicationLatency(physical.Get(), physical.Get())))
                   || FAILED(physical->SetPrivateData(backend::NVIDIA_VFG_PHYSICAL_OUTPUT,
                         sizeof(backend::NVIDIA_VFG_PHYSICAL_OUTPUT_VERSION), &backend::NVIDIA_VFG_PHYSICAL_OUTPUT_VERSION))) {
                 return backend::WindowResult::FAILED;
@@ -1530,7 +1576,8 @@ inline ComPtr<IDXGISwapChain4> OpenFrontend(Case* test, HWND window, DXGI_COLOR_
               if (detours::AttachAll(std::array{PresentHook()}, &failed) != 1) return backend::WindowResult::FAILED;
               active->physical_bound = true;
               const auto initialized = (active->fake_worker
-                  ? window_owner->Initialize(info->queue, physical.Get(), info->color_space, nullptr, &RunWorker)
+                  ? window_owner->Initialize(info->queue, physical.Get(), info->color_space, nullptr, &RunWorker,
+                                             nullptr, nullptr, nullptr, nullptr, active->streamline)
                   : window_owner->Initialize(info->queue, physical.Get(), info->color_space, info->library_path));
               if (FAILED(initialized)) {
                 return backend::WindowResult::FAILED;
@@ -1575,6 +1622,17 @@ inline ComPtr<IDXGISwapChain4> OpenFrontend(Case* test, HWND window, DXGI_COLOR_
                 publication != nullptr) {
               // Prime the mock after Prepare closes the input, before entering the nonblocking owner call.
               if (publication->wait_for(1s) != std::future_status::ready) return E_FAIL;
+            } else if (active != nullptr && active->streamline != nullptr && receipt->generation_scheduled) {
+              // Keep the complete-group case independent of WARP's scheduling latency.
+              const auto script = worker_script.load();
+              auto& worker = *script->worker;
+              std::unique_lock lock(worker.mutex);
+              if (!worker.wake.wait_for(lock, 1s, [&] {
+                    return worker.active_batch == nullptr && (worker.jobs.empty()
+                        || (script->bank_count != 0 && script->NextBank() == script->bank_count));
+                  })) {
+                return E_FAIL;
+              }
             }
             return static_cast<vfg::Window*>(owner)->Present(sync, flags, receipt);
           }},
@@ -1638,7 +1696,8 @@ inline void Upload(d3d12_test::Gpu* gpu, ID3D12Resource* resource, const std::ve
 
 enum class FixtureCase { ORDINARY, MEDIA_CAPTION, MEDIA_EMPTY, MEDIA_FULL_COLOR, LATE_FIRST_PHASE, GENERATED_RETRY,
                          NONBLOCKING, DBL_BUSY, ORDERED_INPUT, QUEUED_INPUT, FINISHED_INPUT_PENDING,
-                         LATE_FIRST_PHASE_PROJECTED_CLOCK };
+                         LATE_FIRST_PHASE_PROJECTED_CLOCK, STREAMLINE_2X, STREAMLINE_3X, STREAMLINE_PARTIAL, STREAMLINE_RATE,
+                         STREAMLINE_DIRECT_2X, STREAMLINE_DIRECT_3X, STREAMLINE_RETIRE };
 
 inline void SubmitBase(Case* test, IDXGISwapChain4* frontend, const std::vector<uint8_t>& pixels, UINT flags = 0,
                        HRESULT expected = S_OK) {
@@ -1993,6 +2052,24 @@ inline void RunPhaseLifecycle(d3d12_test::Gpu* gpu, HWND window, DXGI_FORMAT for
   Check(images.compositor_ready, "VFG real GUI compositor");
 
   Case test{.gpu = gpu, .format = format, .fake_worker = true};
+  const bool partial = scenario == FixtureCase::STREAMLINE_PARTIAL;
+  const bool live_rate = scenario == FixtureCase::STREAMLINE_RATE;
+  const bool fixed_two = scenario == FixtureCase::STREAMLINE_2X || scenario == FixtureCase::STREAMLINE_DIRECT_2X;
+  const bool fixed_three = scenario == FixtureCase::STREAMLINE_3X || scenario == FixtureCase::STREAMLINE_DIRECT_3X;
+  if (fixed_two || fixed_three || partial || live_rate) {
+    test.streamline = std::make_shared<StreamlineSession>(gpu);
+    test.streamline->surface = texture;
+    test.streamline->space = color_space;
+    test.streamline->EnableLiveMultiplier(true);
+    test.settings.multiplier = (fixed_two || live_rate) ? 2 : 3;
+    script->continuous = !partial;
+    script->restore_surface = fixed_two;
+    if (scenario == FixtureCase::STREAMLINE_DIRECT_2X || scenario == FixtureCase::STREAMLINE_DIRECT_3X) {
+      script->bank_count = fixed_two ? 2 : 1;
+      test.streamline->buffers = script->outputs;
+    }
+    script->publish_continuous_phases.store(true);
+  }
   const bool finished_input_pending = scenario == FixtureCase::FINISHED_INPUT_PENDING;
   const bool queued_input = scenario == FixtureCase::QUEUED_INPUT || finished_input_pending;
   if (scenario == FixtureCase::ORDERED_INPUT || queued_input) {
@@ -2034,6 +2111,88 @@ inline void RunPhaseLifecycle(d3d12_test::Gpu* gpu, HWND window, DXGI_FORMAT for
     worker_script.store(nullptr);
   };
   const std::unique_ptr<Case, decltype(cleanup)> scope(&test, cleanup);
+  if (scenario == FixtureCase::STREAMLINE_RETIRE) {
+    // Exercise the physical owner's final drain directly. A frontend also
+    // begins a resize during teardown and would inject an earlier timeout.
+    test.settings.multiplier = 2;
+    ComPtr<IDXGISwapChain1> physical;
+    ComPtr<ID3D12Fence> gate;
+    Check(gpu->factory->CreateSwapChainForHwnd(gpu->queue.Get(), window, &DESCRIPTION, nullptr, nullptr, &physical) == S_OK
+              && SUCCEEDED(physical.As(&test.physical))
+              && gpu->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate)) == S_OK,
+          "VFG Streamline creates a physical chain and a separate provider read gate");
+    const auto unblock = [&](ID3D12Fence* fence) {
+      fence->Signal(1);
+      vfg::Window::TryRetireStreamline(gpu->device.Get());
+    };
+    const std::unique_ptr<ID3D12Fence, decltype(unblock)> release_gate(gate.Get(), unblock);
+    const auto present_pair = [&](const std::shared_ptr<WorkerScript>& model, ID3D12Fence* held) {
+      worker_script.store(model);
+      model->continuous = true;
+      model->publish_continuous_phases.store(true);
+      auto session = std::make_shared<StreamlineSession>(gpu);
+      session->surface = texture;
+      session->buffers = model->outputs;
+      session->held_input = held;
+      {
+        vfg::Window owner(+[]() noexcept { return active->settings; });
+        Check(owner.Initialize(gpu->queue.Get(), test.physical.Get(), color_space, nullptr, &RunWorker,
+                               nullptr, nullptr, nullptr, gpu->device.Get(), session) == S_OK
+                  && owner.AdoptStreamline() == session.get() && ready.wait_for(5s) == std::future_status::ready,
+              "VFG Streamline adopts the new session on the exact graphics device");
+        for (uint64_t sequence = 1; sequence <= 2; ++sequence) {
+          Upload(gpu, image_template.Get(), Pixels(WIDTH, GENERATED_COLORS[sequence]));
+          gpu->Submit();
+          session->source = {.buffer_generation = 1, .application_attempt = sequence};
+          backend::WindowFrameDx12 frame{.final_color = image_template.Get(), .color_state = D3D12_RESOURCE_STATE_COMMON,
+              .producer_fence = gpu->fence.Get(), .producer_value = gpu->serial, .source_epoch = 1,
+              .source_sequence = sequence, .color_version = sequence, .complete_base = image_template.Get()};
+          backend::WindowReceiptDx12 receipt;
+          owner.Prepare(frame, &receipt);
+          if (sequence == 2) {
+            auto& worker = *model->worker;
+            std::unique_lock lock(worker.mutex);
+            Check(receipt.generation_scheduled && worker.wake.wait_for(lock, 1s, [&] {
+                    return worker.jobs.empty() && worker.active_batch == nullptr;
+                  }), "VFG Streamline completes the model job before the final source");
+          }
+          const auto result = owner.Present(0, 0, &receipt);
+          if (session->error != nullptr) std::rethrow_exception(session->error);
+          Check(result == S_OK && session->calls == sequence && session->phases.size() == sequence - 1,
+                "VFG Streamline delivers the fresh 2x pair on the same device");
+        }
+        ComPtr<ID3D12Fence> tail;
+        Check(gpu->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&tail)) == S_OK
+                  && gpu->queue->Signal(tail.Get(), 1) == S_OK && vfg::WaitForStreamlineRead(tail.Get(), 1) == S_OK,
+              "VFG Streamline proves physical queue completion before final destruction");
+      }
+      Check(exited.wait_for(2s) == std::future_status::ready, "VFG Streamline stops the old generator");
+      return session;
+    };
+    auto old = present_pair(script, gate.Get());
+    Check(old->closes == 0 && gate->GetCompletedValue() == 0, "VFG Streamline keeps a pending provider alive on exit");
+    vfg::Window::TryRetireStreamline(gpu->device.Get());
+    Check(old->closes == 0 && gate->Signal(1) == S_OK, "VFG Streamline cannot close an unfinished external read");
+    vfg::Window::TryRetireStreamline(nullptr);
+    Check(old->closes == 0, "VFG Streamline requires an identified device to retire a completed read");
+    vfg::Window::TryRetireStreamline(gpu->device.Get());
+    vfg::Window::TryRetireStreamline(gpu->device.Get());
+    Check(old->closes == 1, "VFG Streamline reclaims the completed session exactly once");
+    const std::weak_ptr<StreamlineSession> retired = old;
+    old.reset();
+    Check(retired.expired(), "VFG Streamline releases the retired session before same-device recreation");
+
+    const auto replacement = std::make_shared<WorkerScript>();
+    replacement->outputs = script->outputs;
+    replacement->images->inputs = images.inputs;
+    ready = replacement->ready.get_future();
+    exited = replacement->exited.get_future();
+    Check(gpu->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&replacement->images->input_ready)) == S_OK
+              && gpu->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&replacement->images->image_ready)) == S_OK,
+          "VFG Streamline starts a fresh generator timeline on the same device");
+    Check(present_pair(replacement, nullptr)->closes == 1, "VFG Streamline closes the rebuilt idle session normally");
+    return;
+  }
   auto frontend = OpenFrontend(&test, window, color_space);
   Check(ready.wait_for(5s) == std::future_status::ready, "VFG fake generator warmed");
   {
@@ -2116,8 +2275,16 @@ inline void RunPhaseLifecycle(d3d12_test::Gpu* gpu, HWND window, DXGI_FORMAT for
           "VFG publishes the next CUDA input only after the previous graphics reads");
     return;
   }
-  const auto latency = frontend->GetFrameLatencyWaitableObject();
-  Check(latency != nullptr && frontend->SetMaximumFrameLatency(BUFFERS) == S_OK, "VFG real frame capacity");
+  if (test.streamline != nullptr) {
+    DXGI_SWAP_CHAIN_DESC1 application{};
+    Check(frontend->GetDesc1(&application) == S_OK && (application.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) == 0
+              && frontend->GetFrameLatencyWaitableObject() == nullptr
+              && frontend->SetMaximumFrameLatency(BUFFERS) == DXGI_ERROR_INVALID_CALL,
+          "VFG Streamline keeps a private waitable chain out of the non-waitable application contract");
+  }
+  auto* capacity = test.streamline != nullptr ? test.physical.Get() : frontend.Get();
+  const auto latency = capacity->GetFrameLatencyWaitableObject();
+  Check(latency != nullptr && capacity->SetMaximumFrameLatency(BUFFERS) == S_OK, "VFG real frame capacity");
   const std::unique_ptr<void, decltype(&CloseHandle)> latency_handle(latency, &CloseHandle);
   if (late_first_phase || scenario == FixtureCase::GENERATED_RETRY) {
     RunLateFirstPhase(&test, frontend.Get(), scenario, &phases_published);
@@ -2131,19 +2298,11 @@ inline void RunPhaseLifecycle(d3d12_test::Gpu* gpu, HWND window, DXGI_FORMAT for
     RunDoubleBusy(&test, frontend.Get(), latency_handle.get(), &phases_published);
     return;
   }
-  if (scenario != FixtureCase::ORDINARY) {
+  if (scenario != FixtureCase::ORDINARY && test.streamline == nullptr) {
     RunMediaPhases(&test, frontend.Get(), scenario);
     return;
   }
 
-  const auto read_texture = [&](ID3D12Resource* resource) {
-    auto transfer = gpu->CreateTextureTransfer(resource);
-    gpu->Transition(resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    gpu->RecordTextureReadback(resource, transfer);
-    gpu->Transition(resource, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
-    gpu->Submit();
-    return gpu->ReadTexture(transfer);
-  };
   const auto application_buffer = [&](UINT index) {
     ComPtr<ID3D12Resource> buffer, physical;
     Check(frontend->GetBuffer(index, IID_PPV_ARGS(&buffer)) == S_OK
@@ -2181,6 +2340,218 @@ inline void RunPhaseLifecycle(d3d12_test::Gpu* gpu, HWND window, DXGI_FORMAT for
 
   constexpr Pixel BASE_0{17, 51, 129, 255}, BASE_1{193, 31, 61, 255}, BASE_2{47, 103, 177, 255};
   constexpr Pixel GUI_0{30, 220, 73, 255}, GUI_1{209, 46, 64, 255}, GUI_2{172, 98, 24, 255};
+  if (test.streamline != nullptr) {
+    auto& session = *test.streamline;
+    const bool direct_buffers = script->bank_count != 0;
+    const bool two_banks = script->bank_count == 2;
+    const auto output_pixels = [&](const Pixel& scene, const Pixel& gui) {
+      return frame_pixels(WIDTH, scene, direct_buffers ? nullptr : &gui);
+    };
+    const auto submit = [&](const Pixel& scene, const Pixel& gui, HRESULT expected) {
+      const auto pixels = output_pixels(scene, gui);
+      if (direct_buffers) {
+        const auto app = application_buffer(frontend->GetCurrentBackBufferIndex());
+        Upload(gpu, app.Get(), pixels);
+        gpu->Submit();
+      } else {
+        draw_gui(scene, gui);
+      }
+      session.source = identity();
+      const auto index = test.present_count;
+      const auto result = frontend->Present(0, 0);
+      if (session.error != nullptr) std::rethrow_exception(session.error);
+      CheckPresent(test, index, expected, pixels, "VFG Streamline presents the complete physical B exactly once");
+      Check(result == expected && session.calls == index + 1 && test.present_count == session.calls
+                && test.submission_count == session.calls && test.presents[index].flags == 0
+                && (!session.supported || session.base == pixels),
+            "VFG Streamline submits one group per source without a separate generated flip");
+      const auto& read = test.submissions[index].receipt;
+      Check(read.first_read_fence == script->worker->d3d_done.Get() && read.first_read_value != 0
+                && read.first_read_fence->GetCompletedValue() >= read.first_read_value
+                && (index == 0 || read.first_read_value > test.submissions[index - 1].receipt.first_read_value),
+            "VFG Streamline returns the display queue's B read fence to the frontend");
+    };
+    test.source_time = vfg::Clock::now() - 800ms;
+    submit(BASE_0, GUI_0, S_OK);
+    Check(session.phases.empty() && !test.submissions[0].receipt.generation_scheduled,
+          "VFG Streamline seeds history with the first B alone");
+    auto& worker = *script->worker;
+    const auto check_pending_bank = [&](size_t index, size_t source) {
+      ComPtr<ID3D12Fence> progress;
+      Check(gpu->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&progress)) == S_OK
+                && gpu->queue->Signal(progress.Get(), 1) == S_OK && vfg::WaitForStreamlineRead(progress.Get(), 1) == S_OK,
+            "VFG Streamline leaves the physical queue free while the provider holds a direct buffer");
+      std::shared_lock lock(worker.mutex);
+      const auto& bank = script->banks[index];
+      Check(bank && bank->inputs_retired.load() && bank->output_closed.load()
+                && bank->provider_input == session.held_input && !bank->ProviderReadComplete()
+                && bank->last_display_read.load() > test.submissions[source].receipt.first_read_value
+                && images.last_d3d_use.load() == bank->last_display_read.load()
+                && worker.CompletedDisplayReads() >= bank->last_display_read.load() && !worker.CanReuseOutput(*bank),
+            "VFG Streamline protects the bank after the post-B queue tail has retired");
+    };
+    ComPtr<ID3D12Fence> first_input;
+    if (two_banks) {
+      Check(gpu->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&first_input)) == S_OK,
+            "VFG Streamline first direct bank gate");
+      session.held_input = first_input;
+    }
+    const auto unblock_first = [](ID3D12Fence* fence) { fence->Signal(1); };
+    const std::unique_ptr<ID3D12Fence, decltype(unblock_first)> release_first(first_input.Get(), unblock_first);
+    if (partial) {
+      test.phase_before_present = &phases_published;
+    }
+    submit(BASE_1, GUI_1, S_OK);
+    if (partial) {
+      const auto pending = phases_published.get();
+      const auto published = pending->ready_phases.load();
+      Check(!pending->finished.load() && (published & (1u << 1)) != 0 && (published & (1u << 2)) == 0
+                && images.image_ready->GetCompletedValue() == 2 && session.phases.empty()
+                && !test.submissions[1].receipt.generation_scheduled && Status(frontend.Get()).generated_presents == 0,
+            "VFG Streamline drops the whole late 3x group even when I1 and the I2 fence are ready");
+      release();
+      return;
+    }
+    const auto interpolations = test.settings.multiplier - 1;
+    backend::VfgPacingDxgi pacing;
+    UINT size = sizeof(pacing);
+    Check(session.phases.size() == interpolations && test.submissions[1].receipt.generation_scheduled
+              && Status(frontend.Get()).generated_presents == interpolations
+              && frontend->GetPrivateData(backend::NVIDIA_VFG_PACING_DXGI, &size, &pacing) == S_OK
+              && size == sizeof(pacing) && pacing.owner == backend::PacingOwner::STREAMLINE,
+          "VFG Streamline owns pacing and counts only the confirmed 2x or 3x group");
+    for (size_t i = 0; i < session.phases.size(); ++i) {
+      Check(session.phases[i] == output_pixels(GENERATED_COLORS[i], GUI_0),
+            "VFG Streamline supplies each ordered phase with only the applicable previous GUI");
+    }
+    if (live_rate) {
+      const auto switch_rate = [&](uint32_t requested, uint32_t submitted, backend::dlss_mfg::LiveRateStatus expected) {
+        test.settings.multiplier = requested;
+        submit(BASE_2, GUI_2, S_OK);
+        Check(session.phases.empty(), "VFG Streamline seeds a fresh history after a rate change");
+        submit(BASE_0, GUI_0, S_OK);
+        backend::dlss_mfg::LiveRateStatus actual;
+        UINT bytes = sizeof(actual);
+        Check(session.phases.size() == submitted - 1 && session.phases[0] == frame_pixels(WIDTH, GENERATED_COLORS[0], &GUI_2)
+                  && frontend->GetPrivateData(backend::dlss_mfg::LIVE_RATE_DXGI, &bytes, &actual) == S_OK
+                  && bytes == sizeof(actual) && actual == expected && Status(frontend.Get()).multiplier == expected.delivered,
+              "VFG Streamline distinguishes requested, submitted, refused and delivered rates on one live session");
+      };
+      switch_rate(3, 3, {.delivered = 3});
+      switch_rate(2, 2, {.delivered = 2});
+      session.refuse_rate = true;
+      switch_rate(3, 3, {.delivered = 2, .refused = 3});
+      Check(!session.Unavailable() && Status(frontend.Get()).generated_presents == 0,
+            "VFG Streamline declines the new rate without replaying B or losing the previous rate");
+      session.refuse_rate = false;
+      switch_rate(3, 2, {.delivered = 2, .refused = 3});
+      Check(Status(frontend.Get()).generated_presents == 1, "VFG Streamline returns to the prior confirmed multiplier");
+
+      return;
+    }
+    if (two_banks) {
+      check_pending_bank(0, 1);
+      session.buffers = std::span(script->outputs).subspan(1, 1);
+    }
+    // Hold the input after a provider rejection or a busy physical flip. A
+    // bounded helper releases it even if the faulty path waits inside Present.
+    Check(gpu->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&session.held_input)) == S_OK,
+          "VFG Streamline input retirement gate");
+    std::binary_semaphore draining{0}, drained{0};
+    auto retire = std::async(std::launch::async, [&, gate = session.held_input] {
+      const bool waited = draining.try_acquire_for(5s) && !drained.try_acquire_for(30ms);
+      return gate->Signal(1) == S_OK && waited;
+    });
+    test.busy_next_base = fixed_three;
+    session.confirm = fixed_three;
+    submit(BASE_2, GUI_2, fixed_three ? DXGI_ERROR_WAS_STILL_DRAWING : S_OK);
+    Check(session.phases.size() == interpolations && !test.submissions[2].receipt.generation_scheduled
+              && Status(frontend.Get()).generated_presents == interpolations
+              && (!fixed_three || identity() == session.source),
+          "VFG Streamline does not count unconfirmed I or advance a busy B");
+    if (direct_buffers) {
+      check_pending_bank(two_banks ? 1 : 0, 2);
+    }
+    if (two_banks) {
+      Check(session.phases[0] == output_pixels(GENERATED_COLORS[1], GUI_1),
+            "VFG Streamline uses the other direct buffer while the first is held");
+      session.held_input.Reset();
+      session.confirm = true;
+      submit(BASE_0, GUI_0, S_OK);
+      Check(session.phases.empty() && Status(frontend.Get()).generated_presents == 1
+                && !worker.CanReuseOutput(*script->banks[0]) && !worker.CanReuseOutput(*script->banks[1]),
+            "VFG Streamline presents only B while both direct banks are occupied");
+      Check(first_input->Signal(1) == S_OK && worker.CanReuseOutput(*script->banks[0]),
+            "VFG Streamline returns the first direct bank independently");
+      session.buffers = script->outputs;
+      submit(BASE_1, GUI_1, S_OK);
+      Check(session.phases.size() == 1 && session.phases[0] == output_pixels(GENERATED_COLORS[0], GUI_0)
+                && Status(frontend.Get()).generated_presents == 2 && !worker.CanReuseOutput(*script->banks[1]),
+            "VFG Streamline resumes on the freed bank without overwriting the other reader");
+      test.window_owner->BeginResize();
+      backend::WindowStatusDx12 failed;
+      test.window_owner->Query(&failed);
+      Check(static_cast<HRESULT>(failed.sdk_return_code) == DXGI_ERROR_WAIT_TIMEOUT
+                && test.window_owner->EndResize(color_space) == backend::WindowResult::FAILED
+                && !worker.CanReuseOutput(*script->banks[1]),
+            "VFG Streamline cannot release the outstanding bank or reconfigure after a failed drain");
+    }
+    if (fixed_three) {
+      test.settings.enabled = false;
+      session.disabled_retry = true;
+      Check(frontend->Present(0, DXGI_PRESENT_DO_NOT_WAIT) == DXGI_ERROR_WAS_STILL_DRAWING
+                && session.calls == 3 && test.present_count == 3 && identity() == session.source
+                && session.held_input->GetCompletedValue() == 0,
+            "VFG Streamline keeps the busy B without re-entering the proxy on a nonblocking retry");
+      draining.release();
+      const auto result = frontend->Present(0, 0);
+      drained.release();
+      if (session.error != nullptr) std::rethrow_exception(session.error);
+      Check(result == S_OK && retire.get() && session.calls == 4 && test.present_count == 4 && test.preparations == 3
+                && identity().application_attempt == session.source.application_attempt + 1,
+            "VFG Streamline retires a busy group before retrying its original B with interpolation disabled");
+      CheckPresent(test, 3, S_OK, output_pixels(BASE_2, GUI_2), "VFG Streamline preserves B during the retry");
+      Check(!direct_buffers || worker.CanReuseOutput(*script->banks[0]),
+            "VFG Streamline releases the direct output bank after the B retry retires its input");
+      return;
+    }
+    draining.release();
+    test.window_owner->BeginResize();
+    drained.release();
+    backend::WindowStatusDx12 status;
+    test.window_owner->Query(&status);
+    Check(retire.get() && !status.enabled && SUCCEEDED(static_cast<HRESULT>(status.sdk_return_code))
+              && (!two_banks || worker.CanReuseOutput(*script->banks[1])),
+          "VFG Streamline disables output and drains the failed group's input fence before resize");
+    session.held_input.Reset();
+    session.confirm = true;
+    session.supported = false;
+    Check(test.window_owner->EndResize(color_space) == backend::WindowResult::READY,
+          "VFG Streamline keeps B available on an unsupported output");
+    submit(BASE_0, GUI_0, S_OK);
+    session.supported = true;
+    // A one-buffer flip chain fails in DXGI after the owner has drained.
+    // Recovery must recheck support at the actual, unchanged dimensions.
+    const auto before = Status(frontend.Get()).generation;
+    const auto epoch = identity().buffer_generation;
+    DXGI_SWAP_CHAIN_DESC1 retained{};
+    Check(FAILED(frontend->ResizeBuffers(1, RESIZED_WIDTH, HEIGHT, format, 0))
+              && test.physical->GetDesc1(&retained) == S_OK && retained.Width == WIDTH && retained.Height == HEIGHT
+              && Status(frontend.Get()).generation != before && identity().buffer_generation == epoch,
+          "VFG Streamline restores the old output after the physical resize fails");
+    {
+      std::unique_lock lock(worker.mutex);
+      Check(worker.wake.wait_for(lock, 1s, [&] { return worker.images == script->images; }),
+            "VFG Streamline restores the model's original surface");
+    }
+    submit(BASE_1, GUI_1, S_OK);
+    Check(session.phases.empty(), "VFG Streamline resumes with a fresh B at the old dimensions");
+    submit(BASE_2, GUI_2, S_OK);
+    Check(session.phases.size() == 1 && session.phases[0] == output_pixels(GENERATED_COLORS[0], GUI_1)
+              && Status(frontend.Get()).generated_presents == 1,
+          "VFG Streamline resumes interpolation using only the recovered surface's history");
+    return;
+  }
   const auto source_clock = vfg::Clock::now();
   test.source_time = source_clock - 800ms;
   draw_gui(BASE_0, GUI_0);
@@ -2239,7 +2610,7 @@ inline void RunPhaseLifecycle(d3d12_test::Gpu* gpu, HWND window, DXGI_FORMAT for
   Check(frontend->GetCurrentBackBufferIndex() == busy_index
             && test.physical->GetCurrentBackBufferIndex() != busy_index
             && retry_identity == busy_identity
-            && application_buffer(busy_index) == app_1 && read_texture(app_1.Get()) == frame_pixels(WIDTH, BASE_1, &GUI_1),
+            && application_buffer(busy_index) == app_1 && ReadTexture(gpu, app_1.Get()) == frame_pixels(WIDTH, BASE_1, &GUI_1),
         "VFG busy B retains the exact application identity and pixels across I1's flip");
   const auto pending_retry = [&] {
     backend::ApplicationFrameIdentityDxgi pending;
@@ -2316,7 +2687,7 @@ inline void RunPhaseLifecycle(d3d12_test::Gpu* gpu, HWND window, DXGI_FORMAT for
   read_input(batch->previous, BASE_0);
   read_input(batch->current, BASE_1);
   Check(batch->overlay != nullptr && batch->overlay->ui != nullptr
-            && read_texture(batch->overlay->ui.Get()) == frame_pixels(WIDTH, CLEAR_PIXEL, &GUI_0),
+            && ReadTexture(gpu, batch->overlay->ui.Get()) == frame_pixels(WIDTH, CLEAR_PIXEL, &GUI_0),
         "VFG held pair retains the previous real source's GUI");
 
   const auto original_status = Status(frontend.Get());
@@ -2628,6 +2999,13 @@ inline void Run(d3d12_test::Gpu* gpu, HWND window) {
   RunMissingSdk(gpu, window, FORMAT, SDR_SPACE);
   RunPhaseLifecycle(gpu, window, FORMAT, SDR_SPACE);
   RunPhaseLifecycle(gpu, window, HDR10_FORMAT, HDR10_SPACE);
+  RunPhaseLifecycle(gpu, window, FORMAT, SDR_SPACE, FixtureCase::STREAMLINE_2X);
+  RunPhaseLifecycle(gpu, window, HDR10_FORMAT, HDR10_SPACE, FixtureCase::STREAMLINE_3X);
+  RunPhaseLifecycle(gpu, window, FORMAT, SDR_SPACE, FixtureCase::STREAMLINE_DIRECT_2X);
+  RunPhaseLifecycle(gpu, window, HDR10_FORMAT, HDR10_SPACE, FixtureCase::STREAMLINE_DIRECT_3X);
+  RunPhaseLifecycle(gpu, window, FORMAT, SDR_SPACE, FixtureCase::STREAMLINE_RETIRE);
+  RunPhaseLifecycle(gpu, window, FORMAT, SDR_SPACE, FixtureCase::STREAMLINE_PARTIAL);
+  RunPhaseLifecycle(gpu, window, FORMAT, SDR_SPACE, FixtureCase::STREAMLINE_RATE);
   RunMedia(gpu, window);
   RunColdSourceClocks(gpu, window);
   RunPhaseLifecycle(gpu, window, FORMAT, SDR_SPACE, FixtureCase::GENERATED_RETRY);

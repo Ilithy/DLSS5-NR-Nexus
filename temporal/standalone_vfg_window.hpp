@@ -31,6 +31,7 @@
 #include "../brand.h"
 #include "../temporal_fg_api.hpp"
 #include "dev_xefg_stage_timing.hpp"
+#include "dlss_mfg_live_rate.hpp"
 #include "driver_nvapi_meter.hpp"
 #include "fg_ui_composition_dx12.hpp"
 #include "standalone_vfg_display_vrr.hpp"
@@ -42,9 +43,11 @@
 #include "standalone_vfg_playout.hpp"
 #include "vfg_generator_dx12.hpp"
 #include "vfg_scrgb_codec_dx12.hpp"
+#include "xefg_streamline_output.hpp"
 
 namespace renodx::addons::dlss5::temporal_backend::standalone_vfg {
 using Microsoft::WRL::ComPtr;
+namespace sl_output = standalone_xefg::streamline;
 
 inline pacing::exact::Rational ExactMilliseconds(Clock::duration time) {
   return pacing::exact::Rational(time.count(), Clock::period::den) * (Clock::period::num * 1000);
@@ -332,6 +335,13 @@ struct Batch {
   std::atomic_bool base_presented{false};
   std::atomic_bool first_phase_calibration{false};
   std::atomic_uint64_t last_display_read{0};
+  // Published by the physical writer before output_closed. The SL input
+  // fence is independent of the queue tail that protects this group's B.
+  ComPtr<ID3D12Fence> provider_input;
+  uint64_t provider_value = 0;
+  bool ProviderReadComplete() const noexcept {
+    return provider_value == 0 || (provider_input && provider_input->GetCompletedValue() >= provider_value);
+  }
   std::array<PhaseProgress, vfg::MAX_OUTPUT_SLOTS> phases;
   // A ready bit publishes a GPU-readable slot. Cleanup signals and SDK Run
   // receipts do not publish pixels or establish that the endpoints differ.
@@ -499,6 +509,12 @@ struct Worker {
     return display_tail != nullptr ? std::max(completed, display_tail->GetCompletedValue()) : completed;
   }
 
+  bool CanReuseOutput(const Batch& batch) const noexcept {
+    return batch.inputs_retired.load(std::memory_order_acquire) && batch.output_closed.load(std::memory_order_acquire)
+        && CompletedDisplayReads() >= batch.last_display_read.load(std::memory_order_acquire)
+        && batch.ProviderReadComplete();
+  }
+
   void Cancel(Batch& batch) const noexcept {
     if (!batch.cancelled.exchange(true, std::memory_order_acq_rel)
         && !batch.finished.load(std::memory_order_acquire)) SetEvent(input_cancelled.get());
@@ -659,13 +675,32 @@ struct Recording {
   }
 };
 
+// A proxy may have queued work on a private device queue. A timed-out
+// handoff still owns its operands and can be retried by a later resize.
+inline HRESULT WaitForStreamlineRead(ID3D12Fence* fence, uint64_t value, bool nonblocking = false) noexcept {
+  if (value == 0) return S_OK;
+  if (fence == nullptr) return E_INVALIDARG;
+  auto completed = fence->GetCompletedValue();
+  if (completed < value && !nonblocking) {
+    std::unique_ptr<void, decltype(&CloseHandle)> ready(CreateEventW(nullptr, FALSE, FALSE, nullptr), &CloseHandle);
+    if (!ready) return HRESULT_FROM_WIN32(GetLastError());
+    const auto result = fence->SetEventOnCompletion(value, ready.get());
+    if (FAILED(result)) return result;
+    if (WaitForSingleObject(ready.get(), 1000) == WAIT_FAILED) return HRESULT_FROM_WIN32(GetLastError());
+    completed = fence->GetCompletedValue();
+  }
+  if (completed == UINT64_MAX) return DXGI_ERROR_DEVICE_REMOVED;
+  return completed >= value ? S_OK : DXGI_ERROR_WAIT_TIMEOUT;
+}
+
 class RecordingPool {
  public:
   HRESULT Initialize(ID3D12Device* device, ID3D12CommandQueue* queue, ID3D12Fence* display_tail = nullptr) noexcept;
   Recording* Start(bool nonblocking, HRESULT* result, bool async_base = false) noexcept;
   HRESULT Submit(Recording* recording, Clock::time_point deadline = {}) noexcept;
+  HRESULT SealProviderRead(Batch& batch, Images& images) noexcept;
   HRESULT SignalDisplayTail(uint64_t* value) noexcept;
-  HRESULT Drain() noexcept;
+  HRESULT Drain(bool external_reads = false) noexcept;
   void RetireCompleted() noexcept;
   void AbandonInFlight() noexcept;
   ID3D12Fence* Fence() const noexcept { return fence_.Get(); }
@@ -749,6 +784,18 @@ class Window {
 
   [[nodiscard]] Settings OutputSettings() const noexcept {
     auto settings = settings_();
+    if (streamline_) {
+      auto& output = *streamline_;
+      std::scoped_lock lock(output.rate_mutex);
+      const auto selected = output.rate.Select(settings.multiplier, output.startup, output.maximum);
+      settings.multiplier = selected != 0 ? selected : output.startup;
+      settings.enabled = settings.enabled && output.surface_supported && selected != 0 && !output.session->Unavailable();
+      settings.output_fps = 0;
+      settings.prefer_driver_pacing = false;
+      settings.dynamic = {};
+      settings.linked_auto_limit = false;
+      return settings;
+    }
     const auto limit = dynamic_fg::SelectLinkedOutputLimit(settings.dynamic, settings.output_fps,
         (settings.dynamic.enabled && settings.dynamic.target_as_limit ? OutputLinkEvidence() : dynamic_fg::OutputLinkReference{}),
         applied_auto_limit_.load(std::memory_order_acquire));
@@ -766,8 +813,18 @@ class Window {
   HRESULT Initialize(ID3D12CommandQueue* queue, IDXGISwapChain4* chain, DXGI_COLOR_SPACE_TYPE space,
                      const wchar_t* sdk_directory, void (*run_worker)(Worker&) = nullptr,
                      ID3D12CommandQueue* input_queue = nullptr, ID3D12Fence* display_tail = nullptr,
-                     ID3D12CommandQueue* meter_queue = nullptr, ID3D12Device* graphics_context_device = nullptr);
+                     ID3D12CommandQueue* meter_queue = nullptr, ID3D12Device* graphics_context_device = nullptr,
+                     std::shared_ptr<sl_output::Session> session = {});
   ~Window();
+  static void TryRetireStreamline(ID3D12Device* device) noexcept;
+
+  // The factory owns failure cleanup until AsyncWindow has started both
+  // threads. The physical writer then owns SL for the rest of this chain.
+  sl_output::Session* AdoptStreamline() noexcept {
+    if (!streamline_) return nullptr;
+    streamline_->owns_session = true;
+    return streamline_->session.get();
+  }
 
   PreparedModel PrepareModel(const WindowFrameDx12& frame, std::shared_ptr<const SourceTextures> textures,
                              const std::atomic_bool* cancelled = nullptr, ComPtr<IUnknown> clean_borrow = {},
@@ -791,6 +848,7 @@ class Window {
                        bool received_uncapped = false, SourceRun run = {});
   HRESULT Present(UINT sync, UINT flags, WindowReceiptDx12* receipt, bool* base_attempted = nullptr,
                   const Backpressure* backpressure = nullptr) noexcept;
+  bool HasPendingBase() const noexcept { return pending_.has_value(); }
   HRESULT Test(UINT sync, UINT flags) noexcept {
     std::scoped_lock lock(flip_mutex_);
     return chain_->Present(sync, flags);
@@ -814,7 +872,7 @@ class Window {
   enum class ResetScope { OUTPUT, SOURCE };
   void Disable(ResetScope scope = ResetScope::OUTPUT) noexcept;
   void BeginResize() noexcept;
-  WindowResult EndResize(DXGI_COLOR_SPACE_TYPE space) noexcept;
+  WindowResult EndResize(DXGI_COLOR_SPACE_TYPE space) noexcept { return ConfigureSurface(space, false); }
   struct ClosedMode {
     uint32_t multiplier = 0, model = 0;
   };
@@ -939,6 +997,11 @@ class Window {
   void ApplySettings(Settings settings, bool ordered_run = false) noexcept;
   bool ApplyModelSettings(Settings settings, const SourceRun& run = {}) noexcept;
   void PublishStatus() noexcept;
+  void AcceptBase(Pending& pending, WindowReceiptDx12* receipt) noexcept;
+  WindowResult ConfigureSurface(DXGI_COLOR_SPACE_TYPE space, bool initial) noexcept;
+  HRESULT RetireStreamlineInputs() noexcept;
+  HRESULT PresentStreamline(Pending& pending, UINT sync, UINT flags, WindowReceiptDx12* receipt, bool* base_attempted,
+                            const Backpressure* backpressure) noexcept;
   void CloseInterpolation(Pending& pending, InterpolationEnd reason) noexcept;
   void WaitForTarget(Clock::time_point target, const Backpressure* backpressure) noexcept;
   void ObserveBaseReadiness(BaseReadiness* base, Clock::time_point now) noexcept;
@@ -974,7 +1037,7 @@ class Window {
   HRESULT CopyToBackbuffer(ID3D12Resource* texture, D3D12_RESOURCE_STATES state,
                            const SharedImage* image, ID3D12Resource* ui, bool nonblocking,
                            uint32_t* destination_index, uint64_t* last_read,
-                           Clock::time_point deadline = {}) noexcept;
+                           Clock::time_point deadline = {}, ID3D12Resource* staged = nullptr) noexcept;
   HRESULT PresentPhysical(Pending& pending, UINT sync, UINT flags, uint32_t phase,
                           uint32_t buffer_index, uint64_t copy_value,
                           const pacing::playout::SubmitBudget* budget, Clock::time_point budget_target,
@@ -984,6 +1047,36 @@ class Window {
 
   ReadSettings settings_ = nullptr;
   Settings current_settings_;
+  struct StreamlineOutput {
+    std::shared_ptr<sl_output::Session> session;
+    static constexpr size_t PHASES = sl_output::ProviderBatch{}.images.size();
+    std::array<ComPtr<ID3D12Resource>, PHASES> images;
+    ComPtr<ID3D12Fence> input_fence;
+    uint64_t input_value = 0;
+    std::array<std::shared_ptr<Batch>, vfg::OUTPUT_BANK_COUNT> direct_reads;
+    ComPtr<ID3D12Device> retirement_device;
+    bool surface_supported = false, pending_reads = false, display_drained = false, owns_session = false;
+    uint32_t present_id = 0, startup = 0, maximum = 0;
+    mutable std::mutex rate_mutex;
+    mutable dlss_mfg::LiveRate rate;
+    std::optional<dlss_mfg::LiveRateStatus> published_rate;
+    HRESULT WaitForInputs(bool nonblocking) const noexcept {
+      auto result = WaitForStreamlineRead(input_fence.Get(), input_value, nonblocking);
+      for (const auto& read : direct_reads) {
+        if (SUCCEEDED(result) && read) {
+          result = WaitForStreamlineRead(read->provider_input.Get(), read->provider_value, nonblocking);
+        }
+      }
+      return result;
+    }
+    ~StreamlineOutput() {
+      if (owns_session) session->Close();
+    }
+  };
+  // Host reserves one live SL instance. Never run driver shutdown from DLL detach.
+  inline static std::atomic<StreamlineOutput*> retiring_streamline_ = nullptr;
+  // Destroyed after the physical chain and all its recorded views.
+  std::unique_ptr<StreamlineOutput> streamline_;
   ComPtr<IDXGISwapChain4> chain_;
   ComPtr<ID3D12CommandQueue> queue_;
   std::mutex flip_mutex_;
@@ -1304,6 +1397,11 @@ inline void RunGeneratorWorker(Worker& worker) {
     }
     wait_for_fence(images->model_read_done.Get(), images->last_model_use.load(std::memory_order_acquire));
     wait_for_fence(images->input_ready.Get(), registered_input);
+    for (const auto& batch : banks) {
+      if (batch && batch->provider_input && !batch->ProviderReadComplete()) {
+        wait_for_fence(batch->provider_input.Get(), batch->provider_value);
+      }
+    }
     registered_input = 0;
     generator.reset();
     images.reset();
@@ -1312,9 +1410,7 @@ inline void RunGeneratorWorker(Worker& worker) {
   const auto available_bank = [&]() -> std::optional<uint32_t> {
     for (uint32_t index = 0; index < banks.size(); ++index) {
       const auto& previous = banks[index];
-      if (previous == nullptr || (previous->inputs_retired.load(std::memory_order_acquire)
-          && previous->output_closed.load(std::memory_order_acquire)
-          && worker.CompletedDisplayReads() >= previous->last_display_read.load(std::memory_order_acquire))) {
+      if (previous == nullptr || worker.CanReuseOutput(*previous)) {
         return index;
       }
     }
@@ -1591,8 +1687,9 @@ inline HRESULT RecordingPool::Initialize(ID3D12Device* device, ID3D12CommandQueu
 
 inline HRESULT Window::Initialize(ID3D12CommandQueue* queue, IDXGISwapChain4* chain, DXGI_COLOR_SPACE_TYPE space,
                                   const wchar_t* sdk_directory, void (*run_worker)(Worker&),
-                                   ID3D12CommandQueue* input_queue, ID3D12Fence* display_tail,
-                                  ID3D12CommandQueue* meter_queue, ID3D12Device* graphics_context_device) {
+                                  ID3D12CommandQueue* input_queue, ID3D12Fence* display_tail,
+                                  ID3D12CommandQueue* meter_queue, ID3D12Device* graphics_context_device,
+                                  std::shared_ptr<sl_output::Session> session) {
   if (queue == nullptr || chain == nullptr || settings_ == nullptr) return E_INVALIDARG;
   auto worker = std::make_shared<Worker>();
   worker->input_arrived.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
@@ -1631,12 +1728,21 @@ inline HRESULT Window::Initialize(ID3D12CommandQueue* queue, IDXGISwapChain4* ch
   if (sdk_directory != nullptr) worker->sdk_directory = sdk_directory;
   chain_ = chain;
   queue_ = queue;
+  if (session != nullptr) {
+    streamline_ = std::make_unique<StreamlineOutput>();
+    auto& output = *streamline_;
+    output.session = std::move(session);
+    output.startup = settings_().multiplier;
+    const auto maximum = output.session->host.MaximumInterpolations();
+    output.maximum = maximum == 0 ? static_cast<uint32_t>(output.images.size())
+                                 : std::min(maximum, static_cast<uint32_t>(output.images.size()));
+  }
   meter_queue_ = meter_queue;
   timer_.reset(CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
                                       TIMER_MODIFY_STATE | SYNCHRONIZE));
   worker_ = worker;
   chain_->GetHwnd(&hwnd_);
-  if (EndResize(space) != WindowResult::READY) return E_FAIL;
+  if (ConfigureSurface(space, true) != WindowResult::READY) return E_FAIL;
   source_knots_.reserve(pacing::MAX_SLOTS + 1);
   // The caller pins this module before publication. A stalled CUDA stream
   // can retain its private operands after the game has released the HWND.
@@ -1664,10 +1770,33 @@ inline Window::~Window() {
   worker_->Stop();
   BeginResize();
   if (FAILED(static_cast<HRESULT>(counters_.sdk_return_code)) && SUCCEEDED(worker_->device->GetDeviceRemovedReason())) {
-    display_recordings_.AbandonInFlight();
+    if (!streamline_ || !streamline_->display_drained) display_recordings_.AbandonInFlight();
     model_recordings_.AbandonInFlight();
     if (packed_model_recordings_) packed_model_recordings_->AbandonInFlight();
+    if (streamline_ && streamline_->pending_reads) {
+      // Keep the provider's command operands alive. Only a proven queue
+      // tail permits another acquisition to finish draining the SL reads.
+      auto* output = streamline_.release();
+      if (output->display_drained && output->owns_session && worker_->graphics_context_device) {
+        chain_.Reset();
+        output->retirement_device = worker_->graphics_context_device;
+        StreamlineOutput* empty = nullptr;
+        retiring_streamline_.compare_exchange_strong(empty, output);
+      }
+    }
   }
+}
+
+inline void Window::TryRetireStreamline(ID3D12Device* device) noexcept {
+  auto* output = retiring_streamline_.exchange(nullptr);
+  if (!output) return;
+  if (device && output->retirement_device.Get() == device && SUCCEEDED(device->GetDeviceRemovedReason())
+      && SUCCEEDED(output->WaitForInputs(true))) {
+    delete output;
+    return;
+  }
+  StreamlineOutput* empty = nullptr;
+  retiring_streamline_.compare_exchange_strong(empty, output);
 }
 
 inline void RecordingPool::AbandonInFlight() noexcept {
@@ -1753,6 +1882,17 @@ inline HRESULT RecordingPool::Seal() noexcept {
   return seal_error_;
 }
 
+inline HRESULT RecordingPool::SealProviderRead(Batch& batch, Images& images) noexcept {
+  // The proxy reads CUDA's actual output bank. Reserve a queue point newer
+  // than B before the worker can close this batch, including on a busy flip.
+  // AsyncWindow already signals a common display tail after each group.
+  const auto read = ++value_;
+  batch.last_display_read.store(read, std::memory_order_release);
+  images.last_d3d_use.store(read, std::memory_order_release);
+  if (!display_tail_) seal_error_ = queue_->Signal(fence_.Get(), read);
+  return seal_error_;
+}
+
 inline HRESULT RecordingPool::Submit(Recording* recording, Clock::time_point deadline) noexcept {
   const auto close = recording->commands->Close();
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -1808,21 +1948,27 @@ inline HRESULT RecordingPool::SignalDisplayTail(uint64_t* value) noexcept {
   return result;
 }
 
-inline HRESULT RecordingPool::Drain() noexcept {
+inline HRESULT RecordingPool::Drain(bool external_reads) noexcept {
   HRESULT result = S_OK;
   if (display_tail_ != nullptr) {
     const auto completed = display_tail_->GetCompletedValue();
     if (completed == UINT64_MAX) return DXGI_ERROR_DEVICE_REMOVED;
-    if (completed >= value_) {
+    if (completed >= value_ && !external_reads) {
       CommitDisplayTail(value_);
     } else {
       uint64_t value = 0;
       result = SignalDisplayTail(&value);
-      if (SUCCEEDED(result)) result = display_tail_->SetEventOnCompletion(value, nullptr);
+      if (SUCCEEDED(result)) {
+        result = external_reads ? WaitForStreamlineRead(display_tail_.Get(), value)
+                                : display_tail_->SetEventOnCompletion(value, nullptr);
+      }
     }
   } else {
     result = Seal();
-    if (SUCCEEDED(result) && fence_->GetCompletedValue() < value_) {
+    if (SUCCEEDED(result) && external_reads) result = queue_->Signal(fence_.Get(), ++value_);
+    if (SUCCEEDED(result) && external_reads) {
+      result = WaitForStreamlineRead(fence_.Get(), value_);
+    } else if (SUCCEEDED(result) && fence_->GetCompletedValue() < value_) {
       result = fence_->SetEventOnCompletion(value_, nullptr);
     }
   }
@@ -1848,16 +1994,19 @@ inline void RecordingPool::RetireCompleted() noexcept {
 inline HRESULT Window::CopyToBackbuffer(ID3D12Resource* texture, D3D12_RESOURCE_STATES state,
                                         const SharedImage* image, ID3D12Resource* ui, bool nonblocking,
                                         uint32_t* destination_index, uint64_t* last_read,
-                                        Clock::time_point deadline) noexcept {
+                                        Clock::time_point deadline, ID3D12Resource* staged) noexcept {
 #if defined(NR_NEXUS_DEV_CONTROL)
   const bool tracing = xefg_stage_timing::Enabled();
   const auto stamp = [tracing]() -> uint64_t { return tracing ? xefg_stage_timing::Qpc() : 0; };
   const auto entry_qpc = stamp();
 #endif
-  *destination_index = chain_->GetCurrentBackBufferIndex();
-  ComPtr<ID3D12Resource> backbuffer;
-  auto result = chain_->GetBuffer(*destination_index, IID_PPV_ARGS(&backbuffer));
-  if (FAILED(result)) return result;
+  ComPtr<ID3D12Resource> backbuffer = staged;
+  HRESULT result = S_OK;
+  if (staged == nullptr) {
+    *destination_index = chain_->GetCurrentBackBufferIndex();
+    result = chain_->GetBuffer(*destination_index, IID_PPV_ARGS(&backbuffer));
+    if (FAILED(result)) return result;
+  }
 #if defined(NR_NEXUS_DEV_CONTROL)
   const auto buffer_qpc = stamp();
 #endif
@@ -1974,7 +2123,7 @@ inline HRESULT Window::CopyToBackbuffer(ID3D12Resource* texture, D3D12_RESOURCE_
 #endif
   // ExecuteCommandLists can succeed before its fence signal fails. Retain
   // that read and invalidate any previous copy of the physical buffer then too.
-  if (recording->submitted) {
+  if (recording->submitted && staged == nullptr) {
     pending_->copied_to.reset();
     pending_->generated_copy.reset();
     // The copy and the ensuing physical Present are ordered on the same
@@ -2094,6 +2243,19 @@ inline void Window::PublishStatus() noexcept {
   status.multiplier = last_dynamic_multiplier_ != 0 ? last_dynamic_multiplier_ : current_settings_.multiplier;
   status.model = current_settings_.model;
   status.generated_presents = generated_presents_;
+  if (streamline_) {
+    auto& output = *streamline_;
+    dlss_mfg::LiveRateStatus rate;
+    {
+      std::scoped_lock lock(output.rate_mutex);
+      rate = output.rate.status;
+    }
+    if (rate.delivered != 0) status.multiplier = rate.delivered;
+    if (output.published_rate != rate
+        && SUCCEEDED(chain_->SetPrivateData(dlss_mfg::LIVE_RATE_DXGI, sizeof(rate), &rate))) {
+      output.published_rate = rate;
+    }
+  }
 #if defined(NR_NEXUS_DEV_CONTROL)
   status.present_flags = present_flags_;
   status.preparation = preparation_;
@@ -2110,7 +2272,11 @@ inline void Window::PublishStatus() noexcept {
       status.runtime_result = worker_->output_allocation_result;
     }
   }
-  if (current_settings_.enabled && !surface_.SupportsInterpolation()) {
+  if (streamline_ && !streamline_->surface_supported) {
+    status.availability = surface_.IsScRgb() || !surface_.SupportsInterpolation()
+        ? VfgAvailability::UNSUPPORTED_COLOR : VfgAvailability::DISABLED;
+    status.runtime_result = DXGI_ERROR_UNSUPPORTED;
+  } else if (current_settings_.enabled && !surface_.SupportsInterpolation()) {
     status.availability = VfgAvailability::UNSUPPORTED_COLOR;
   }
   if (status_ != status) {
@@ -3347,6 +3513,187 @@ inline HRESULT Window::PresentPhysical(
   return result;
 }
 
+inline void Window::AcceptBase(Pending& pending, WindowReceiptDx12* receipt) noexcept {
+  ++counters_.accepted_app_presents;
+  ++counters_.base_callbacks;
+  ++counters_.backend_sequence;
+  receipt->backend_sequence = counters_.backend_sequence;
+  counters_.last_source_epoch = pending.source.epoch;
+  counters_.last_source_sequence = pending.source.sequence;
+  if (pending.source.epoch != 0) {
+    accepted_base_readiness_[pending.source.sequence % accepted_base_readiness_.size()] = std::move(pending.base_readiness);
+    history_ = pending.source;
+  } else {
+    history_.reset();
+  }
+}
+
+inline HRESULT Window::PresentStreamline(Pending& pending, UINT sync, UINT flags, WindowReceiptDx12* receipt,
+                                         bool* base_attempted, const Backpressure* backpressure) noexcept {
+  auto& output = *streamline_;
+  auto* batch = pending.batch.get();
+  // A blocked SL reader owns only its CUDA bank. Never queue a wait on the
+  // display queue, which must still accept B while both banks are occupied.
+  for (auto& read : output.direct_reads) {
+    if (read && read->ProviderReadComplete()
+        && worker_->CompletedDisplayReads() >= read->last_display_read.load(std::memory_order_acquire)) {
+      read.reset();
+    }
+  }
+  const auto free_read = std::ranges::find_if(output.direct_reads, [](const auto& read) { return !read; });
+  const auto active = [&] {
+    return SUCCEEDED(static_cast<HRESULT>(counters_.sdk_return_code)) && counters_.enabled && current_settings_.enabled
+        && pending.source.epoch != 0 && pending.source.sequence != 0
+        && (backpressure == nullptr || !backpressure->Cancelled())
+        && SamePhysicalSettings(OutputSettings(), current_settings_, pending.run);
+  };
+  const auto cancelled = [&] {
+    return batch->cancelled.load(std::memory_order_acquire) || !active();
+  };
+  std::array<ID3D12Resource*, StreamlineOutput::PHASES> images{};
+  std::array<D3D12_PLACED_SUBRESOURCE_FOOTPRINT, StreamlineOutput::PHASES> footprints{};
+  auto* gui = (batch == nullptr || !batch->overlay ? nullptr
+               : batch->media ? batch->overlay->media_ui.Get() : batch->overlay->ui.Get());
+  const bool packed = gui == nullptr && surface_.format == surface_.GeneratorFormat();
+  // VFG publishes individual CUDA completions. SL accepts exactly one ordered
+  // group. Only GUI composition or conversion needs intermediate textures.
+  // The watchdog bounds a stalled model's hold on B.
+  const auto stage = [&] {
+    if (free_read == output.direct_reads.end() || batch == nullptr || pending.interpolation_closed
+        || !pending.images || !history_ || batch->reference_sequence != history_->sequence
+        || batch->multiplier < vfg::MIN_MULTIPLIER
+        || batch->multiplier - 1 > output.maximum || batch->FirstPhase() != 1
+        || batch->EndPhase() != batch->multiplier || cancelled()) return false;
+    const auto budget = source_period_ > Clock::duration{}
+        ? std::clamp<Clock::duration>(source_period_ * 2, std::chrono::milliseconds(17), std::chrono::milliseconds(67))
+        : std::chrono::milliseconds(33);
+    const auto deadline = Clock::now() + budget;
+    const auto required = (1u << batch->multiplier) - 2u;
+    const bool nonblocking = (flags & DXGI_PRESENT_DO_NOT_WAIT) != 0;
+    for (uint32_t phase = 1; phase < batch->multiplier; ++phase) {
+      for (;;) {
+        const bool finished = batch->finished.load(std::memory_order_acquire);
+        if (cancelled() || (batch->unavailable_phases.load(std::memory_order_acquire) & required) != 0) return false;
+        if ((batch->ready_phases.load(std::memory_order_acquire) & (1u << phase)) != 0) break;
+        const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - Clock::now());
+        if (finished || nonblocking || remaining.count() <= 0
+            || WaitForSingleObject(worker_->output_changed.get(), static_cast<DWORD>(remaining.count())) != WAIT_OBJECT_0) {
+          return false;
+        }
+      }
+      const auto index = phase - 1;
+      const auto ready = batch->ready_values[index];
+      const auto completed = pending.images->image_ready->GetCompletedValue();
+      if (ready == 0 || completed == UINT64_MAX || completed < ready) return false;
+      const auto& source = batch->outputs[index];
+      if (packed) {
+        images[index] = source.buffer.Get();
+        footprints[index] = source.footprint;
+        continue;
+      }
+      // Check as late as possible, when I1 can actually overwrite the
+      // composited textures. A busy texture drops only this optional group.
+      if (index == 0 && output.input_value != 0) {
+        if (!output.input_fence || output.input_fence->GetCompletedValue() < output.input_value) return false;
+        output.input_fence.Reset();
+        output.input_value = 0;
+      }
+      auto& image = output.images[index];
+      if (image == nullptr) {
+        constexpr D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
+        const D3D12_RESOURCE_DESC desc{.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            .Width = surface_.width, .Height = surface_.height, .DepthOrArraySize = 1, .MipLevels = 1,
+            .Format = surface_.format, .SampleDesc = {1, 0}, .Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
+        if (FAILED(worker_->device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&image)))) return false;
+      }
+      uint64_t read = 0;
+      if (CopyToBackbuffer(nullptr, D3D12_RESOURCE_STATE_COMMON, &source, gui, nonblocking,
+                           nullptr, &read, {}, image.Get()) != S_OK) return false;
+      images[index] = image.Get();
+    }
+    return !cancelled();
+  };
+  const bool staged = stage();
+  const bool paced = active();
+  const auto count = staged && paced ? batch->multiplier - 1 : 0u;
+  if (++output.present_id == 0) ++output.present_id;
+  sl_output::Inputs inputs;
+  inputs.frame = {.base = {.texture = pending.base.Get(), .state = pending.base_state},
+                  .source_epoch = pending.source.epoch, .source_sequence = pending.source.sequence,
+                  .color_version = pending.source.color_version, .present_id = output.present_id,
+                  .interpolations = count, .color_space = surface_.space, .enabled = count != 0, .color_only = true};
+  inputs.frame.constants.resetHistory = history_ ? 0u : 1u;
+  if (packed && count != 0) inputs.footprints = std::span(footprints).first(count);
+  sl_output::Submission submission;
+  HRESULT result = S_OK;
+  // Passing no source releases SL's resources. A previous busy or rejected
+  // Present can still have a GPU input read even if it delivered no image.
+  if (!paced && output.pending_reads) {
+    if ((flags & DXGI_PRESENT_DO_NOT_WAIT) != 0
+        && ((output.input_fence && output.input_fence->GetCompletedValue() < output.input_value)
+            || std::ranges::any_of(output.direct_reads, [](const auto& read) { return read != nullptr; }))) {
+      receipt->generation_scheduled = false;
+      return DXGI_ERROR_WAS_STILL_DRAWING;
+    }
+    result = RetireStreamlineInputs();
+    counters_.sdk_return_code = static_cast<uint32_t>(result);
+    if (FAILED(result)) receipt->result = WindowResult::FAILED;
+  }
+  if (SUCCEEDED(result)) {
+    std::scoped_lock lock(flip_mutex_);
+    if (base_attempted != nullptr) *base_attempted = true;
+    result = output.session->Present(chain_.Get(), sync, flags, paced ? &inputs : nullptr,
+                                     std::span(images).first(count), &submission);
+    if (count != 0) output.pending_reads = true;
+  }
+  HRESULT retirement = S_OK;
+  if (packed && count != 0) {
+    batch->provider_input = std::move(submission.host.input_fence);
+    batch->provider_value = submission.host.input_value;
+    *free_read = pending.batch;
+    retirement = display_recordings_.SealProviderRead(*batch, *pending.images);
+    if (FAILED(retirement)) counters_.sdk_return_code = static_cast<uint32_t>(retirement);
+  } else if (count != 0 && submission.host.input_value != 0) {
+    output.input_fence = std::move(submission.host.input_fence);
+    output.input_value = submission.host.input_value;
+  }
+  // Only B is owed after a busy attempt. The provider may already have
+  // recorded all its reads and must never receive those phases a second time.
+  if (count != 0 && result == DXGI_ERROR_WAS_STILL_DRAWING) CloseInterpolation(pending, InterpolationEnd::NO_SLOT);
+  const bool confirmed = result == S_OK && SUCCEEDED(retirement) && count != 0 && submission.interpolated
+      && submission.host.presented == count + 1;
+  {
+    std::scoped_lock lock(output.rate_mutex);
+    if (confirmed) output.rate.status.delivered = count + 1;
+    const auto rejected = output.session->TakeRejectedInterpolations();
+    if (rejected != 0) output.rate.Refuse(rejected + 1);
+  }
+  pacing_owner_ = confirmed ? PacingOwner::STREAMLINE : PacingOwner::UNCONFIRMED;
+  counters_.last_present_result = result;
+  receipt->generation_scheduled = confirmed;
+  if (confirmed) {
+    generated_presents_ += count;
+    counters_.generated_callbacks += count;
+    pending.next_phase = batch->EndPhase();
+    receipt->result = WindowResult::READY;
+  } else if (receipt->result == WindowResult::READY) {
+    receipt->result = WindowResult::WARMING;
+  }
+  if (result != DXGI_ERROR_WAS_STILL_DRAWING) {
+    CloseInterpolation(pending, result == S_OK ? InterpolationEnd::BASE_PRESENTED : InterpolationEnd::BASE_FAILED);
+    if (result == S_OK) {
+      closed_mode_ = confirmed ? ClosedMode{.multiplier = count + 1, .model = batch->model} : ClosedMode{};
+      AcceptBase(pending, receipt);
+    } else {
+      ResetHistory();
+    }
+    pending_.reset();
+  }
+  PublishStatus();
+  return result;
+}
+
 inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt, bool* base_attempted,
                                const Backpressure* backpressure) noexcept {
   namespace playout = pacing::playout;
@@ -3381,6 +3728,21 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     PublishStatus();
     return result;
   };
+  const auto report_base_read = [&] {
+    if (pending.last_read != 0) {
+      receipt->first_read_fence = worker_->d3d_done.Get();
+      receipt->first_read_value = pending.last_read;
+    }
+  };
+  if (streamline_) {
+    ApplySettings(OutputSettings(), pending.run.multiplier != 0);
+    if (pending.copied_to != chain_->GetCurrentBackBufferIndex()) {
+      const auto copied = PrepareBaseCopy(pending, nonblocking);
+      if (copied != S_OK) return base_copy_failed(copied);
+    }
+    report_base_read();
+    return PresentStreamline(pending, sync, flags, receipt, base_attempted, backpressure);
+  }
   if (pacing_sync_ != sync || pacing_tearing_ != allow_tearing
       || (hwnd_ != nullptr && MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST) != monitor_)) {
     pacing_sync_ = sync;
@@ -4488,10 +4850,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     // frozen group. A busy B keeps priority; never wait for a publication.
     if (paired && !cancel_base && !pending.retry_phase
         && (batch->ready_phases.load(std::memory_order_acquire) & ~published) != 0) continue;
-    if (pending.last_read != 0) {
-      receipt->first_read_fence = worker_->d3d_done.Get();
-      receipt->first_read_value = pending.last_read;
-    }
+    report_base_read();
     bool source_deferred = false;
     const auto result = PresentPhysical(pending, sync, flags, 0, current, pending.last_read,
                                          fixed ? nullptr : submit_budget, budget_target,
@@ -4585,18 +4944,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
           RefineSourceToOutput(last_output_submitted_ - pending.source.source_clock, pending.source.sequence, false);
         }
       }
-      ++counters_.accepted_app_presents;
-      ++counters_.base_callbacks;
-      ++counters_.backend_sequence;
-      receipt->backend_sequence = counters_.backend_sequence;
-      counters_.last_source_epoch = pending.source.epoch;
-      counters_.last_source_sequence = pending.source.sequence;
-      if (pending.source.epoch != 0) {
-        accepted_base_readiness_[pending.source.sequence % accepted_base_readiness_.size()] = std::move(pending.base_readiness);
-        history_ = pending.source;
-      } else {
-        history_.reset();
-      }
+      AcceptBase(pending, receipt);
     } else if (result == DXGI_ERROR_WAS_STILL_DRAWING) {
       if (paired && !batch->media && pending.playout && !pending.base_retry_recovery_until
           && pending.playout_source_period > 0.) {
@@ -4628,7 +4976,28 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
   }
 }
 
+inline HRESULT Window::RetireStreamlineInputs() noexcept {
+  // The proxy submits its reads after the final copy. Retire both queues
+  // before SL releases its resources, even on a source-only handoff.
+  auto& output = *streamline_;
+  auto result = display_recordings_.Drain(true);
+  output.display_drained = SUCCEEDED(result);
+  if (output.display_drained) result = output.WaitForInputs(false);
+  if (SUCCEEDED(result)) {
+    output.direct_reads = {};
+    output.input_fence.Reset();
+    output.input_value = 0;
+    output.pending_reads = false;
+  }
+  return result;
+}
+
 inline void Window::Disable(ResetScope scope) noexcept {
+  if (streamline_) {
+    auto result = RetireStreamlineInputs();
+    if (SUCCEEDED(result)) result = streamline_->session->Disable();
+    counters_.sdk_return_code = static_cast<uint32_t>(result);
+  }
   ResetHistory();
   pending_.reset();
   dynamic_delivery_.reset();
@@ -4661,7 +5030,8 @@ inline void Window::Disable(ResetScope scope) noexcept {
 inline void Window::BeginResize() noexcept {
   if (worker_ == nullptr) return;
   Disable();
-  auto result = display_recordings_.Drain();
+  auto result = streamline_ ? static_cast<HRESULT>(counters_.sdk_return_code) : display_recordings_.Drain();
+  if (streamline_ && SUCCEEDED(result)) streamline_->images = {};
   if (SUCCEEDED(result)) {
     std::scoped_lock lock(model_mutex_);
     result = model_recordings_.Drain();
@@ -4676,11 +5046,15 @@ inline void Window::BeginResize() noexcept {
   PublishStatus();
 }
 
-inline WindowResult Window::EndResize(DXGI_COLOR_SPACE_TYPE space) noexcept {
+inline WindowResult Window::ConfigureSurface(DXGI_COLOR_SPACE_TYPE space, bool initial) noexcept {
+  if (streamline_ && FAILED(static_cast<HRESULT>(counters_.sdk_return_code))) return WindowResult::FAILED;
   DXGI_SWAP_CHAIN_DESC1 desc{};
   const auto result = chain_->GetDesc1(&desc);
   counters_.sdk_return_code = static_cast<uint32_t>(result);
   if (FAILED(result)) return WindowResult::FAILED;
+  // Creation validated the original proxy. Resizes can independently change
+  // the color space or fall below DLSS-G's minimum surface dimensions.
+  if (streamline_) streamline_->surface_supported = initial || streamline_->session->Supports(desc, space, 1);
   surface_ = {.width = desc.Width, .height = desc.Height, .format = desc.Format, .space = space, .alpha = desc.AlphaMode};
   ApplySettings(OutputSettings());
   ResetDisplayClock();

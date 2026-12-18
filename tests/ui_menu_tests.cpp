@@ -497,10 +497,11 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
             "explicit AMD uses its Fine and Original defaults when only the estimator was saved");
       {
         namespace panel = ui::independent_fg_panel;
-        check(panel::kDlssMfgModelDisplayOrder == std::array{1u, 0u}
+        check(panel::kDlssMfgModelDisplayOrder == std::array{1u, 0u, 2u}
                   && std::string_view(panel::kDlssMfgModels[0]) == "DLSS-G"
-                  && std::string_view(panel::kDlssMfgModels[1]) == "XeSS-FG",
-              "put XeSS-FG first without renumbering the two stored model IDs");
+                  && std::string_view(panel::kDlssMfgModels[1]) == "XeSS-FG"
+                  && std::string_view(panel::kDlssMfgModels[2]) == "NVIDIA VFG",
+              "append VFG without changing the first model or the two stored model IDs");
         for (uint32_t saved_engine = 0; saved_engine <= 3; ++saved_engine) {
           const auto config = section + "UiTheme=cyber_neon\nNRIndependentFGBackend="
               + std::to_string(saved_engine) + "\nNRDLSSMFGModel=0\n";
@@ -519,6 +520,31 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
               "DLSS MFG preserves the saved XeSS-FG multiplier at startup");
       }
       std::puts("PASS DLSS MFG engine, model and multiplier load independently");
+      {
+        namespace panel = ui::independent_fg_panel;
+        const auto config = section + "UiTheme=cyber_neon\nNRIndependentFG=1\nNRIndependentFGBackend=3\n"
+            "NRDLSSMFGModel=2\nNRDLSSMFGMultiplier=5\nNRIndependentVFGMultiplier=7\nNRIndependentVFGModel=2\n"
+            "NRIndependentVFGDynamic=1\nNRIndependentVFGPreferDriverPacing=1\n";
+        load_theme_case(config.c_str(), ui::ThemeId::CYBER_NEON);
+        const auto installed = runtime::dlss_mfg_startup.load();
+        check(installed.model == panel::kDlssMfgVfgModel && installed.multiplier == 5u
+                  && runtime::UsesVfgGenerator(runtime::kDlssMfgEngine) && runtime::RequestedIndependentFgEnabled()
+                  && runtime::IndependentFgEnabledForEngine(runtime::kDlssMfgEngine)
+                  && !runtime::TemporalGuideEstimationEnabled() && !runtime::EffectiveIndependentFgEnabled()
+                  && !runtime::ExternalIndependentFgGuideFeedEnabled(),
+              "the DLSS MFG VFG model takes Nexus color without enabling guide estimation");
+        runtime::kSetDlssMfgMultiplier.Commit(6.f);
+        runtime::kSetDlssMfgModel.Commit(1.f);
+        check(!runtime::RequestedIndependentFgEnabled() && runtime::IndependentFgEnabledForEngine(runtime::kDlssMfgEngine)
+                  && runtime::kSetDlssMfgMultiplier.Get() == 6.f && vfg_multiplier.Get() == 7.f && vfg_model.Get() == 2.f
+                  && runtime::kSetIndependentVfgDynamic.Get() == 1.f && runtime::kSetVfgPreferDriver.Get() == 1.f,
+              "a pending model edit keeps the installed generator active and preserves standalone pacing choices");
+        load_theme_case((config + "NRTemporalGuideEstimation=1\n").c_str(), ui::ThemeId::CYBER_NEON);
+        check(runtime::TemporalGuideEstimationEnabled() && !runtime::ExternalIndependentFgGuideFeedEnabled()
+                  && !runtime::vk::VulkanFgRequested(),
+              "estimation for another feature cannot enable Vulkan or external guide feed for DLSS MFG VFG");
+        std::puts("PASS DLSS MFG VFG model preserves standalone settings");
+      }
       const auto old_choices = section + "UiTheme=cyber_neon\nNRIndependentFGBackend=0\nNRMotionEstimator=0\n"
           "NRAmdAnalysisDetail=0\nNRAmdAnalysisSize=0\nNRNvofPreset=1\n";
       load_theme_case(old_choices.c_str(), ui::ThemeId::CYBER_NEON);
@@ -572,14 +598,15 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
         const auto captured = runtime::preset_ui::Capture(presets::Scope::FULL, runtime::preset_ui::Json::object());
         check(captured.settings.value(runtime::kSetFgInput.key, 0u) == 4u
                   && captured.settings.value(engine.key, 0u) == 3u
-                  && captured.settings.value(runtime::kSetDlssMfgModel.key, 0u) == 1u
+                  && captured.settings.value(runtime::kSetDlssMfgModel.key, 0u) == 2u
                   && captured.settings.value(runtime::kSetDlssMfgMultiplier.key, 0u) == 6u
                   && captured.settings.value(vfg_multiplier.key, 0u) == kVfgTestMaxMultiplier
                   && captured.settings.value(vfg_model.key, 0u) == 2u && runtime::kSetXeFGInterpolations.Get() == 1.f,
-              "the XeSS-FG model preserves the 6x request without changing the other engines");
+              "the VFG model preserves the DLSS MFG 6x request without changing the other engines");
         load_theme_case((section + "UiTheme=cyber_neon\nNRIndependentFGBackend=2.5\n"
-                          "NRIndependentVFGMultiplier=1\nNRIndependentVFGModel=3\n").c_str(), ui::ThemeId::CYBER_NEON);
-        check(engine.Get() == 3.f && vfg_multiplier.Get() == 2.f && vfg_model.Get() == 1.f,
+                          "NRIndependentVFGMultiplier=1\nNRIndependentVFGModel=3\nNRDLSSMFGModel=3\n").c_str(), ui::ThemeId::CYBER_NEON);
+        check(engine.Get() == 3.f && vfg_multiplier.Get() == 2.f && vfg_model.Get() == 1.f
+                  && runtime::dlss_mfg_startup.load().model == 1u && !runtime::UsesVfgGenerator(runtime::kDlssMfgEngine),
               "invalid saved engine, VFG multiplier and model values fall back to their defaults");
         const auto& driver = runtime::kSetVfgPreferDriver;
         const auto driver_index = runtime::IndependentTemporalParameterIndex(driver.key);
@@ -790,8 +817,13 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
         check(panel::SupportsInput(Source::NEXUS, true, panel::Engine::AMD_FSR, 0)
                   && panel::SupportsInput(Source::NEXUS, false, panel::Engine::AMD_FSR, 0),
               "AMD FSR remains available with Nexus FG");
+        check(panel::SupportsInput(Source::NEXUS, true, panel::Engine::NVIDIA_DLSS_MFG, 0, panel::kDlssMfgVfgModel)
+                  && panel::SupportsInput(Source::NEXUS, false, panel::Engine::NVIDIA_DLSS_MFG, 0, panel::kDlssMfgVfgModel),
+              "DLSS MFG VFG accepts Nexus FG color without a game SDK on DX11 and DX12");
         for (const auto source : {Source::DLSS_G, Source::FSR_FG, Source::FSR_30_FG, Source::XESS_FG}) {
           check(panel::SupportsInput(source, true, panel::Engine::NVIDIA_DLSS_MFG, UINT32_MAX)
+                    && panel::SupportsInput(source, true, panel::Engine::NVIDIA_DLSS_MFG, UINT32_MAX, 0u)
+                    && !panel::SupportsInput(source, true, panel::Engine::NVIDIA_DLSS_MFG, UINT32_MAX, panel::kDlssMfgVfgModel)
                     && !panel::SupportsInput(source, true, panel::Engine::NVIDIA_DLSS_MFG, 0)
                     && !panel::SupportsInput(source, false, panel::Engine::NVIDIA_DLSS_MFG, UINT32_MAX)
                     && panel::SupportsInput(source, true, panel::Engine::INTEL_XEFG, UINT32_MAX)

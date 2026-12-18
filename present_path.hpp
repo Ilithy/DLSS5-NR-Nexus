@@ -3431,6 +3431,10 @@ inline void CaptureAdaptivePresentSource(ID3D12GraphicsCommandList* list,
   present_source_lists[capture - present_guide_sets].store(native_list, std::memory_order_release);
 }
 
+inline bool UsesVfgGenerator(std::optional<ui::independent_fg_panel::Engine> engine) {
+  return engine && UsesVfgGenerator(static_cast<uint32_t>(*engine));
+}
+
 // The Direct3D 11 capture: the bridge's evaluate hook (Ngx11Evaluate) calls
 // it under runtime_mutex after the game's real evaluate.  Same contract and
 // sets as CapturePresentGuides.  The clones live on the game's native device
@@ -3504,7 +3508,7 @@ inline bool CapturePresentGuides11(
     if (!owner || !identified_sr) return false;
     // A pending engine change does not change the installed window. VFG
     // consumes only color; DLAA can still read an exact backbuffer capture.
-    if (fg_owner && stream->second.temporal_fg_ui.installed_engine == ui::independent_fg_panel::Engine::NVIDIA_VFG
+    if (fg_owner && UsesVfgGenerator(stream->second.temporal_fg_ui.installed_engine)
         && (!dlaa || ordered_output)) return false;
     if (require_camera) {
       if (!standalone || owner != output_framerate::MatchNativeSwapchain(frontend)) return false;
@@ -8826,7 +8830,7 @@ inline void RunPresentPath(
     stream.temporal_game_reset |= target.temporal_reset;
     target.temporal_fg_consumer = (stream.temporal_fg_owner || stream.temporal_provider_consumer)
         && EffectiveIndependentFgEnabled()
-        && stream.temporal_fg_ui.installed_engine != ui::independent_fg_panel::Engine::NVIDIA_VFG;
+        && !UsesVfgGenerator(stream.temporal_fg_ui.installed_engine);
     target.temporal_xefg_camera = target.temporal_fg_consumer && stream.temporal_frontend != 0
         && stream.temporal_frontend == standalone_xefg_frontend.load(std::memory_order_acquire)
         && !stream.temporal_media_source.associated;

@@ -434,7 +434,7 @@ foreach ($item in $Suite) {
         $arguments += "/I$ShaderIncludeDirectory"
         $link = @('d3d12.lib','dxgi.lib')
     }
-    if ($item -in @('standalone-vfg','standalone-depth-dx11','host-gui-dx12','temporal-submission')) {
+    if ($item -in @('standalone-vfg','standalone-xefg','standalone-depth-dx11','host-gui-dx12','temporal-submission')) {
         $link += @('d3dcompiler.lib','user32.lib')
     }
     if ($item -eq 'standalone-vfg') {
@@ -449,13 +449,12 @@ foreach ($item in $Suite) {
     }
     if ($item -eq 'host-gui-dx12') { $arguments += "/I$ShaderIncludeDirectory" }
     if ($item -eq 'lastgasp') { $arguments += "/I$HostRoot/external/json/include" }
-    if ($item -eq 'standalone-xefg') {
+    if ($item -in @('standalone-xefg','standalone-vfg')) {
         $intelSdkRoot = if ($NativeXeFgSdkRoot) { $NativeXeFgSdkRoot } else { Join-Path $SourceRoot '.local/temporal/intel-xess-v3.0.2' }
         if (-not (Test-Path -LiteralPath (Join-Path $intelSdkRoot 'inc/xess_fg/xefg_swapchain_d3d12.h'))) {
-            throw 'standalone-xefg requires the pinned Intel XeSS public headers; prepare temporal dependencies first.'
+            throw "$item requires the pinned Intel XeSS public headers; prepare temporal dependencies first."
         }
         $arguments += @("/I$intelSdkRoot/inc", "/I$HostRoot/external/DLSS/include")
-        $link += @('user32.lib','d3dcompiler.lib')
     }
     if ($item -eq 'temporal-media') {
         $link += @('mf.lib','mfplat.lib','mfreadwrite.lib','mfuuid.lib','ole32.lib','user32.lib')

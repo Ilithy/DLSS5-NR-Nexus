@@ -13,9 +13,12 @@
 #include <cstring>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <utility>
 
+#include "../arg_plausibility.hpp"
 #include "fg_ui_composition_dx12.hpp"
+#include "xefg_streamline_color_tags.hpp"
 
 namespace renodx::addons::dlss5::temporal_backend::standalone_xefg::streamline {
 
@@ -27,6 +30,9 @@ struct ProviderBatch {
   std::array<ID3D12Resource*, 5> images{};
   D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COPY_SOURCE;
   bool reset = false;
+  // When supplied, images are already packed CUDA output buffers. The
+  // footprint metadata stays live through End; GPU reads retire separately.
+  std::span<const D3D12_PLACED_SUBRESOURCE_FOOTPRINT> footprints{};
 };
 
 struct ProviderReceipt {
@@ -99,7 +105,8 @@ class Provider {
   // can record the corresponding Evaluate on its own DLSS-G worker thread.
   bool Begin(const ProviderBatch& batch) noexcept {
     if (device_ == nullptr || recording_ != nullptr || batch.sequence == 0
-        || batch.interpolations > batch.images.size()) return false;
+        || batch.interpolations > batch.images.size()
+        || (!batch.footprints.empty() && (native_inference_ || batch.footprints.size() != batch.interpolations))) return false;
     if (!batch.reset && !native_inference_) {
       for (uint32_t i = 0; i < batch.interpolations; ++i) {
         if (!SameDevice(batch.images[i])) return false;
@@ -213,7 +220,30 @@ class Provider {
     return TryEvaluate(list, handle, parameters, slot, [] { return NVSDK_NGX_Result_FAIL_InvalidParameter; });
   }
 
+  // This also runs during NR teardown, when the normal hook validation is
+  // suspended. Only inspect a foreign call while a private tag lease exists.
+  static std::optional<NVSDK_NGX_Result> Unbound(ID3D12GraphicsCommandList* list,
+      const NVSDK_NGX_Parameter* parameters, size_t command_vtable_bytes) noexcept {
+    if (parameters && ColorOnlyTags::RejectUnbound([&](auto* motion, auto* depth) {
+          if (ClassifyComArgument(list, command_vtable_bytes) == ArgPlausibility::kImplausible) return false;
+          // NVSDK_NGX_Parameter has eight Set and eight Get overloads.
+          if (ClassifyComArgument(parameters, 16 * sizeof(void*)) == ArgPlausibility::kImplausible) return false;
+          return Resource(parameters, NVSDK_NGX_DLSSG_Parameter_MVecs) == motion
+              || Resource(parameters, NVSDK_NGX_DLSSG_Parameter_Depth) == depth;
+        })) {
+      return NVSDK_NGX_Result_FAIL_InvalidParameter;
+    }
+    return std::nullopt;
+  }
+
  private:
+  static ID3D12Resource* Resource(const NVSDK_NGX_Parameter* parameters, const char* key) noexcept {
+    ID3D12Resource* texture = nullptr;
+    if (NVSDK_NGX_SUCCEED(parameters->Get(key, &texture)) && texture != nullptr) return texture;
+    void* pointer = nullptr;
+    return NVSDK_NGX_SUCCEED(parameters->Get(key, &pointer)) ? static_cast<ID3D12Resource*>(pointer) : nullptr;
+  }
+
   NVSDK_NGX_Result Record(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Parameter* parameters,
                           std::optional<NVSDK_NGX_Result> native) noexcept {
     auto& receipt = receipt_;
@@ -229,12 +259,6 @@ class Provider {
       int signed_value = 0;
       if (NVSDK_NGX_SUCCEED(parameters->Get(key, &signed_value))) return static_cast<uint32_t>(signed_value);
       return missing;
-    };
-    const auto resource = [parameters](const char* key) -> ID3D12Resource* {
-      ID3D12Resource* texture = nullptr;
-      if (NVSDK_NGX_SUCCEED(parameters->Get(key, &texture)) && texture != nullptr) return texture;
-      void* pointer = nullptr;
-      return NVSDK_NGX_SUCCEED(parameters->Get(key, &pointer)) ? static_cast<ID3D12Resource*>(pointer) : nullptr;
     };
 
     const auto& batch = batch_;
@@ -262,16 +286,16 @@ class Provider {
       }
       return *native;
     }
-    auto* const base = resource(NVSDK_NGX_DLSSG_Parameter_Backbuffer);
-    auto* const output = resource(NVSDK_NGX_DLSSG_Parameter_OutputInterpolated);
-    auto* const real = resource(NVSDK_NGX_DLSSG_Parameter_OutputReal);
-    auto* const disable = resource(NVSDK_NGX_DLSSG_Parameter_OutputDisableInterpolation);
+    auto* const base = Resource(parameters, NVSDK_NGX_DLSSG_Parameter_Backbuffer);
+    auto* const output = Resource(parameters, NVSDK_NGX_DLSSG_Parameter_OutputInterpolated);
+    auto* const real = Resource(parameters, NVSDK_NGX_DLSSG_Parameter_OutputReal);
+    auto* const disable = Resource(parameters, NVSDK_NGX_DLSSG_Parameter_OutputDisableInterpolation);
     auto* const image = (disabled ? base : batch.images[index - 1]);
     if (base == nullptr || output == nullptr || output == image || output == base || output == real
         || (!disabled && (image == real || image == base))) return reject();
 
     // Nexus owns a full-window swap chain. An unexpected cropped request
-    // cannot use full-frame XeFG output without modifying the other pixels.
+    // cannot use full-frame output without modifying the other pixels.
     const auto desc = base->GetDesc();
     const auto family = fg_ui_composition::FormatFamily(desc.Format);
     const auto full_image = [&](ID3D12Resource* texture) {
@@ -286,9 +310,27 @@ class Provider {
       return number(x) == 0 && number(y) == 0
              && ((width == 0 && height == 0) || (width == desc.Width && height == desc.Height));
     };
+    const auto* packed = !disabled && !batch.footprints.empty() ? &batch.footprints[index - 1] : nullptr;
+    const auto valid_generated = [&] {
+      if (disabled) return true;
+      if (packed == nullptr) return full_image(image);
+      const auto buffer = image->GetDesc();
+      const auto& layout = packed->Footprint;
+      // Only the 32-bit display formats can come straight from VFG. A
+      // scRGB output first needs the color conversion on the writer's queue.
+      if (buffer.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || packed->Offset > buffer.Width
+          || packed->Offset % D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT != 0
+          || layout.Width != desc.Width || layout.Height != desc.Height || layout.Depth != 1
+          || (layout.Format != DXGI_FORMAT_R8G8B8A8_UNORM && layout.Format != DXGI_FORMAT_B8G8R8A8_UNORM
+              && layout.Format != DXGI_FORMAT_R10G10B10A2_UNORM)
+          || fg_ui_composition::FormatFamily(layout.Format) != family) return false;
+      const auto row_bytes = desc.Width * 4;
+      return layout.RowPitch >= row_bytes && layout.RowPitch % D3D12_TEXTURE_DATA_PITCH_ALIGNMENT == 0
+          && uint64_t{layout.RowPitch} * (layout.Height - 1) + row_bytes <= buffer.Width - packed->Offset;
+    };
     const bool copy_real = real != nullptr && real != base;
     if (family == DXGI_FORMAT_UNKNOWN || !full_image(base) || !full_image(output)
-        || (!disabled && !full_image(image)) || (copy_real && !full_image(real))
+        || !valid_generated() || (copy_real && !full_image(real))
         || !full_rect(NVSDK_NGX_DLSSG_Parameter_InputBackbufferSubrectBaseX,
                      NVSDK_NGX_DLSSG_Parameter_InputBackbufferSubrectBaseY,
                      NVSDK_NGX_DLSSG_Parameter_InputBackbufferSubrectWidth,
@@ -304,6 +346,11 @@ class Provider {
     if (disable != nullptr) {
       const auto buffer = disable->GetDesc();
       if (buffer.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || buffer.Width < sizeof(uint32_t)) return reject();
+      if (!batch.footprints.empty()) {
+        for (uint32_t i = 0; i < batch.interpolations; ++i) {
+          if (disable == batch.images[i]) return reject();
+        }
+      }
     }
 
     std::array<D3D12_RESOURCE_BARRIER, 4> barriers{};
@@ -328,7 +375,15 @@ class Provider {
       transition(real, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
     }
     list->ResourceBarrier(used, barriers.data());
-    list->CopyResource(output, image);
+    if (packed != nullptr) {
+      const D3D12_TEXTURE_COPY_LOCATION source{.pResource = image, .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                                                .PlacedFootprint = *packed};
+      const D3D12_TEXTURE_COPY_LOCATION target{.pResource = output, .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                                .SubresourceIndex = 0};
+      list->CopyTextureRegion(&target, 0, 0, 0, &source, nullptr);
+    } else {
+      list->CopyResource(output, image);
+    }
     if (copy_real) {
       list->CopyResource(real, base);
       ++receipt.base_copies;

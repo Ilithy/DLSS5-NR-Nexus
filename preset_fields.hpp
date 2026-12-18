@@ -148,7 +148,7 @@ inline const std::vector<FieldRule>& FieldRules() {
       {.key = "NRIndependentFG", .label = "Independent frame generation", .group = "Hook", .minimum = 0, .maximum = ui::independent_fg_panel::kNativeFgRequest, .category = FieldRule::COMPATIBILITY},
       {.key = fg::input::kKey, .label = "FG input", .group = "Frame generation", .minimum = 0, .maximum = fg::input::kLastSource, .category = FieldRule::COMPATIBILITY},
       {.key = "NRIndependentFGBackend", .label = "Independent FG engine", .group = "Frame generation", .minimum = 0, .maximum = static_cast<uint32_t>(ui::independent_fg_panel::Engine::NVIDIA_DLSS_MFG), .category = FieldRule::COMPATIBILITY},
-      {.key = ui::independent_fg_panel::kDlssMfgModelKey, .label = "NVIDIA DLSS MFG model", .group = "Frame generation", .minimum = 0, .maximum = 1, .category = FieldRule::COMPATIBILITY},
+      {.key = ui::independent_fg_panel::kDlssMfgModelKey, .label = "NVIDIA DLSS MFG model", .group = "Frame generation", .minimum = 0, .maximum = ui::independent_fg_panel::kDlssMfgVfgModel, .category = FieldRule::COMPATIBILITY},
       {.key = ui::independent_fg_panel::kDlssMfgMultiplierKey, .label = "NVIDIA DLSS MFG multiplier", .group = "Frame generation", .minimum = 2, .maximum = 6, .category = FieldRule::COMPATIBILITY},
       {.key = "NRTemporalGuideEstimation", .label = "Optical flow estimation", .group = "Motion estimation", .minimum = 0, .maximum = 1, .category = FieldRule::EXCLUDED},
       {.key = "NRNativeDlaa", .label = "DLAA (Estimated Motion)", .group = "Quality", .minimum = 0, .maximum = 1, .category = FieldRule::QUALITY},

@@ -191,7 +191,14 @@ struct Fixture : handoff::Fixture {
     first_interpolation_thread = 0;
     const UINT first_output = presented.load();
     const UINT prior_source = accepted_app_submissions;
-    if (PresentSource() != S_OK || accepted_app_submissions != prior_source + 1) return false;
+    auto result = PresentSource();
+    if (result == DXGI_ERROR_WAS_STILL_DRAWING && (source_flags & DXGI_PRESENT_DO_NOT_WAIT) != 0) {
+      if (!handoff::Await([&] {
+            result = PresentSource();
+            return result != DXGI_ERROR_WAS_STILL_DRAWING;
+          })) return false;
+    }
+    if (result != S_OK || accepted_app_submissions != prior_source + 1) return false;
     const auto diagnostics = adapter::QueryDiagnostics(managed);
     const UINT interpolations = (scheduled_interpolation ? diagnostics.settings.applied_interpolations : 0);
     const UINT expected = first_output + interpolations + 1;

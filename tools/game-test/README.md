@@ -91,6 +91,30 @@
 `scene.json` 记录档位、存档散列和窗口身份，`capture-review/` 保留导航实拍，可沿用 `camera_sweep.py`。
 已在 Steam DX11 实机验证墙内二档自动进场、采集、退出和存档复核。
 
+## NVIDIA Alt+R PC 延迟取证
+
+只读 Alt+R 的采集脚本应在已放行的采集轮次调用
+`nvidia_pc_latency.capture(run, window, "alt-r-observed-0", spec=target.get("pc_latency_roi"))`，
+不用全画幅截图接口。`phase` 可用 `initial`、`toggled` 或 `observed`；显示或切换 NVIDIA
+叠加层仍由原用例处理。4K 横向布局的默认物理像素区域为 `[2420,28,3070,70]`（650×42）。
+其它布局在本轮目标提供物理客户区尺寸、DPI 和左／上／右／下坐标，例如
+`{"pc_latency_roi":{"client_size":[3840,2160],"dpi":96,"box":[2420,28,3070,70]}}`。
+所选区域应包含完整标签、数值、单位；中文界面显示短标签「延迟」时，也保留相邻的 NVIDIA FG OVR。
+尺寸或指定 DPI 对不上时，只写明原因的回执，不截图。
+
+每样本只保留 `capture-review/alt-r-*.png` 的原尺寸无损小图和配对 JSON（运行 ID、QPC 起止、
+实际窗口与采集区域、图像哈希）。优先直接拷贝区域；回退至 Pillow 时也只在内存裁剪。
+运行结束后按公共采集流程复核和结案。NR 画质、游戏场景等原有全图证据照常采集。
+
+需要读数时，复用 [WinRT OCR](build-ocr.ps1) 生成的本地工具：
+
+```powershell
+python -B tools/game-test/nvidia_pc_latency.py <运行目录> --ocr <本地 OCR.exe>
+```
+
+输出按阶段给出可读样本数、PC 延迟中位数及每份回执；找不到有效标签或单位、显示 N/A、布局不符时留空。
+这是 NVIDIA 叠加层的「PC 延迟」，和 ETW 按输入／扫屏重建的 PCL 分开记录。
+
 ## 通用大转镜采集
 
 《女鬼桥》DX11 和 DX12 的 `continue` 均须在同一窗口确认实际 API 与存档检查点。已进入自带验收脚本核准的世界场景时，可直接用 `-CaptureScript tools/game-test/camera_sweep.py`。例如：

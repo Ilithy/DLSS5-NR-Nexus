@@ -306,17 +306,21 @@ def grant_foreground_permission(pid):
         foreground_hwnd=int(foreground or 0), foreground_pid=foreground_pid.value,
         foreground_thread=foreground_thread, requested_pid=pid)
 
-def capture(window, destination, *, activate=True):
-    if activate:
-        ensure_foreground(window)
-    else:
-        require_foreground(window, 'capture')
+def client_screen_rect(window):
     rect, point = W.RECT(), W.POINT()
     if not u.GetClientRect(window['hwnd'], C.byref(rect)) or not u.ClientToScreen(window['hwnd'], C.byref(point)):
         raise _window_failure(window, C.WinError(C.get_last_error()))
     if rect.right < 64 or rect.bottom < 64:
         raise RuntimeError('Target window is minimized or too small')
-    img = ImageGrab.grab(bbox=(point.x, point.y, point.x + rect.right, point.y + rect.bottom), all_screens=True)
+    return point.x, point.y, point.x + rect.right, point.y + rect.bottom
+
+
+def capture(window, destination, *, activate=True):
+    if activate:
+        ensure_foreground(window)
+    else:
+        require_foreground(window, 'capture')
+    img = ImageGrab.grab(bbox=client_screen_rect(window), all_screens=True)
     if not window_alive(window) or u.GetForegroundWindow() != window['hwnd']:
         raise _window_failure(window, RuntimeError('Target identity or foreground changed during capture'))
     img.save(destination)

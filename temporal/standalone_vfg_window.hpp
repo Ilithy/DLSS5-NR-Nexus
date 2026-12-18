@@ -379,6 +379,50 @@ struct Batch {
   }
 };
 
+inline constexpr auto STREAMLINE_PHASE_WAIT_MAX = std::chrono::milliseconds(67);
+
+// Only a final CUDA submission already in flight at the original deadline
+// can finish the group. At 2x that phase is also the first one.
+inline Clock::time_point StreamlinePhaseDeadline(const Batch& batch, uint32_t phase,
+                                                  Clock::time_point start, Clock::time_point deadline) noexcept {
+  if (batch.multiplier < vfg::MIN_MULTIPLIER || batch.multiplier > vfg::MAX_MULTIPLIER
+      || phase != batch.multiplier - 1 || batch.FirstPhase() != 1 || batch.EndPhase() != batch.multiplier
+      || batch.cancelled.load(std::memory_order_acquire) || batch.finished.load(std::memory_order_acquire)
+      || batch.output_closed.load(std::memory_order_acquire)) return deadline;
+  const auto prior = (1u << phase) - 2u;
+  if ((batch.ready_phases.load(std::memory_order_acquire) & prior) != prior
+      || (batch.unavailable_phases.load(std::memory_order_acquire) & (prior | (1u << phase))) != 0) return deadline;
+  const auto submitted = batch.phases[phase - 1].entered[static_cast<size_t>(ModelStage::CUDA)].load(std::memory_order_acquire);
+  if (submitted == Clock::time_point{} || submitted > deadline) return deadline;
+  return std::min(deadline + std::chrono::milliseconds(1), start + STREAMLINE_PHASE_WAIT_MAX);
+}
+
+inline bool WaitForStreamlinePhase(const Batch& batch, uint32_t phase, Clock::time_point start, Clock::time_point deadline,
+                                   bool nonblocking, auto&& cancelled, auto&& now, auto&& wait) noexcept {
+  const auto required = (1u << batch.multiplier) - 2u;
+  auto limit = deadline;
+  bool checked_tail = false;
+  for (;;) {
+    const bool finished = batch.finished.load(std::memory_order_acquire);
+    if (cancelled() || batch.cancelled.load(std::memory_order_acquire) || batch.output_closed.load(std::memory_order_acquire)
+        || (batch.unavailable_phases.load(std::memory_order_acquire) & required) != 0) return false;
+    if ((batch.ready_phases.load(std::memory_order_acquire) & (1u << phase)) != 0) return true;
+    if (finished || nonblocking) return false;
+    const auto at = now();
+    if (at >= limit) {
+      if (checked_tail) return false;
+      checked_tail = true;
+      limit = StreamlinePhaseDeadline(batch, phase, start, deadline);
+      // Finish could have published the last bit while checking eligibility.
+      continue;
+    }
+    // An event can be unrelated and a timeout can race publication.
+    // Both require another observation against the same absolute target.
+    const auto result = wait(at, limit);
+    if (result != WAIT_OBJECT_0 && result != WAIT_TIMEOUT) return false;
+  }
+}
+
 struct Images {
   std::array<SharedImage, vfg::INPUT_SLOT_COUNT> inputs;
   ComPtr<ID3D12Fence> input_ready, image_ready, model_read_done;
@@ -3571,6 +3615,7 @@ inline HRESULT Window::PresentStreamline(Pending& pending, UINT sync, UINT flags
   // VFG publishes individual CUDA completions. SL accepts exactly one ordered
   // group. Only GUI composition or conversion needs intermediate textures.
   // The watchdog bounds a stalled model's hold on B.
+  bool blocking_wait_failed = false;
   const auto stage = [&] {
     if (free_read == output.direct_reads.end() || batch == nullptr || pending.interpolation_closed
         || !pending.images || !history_ || batch->reference_sequence != history_->sequence
@@ -3578,21 +3623,36 @@ inline HRESULT Window::PresentStreamline(Pending& pending, UINT sync, UINT flags
         || batch->multiplier - 1 > output.maximum || batch->FirstPhase() != 1
         || batch->EndPhase() != batch->multiplier || cancelled()) return false;
     const auto budget = source_period_ > Clock::duration{}
-        ? std::clamp<Clock::duration>(source_period_ * 2, std::chrono::milliseconds(17), std::chrono::milliseconds(67))
+        ? std::clamp<Clock::duration>(source_period_ * 2, std::chrono::milliseconds(17), STREAMLINE_PHASE_WAIT_MAX)
         : std::chrono::milliseconds(33);
-    const auto deadline = Clock::now() + budget;
-    const auto required = (1u << batch->multiplier) - 2u;
+    const auto start = Clock::now();
+    const auto deadline = start + budget;
+    const auto wait = [&](Clock::time_point at, Clock::time_point limit) noexcept -> DWORD {
+      auto* changed = worker_->output_changed.get();
+      const auto remaining = limit - at;
+      const auto whole = std::chrono::floor<std::chrono::milliseconds>(remaining).count();
+      if (whole > 0) return WaitForSingleObject(changed, static_cast<DWORD>(whole));
+      // Do not round a fractional remainder up on every wake. The writer's
+      // high-resolution timer also leaves CUDA free to wake us immediately.
+      LARGE_INTEGER due{};
+      due.QuadPart = -std::max<int64_t>(1, std::chrono::duration_cast<std::chrono::nanoseconds>(remaining).count() / 100);
+      if (!timer_ || !SetWaitableTimer(timer_.get(), &due, 0, nullptr, nullptr, FALSE)) {
+        // Keep the coarse fallback only inside the original wait and hard cap.
+        const auto observed = Clock::now();
+        if (observed >= limit) return WAIT_TIMEOUT;
+        if (observed >= deadline || observed + std::chrono::milliseconds(1) > start + STREAMLINE_PHASE_WAIT_MAX) return WAIT_FAILED;
+        return WaitForSingleObject(changed, 1);
+      }
+      const HANDLE events[]{changed, timer_.get()};
+      const auto result = WaitForMultipleObjects(2, events, FALSE, 1);
+      return result == WAIT_OBJECT_0 + 1 ? WAIT_TIMEOUT : result;
+    };
     const bool nonblocking = (flags & DXGI_PRESENT_DO_NOT_WAIT) != 0;
     for (uint32_t phase = 1; phase < batch->multiplier; ++phase) {
-      for (;;) {
-        const bool finished = batch->finished.load(std::memory_order_acquire);
-        if (cancelled() || (batch->unavailable_phases.load(std::memory_order_acquire) & required) != 0) return false;
-        if ((batch->ready_phases.load(std::memory_order_acquire) & (1u << phase)) != 0) break;
-        const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - Clock::now());
-        if (finished || nonblocking || remaining.count() <= 0
-            || WaitForSingleObject(worker_->output_changed.get(), static_cast<DWORD>(remaining.count())) != WAIT_OBJECT_0) {
-          return false;
-        }
+      if (!WaitForStreamlinePhase(*batch, phase, start, deadline, nonblocking,
+                                  [&] { return !active(); }, Clock::now, wait)) {
+        blocking_wait_failed = !nonblocking;
+        return false;
       }
       const auto index = phase - 1;
       const auto ready = batch->ready_values[index];
@@ -3671,9 +3731,11 @@ inline HRESULT Window::PresentStreamline(Pending& pending, UINT sync, UINT flags
     output.input_fence = std::move(submission.host.input_fence);
     output.input_value = submission.host.input_value;
   }
-  // Only B is owed after a busy attempt. The provider may already have
-  // recorded all its reads and must never receive those phases a second time.
-  if (count != 0 && result == DXGI_ERROR_WAS_STILL_DRAWING) CloseInterpolation(pending, InterpolationEnd::NO_SLOT);
+  // Busy owes only B after provider submission or a failed blocking wait.
+  // Never replay recorded reads or restart the watchdog on a retry.
+  if (result == DXGI_ERROR_WAS_STILL_DRAWING && (count != 0 || blocking_wait_failed)) {
+    CloseInterpolation(pending, InterpolationEnd::NO_SLOT);
+  }
   const bool confirmed = result == S_OK && SUCCEEDED(retirement) && count != 0 && submission.interpolated
       && submission.host.presented == count + 1;
   {

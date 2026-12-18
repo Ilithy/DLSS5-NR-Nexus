@@ -97,6 +97,70 @@ inline void RunGamePacing() {
         "VFG rejects a refresh between preparation and the actual DXGI Present call");
 }
 
+inline void RunStreamlinePhaseWait() {
+  constexpr vfg::Clock::time_point start{1s};
+  constexpr auto deadline = start + 33ms;
+  vfg::Batch pair{.multiplier = 2};
+  pair.phases[0].Enter(vfg::ModelStage::CUDA, start);
+  Check(vfg::StreamlinePhaseDeadline(pair, 1, start, start + 17ms) == start + 18ms
+            && vfg::StreamlinePhaseDeadline(pair, 1, start, start + 66500us) == start + 67ms
+            && vfg::StreamlinePhaseDeadline(pair, 1, start, start + 67ms) == start + 67ms,
+        "VFG Streamline limits the last phase to one extra millisecond inside the original watchdog");
+
+  vfg::Batch batch{.multiplier = 3};
+  batch.phases[0].Enter(vfg::ModelStage::CUDA, start);
+  auto& tail = batch.phases[1];
+  tail.Enter(vfg::ModelStage::SUBMITTING, start);
+  batch.ready_phases.store(1u << 1);
+
+  // Advance by the requested interval. Fail a third wait even if a
+  // regression turns the fixed deadline into a rolling one.
+  auto now = start;
+  unsigned calls = 0;
+  bool cancelled = false;
+  const auto expire = [&](vfg::Clock::time_point at, vfg::Clock::time_point limit) -> DWORD {
+    if (++calls > 2 || at != now || limit <= at) return WAIT_FAILED;
+    now = limit;
+    return WAIT_TIMEOUT;
+  };
+  const auto run = [&](bool nonblocking, auto&& wait) {
+    now = start;
+    calls = 0;
+    return vfg::WaitForStreamlinePhase(batch, 2, start, deadline, nonblocking,
+                                       [&] { return cancelled; }, [&] { return now; }, wait);
+  };
+  Check(!run(false, expire) && calls == 1 && now == deadline, "VFG Streamline extended an unsubmitted last phase");
+  tail.Enter(vfg::ModelStage::CUDA, deadline + 1us);
+  Check(!run(false, expire) && calls == 1 && now == deadline, "VFG Streamline granted time to a late CUDA submission");
+  tail.Enter(vfg::ModelStage::CUDA, deadline);
+  Check(!run(true, expire) && calls == 0, "VFG Streamline blocked a DO_NOT_WAIT group on CUDA");
+  Check(!run(false, expire) && calls == 2 && now == deadline + 1ms,
+        "VFG Streamline must recheck a submitted last phase once without renewing its deadline");
+  const auto publish = [&](auto at, auto limit) {
+    const auto result = expire(at, limit);
+    if (calls == 2) {
+      batch.ready_phases.fetch_or(1u << 2);
+      batch.finished.store(true);
+    }
+    return result;
+  };
+  Check(run(false, publish) && calls == 2 && now == deadline + 1ms,
+        "VFG Streamline lost a final publication racing the timeout");
+  batch.ready_phases.store(1u << 1);
+  batch.finished.store(false);
+  const auto cancel = [&](auto at, auto limit) {
+    cancelled = true;
+    batch.ready_phases.fetch_or(1u << 2);
+    return expire(at, limit);
+  };
+  Check(!run(false, cancel) && calls == 1 && now == deadline,
+        "VFG Streamline ignored cancellation racing the last publication");
+  batch.ready_phases.store(0);
+  Check(vfg::StreamlinePhaseDeadline(batch, 1, start, deadline) == deadline
+            && vfg::StreamlinePhaseDeadline(batch, 2, start, deadline) == deadline,
+        "VFG Streamline cannot extend a nonterminal phase or an incomplete prefix");
+}
+
 inline void RunWorkerPairResults() {
   using backend::VfgAvailability;
   using backend::vfg::Error;
@@ -1712,7 +1776,7 @@ inline void Upload(d3d12_test::Gpu* gpu, ID3D12Resource* resource, const std::ve
 enum class FixtureCase { ORDINARY, MEDIA_CAPTION, MEDIA_EMPTY, MEDIA_FULL_COLOR, LATE_FIRST_PHASE, GENERATED_RETRY,
                          NONBLOCKING, DBL_BUSY, ORDERED_INPUT, QUEUED_INPUT, FINISHED_INPUT_PENDING,
                          LATE_FIRST_PHASE_PROJECTED_CLOCK, STREAMLINE_2X, STREAMLINE_3X, STREAMLINE_PARTIAL, STREAMLINE_RATE,
-                         STREAMLINE_DIRECT_2X, STREAMLINE_DIRECT_3X, STREAMLINE_RETIRE };
+                         STREAMLINE_PARTIAL_BUSY, STREAMLINE_DIRECT_2X, STREAMLINE_DIRECT_3X, STREAMLINE_RETIRE };
 
 inline void SubmitBase(Case* test, IDXGISwapChain4* frontend, const std::vector<uint8_t>& pixels, UINT flags = 0,
                        HRESULT expected = S_OK) {
@@ -2067,7 +2131,8 @@ inline void RunPhaseLifecycle(d3d12_test::Gpu* gpu, HWND window, DXGI_FORMAT for
   Check(images.compositor_ready, "VFG real GUI compositor");
 
   Case test{.gpu = gpu, .format = format, .fake_worker = true};
-  const bool partial = scenario == FixtureCase::STREAMLINE_PARTIAL;
+  const bool partial_busy = scenario == FixtureCase::STREAMLINE_PARTIAL_BUSY;
+  const bool partial = scenario == FixtureCase::STREAMLINE_PARTIAL || partial_busy;
   const bool live_rate = scenario == FixtureCase::STREAMLINE_RATE;
   const bool fixed_two = scenario == FixtureCase::STREAMLINE_2X || scenario == FixtureCase::STREAMLINE_DIRECT_2X;
   const bool fixed_three = scenario == FixtureCase::STREAMLINE_3X || scenario == FixtureCase::STREAMLINE_DIRECT_3X;
@@ -2415,8 +2480,9 @@ inline void RunPhaseLifecycle(d3d12_test::Gpu* gpu, HWND window, DXGI_FORMAT for
     const std::unique_ptr<ID3D12Fence, decltype(unblock_first)> release_first(first_input.Get(), unblock_first);
     if (partial) {
       test.phase_before_present = &phases_published;
+      test.busy_next_base = partial_busy;
     }
-    submit(BASE_1, GUI_1, S_OK);
+    submit(BASE_1, GUI_1, partial_busy ? DXGI_ERROR_WAS_STILL_DRAWING : S_OK);
     if (partial) {
       const auto pending = phases_published.get();
       const auto published = pending->ready_phases.load();
@@ -2424,6 +2490,16 @@ inline void RunPhaseLifecycle(d3d12_test::Gpu* gpu, HWND window, DXGI_FORMAT for
                 && images.image_ready->GetCompletedValue() == 2 && session.phases.empty()
                 && !test.submissions[1].receipt.generation_scheduled && Status(frontend.Get()).generated_presents == 0,
             "VFG Streamline drops the whole late 3x group even when I1 and the I2 fence are ready");
+      if (partial_busy) {
+        Check(pending->output_closed.load() && identity() == session.source,
+              "VFG Streamline closes an expired group even when its B is busy");
+        const auto result = frontend->Present(0, 0);
+        if (session.error != nullptr) std::rethrow_exception(session.error);
+        Check(result == S_OK && session.phases.empty() && session.calls == 3 && test.preparations == 2
+                  && test.present_count == 3 && Status(frontend.Get()).generated_presents == 0,
+              "VFG Streamline retries only the original B after the group timed out");
+        CheckPresent(test, 2, S_OK, output_pixels(BASE_1, GUI_1), "VFG Streamline preserves B on the timeout retry");
+      }
       release();
       return;
     }
@@ -3020,6 +3096,7 @@ inline void Run(d3d12_test::Gpu* gpu, HWND window) {
   RunPhaseLifecycle(gpu, window, HDR10_FORMAT, HDR10_SPACE, FixtureCase::STREAMLINE_DIRECT_3X);
   RunPhaseLifecycle(gpu, window, FORMAT, SDR_SPACE, FixtureCase::STREAMLINE_RETIRE);
   RunPhaseLifecycle(gpu, window, FORMAT, SDR_SPACE, FixtureCase::STREAMLINE_PARTIAL);
+  RunPhaseLifecycle(gpu, window, FORMAT, SDR_SPACE, FixtureCase::STREAMLINE_PARTIAL_BUSY);
   RunPhaseLifecycle(gpu, window, FORMAT, SDR_SPACE, FixtureCase::STREAMLINE_RATE);
   RunMedia(gpu, window);
   RunColdSourceClocks(gpu, window);

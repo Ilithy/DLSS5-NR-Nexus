@@ -81,6 +81,7 @@ struct Session {
   bool source_rendered = false;
   bool invalid = false;
   uint64_t frame_id = 0;
+  uint64_t history_epoch = 0;
   output_framerate::OutputIdentity group_output;
   const void* base_identity = nullptr;
 };
@@ -324,7 +325,7 @@ struct ScopedPhaseCpuTiming {
 
 inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Handle* handle,
     const NVSDK_NGX_Parameter* parameters, const NativePreFgBindings& prepared,
-    const void* source_identity, const output_framerate::OutputIdentity& owner) {
+    const void* source_identity, const output_framerate::OutputIdentity& owner, uint64_t history_epoch) {
   if (!active || !owner || !list || !handle || !parameters) return {};
   auto found = sessions.find(handle);
   uint32_t count = 1, phase = 1;
@@ -562,8 +563,11 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
     s.expected=1;
     s.total=count;
     s.base_identity=base_identity;
-    const bool continuing_output = s.group_output == owner;
+    // The SDK need not Evaluate while Off. The first B after resuming must
+    // seed the pair even if the game kept the feature and frame numbers.
+    const bool continuing_output = s.group_output == owner && s.history_epoch == history_epoch;
     s.group_output=owner;
+    s.history_epoch=history_epoch;
     const bool sequence = !frame_id || !s.frame_id || frame_id == s.frame_id + 1;
     s.skip_generation=reset || !s.source_rendered || !enable || !s.paired || !sequence || !continuing_output;
     s.frame_id = frame_id;

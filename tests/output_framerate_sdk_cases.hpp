@@ -56,6 +56,12 @@ inline void Run() {
     Check(fg::native_options::GameMfgAppliedMultiplier(output) == 4
               && !rate::NativeViewportOutput(untagged_view) && rate::NativeBindingGeneration(output) == binding,
           "the game writer accepts 4x without binding an untagged viewport to NR");
+    const auto initial = fg::native_options::ReadGameMfgAppliedOptions(output);
+    Check(initial && initial->history_epoch != 0, "accepted game options have an output history epoch");
+    native_adapter::UpdateGameMfgBeforePresent(proxy.Get(), 0);
+    const auto steady = fg::native_options::ReadGameMfgAppliedOptions(output);
+    Check(steady && steady->history_epoch == initial->history_epoch,
+          "steady game Presents keep the previous real guide pair valid");
     requested_game_multiplier = 0;
     native_adapter::UpdateGameMfgBeforePresent(proxy.Get(), 0);
     Check(fg::native_options::GameMfgAppliedMultiplier(output) == 0
@@ -63,6 +69,10 @@ inline void Run() {
           "the game writer accepts Off without invalidating an unrelated NR tag lifetime");
     requested_game_multiplier = 4;
     native_adapter::UpdateGameMfgBeforePresent(proxy.Get(), 0);
+    const auto resumed = fg::native_options::ReadGameMfgAppliedOptions(output);
+    Check(resumed && resumed->multiplier == 4 && resumed->history_epoch != initial->history_epoch
+              && rate::NativeBindingGeneration(output) == binding,
+          "resuming on one output without Evaluate retires the old game XeSS pair, not the NR binding");
     const auto device_identity = reinterpret_cast<uintptr_t>(device.Get());
     Check(fg::native_options::UniqueControlledGameMfgOutput(device_identity) == output,
           "the worker can use the current controlled output without a backbuffer tag");

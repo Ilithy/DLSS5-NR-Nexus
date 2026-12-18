@@ -64,14 +64,32 @@ struct GameMfgViewport {
   sl::DLSSGOptions requested;
   output_framerate::OutputIdentity output;
   uint32_t forwarded_mode = 0, forwarded_frames = 0;
+  uint64_t history_epoch = 0;
   std::optional<uint32_t> controlled;
   bool submitted = false;
 };
 struct GameMfgOptions {
   std::shared_mutex mutex;
   std::unordered_map<uint32_t, GameMfgViewport> viewports;
+  uint64_t next_history_epoch = 0;
 };
 static GameMfgOptions game_mfg_options;
+
+// Called under the options lock, only after the original SDK accepts the options.
+inline void SaveAppliedGameMfgOptions(GameMfgViewport& saved, const output_framerate::OutputIdentity& output,
+                                      std::optional<uint32_t> controlled, const sl::DLSSGOptions& forwarded) {
+  const auto mode = static_cast<uint32_t>(forwarded.mode);
+  const auto off = static_cast<uint32_t>(sl::DLSSGMode::eOff);
+  if (!saved.submitted || saved.output != output || saved.controlled.has_value() != controlled.has_value()
+      || (saved.forwarded_mode == off) != (mode == off)) {
+    saved.history_epoch = ++game_mfg_options.next_history_epoch;
+  }
+  saved.output = output;
+  saved.controlled = controlled;
+  saved.forwarded_mode = mode;
+  saved.forwarded_frames = forwarded.numFramesToGenerate;
+  saved.submitted = true;
+}
 static std::atomic_bool stopped{false};
 static std::atomic_bool decisions_ready{false};
 static std::atomic_uint64_t native_create_generation{0};
@@ -637,11 +655,8 @@ static sl::Result HookedSetOptions(const sl::ViewportHandle& viewport, const sl:
   if (cacheable && result == sl::Result::eOk) {
     auto& saved = game_mfg_options.viewports[view];
     std::memcpy(&saved.requested, &options, bytes);
-    saved.output = (native_output != 0 ? controlled_output : output_framerate::OutputIdentity{});
-    saved.controlled = (forwarded != &options ? requested : std::nullopt);
-    saved.forwarded_mode = static_cast<uint32_t>(forwarded->mode);
-    saved.forwarded_frames = forwarded->numFramesToGenerate;
-    saved.submitted = true;
+    SaveAppliedGameMfgOptions(saved, native_output != 0 ? controlled_output : output_framerate::OutputIdentity{},
+                              forwarded != &options ? requested : std::nullopt, *forwarded);
   } else if (cache.owns_lock()) {
     game_mfg_options.viewports.erase(view);
   }
@@ -704,11 +719,7 @@ inline void UpdateGameMfgBeforePresent(IDXGISwapChain* swapchain, UINT flags) no
     if (saved.output == output && saved.controlled == desired && saved.submitted) return;
     applied = ControlledGameMfgOptions(saved.requested, *desired);
     if (state.real(sl::ViewportHandle(selected_view), applied) != sl::Result::eOk) return;
-    saved.output = output;
-    saved.controlled = desired;
-    saved.forwarded_mode = static_cast<uint32_t>(applied.mode);
-    saved.forwarded_frames = applied.numFramesToGenerate;
-    saved.submitted = true;
+    SaveAppliedGameMfgOptions(saved, output, desired, applied);
   }
   // The game's Present proves which swapchain may receive options, not
   // which resources its viewport tagged. Use the saved control association
@@ -776,7 +787,12 @@ inline void ConfigureGameMfg(GameMfgMultiplier control) noexcept {
   internal::game_mfg_multiplier.store(control, std::memory_order_release);
 }
 
-inline std::optional<uint32_t> GameMfgAppliedMultiplier(const output_framerate::OutputIdentity& output) {
+struct AppliedGameMfgOptions {
+  uint32_t multiplier;
+  uint64_t history_epoch;
+};
+
+inline std::optional<AppliedGameMfgOptions> ReadGameMfgAppliedOptions(const output_framerate::OutputIdentity& output) {
   if (!output_framerate::IsCurrentOutput(output)) return std::nullopt;
   const auto view = output_framerate::NativeViewport(output);
   std::shared_lock lock(internal::game_mfg_options.mutex);
@@ -786,7 +802,15 @@ inline std::optional<uint32_t> GameMfgAppliedMultiplier(const output_framerate::
   }));
   if (entry == viewports.end() || entry->second.output != output || !entry->second.controlled) return std::nullopt;
   const auto& saved = entry->second;
-  return (saved.forwarded_mode == static_cast<uint32_t>(sl::DLSSGMode::eOff) ? 0u : saved.forwarded_frames + 1);
+  return AppliedGameMfgOptions{
+    .multiplier = (saved.forwarded_mode == static_cast<uint32_t>(sl::DLSSGMode::eOff) ? 0u : saved.forwarded_frames + 1),
+    .history_epoch = saved.history_epoch,
+  };
+}
+
+inline std::optional<uint32_t> GameMfgAppliedMultiplier(const output_framerate::OutputIdentity& output) {
+  const auto applied = ReadGameMfgAppliedOptions(output);
+  return applied ? std::optional(applied->multiplier) : std::nullopt;
 }
 
 inline std::optional<output_framerate::OutputIdentity> ChangedOutput() noexcept {

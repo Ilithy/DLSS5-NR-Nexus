@@ -4917,7 +4917,7 @@ inline std::optional<NVSDK_NGX_Result> TryNativeGameXeFG(ID3D12GraphicsCommandLi
     if (previous != native_game_xefg::sessions.end()) {
       const auto& group = *previous->second;
       if (!group.bypass && group.expected > 1 && group.expected <= group.total) {
-        return native_game_xefg::Evaluate(list,handle,parameters,prepared,source_identity,group.group_output);
+        return native_game_xefg::Evaluate(list,handle,parameters,prepared,source_identity,group.group_output,group.history_epoch);
       }
       return {};
     }
@@ -4946,12 +4946,12 @@ inline std::optional<NVSDK_NGX_Result> TryNativeGameXeFG(ID3D12GraphicsCommandLi
     native_game_xefg::ExplainAdmission("unbound game DLSS-G feature and backbuffer");
     return {};
   }
-  const auto applied = fg::native_options::GameMfgAppliedMultiplier(output);
-  if (applied.value_or(0) < 2 || !InstallCommandListStateHooks(list)) {
+  const auto applied = fg::native_options::ReadGameMfgAppliedOptions(output);
+  if (!applied || applied->multiplier < 2 || !InstallCommandListStateHooks(list)) {
     native_game_xefg::ExplainAdmission("original game options did not authorize generation or list tracking is unavailable");
     return {};
   }
-  return native_game_xefg::Evaluate(list,handle,parameters,prepared,source_identity,output);
+  return native_game_xefg::Evaluate(list,handle,parameters,prepared,source_identity,output,applied->history_epoch);
 }
 
 // Transfer the final base edit while the unmodified B is still available.

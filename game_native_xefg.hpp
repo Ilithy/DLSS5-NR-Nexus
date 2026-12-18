@@ -439,17 +439,18 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
   const auto failed = [] { return std::optional<NVSDK_NGX_Result>(NVSDK_NGX_Result_FAIL_InvalidParameter); };
   if (phase != 1 && s.bypass) return {};
   ComPtr<ID3D12Device> caller_device;
-  if (FAILED(list->GetDevice(IID_PPV_ARGS(&caller_device)))
-      || renodx::utils::directx::NativeIdentity(s.device.Get()) != renodx::utils::directx::NativeIdentity(caller_device.Get())
-      || (owner && owner.device != reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(caller_device.Get())))) {
+  const auto caller_identity = SUCCEEDED(list->GetDevice(IID_PPV_ARGS(&caller_device)))
+      ? renodx::utils::directx::NativeIdentity(caller_device.Get()) : nullptr;
+  const auto device_identity = reinterpret_cast<uintptr_t>(caller_identity);
+  if (caller_identity == nullptr || renodx::utils::directx::NativeIdentity(s.device.Get()) != caller_identity
+      || (owner && owner.device != device_identity)) {
     ExplainAdmission("NGX command list device does not own the admitted game output");
     if (phase == 1) { s.bypass = true; s.paired = false; return {}; }
     return failed();
   }
   if (phase == 1) {
     const auto capacity_owner = (owner ? owner : prepared.observed_output);
-    const auto device = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(caller_device.Get()));
-    if (capacity_owner && capacity_owner != s.capacity_output && capacity_owner.device == device) {
+    if (capacity_owner && capacity_owner != s.capacity_output && capacity_owner.device == device_identity) {
       if (const auto native = output_framerate::NativeSwapchain(capacity_owner)) {
         ComPtr<IDXGISwapChain> swapchain;
         DXGI_SWAP_CHAIN_DESC desc{};

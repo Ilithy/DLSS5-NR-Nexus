@@ -176,7 +176,7 @@ struct Fixture : handoff::Fixture {
       app_marker.Paint(graphics_device.Get(), color.Get(), marker_rtv->GetCPUDescriptorHandleForHeapStart(), app_sources + 1);
       if (const auto hr = app_marker.Submit(application_queue.Get()); FAILED(hr)) return hr;
     }
-    return frontend->Present(0, 0);
+    return frontend->Present(0, source_flags);
   }
 
   bool DrainAt(UINT expected) {
@@ -248,6 +248,7 @@ struct Fixture : handoff::Fixture {
   std::atomic_uint32_t latency_reads{0};
   std::atomic_bool physical_capacity_known{true};
   UINT queue_capacity = 3;
+  UINT source_flags = 0;
   uint32_t reject_interpolations = 0;
   std::atomic_uint32_t rate_rejections{0};
   bool expect_software_cold = false;
@@ -306,6 +307,18 @@ bool Run(const Check& check) {
   check(valid && higher.Select({"6x NVIDIA", 5, PacingMode::NVIDIA_DRIVER, PacingOwner::UNCONFIRMED})
             && higher.Select({"6x Preferred", 5, PacingMode::DRIVER_PREFERRED, PacingOwner::INTEL_SDK}),
         "strict NVIDIA 6x reports its missing output capability; preferred 6x uses Intel on the same writer");
+  Fixture live;
+  live.live_multiplier = true;
+  live.queue_capacity = sdk::MAX_OUTPUT_INTERPOLATIONS + 1;
+  const bool loaded = live.Initialize(LEGACY, handoff::OldCallbacks::CONFIGURED_GROUP, sdk::MAX_OUTPUT_INTERPOLATIONS)
+      && live.Select(LEGACY) && live.Select(five) && live.managed->window->UsesNativeOutput();
+  live.source_flags = DXGI_PRESENT_DO_NOT_WAIT;
+  const bool changed = loaded && live.Select(six) && live.Select(LEGACY) && live.Select(five);
+  check(changed && adapter::QueryDiagnostics(live.managed).delivered_multiplier == 5,
+        "continuous DO_NOT_WAIT presents can leave native output, adopt the higher rate, and return on one chain");
+  if (changed) {
+    std::puts("PASS independent XeFG native receiver nonblocking live rate evidence=WARP+MOCK");
+  }
   return directed_passed;
 }
 

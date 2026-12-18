@@ -721,7 +721,7 @@
         {
           "suite": "standalone-xefg", "name": "test", "log": "test", "existingTrace": true,
           "receipt": "^Standalone XeFG owner contracts: [1-9][0-9]* checks, 0 failures$",
-          "scenarios": ["owner-submit-retry-and-retirement", "locked-xefg-image-fingerprints", "staged-dx12-fg-handoff", "staged-dx12-handoff-pending-interpolation", "staged-dx12-handoff-unresolved-status", "staged-dx12-handoff-physical-backpressure", "staged-dx12-confirmation-capacity", "staged-dx12-hot-multiplier", "cold-legacy-shared-profile", "staged-dx12-output-resize", "managed-dx11-ingress-and-retry", "xefg-auto-physical-lifecycle", "xefg-fixed-live-rate"],
+          "scenarios": ["owner-submit-retry-and-retirement", "locked-xefg-image-fingerprints", "staged-dx12-fg-handoff", "staged-dx12-handoff-pending-interpolation", "staged-dx12-handoff-unresolved-status", "staged-dx12-handoff-physical-backpressure", "staged-dx12-confirmation-capacity", "staged-dx12-hot-multiplier", "cold-legacy-shared-profile", "staged-dx12-output-resize", "managed-dx11-ingress-and-retry", "xefg-auto-physical-lifecycle", "xefg-fixed-live-rate", "xefg-native-nonblocking-live-rate"],
           "expect": {
             "owner-submit-retry-and-retirement": "^Standalone XeFG owner contracts: [1-9][0-9]* checks, 0 failures$",
             "locked-xefg-image-fingerprints": "^PASS standalone XeFG locked image fingerprints evidence=CPU$",
@@ -735,7 +735,8 @@
             "staged-dx12-output-resize": "^PASS an actual ResizeBuffers updates the staged target and restores FG on the same physical object$",
             "managed-dx11-ingress-and-retry": "^PASS managed DX11 cold refusal, Bridge ingress and already accepted B retry evidence=WARP\\+MOCK$",
             "xefg-auto-physical-lifecycle": "^PASS standalone XeFG Auto 2x physical apply, base-only and recovery evidence=WARP\\+MOCK$",
-            "xefg-fixed-live-rate": "^PASS standalone XeFG software pacing selection, gate and pending base handoff evidence=WARP\\+MOCK$"
+            "xefg-fixed-live-rate": "^PASS standalone XeFG software pacing selection, gate and pending base handoff evidence=WARP\\+MOCK$",
+            "xefg-native-nonblocking-live-rate": "^PASS independent XeFG native receiver nonblocking live rate evidence=WARP\\+MOCK$"
           }
         },
         {

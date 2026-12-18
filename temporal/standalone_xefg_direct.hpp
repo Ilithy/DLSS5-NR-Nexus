@@ -182,8 +182,13 @@ class Gate {
     worker_.join();
   }
 
-  bool TryOpenForHandoff() noexcept {
-    std::unique_lock lock(mutex_);
+  bool TryOpenForHandoff(bool nonblocking) noexcept {
+    std::unique_lock lock(mutex_, std::defer_lock);
+    if (nonblocking) {
+      if (!lock.try_lock()) return false;
+    } else {
+      lock.lock();
+    }
     // Only a recorded CPU or rescue signal makes the display queue safe for
     // a new writer. Cancelling the schedule still leaves this writer usable.
     CancelPending();
@@ -193,7 +198,12 @@ class Gate {
   bool Retire(bool wait_for_gpu = true) noexcept {
     using namespace std::chrono_literals;
     const auto deadline = std::chrono::steady_clock::now() + 40ms;
-    std::unique_lock lock(mutex_);
+    std::unique_lock lock(mutex_, std::defer_lock);
+    if (wait_for_gpu) {
+      lock.lock();
+    } else if (!lock.try_lock()) {
+      return false;
+    }
     retiring_ = true;
     frame_witness_.Stop();
     CancelPending();
@@ -578,19 +588,24 @@ class Controller {
 
   // The relay holds the physical submission lock across preparation and
   // transfer, so another callback cannot install a gate between the two.
-  bool TryPrepareRelayHandoff() noexcept {
-    std::unique_lock lock(mutex_);
-    if (!bound_) return true;
-    if (FAILED(device_->GetDeviceRemovedReason()) || !gate_.TryOpenForHandoff()) return false;
-    ResetDriver();
-    return !driver_.NeedsReset();
-  }
-
-  void CommitRelayHandoff() noexcept {
-    std::unique_lock lock(mutex_);
+  template <typename Transfer>
+  bool TryTransferRelayHandoff(Transfer&& transfer, bool nonblocking) noexcept {
+    std::unique_lock lock(mutex_, std::defer_lock);
+    if (nonblocking) {
+      if (!lock.try_lock()) return false;
+    } else {
+      lock.lock();
+    }
+    if (bound_) {
+      if (FAILED(device_->GetDeviceRemovedReason()) || !gate_.TryOpenForHandoff(nonblocking)) return false;
+      ResetDriver();
+      if (driver_.NeedsReset()) return false;
+    }
+    if (!transfer()) return false;
     if (bound_ && !retired_) {
       StopAdmissionLocked();
     }
+    return true;
   }
 
  private:
@@ -605,14 +620,24 @@ class Controller {
 
   bool Quiesce(bool wait_for_gpu) noexcept {
     {
-      std::unique_lock lock(mutex_);
+      std::unique_lock lock(mutex_, std::defer_lock);
+      if (wait_for_gpu) {
+        lock.lock();
+      } else if (!lock.try_lock()) {
+        return false;
+      }
       if (!bound_) return true;
       if (!retired_) {
         StopAdmissionLocked();
       }
     }
     const bool gate_retired = gate_.Retire(wait_for_gpu);
-    std::unique_lock lock(mutex_);
+    std::unique_lock lock(mutex_, std::defer_lock);
+    if (wait_for_gpu) {
+      lock.lock();
+    } else if (!lock.try_lock()) {
+      return false;
+    }
     if (FAILED(device_->GetDeviceRemovedReason())) return true;
     ResetDriver();
     return gate_retired && !driver_.NeedsReset();

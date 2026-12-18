@@ -807,16 +807,29 @@ class SwapChain final : public IDXGISwapChain4 {
   }
 
   bool RetireRelayTo(SwapChain* next, BaseFrame* retry = nullptr,
-                     standalone_xefg::sdk_direct::Controller* controller = nullptr) noexcept {
+                     standalone_xefg::sdk_direct::Controller* controller = nullptr,
+                     bool nonblocking = false) noexcept {
     const auto& output = timing_->physical_;
     if (!RequiresRelaySourceOwnership() || next == nullptr || next->timing_->physical_ != output
         || next->timing_->sdk_relay_writer_ != nullptr) return false;
     {
-      std::unique_lock next_work(next->work_mutex_);
-      auto submission = output->LockSubmission();
+      std::unique_lock next_work(next->work_mutex_, std::defer_lock);
+      if (nonblocking) {
+        if (!next_work.try_lock()) return false;
+      } else {
+        next_work.lock();
+      }
+      auto submission = output->LockSubmission(nonblocking);
+      if (nonblocking && output->ManagedHandoff() && !submission.owns_lock()) return false;
       if (!output->CanPresent(WriterIdentity()) || !next->recovered_bases_.empty()) return false;
       if (retry != nullptr && (relay_sources_.empty() || relay_sources_.back().base.delivery != BaseDelivery::PREPARING)) {
         return false;
+      }
+      std::unique_lock images(relay_images_mutex_, std::defer_lock);
+      if (nonblocking) {
+        if (!images.try_lock()) return false;
+      } else {
+        images.lock();
       }
       try {
         for (const auto& record : relay_sources_) {
@@ -830,16 +843,12 @@ class SwapChain final : public IDXGISwapChain4 {
       }
       // Opening a gate and preparing host storage may be retried. Preserve
       // old admission and receipts until the physical writer actually moves.
-      if ((controller != nullptr && !controller->TryPrepareRelayHandoff())
-          || !output->ChangeWriter(WriterIdentity(), next->WriterIdentity())) {
+      const auto transfer = [&] { return output->ChangeWriter(WriterIdentity(), next->WriterIdentity()); };
+      if (!(controller == nullptr ? transfer() : controller->TryTransferRelayHandoff(transfer, nonblocking))) {
         next->recovered_bases_.clear();
         return false;
       }
       StopRelayAdmission();
-      if (controller != nullptr) {
-        controller->CommitRelayHandoff();
-      }
-      std::lock_guard images(relay_images_mutex_);
       if (retry != nullptr) {
         *retry = std::move(relay_sources_.back().base);
       }

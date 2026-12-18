@@ -263,6 +263,20 @@ void RunOwnedSources(const Check& check, bool fifth_is_base, std::optional<HRESU
              "retirement is held only on the old producer queue")) return;
   staged::BaseFrame retry;
   auto* const host_writer = host_timing->presenter;
+  if (fifth_is_base) {
+    std::atomic_bool finished = false;
+    bool moved = false;
+    auto submission = physical->LockSubmission();
+    std::jthread attempt([&] {
+      moved = receiver->RetireRelayTo(host_writer, &retry, nullptr, true);
+      finished.store(true, std::memory_order_release);
+    });
+    const bool returned = handoff::Await([&] { return finished.load(std::memory_order_acquire); });
+    submission.unlock();
+    attempt.join();
+    if (!require(returned && !moved && physical->CanPresent(&sdk_writer) && retry.image == nullptr,
+                 "DO_NOT_WAIT leaves the old relay and retry intact while its submission lock is busy")) return;
+  }
   std::atomic_bool callback_entered = false;
   std::atomic<HRESULT> callback_result = E_PENDING;
   std::jthread callback;
@@ -280,7 +294,7 @@ void RunOwnedSources(const Check& check, bool fifth_is_base, std::optional<HRESU
     check(callback_started && completed_while_held == WAIT_TIMEOUT && callback_result == E_PENDING,
           "the old callback cannot proceed while its virtual slot is busy");
   }
-  const bool transferred = receiver->RetireRelayTo(host_writer, &retry);
+  const bool transferred = receiver->RetireRelayTo(host_writer, &retry, nullptr, fifth_is_base);
   if (!fifth_is_base) {
     check(handoff::Await([&] { return callback_result.load() != E_PENDING; })
               && callback_result == DXGI_ERROR_WAS_STILL_DRAWING && held_display_read->GetCompletedValue() == 0,

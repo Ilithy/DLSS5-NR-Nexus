@@ -1293,30 +1293,32 @@ class Window {
       lock.lock();
     }
     if (auto* relay = RelayPresenter(); relay != nullptr && relay->RequiresRelaySourceOwnership()) {
-      if (nonblocking) return false;
       if (retry_base == nullptr) {
         if (prepared_) return false;
       } else if (!prepared_ || current_.present_result != DXGI_ERROR_WAS_STILL_DRAWING
                  || (!request_changed && !current_.recoverable_output_failure)) {
         return false;
       }
-      if (!relay->RetireRelayTo(replacement, retry_base, direct_controller_.get())) return false;
+      if (!relay->RetireRelayTo(replacement, retry_base, direct_controller_.get(), nonblocking)) return false;
       output_retiring_ = true;
       direct_pacing_owner_ = PacingOwner::UNCONFIRMED;
       prepared_ = false;
       return true;
     }
     if (UsesNativeOutput()) {
-      if (nonblocking) return false;
       if (prepared_ || retry_base != nullptr) return false;
-      output_retiring_ = true;
-      direct_pacing_owner_ = PacingOwner::UNCONFIRMED;
-      relay_outputs_.ResetOwner();
       if (auto* relay = RelayPresenter(); relay != nullptr) {
         const auto submitted = relay->SubmittedSequence();
         if (!retiring_ && relay_outputs_.HasPendingOutput(submitted)) return false;
+        const bool complete = !retiring_ && relay_outputs_.MatchesCompleteOutput(submitted);
+        // Keep the old receiver admitting sources when its final ordinal is
+        // unknown and a nonblocking Present cannot retire the SDK itself.
+        if (nonblocking && !complete) return false;
+        output_retiring_ = true;
+        direct_pacing_owner_ = PacingOwner::UNCONFIRMED;
+        relay_outputs_.ResetOwner();
         if (direct_controller_ != nullptr && !direct_controller_->TryQuiesce()) return false;
-        if (!retiring_ && relay_outputs_.MatchesCompleteOutput(submitted)) {
+        if (complete) {
           return relay->TryHandoffToWriter(replacement, *physical_output_, submitted);
         }
         // No exact output count. Keep accepting old callbacks until Intel
@@ -1326,9 +1328,14 @@ class Window {
       }
       // The old SDK still owns B while its metering fences retire. Poll at
       // the next source boundary instead of waiting in the game Present.
+      auto submission = physical_output_->LockSubmission(nonblocking);
+      if (nonblocking && physical_output_->ManagedHandoff() && !submission.owns_lock()) return false;
       if (direct_controller_ != nullptr && !direct_controller_->TryQuiesce()) return false;
-      auto submission = physical_output_->LockSubmission();
-      return physical_output_->ChangeWriter(this, replacement);
+      if (!physical_output_->ChangeWriter(this, replacement)) return false;
+      output_retiring_ = true;
+      direct_pacing_owner_ = PacingOwner::UNCONFIRMED;
+      relay_outputs_.ResetOwner();
+      return true;
     }
     auto* presenter = StagedPresenter();
     if (presenter == nullptr) return false;

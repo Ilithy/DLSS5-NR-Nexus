@@ -582,6 +582,8 @@ inline bool Publish(const Segment& s, bool log, const void* queue) {
         TraceLoggingBool(s.native_xefg_wrote_real,"CopiedReal"),
         TraceLoggingUInt64(reinterpret_cast<uintptr_t>(queue),"Queue"),
         TraceLoggingUInt64(static_cast<uint64_t>(frequency),"Frequency"),
+        TraceLoggingUInt64(s.bridge_clock.cpu,"CpuCalibration"),
+        TraceLoggingUInt64(s.bridge_clock.gpu,"GpuCalibration"),
         TraceLoggingUInt64(q[0],"Begin"),TraceLoggingUInt64(q[1],"Snapshots"),
         TraceLoggingUInt64(q[2],"Model"),TraceLoggingUInt64(q[3],"Hud"),TraceLoggingUInt64(q[4],"Tail"));
     return true;
@@ -1291,7 +1293,8 @@ inline void Poll(bool exact_proofs, bool log) {
               internal::frequency = static_cast<double>(rate);
               measured_queue = queue;
 #if defined(NR_NEXUS_DEV_CONTROL)
-              if (log && (s.bridge_source || s.dx12_present_source != 0) && temporal_backend::xefg_stage_timing::Enabled()
+              if ((s.native_xefg_phase != 0 || (log && (s.bridge_source || s.dx12_present_source != 0)))
+                  && temporal_backend::xefg_stage_timing::Enabled()
                   && FAILED(queue->GetClockCalibration(&s.bridge_clock.gpu, &s.bridge_clock.cpu))) {
                 s.bridge_clock = {};
               }

@@ -41,7 +41,7 @@ struct LiveRate {
       status.refused = 0;
       if (next - 1 > maximum) status.refused = next;
     }
-    if (status.refused != 0) return (status.delivered != 0 ? status.delivered : startup);
+    if (status.refused != 0) return status.delivered;
     return requested;
   }
 
@@ -110,6 +110,14 @@ class Window {
         || source->source_epoch == 0 || source->source_sequence == 0 || FAILED(static_cast<HRESULT>(status_.sdk_return_code))) {
       return receipt->result = WindowResult::DISABLED;
     }
+    const auto multiplier = (read_rate_ != nullptr
+        ? live_rate_.Select(read_rate_(), startup_multiplier_, session_->host.MaximumInterpolations())
+        : startup_multiplier_);
+    PublishLiveRate();
+    // A denied startup rate has no accepted generated-output fallback yet.
+    // The frontend presents B normally until the player selects another rate.
+    if (multiplier == 0) return receipt->result;
+
     guides::FrameInputs resolved;
     resolved.complete_base = {.texture = source->complete_base != nullptr ? source->complete_base
                                       : source->ui == nullptr ? source->final_color : nullptr,
@@ -169,10 +177,6 @@ class Window {
     const auto tag = [](const sdk::Resource& image) {
       return sl_output::Texture{image.texture, image.state, image.offset, sdk::Extent(image)};
     };
-    const auto multiplier = (read_rate_ != nullptr
-        ? live_rate_.Select(read_rate_(), startup_multiplier_, session_->host.MaximumInterpolations())
-        : startup_multiplier_);
-    PublishLiveRate();
     pending_.frame = {.base = tag(frame.base), .motion = tag(adapted_motion), .depth = tag(adapted_depth),
                       .hudless = tag(frame.hudless), .ui = tag(frame.ui), .constants = frame.constants,
                       .source_epoch = frame.source_epoch, .source_sequence = frame.source_sequence,

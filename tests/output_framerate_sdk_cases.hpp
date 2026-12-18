@@ -43,6 +43,11 @@ inline void Run() {
     namespace native_mfg = renodx::addons::dlss5::temporal_backend::dlss_mfg;
     native_mfg::LiveRate selection;
     Check(selection.Select(3, 3, 4) == 3, "private NVIDIA takes the configured 3x for a fresh source");
+    selection.Refuse(3);
+    Check(selection.Select(3, 3, 4) == 0 && selection.status.refused == 3,
+          "a denied startup rate without an accepted output keeps B without trying the same rate each frame");
+    Check(selection.Select(2, 3, 4) == 2 && selection.status.refused == 0,
+          "a new legal rate can recover after a cold startup refusal");
     selection.status.delivered = 3;
     Check(selection.Select(4, 3, 4) == 4, "a new private source can request 4x without rebuilding the window");
     selection.Refuse(4);

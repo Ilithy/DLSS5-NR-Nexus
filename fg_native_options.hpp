@@ -777,6 +777,7 @@ inline void ConfigureGameMfg(GameMfgMultiplier control) noexcept {
 }
 
 inline std::optional<uint32_t> GameMfgAppliedMultiplier(const output_framerate::OutputIdentity& output) {
+  if (!output_framerate::IsCurrentOutput(output)) return std::nullopt;
   const auto view = output_framerate::NativeViewport(output);
   std::shared_lock lock(internal::game_mfg_options.mutex);
   const auto& viewports = internal::game_mfg_options.viewports;
@@ -839,7 +840,7 @@ inline output_framerate::OutputIdentity UniqueControlledGameMfgOutput(uintptr_t 
   for (const auto& [_, options] : internal::game_mfg_options.viewports) {
     if (!options.submitted || !options.controlled || !*options.controlled
         || options.forwarded_mode == static_cast<uint32_t>(sl::DLSSGMode::eOff)
-        || !options.output || options.output.device != device) continue;
+        || options.output.device != device || !output_framerate::IsCurrentOutput(options.output)) continue;
     if (output && output != options.output) return {};
     output = options.output;
   }

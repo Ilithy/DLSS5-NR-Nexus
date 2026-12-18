@@ -37,7 +37,7 @@ inline void Run() {
   proxy.Attach(new ReceiptSwapchain(nullptr));
   const auto native_identity = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(proxy.Get()));
   rate::RegisterPresentOutput(owner, reinterpret_cast<uintptr_t>(device.Get()), native_identity, buffers);
-  const auto output = rate::MatchPresentOutput(owner, buffer);
+  auto output = rate::MatchPresentOutput(owner, buffer);
   {
     const auto original = native_adapter::state.real;
     static uint32_t requested_game_multiplier = 4;
@@ -61,6 +61,25 @@ inline void Run() {
     Check(fg::native_options::GameMfgAppliedMultiplier(output) == 0
               && !rate::NativeViewportOutput(untagged_view) && rate::NativeBindingGeneration(output) == binding,
           "the game writer accepts Off without invalidating an unrelated NR tag lifetime");
+    requested_game_multiplier = 4;
+    native_adapter::UpdateGameMfgBeforePresent(proxy.Get(), 0);
+    const auto device_identity = reinterpret_cast<uintptr_t>(device.Get());
+    Check(fg::native_options::UniqueControlledGameMfgOutput(device_identity) == output,
+          "the worker can use the current controlled output without a backbuffer tag");
+
+    const auto retired = output;
+    rate::RegisterPresentOutput(owner, device_identity, native_identity, buffers);
+    output = rate::MatchPresentOutput(owner, buffer);
+    Check(output && retired != output && !rate::NativeSwapchain(retired)
+              && !rate::NativeViewport(retired),
+          "re-registration retires the old generation even on the same native swapchain");
+    Check(!fg::native_options::UniqueControlledGameMfgOutput(device_identity)
+              && !fg::native_options::GameMfgAppliedMultiplier(retired),
+          "cached options cannot authorize a retired output on a worker");
+    native_adapter::UpdateGameMfgBeforePresent(proxy.Get(), 0);
+    Check(fg::native_options::UniqueControlledGameMfgOutput(device_identity) == output
+              && fg::native_options::GameMfgAppliedMultiplier(output) == 4,
+          "the next accepted Present authorizes the new generation");
     fg::native_options::ConfigureGameMfg(nullptr);
     {
       std::unique_lock lock(native_adapter::game_mfg_options.mutex);

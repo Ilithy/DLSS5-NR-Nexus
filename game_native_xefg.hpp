@@ -16,6 +16,7 @@ inline compatibility::Activation activation;
 inline bool active = false;
 inline uint32_t capacity = 0;
 inline std::filesystem::path tensor_asset;
+inline constexpr uint32_t kLiveCapacity = compatibility::MAX_INTERPOLATIONS;
 
 inline bool Prepare(const std::filesystem::path& source_fg, const std::filesystem::path& source_ll,
                     std::filesystem::path acceleration_asset, uint32_t interpolations) {
@@ -226,13 +227,14 @@ inline bool SnapshotAliasesCallerOutput(std::span<ID3D12Resource* const> inputs,
   }
   return false;
 }
-inline bool EnsureImages(Session* state, const recording::Configuration& requested) {
-  if (state->model.Ready()) return state->model.Format() == requested;
+inline bool EnsureImages(Session* state, const recording::Configuration& requested, uint32_t count) {
+  if (state->model.Ready() && state->model.Format() != requested) return false;
   const auto prepare_model = [&](ID3D12Device* model_device) {
     return state->model.Setup(image, capacity > 1 ? compatibility::State::ENABLED : compatibility::State::STOCK,
                              capacity, model_device, requested);
   };
-  if (!tensor_asset.empty() && state->tensor_adapter.InitializeDevice(state->device.Get(), tensor_asset,
+  if (!state->model.Ready() && !tensor_asset.empty()
+      && state->tensor_adapter.InitializeDevice(state->device.Get(), tensor_asset,
           +[](IUnknown* object) noexcept {
             renodx::utils::directx::NativeFromReShadeProxy(&object);
             return object;
@@ -243,13 +245,17 @@ inline bool EnsureImages(Session* state, const recording::Configuration& request
     state->tensor_adapter.Reset();
   }
   if (!state->model.Ready() && !prepare_model(state->device.Get())) return false;
-  for (uint32_t i = 0; i < requested.interpolations; ++i) {
+  // The model has a fixed maximum, but only the game's actual group size
+  // needs textures. Existing images stay alive when the count drops.
+  for (uint32_t i = 0; i < count; ++i) {
+    if (state->generated[i]) continue;
     ID3D12Resource* data = nullptr;
     if (!CreateScratchTexture(state->device.Get(), requested.width, requested.height, requested.format,
                               D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                               &data, L"" NR_NEXUS_NAME " direct XeSS output")) return false;
     state->generated[i].Attach(data);
   }
+  if (state->flags) return true;
   constexpr D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_UPLOAD};
   constexpr D3D12_RESOURCE_DESC desc{
       .Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = 8, .Height = 1, .DepthOrArraySize = 1,
@@ -715,7 +721,7 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
     if (SnapshotAliasesCallerOutput(inputs, output_identity, real_identity != base_identity ? real_identity : nullptr)) {
       return reject("caller snapshot aliases writable colour");
     }
-    if (!EnsureImages(&s,requested)) { s.invalid = true; return reject("Intel context or output images"); }
+    if (!EnsureImages(&s, requested, count)) { s.invalid = true; return reject("Intel context or output images"); }
     if (regional && hud && !s.regional_composite) {
       ID3D12Resource* image = nullptr;
       if (!CreateScratchTexture(s.device.Get(),compact.width,compact.height,dst_desc.Format,

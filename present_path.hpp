@@ -4967,10 +4967,10 @@ inline std::optional<NVSDK_NGX_Result> TryNativeGameXeFG(ID3D12GraphicsCommandLi
       }
     }
     if (assets.empty() || !fg::PinRuntimeCallback()) return decline();
-    const auto request = dlss_mfg_startup.load(std::memory_order_acquire).multiplier;
     const auto tensor_asset = standalone_xefg_tensor_core.load(std::memory_order_relaxed)
         ? assets / L"xefg_cuda_layers.fatbin" : std::filesystem::path{};
-    if (!native_game_xefg::Prepare(assets / L"libxess_fg.dll", assets / L"libxell.dll", tensor_asset, request - 1)) {
+    if (!native_game_xefg::Prepare(assets / L"libxess_fg.dll", assets / L"libxell.dll", tensor_asset,
+                                  native_game_xefg::kLiveCapacity)) {
       return decline();
     }
   }

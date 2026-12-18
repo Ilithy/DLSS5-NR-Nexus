@@ -3838,6 +3838,7 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
   using namespace temporal_backend;
   const bool managed_handoff = handoff == StandaloneXeFGHandoff::DX11 || handoff == StandaloneXeFGHandoff::DX12;
   const bool dx11 = handoff == StandaloneXeFGHandoff::DX11 || handoff == StandaloneXeFGHandoff::DX11_LEGACY;
+  const bool live_output_rate = managed_handoff && (!dlss_mfg || live_multiplier);
   if (window == nullptr || window->library_path == nullptr || window->description == nullptr) {
     return WindowResult::INVALID_INPUT;
   }
@@ -3990,7 +3991,7 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
           .streamline_presentation = dlss_mfg || (fg::input::route.Selected() != fg::input::Source::DLSS_G
               && standalone_xefg_streamline.load(std::memory_order_relaxed)),
           .require_streamline = dlss_mfg,
-          .live_multiplier = live_multiplier,
+          .live_multiplier = live_output_rate,
           .queue_after_game_render = dlss_mfg && native_render_queue};
     if (dlss_mfg) {
       if (!managed_handoff || !bind_application_latency) return WindowResult::INVALID_INPUT;
@@ -4000,7 +4001,7 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
       options.streamline_session = NexusStreamlineSession::Acquire(frame_generation_path.parent_path() / L"streamline",
           window->queue, false, dlss_mfg && !dx11, dlss_mfg);
       if (options.streamline_session != nullptr) {
-        options.streamline_session->EnableLiveMultiplier(live_multiplier, std::move(output_evidence));
+        options.streamline_session->EnableLiveMultiplier(live_output_rate, std::move(output_evidence));
       }
     }
     // Window vtables live in the companion; these concrete calls are owned

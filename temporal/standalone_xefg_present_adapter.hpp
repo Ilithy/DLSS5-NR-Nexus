@@ -142,6 +142,8 @@ struct Diagnostics {
   bool streamline_requested = false;
   bool streamline_hosted = false;
   uint32_t streamline_submitted_multiplier = 0;
+  uint32_t delivered_multiplier = 0;  // 0 unknown, 1 base only, otherwise a complete group.
+  bool live_rate = false;
 };
 
 struct DeferredFrame {
@@ -282,6 +284,7 @@ struct Owner {
     latest_dynamic_physical.reset();
     source_attempt = {};
     host_receipt.reset();
+    diagnostics.delivered_multiplier = 0;
   }
 
   void SetSource(const WindowFrameDx12& frame) noexcept {
@@ -352,6 +355,17 @@ struct Owner {
         }
 #endif
       } else {
+        if (options.live_multiplier && handoff != nullptr) {
+          const auto planned = group.physical->multiplier;
+          const bool complete = planned >= dynamic_fg::MIN_MULTIPLIER && planned <= dynamic_fg::MAX_MULTIPLIER
+              && (actual.streamline_presented == planned
+                  || (actual.complete_range && actual.mask == (1u << planned) - 1u));
+          const bool base_only = actual.complete_range && actual.mask == 1u && actual.streamline_presented == 0;
+          diagnostics.delivered_multiplier = (complete ? planned : (base_only ? 1u : 0u));
+          if (complete) {
+            handoff->last_live_interpolations = planned - 1;
+          }
+        }
         sdk::DynamicOutput::Delivery delivered{.source = group.source, .accepted_mask = actual.mask,
             .multiplier = group.physical->multiplier, .first_owner = actual.FirstOwner(),
             .rejected = group.rejected, .complete_range = actual.complete_range, .attempted = group.attempted,
@@ -788,6 +802,7 @@ inline bool ActivateHostBaseLocked(Owner& owner, bool pending_retry = false, boo
   handoff.replacement = std::move(owner.window);
   owner.diagnostics.settings = {.requested = owner.diagnostics.settings.requested};
   owner.diagnostics.submission = {};
+  owner.diagnostics.delivered_multiplier = 0;
   owner.status.enabled = false;
   return true;
 }
@@ -1566,7 +1581,7 @@ inline HRESULT Present(void* context, UINT sync, UINT flags, WindowReceiptDx12* 
       if (!accepted_retry && !wait_for_turn()) return report_limit_busy();
       auto entered = (owner.output_fps == 0 ? fg_limit::Clock::time_point{} : fg_limit::Clock::now());
       auto physical = (retrying ? handoff.retry_base.physical : owner.host_receipt);
-      if (!retrying && physical == nullptr && owner.source_attempt.run.intent != 0
+      if (!retrying && physical == nullptr && (owner.options.live_multiplier || owner.source_attempt.run.intent != 0)
           && owner.source_attempt.sequence != 0) {
         try {
           physical = std::make_shared<sdk::PhysicalGroup>(owner.source_attempt.epoch, owner.source_attempt.sequence,
@@ -1973,6 +1988,7 @@ inline Diagnostics QueryDiagnostics(void* context) noexcept {
   std::unique_lock lock(owner.mutex);
   owner.DrainDynamic();
   auto diagnostics = owner.diagnostics;
+  diagnostics.live_rate = owner.options.live_multiplier && owner.handoff != nullptr;
   diagnostics.dynamic = owner.dynamic.Read();
   diagnostics.driver_limit_configured = owner.OutputLinkEvidence().driver_configured;
   const auto& physical = owner.latest_dynamic_physical;
@@ -1985,11 +2001,11 @@ inline Diagnostics QueryDiagnostics(void* context) noexcept {
     diagnostics.pacing_owner = owner.window->ReadPacingOwner();
     diagnostics.streamline_submitted_multiplier = owner.window->ReadStreamlineMultiplier();
     diagnostics.tensor_active = diagnostics.tensor_requested && owner.window->TensorStatistics().submitted_launches != 0;
-    if (owner.handoff != nullptr && owner.handoff->refused_cold_request.has_value()) {
-      diagnostics.settings.requested = *owner.handoff->refused_cold_request;
-      diagnostics.settings.interpolation_state = sdk::SettingState::SDK_REJECTED;
-      diagnostics.settings.interpolation_result = owner.handoff->cold_refusal;
-    }
+  }
+  if (owner.handoff != nullptr && owner.handoff->refused_cold_request.has_value()) {
+    diagnostics.settings.requested = *owner.handoff->refused_cold_request;
+    diagnostics.settings.interpolation_state = sdk::SettingState::SDK_REJECTED;
+    diagnostics.settings.interpolation_result = owner.handoff->cold_refusal;
   }
   if (owner.options.streamline_session != nullptr && owner.options.streamline_session->Unavailable()) {
     diagnostics.settings.pacing_unavailable = true;

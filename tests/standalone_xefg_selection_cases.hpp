@@ -98,6 +98,10 @@ struct Fixture : handoff::Fixture {
             const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fullscreen, ID3D12CommandQueue* sdk_queue, IDXGIFactory2* sdk_factory,
             const xefg_swapchain_d3d12_init_params_t* init) {
           auto& state = static_cast<Fixture&>(*handoff::Fixture::active);
+          if (state.reject_interpolations != 0 && init->maxInterpolatedFrames == state.reject_interpolations) {
+            ++state.rate_rejections;
+            return XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT;
+          }
           state.sdk_init_queue = sdk_queue;
           auto* producer = (sdk_queue == state.application_queue.Get() ? state.native_producer.Get() : sdk_queue);
           return state.mock_init(handle, hwnd, desc, fullscreen, producer, sdk_factory, init);
@@ -244,6 +248,8 @@ struct Fixture : handoff::Fixture {
   std::atomic_uint32_t latency_reads{0};
   std::atomic_bool physical_capacity_known{true};
   UINT queue_capacity = 3;
+  uint32_t reject_interpolations = 0;
+  std::atomic_uint32_t rate_rejections{0};
   bool expect_software_cold = false;
   decltype(sdk::Runtime::xefgSwapChainD3D12InitFromSwapChainDesc) mock_init = nullptr;
   ComPtr<ID3D12CommandQueue> native_producer;
@@ -521,10 +527,42 @@ void RunSoftware(const Check& check) {
   {
     Fixture fixture;
     fixture.queue_capacity = sdk::MAX_OUTPUT_INTERPOLATIONS + 1;
+    fixture.live_multiplier = true;
     const bool started = fixture.Initialize(software_5, handoff::OldCallbacks::CONFIGURED_GROUP, sdk::MAX_OUTPUT_INTERPOLATIONS)
         && fixture.Select(software_5);
-    check(started && fixture.Select(software_6) && fixture.Select(software_5),
+    check(started && adapter::QueryDiagnostics(fixture.managed).delivered_multiplier == 5,
+          "fixed live rate reads a complete software group, not the request or an asynchronous SDK count");
+    check(started && fixture.Select(software_6) && adapter::QueryDiagnostics(fixture.managed).delivered_multiplier == 6
+              && fixture.Select(software_5) && adapter::QueryDiagnostics(fixture.managed).delivered_multiplier == 5,
           "software 5x and 6x present every interpolated phase and one base in order on the same chain");
+  }
+  {
+    Fixture fixture;
+    fixture.live_multiplier = true;
+    fixture.queue_capacity = sdk::MAX_OUTPUT_INTERPOLATIONS + 1;
+    fixture.reject_interpolations = 5;
+    const bool started = fixture.Initialize(software_4, handoff::OldCallbacks::CONFIGURED_GROUP, sdk::MAX_OUTPUT_INTERPOLATIONS)
+        && fixture.Select(software_4);
+    bool preserved = false;
+    if (started) {
+      fixture.requested = software_6.interpolations;
+      for (unsigned source = 0; source < 7; ++source) {
+        if (!fixture.SubmitSource()) break;
+        const auto diagnostics = adapter::QueryDiagnostics(fixture.managed);
+        if (diagnostics.settings.interpolation_state == sdk::SettingState::SDK_REJECTED
+            && diagnostics.settings.requested.interpolations == software_6.interpolations
+            && diagnostics.delivered_multiplier == 4) {
+          preserved = fixture.SubmitSource() && adapter::QueryDiagnostics(fixture.managed).delivered_multiplier == 4
+              && fixture.rate_rejections == 1;
+          break;
+        }
+        if (fixture.managed->handoff->base_active
+            && !handoff::Await([&] { return fixture.managed->handoff->ready.load(); })) break;
+      }
+    }
+    check(preserved && fixture.Select(software_3) && adapter::QueryDiagnostics(fixture.managed).delivered_multiplier == 3
+              && fixture.rate_rejections == 1,
+          "the independent writer rejects a new rate once, restores its last complete group, and accepts the next request");
   }
   {
     Fixture fixture;

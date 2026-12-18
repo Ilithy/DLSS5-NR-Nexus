@@ -178,7 +178,7 @@ At 3× and above in a compatible NVIDIA DX11 Bridge or DX12 window, **Prefer NVI
 
 You can also select **Nexus pacing** at 3× and above. Intel generates the interpolated frames, and Nexus schedules each one and the following game frame individually.
 
-**FG multiplier** shows the choices for the engine selected on this page. AMD FSR uses 2×, standalone Intel XeSS-FG offers 2×–4× in v1.5.0 (up to 6× in development builds with compatible hardware and runtime), and NVIDIA VFG offers 2× through 8×. NVIDIA DLSS MFG uses the selected model's range above. Selecting an engine immediately shows its controls. **This window** identifies the engine currently presenting until the game restarts. Compatible DX11 Bridge and DX12 windows can switch XeSS-FG multipliers during play. The game can briefly show base frames while the new mode starts.
+**FG multiplier** shows the choices for the selected engine. AMD FSR uses 2×, standalone Intel XeSS-FG offers 2×–4× in v1.5.0 (up to 6× in development builds with compatible hardware and runtime), and NVIDIA VFG offers 2× through 8×. NVIDIA DLSS MFG uses the selected model's range above. With independent Intel XeSS-FG, change the multiplier during play on compatible DX11 Bridge and DX12 windows without changing the FG input. DX11 Bridge uses Nexus FG; DX12 also supports the four game inputs listed above. In development builds, **This window** shows the last confirmed output; the game may briefly show base frames while the new rate starts or resume the previous rate if the new one is refused. Restart to change engines.
 
 For **XeSS-FG**, set the frame rate limit in your graphics driver or RTSS to **3–4 FPS below your display’s refresh rate** and **enable VSync**. For a 120 Hz display, that is 116–117 FPS. Selecting **Prefer NVIDIA driver** or **NVIDIA driver** also allows driver pacing with in-game VSync on. F11 shows which provider handled the latest confirmed interpolation.
 
@@ -954,7 +954,7 @@ DX12 下，Nexus 会自动将游戏提供的运动矢量和深度与主画面匹
 
 3× 及以上还可选择 **Nexus 排帧**。Intel 负责生成插帧，Nexus 为每张插帧和随后的游戏基础帧逐张安排送显。
 
-**补帧倍率**按本页选中的引擎显示。AMD FSR 固定 2×，独立 Intel XeSS-FG 在 v1.5.0 可选 2×–4×（开发版在设备和运行库支持时最高 6×），NVIDIA VFG 可选 2× 至 8×。NVIDIA DLSS MFG 的倍率范围取决于上面所述的模型选择。更换引擎后即可设置它的参数，**本局**显示重启前仍在送显的引擎。兼容的 DX11 Bridge 和 DX12 窗口可在游戏中切换 XeSS-FG 倍率，新档启动期间可能短暂只显示基础帧。
+**补帧倍率**按所选引擎显示。AMD FSR 固定 2×，独立 Intel XeSS-FG 在 v1.5.0 可选 2×–4×（开发版在设备和运行库支持时最高 6×），NVIDIA VFG 可选 2× 至 8×。NVIDIA DLSS MFG 的倍率范围取决于上面所述的模型选择。独立 Intel XeSS-FG 可在兼容的 DX11 Bridge 和 DX12 窗口内切换倍率，无需更改补帧输入。DX11 Bridge 使用 Nexus FG，DX12 还支持上面列出的四种游戏输入。开发版的**本局**显示最近确认的输出；新档启动时可能短暂只显示基础帧，新档被拒绝时可恢复之前的倍率。更换引擎仍需重启游戏。
 
 使用 **XeSS-FG** 时，建议在显卡驱动或 RTSS 中将帧率上限设为**比显示器刷新率低 3–4 FPS**，并**开启垂直同步**，以获得最佳体验。例如，120 Hz 显示器可设为 116–117 FPS。选择 **NVIDIA 驱动优先**或 **NVIDIA 驱动**时，开启游戏内垂直同步也会尝试驱动排帧。按 F11 可查看最近一批已确认的插帧实际由谁排帧。
 

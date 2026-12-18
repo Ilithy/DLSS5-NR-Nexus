@@ -37521,12 +37521,21 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     if (xefg_window) {
       using IntelSetting = temporal_backend::standalone_xefg::SettingState;
       const auto& observed = intel->settings;
-      if (!wants_dynamic && (observed.requested.interpolations != chosen || observed.interpolation_state == IntelSetting::WAITING)) {
-        ImGui::TextWrapped("%s", ui::Tr("Pending confirmation"));
-      } else if (!wants_dynamic && observed.interpolation_state == IntelSetting::UNSUPPORTED) {
-        ImGui::TextWrapped("%s", ui::Tr("The selected multiplier is unsupported on this device."));
-      } else if (!wants_dynamic && observed.interpolation_state == IntelSetting::SDK_REJECTED) {
-        ImGui::TextWrapped("%s", ui::Tr("The selected multiplier could not be applied."));
+      if (!wants_dynamic) {
+        const auto delivered = intel->delivered_multiplier;
+        if (intel->live_rate) {
+          ImGui::TextWrapped("%s: %s", ui::Tr("This window"),
+              delivered == 1 ? ui::Tr("Base frames only") : multiplier_label(delivered));
+        }
+        const bool selected_request = observed.requested.interpolations == chosen;
+        if (selected_request && observed.interpolation_state == IntelSetting::UNSUPPORTED) {
+          ImGui::TextWrapped("%s", ui::Tr("The selected multiplier is unsupported on this device."));
+        } else if (selected_request && observed.interpolation_state == IntelSetting::SDK_REJECTED) {
+          ImGui::TextWrapped("%s", ui::Tr("The selected multiplier could not be applied."));
+        } else if (!selected_request || observed.interpolation_state == IntelSetting::WAITING
+                   || (intel->live_rate && delivered != chosen + 1 && !observed.pacing_unavailable)) {
+          ImGui::TextWrapped("%s", ui::Tr("Pending confirmation"));
+        }
       }
       if (observed.last_sdk_count_valid) {
         ImGui::Text("%s: %u", ui::Tr("Generated frames reported by SDK"), observed.last_sdk_interpolations);

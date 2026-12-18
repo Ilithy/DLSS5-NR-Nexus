@@ -127,6 +127,7 @@ struct Fixture : cases::Mock {
   backend::dynamic_fg::Options requested_dynamic;
   bool dynamic_guides_available = true;
   bool managed_dx11_bridge = false;
+  bool live_multiplier = false;
   std::optional<UINT> readback_max_interpolations;
   std::atomic_uint32_t context_creations{0};
   unsigned native_queue_requests = 0;
@@ -674,7 +675,7 @@ struct Fixture : cases::Mock {
           .resize_buffers = {
               .begin = +[](void* owner) noexcept { return adapter::BeginResizeChecked(owner, true); },
               .resize = &adapter::ResizeBuffers,
-          }, .managed_dx11_bridge = active->managed_dx11_bridge};
+          }, .managed_dx11_bridge = active->managed_dx11_bridge, .live_multiplier = active->live_multiplier};
     if (active->unpaced_staged_receiver) {
       // Injecting a mock runtime bypasses NVIDIA detection in adapter::Create.
       // Start at the resulting managed configuration and keep its real frontend routes.

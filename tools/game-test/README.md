@@ -353,9 +353,8 @@ DEV 的 ReShade 日志中，`NexusVkDepthRoot` 按设备与 SR 输出尺寸统�
 DEV 的 LastGasp 日志用 `[dx11]` 记录 NGX 创建、释放、换链和桥设备事件。按 PID 与退出标记分段，
 即使进程返回 0 也须检查其后的异常记录。切换窗口模式不能充当设备销毁凭据。
 
-DX12 独立 XeFG 可以从 `StandaloneXeFGDx12GuideDecision` 核对自动视图匹配。
-有明确输出资源关联时优先用直接证据。仅有顺序证据时，核对 `ViewStatus`、`ViewMatched`、
-`ViewPrior`、`ViewLatest` 和两个采样相似度 `ViewGlobal`／`ViewLocal`。
+DX12 独立 XeFG 从 `StandaloneXeFGDx12GuideDecision` 核对当前导引的来源、前端及提交顺序；
+用 `Association`、`SrCapture`、`SrQueue`、`PresentQueue`、`MatchedSignal` 和 `OrderedScene` 区分同队列渲染、直接复制或游戏队列交接。
 另查同源的 NR 完成、Intel 标记及显示事件。3× 需为同一源的两次插值及一次基础帧找到独立显示凭据。
 对照 OptiScaler 时，`[XeFG] InterpolationCount` 和 `NRIndependentXeFGFrames` 都填插帧数，3× 均填 2。
 还要核对 SDK 实际接受的数量和每组呈现顺序，记录降档。XeLL 标记成功与显示成功分开判断。

@@ -464,7 +464,6 @@ struct StandaloneSrRead {
 
 template <typename T>
 inline void RetirePresentResource(T** resource);
-#include "native_view_match.hpp"
 
 struct PresentGuideSet {
   bool mixed_predecessor = false;
@@ -515,8 +514,6 @@ struct PresentGuideSet {
   bool dx11_ordered_depth = false;
   bool dx12_full_sr_output = false;
   output_framerate::OutputIdentity dx12_ordered_sr_output;
-  DXGI_FORMAT dx12_sr_format = DXGI_FORMAT_UNKNOWN;
-  native_view::Rows dx12_view_rows;
   StandaloneSrRead dx12_sr_read;
   std::vector<submission::SceneOverwrite> dx12_sr_overwrites;
   std::vector<StandaloneSceneWrite> dx12_ordered_writes;
@@ -651,7 +648,7 @@ struct PresentGuideSet {
         && copy.queue == packet.present_queue.Get() && producer.end && producer.end < signal
         && signal < copy.begin && copy.end && write.recording->ordered_guide_capture.load(std::memory_order_acquire) == serial;
   }
-  bool HasOrderedScene(uintptr_t resource, uint64_t generation, bool image_association = false) const {
+  bool HasOrderedScene(uintptr_t resource, uint64_t generation) const {
     if (!dx12_ordered_sr_output || serial == 0 || generation == 0) return false;
     if (!dx12_prior_buffer_writes.empty()) {
       const std::lock_guard lock(submission::tracker_mutex);
@@ -666,10 +663,10 @@ struct PresentGuideSet {
           || write.copy_source == native_depth_source) return false;
       if (write.copy_source == sr_source.resource) {
         if (write.copy_source_generation != sr_source.resource_generation) return false;
-      } else if (write.conflicting_copies || !image_association
+      } else if (write.conflicting_copies
                  || !(dx12_sr_read.recording ? HasOrderedSrRead(write) : CrossQueueScene(write))) {
-        // A transition makes SR readable. It does not identify the scene
-        // written to a different texture by a subsequent draw.
+        // An intermediate copy must follow either the observed SR access or
+        // the game's dependency uniquely associated with this SR submission.
         return false;
       }
       if (write.recording == sr_recording) {
@@ -826,10 +823,7 @@ struct PresentStream {
   Microsoft::WRL::ComPtr<ID3D12CommandQueue> standalone_dx12_queue;
   uint64_t standalone_dx12_buffer_generation = 0;
   std::shared_ptr<native_guide_queue::GuideFrontend> standalone_dx12_guide_frontend;
-  native_view::Window dx12_view;
   void RetireDx12GuideFrontend() {
-    dx12_view.Reset();
-    dx12_view.display = {};
     if (standalone_dx12_guide_frontend != nullptr) {
       standalone_dx12_guide_frontend->current.store(false, std::memory_order_release);
       standalone_dx12_guide_frontend.reset();
@@ -1051,13 +1045,10 @@ struct PresentStream {
   std::vector<ColourOverwrite> colour_overwrites;
 };
 
-enum class GuideSelection { CONSUME, OBSERVE_VIEW };
 inline bool MatchesStandaloneDx12GuideRead(const PresentGuideSet& capture, const PresentStream& stream,
-                                           IUnknown* queue, IUnknown* application_color,
-                                           GuideSelection selection = GuideSelection::CONSUME);
+                                           IUnknown* queue, IUnknown* application_color);
 inline PresentGuideSet* SelectStandaloneNativeGuides(const PresentStream& stream, IUnknown* color,
-                                                   IUnknown* queue, bool d3d11, bool dlaa_source = false,
-                                                   GuideSelection selection = GuideSelection::CONSUME);
+                                                   IUnknown* queue, bool d3d11, bool dlaa_source = false);
 inline bool OrderStandaloneDx12GuideRead(const PresentGuideSet& capture, ID3D12CommandQueue* queue);
 #if defined(NR_NEXUS_DEV_CONTROL)
 inline void TraceDx12GuideDecision(PresentStream& stream, ID3D12Resource* color, ID3D12CommandQueue* queue,
@@ -2294,8 +2285,6 @@ inline bool RetireIdlePresentPath(bool keep_source_observation = false) {
     }
     RetirePresentResource(&set.motion);
     RetirePresentResource(&set.depth);
-    RetirePresentResource(&set.dx12_view_rows.buffer);
-    set.dx12_view_rows.serial = 0;
     ReleaseCom(set.motion11);
     ReleaseCom(set.depth11);
     if (source_only) {
@@ -2344,7 +2333,6 @@ inline bool ReleasePresentPath() {
     ClearStandaloneCopy(&set);
     ReleaseCom(set.motion);
     ReleaseCom(set.depth);
-    ReleaseCom(set.dx12_view_rows.buffer);
     ReleaseCom(set.motion11);
     ReleaseCom(set.depth11);
     set = {};
@@ -2663,7 +2651,6 @@ inline void StampPresentCapture(PresentGuideSet* set, const FeatureState& contra
   set->dx11_ordered_depth = false;
   set->dx12_full_sr_output = false;
   set->dx12_ordered_sr_output = {};
-  set->dx12_sr_format = DXGI_FORMAT_UNKNOWN;
   set->dx12_sr_read = {};
   set->dx12_sr_overwrites.clear();
   set->dx12_ordered_writes.clear();
@@ -3367,13 +3354,6 @@ inline void CapturePresentGuides(
       RegisterPresentGuideRead(target, native_list, *copy_owner, 0, retired_read.get());
       if (native_pair && target->dx12_guide_read && target->dx12_guide_read->motion && target->dx12_guide_read->depth) {
         target->dx12_ordered_sr_output = copy_owner->application_output;
-        auto& rows = target->dx12_view_rows;
-        target->dx12_sr_format = output_desc.Format;
-        // A finished capture can be recycled before the CPU has inspected
-        // its image. Preserve that strip until the next application window.
-        if (copy_owner->dx12_view.pending.rows != &rows && copy_owner->dx12_view.WantsRows(target->sr_source)) {
-          rows.Record(command_list, output, output_desc, device_identity, target->serial);
-        }
         if (const auto* provider = sr::SourceScope::current) target->dx12_sr_read.returned_state = provider->output_state;
         standalone_sr_watch.Watch(*target, output);
         // A worker may have recorded the final copy before the SR list was

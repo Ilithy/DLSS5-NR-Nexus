@@ -593,8 +593,7 @@
       "sources": [
         ["temporal_window.hpp", "StandaloneDxgiOutputFps(frontend, ui::independent_fg_panel::Owner::NEXUS_FSR)"],
         ["temporal_window.hpp", "capture.SingleViewSameQueueScene(application_buffer)"],
-        ["temporal_window.hpp", "stream.dx12_view.Matches(capture.serial, capture.sr_source, source)"],
-        ["native_view_match.hpp", "inline Agreement Compare("],
+        ["temporal_window.hpp", "capture.HasOrderedScene(application_buffer, generation)"],
         ["dlssnr.hpp", "request == ui::independent_fg_panel::kNativeFgRequest"],
         ["temporal/fg_dx12.hpp", "output_limit_clock.Deadline("],
         ["temporal/vk_sdk_native.hpp", "owner->output_limit.BeforePresent()"],

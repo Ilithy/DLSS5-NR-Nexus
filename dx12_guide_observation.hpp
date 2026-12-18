@@ -60,9 +60,7 @@ struct Dx12GuideObservation {
       }
     }
     if (write) ordered_capture = write->recording->ordered_guide_capture.load(std::memory_order_acquire);
-    const auto& view = stream.dx12_view;
-    const bool matched = view.Matches(capture->serial, capture->sr_source, stream.standalone_source);
-    ordered_scene = ordered && capture->HasOrderedScene(buffer, buffer_generation, matched);
+    ordered_scene = ordered && capture->HasOrderedScene(buffer, buffer_generation);
     // The selected serial is authoritative. On rejection expose the first
     // missing prerequisite for the candidate along with independent facts.
     reason = [&]() -> const char* {
@@ -86,8 +84,6 @@ struct Dx12GuideObservation {
         if (!single_sr) return "sr_window_mismatch";
         if (region.x || region.y || region.width != capture->output_width
             || region.height != capture->output_height) return "viewport_mismatch";
-        if (!matched && MatchesStandaloneDx12GuideRead(*capture, stream, queue, color, GuideSelection::OBSERVE_VIEW)
-            && !MatchesStandaloneDx12GuideRead(*capture, stream, queue, color)) return view.reason;
         if (!buffer_generation) return "buffer_unidentified";
         if (!writes) return "missing_buffer_write";
         if (!submitted_writes) return "buffer_not_submitted";
@@ -143,23 +139,11 @@ inline void TraceDx12GuideDecision(PresentStream& stream, ID3D12Resource* color,
       : single_view ? "single_view_same_queue"
       : !write || write->copy_source == selected->sr_source.resource ? "direct"
       : selected->CrossQueueScene(*write) ? "cross_queue_scene" : "ordered_postprocess";
-  const auto& view = stream.dx12_view;
-  const auto& history = view.history;
   TraceLoggingWrite(trace::Provider(), "StandaloneXeFGDx12GuideDecision", TraceLoggingLevel(5),
       TraceLoggingUInt64(stream.temporal_frontend, "Frontend"),
       TraceLoggingUInt64(key.first, "Epoch"), TraceLoggingUInt64(key.second, "Sequence"),
       TraceLoggingString(consumer, "Consumer"), TraceLoggingString(event.reason, "Reason"),
       TraceLoggingString(association, "Association"),
-      TraceLoggingString(history.Verified() ? "view_matched" : view.reason, "ViewStatus"),
-      TraceLoggingBool(capture && view.Matches(capture->serial, capture->sr_source, stream.standalone_source), "ViewMatched"),
-      TraceLoggingUInt64(view.pending.frame.capture, "ViewPending"),
-      TraceLoggingUInt64(history.compared, "ViewCompared"),
-      TraceLoggingUInt64(history.matches[0].capture, "ViewLatest"),
-      TraceLoggingUInt64(history.matches[1].capture, "ViewPrior"),
-      TraceLoggingUInt32(history.agreement.global, "ViewGlobal"),
-      TraceLoggingUInt32(history.agreement.local, "ViewLocal"),
-      TraceLoggingUInt32(capture ? capture->dx12_sr_format : DXGI_FORMAT_UNKNOWN, "ViewSrFormat"),
-      TraceLoggingUInt32(color ? color->GetDesc().Format : DXGI_FORMAT_UNKNOWN, "ViewDisplayFormat"),
       TraceLoggingUInt64(selected ? selected->serial : 0, "SrCapture"),
       TraceLoggingUInt64(capture ? capture->serial : 0, "Candidate"),
       TraceLoggingUInt64(capture ? capture->sr_source.handle : 0, "SrHandle"),

@@ -4244,6 +4244,39 @@ inline ID3D12Resource* RunNativePreFg(ID3D12GraphicsCommandList* list,
   }
   display_recording.preserve_current = true;
   diagnostic.reason = (repeated_frame || index > 1 ? "mfg_cached_output_recorded" : "group_output_recorded");
+#if defined(NR_NEXUS_DEV_CONTROL)
+  namespace reflex_timing = temporal_backend::xefg_stage_timing;
+  if (index == 1 && !repeated_frame && reflex_timing::Enabled() && reflex_timing::GameReflexObservationEnabled()) {
+    // Sample only a sustained real pre-FG path, on its own game command-list
+    // device. The diagnostic doesn't set a mode or intercept the driver call.
+    static uint32_t sleep_samples = 0;  // runtime_mutex
+    static int64_t next_sleep_sample = 0;
+    if (sleep_samples < 2) {
+      const auto now = SteadyNowNs();
+      if (next_sleep_sample == 0) next_sleep_sample = now + 8'000'000'000;
+      if (now >= next_sleep_sample) {
+        next_sleep_sample = now + 2'000'000'000;
+        ++sleep_samples;
+        ComPtr<ID3D12Device> source_device;
+        const auto result = list->GetDevice(IID_PPV_ARGS(&source_device));
+        if (SUCCEEDED(result)) {
+          const temporal_backend::standalone_vfg::DisplayVrrProbe probe;
+          const auto state = probe.ReadSleepStatus(source_device.Get());
+          const auto luid = source_device->GetAdapterLuid();
+          DWORD foreground = 0;
+          GetWindowThreadProcessId(GetForegroundWindow(), &foreground);
+          TraceLoggingWrite(reflex_timing::Provider(), "NativeFgReflexDriverSleepStatus", TraceLoggingLevel(5),
+              TraceLoggingInt32(state.result, "NvapiResult"), TraceLoggingBool(state.low_latency, "DriverLowLatency"),
+              TraceLoggingBool(state.game_sleep, "GameSleepObserved"), TraceLoggingBool(state.driver_vsync, "DriverVsync"),
+              TraceLoggingUInt32(state.interval_us, "IntervalUs"),
+              TraceLoggingUInt32(luid.LowPart, "AdapterLow"), TraceLoggingInt32(luid.HighPart, "AdapterHigh"),
+              TraceLoggingBool(foreground == GetCurrentProcessId(), "ForegroundProcess"),
+              TraceLoggingUInt32(sleep_samples, "Sample"));
+        }
+      }
+    }
+  }
+#endif
   return (hudless != backbuffer ? hudless : nullptr);
 }
 

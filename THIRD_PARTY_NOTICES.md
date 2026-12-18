@@ -347,7 +347,7 @@ is included in the source distribution or add-on package.
 ### Optional NVIDIA NVAPI flip metering, display settings, NGX feedback and compute
 
 `temporal/driver_nvapi_input.hpp` adapts the flip metering V2 ABI, status
-values, and three interface IDs; `temporal/standalone_vfg_display_vrr.hpp` uses the display and read-only foreground frame-limit profile ABIs from NVIDIA's MIT-licensed public NVAPI
+values, and three interface IDs; `temporal/standalone_vfg_display_vrr.hpp` uses the display, read-only foreground frame-limit profile, and device sleep status ABIs from NVIDIA's MIT-licensed public NVAPI
 headers at commit `51e5aae4bc40c3ccd3fb7d4dfd94256e7bfc496e`:
 [`nvapi.h`](https://github.com/NVIDIA/nvapi/blob/51e5aae4bc40c3ccd3fb7d4dfd94256e7bfc496e/nvapi.h),
 [`nvapi_lite_common.h`](https://github.com/NVIDIA/nvapi/blob/51e5aae4bc40c3ccd3fb7d4dfd94256e7bfc496e/nvapi_lite_common.h),

@@ -2,6 +2,7 @@
 #pragma once
 
 #include <windows.h>
+#include <unknwn.h>
 
 #include <algorithm>
 #include <bit>
@@ -29,6 +30,14 @@ struct DisplayVrrSample {
   bool indicator_enabled = false;
   bool in_vrr_mode = false;
 };
+
+#if defined(NR_NEXUS_DEV_CONTROL)
+struct DriverSleepStatus {
+  int32_t result;
+  bool low_latency, game_sleep, driver_vsync;
+  uint32_t interval_us;
+};
+#endif
 
 class DisplayVrrProbe {
  public:
@@ -153,6 +162,29 @@ class DisplayVrrProbe {
     if (!GetMonitorInfoW(monitor, reinterpret_cast<MONITORINFO*>(&info))) return {};
     return Read(info.szDevice);
   }
+
+#if defined(NR_NEXUS_DEV_CONTROL)
+  [[nodiscard]] DriverSleepStatus ReadSleepStatus(IUnknown* device) const noexcept {
+    // Public NV_GET_SLEEP_STATUS_PARAMS_V1. The remainder of V1 is not
+    // needed here; newer drivers write additional fields there.
+    struct SleepStatusV1 {
+      uint32_t version;
+      uint8_t low_latency, fullscreen_vrr, driver_vsync;
+      uint32_t interval_us;
+      uint8_t game_sleep, reserved[121];
+    };
+    static_assert(sizeof(SleepStatusV1) == 136 && alignof(SleepStatusV1) == 4);
+    if (!query_) return {.result = load_status_};
+    using GetSleepStatus = int32_t(__cdecl*)(IUnknown*, SleepStatusV1*);
+    const auto read = reinterpret_cast<GetSleepStatus>(query_(0xAEF96CA1));
+    if (!read) return {.result = -3};  // NVAPI_NO_IMPLEMENTATION
+    SleepStatusV1 state{.version = sizeof(SleepStatusV1) | (1u << 16)};
+    const auto result = read(device, &state);
+    return {.result = result, .low_latency = result == 0 && state.low_latency != 0,
+            .game_sleep = result == 0 && state.game_sleep != 0, .driver_vsync = result == 0 && state.driver_vsync != 0,
+            .interval_us = result == 0 ? state.interval_us : 0};
+  }
+#endif
 
  private:
   // NV_GET_VRR_INFO_V1 wire layout from NVIDIA's public nvapi.h.

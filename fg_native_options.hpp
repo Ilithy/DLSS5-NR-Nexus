@@ -652,9 +652,9 @@ static sl::Result HookedSetOptions(const sl::ViewportHandle& viewport, const sl:
   if (requested && cacheable) {
     if (const auto previous = game_mfg_options.viewports.find(view); previous != game_mfg_options.viewports.end()) {
       auto& saved = previous->second;
-      if (saved.refused_output == controlled_output && saved.refused_multiplier == *requested
+      if (saved.refused_multiplier != 0 && saved.refused_output == controlled_output && saved.refused_multiplier == *requested
           && options.mode != sl::DLSSGMode::eOff) {
-        requested = saved.controlled;
+        requested = (saved.output == controlled_output ? saved.controlled : std::nullopt);
       } else {
         saved.refused_multiplier = 0;
       }

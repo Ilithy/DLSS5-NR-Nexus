@@ -5,6 +5,7 @@ param(
     [switch]$Foreground,
     [switch]$NativeBaseline,
     [switch]$NativeInference,
+    [switch]$ColorOnly,
     [switch]$DebugLayer,
     [switch]$BuildOnly,
     [string]$HostRoot = (Join-Path $PSScriptRoot '../.local/renodx'),
@@ -13,6 +14,9 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+if ($ColorOnly -and ($NativeBaseline -or $NativeInference)) {
+    throw 'ColorOnly requires the external frame provider and cannot run native DLSS-G inference.'
+}
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $HostRoot = [IO.Path]::GetFullPath($HostRoot)
 . (Join-Path $PSScriptRoot 'test-support.ps1')
@@ -65,6 +69,7 @@ try {
         $options = @('"' + $sdk + '"')
         if ($Foreground) { $options += '--foreground' }
         if ($DebugLayer) { $options += '--debug' }
+        if ($ColorOnly) { $options += '--color-only' }
         Invoke-TestProcess -Executable $exe -Directory $output -Name 'host' -Arguments $options |
             Where-Object { $_ -match '^(host |adapter |ngx_loaded |mode=|D3D12 messages=)' }
     }

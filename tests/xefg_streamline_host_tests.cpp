@@ -34,7 +34,7 @@ constexpr UINT HEIGHT = 720;
 constexpr UINT BUF_COUNT = 3;
 std::atomic_uint32_t sdk_errors{0};
 
-int Run(const std::filesystem::path& directory, bool visible, bool debug_layer) {
+int Run(const std::filesystem::path& directory, bool visible, bool debug_layer, bool color_only) {
   const auto check = [](HRESULT hr, const char* name) {
     if (FAILED(hr)) {
       std::fprintf(stderr, "%s HRESULT=%08X\n", name, static_cast<unsigned>(hr));
@@ -98,6 +98,7 @@ int Run(const std::filesystem::path& directory, bool visible, bool debug_layer) 
       source.LastStage(), static_cast<int>(source.LastResult()), source.MaximumInterpolations(), GetCurrentThreadId());
   std::printf("ngx_loaded before_create=%d after_create=%d\n", ngx_loaded, GetModuleHandleW(L"_nvngx.dll") != nullptr);
   if (FAILED(created) || !host::Host::Owned() || source.MaximumInterpolations() < 3) return 3;
+  if (color_only) check(source.PrepareColorOnly(), "PrepareColorOnly");
   const auto luid = device->GetAdapterLuid();
   if (host::Host::KnownMaximum(luid) != source.MaximumInterpolations()
       || host::Host::KnownMaximum({luid.LowPart ^ 1u, luid.HighPart})) return 24;
@@ -165,24 +166,32 @@ int Run(const std::filesystem::path& directory, bool visible, bool debug_layer) 
     clear(resource.Get(), slot, color, state);
     return resource;
   };
-  constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-  auto motion = texture(DXGI_FORMAT_R16G16_FLOAT, 1, {}, read);
-  auto depth = texture(DXGI_FORMAT_R32_FLOAT, 2, {.5f, 0.f, 0.f, 0.f}, read);
+  host::Frame frame{.source_epoch = 1, .enabled = true, .color_only = color_only};
+  ComPtr<ID3D12Resource> motion, depth;
+  if (!color_only) {
+    constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    motion = texture(DXGI_FORMAT_R16G16_FLOAT, 1, {}, read);
+    depth = texture(DXGI_FORMAT_R32_FLOAT, 2, {.5f, 0.f, 0.f, 0.f}, read);
+    frame.motion = {.texture = motion.Get(), .state = read};
+    frame.depth = {.texture = depth.Get(), .state = read};
+    frame.camera_valid = true;
+    std::ranges::copy(standalone_xefg_camera::VirtualCamera::VIEW, frame.constants.viewMatrix);
+    std::ranges::copy(standalone_xefg_camera::VirtualCamera::Projection(WIDTH, HEIGHT), frame.constants.projectionMatrix);
+    frame.constants.motionVectorScaleX = static_cast<float>(WIDTH);
+    frame.constants.motionVectorScaleY = static_cast<float>(HEIGHT);
+  }
+  std::printf("host color_only=%d caller_camera=%d caller_motion=%d caller_depth=%d\n", frame.color_only,
+      frame.camera_valid, frame.motion.texture != nullptr, frame.depth.texture != nullptr);
 #if defined(XEFG_STREAMLINE_TEST_PROVIDER)
   const std::array phases{
       texture(desc.Format, 3, {1.f, 0.f, 0.f, 1.f}, D3D12_RESOURCE_STATE_COPY_SOURCE),
       texture(desc.Format, 4, {0.f, 1.f, 0.f, 1.f}, D3D12_RESOURCE_STATE_COPY_SOURCE),
       texture(desc.Format, 5, {0.f, 0.f, 1.f, 1.f}, D3D12_RESOURCE_STATE_COPY_SOURCE)};
 #endif
-  host::Frame frame{.motion = {.texture = motion.Get(), .state = read}, .depth = {.texture = depth.Get(), .state = read},
-      .source_epoch = 1, .camera_valid = true, .enabled = true};
-  std::ranges::copy(standalone_xefg_camera::VirtualCamera::VIEW, frame.constants.viewMatrix);
-  std::ranges::copy(standalone_xefg_camera::VirtualCamera::Projection(WIDTH, HEIGHT), frame.constants.projectionMatrix);
-  frame.constants.motionVectorScaleX = static_cast<float>(WIDTH);
-  frame.constants.motionVectorScaleY = static_cast<float>(HEIGHT);
   frame.constants.frameRenderTime = 16.f;
   host::Receipt receipt;
   uint32_t generated = 0, observed_phases = 0;
+  std::array<uint32_t, 3> complete_groups{};
   uint32_t expected_token = 1;
   bool valid = true;
   valid &= source.BeginSubmit(0, 1) == E_INVALIDARG && source.BeginSubmit(1, 0) == E_INVALIDARG;
@@ -236,7 +245,8 @@ int Run(const std::filesystem::path& directory, bool visible, bool debug_layer) 
     // renderer can otherwise get stuck repeatedly rebuilding DLSS-G.
     const bool suspension = i >= 73 && i < 89 && (i - 73) % 4 < 2;
     frame.enabled = (i < 60 || i >= 65) && !suspension;
-    frame.interpolations = (i >= 30 && i < 60 ? 3u : 1u);
+    const bool triple = color_only && i >= 15 && i < 30;
+    frame.interpolations = (triple ? 2u : (i >= 30 && i < 60 ? 3u : 1u));
     frame.constants.resetHistory = (i == 1 || i == 65 ? 1u : 0u);
     if (i == 63 || i == 65) {
       valid &= source.BeginFrame(frame.source_epoch, frame.source_sequence, false) == S_OK;
@@ -297,19 +307,24 @@ int Run(const std::filesystem::path& directory, bool visible, bool debug_layer) 
     check(queue->Signal(finished.Get(), i), "Signal");
     wait(finished.Get(), i);
     wait(receipt.input_fence.Get(), receipt.input_value);
-    bool complete = receipt.enabled && !receipt.reset && receipt.presented > 1;
+    // SL can count repeated base frames as extra presents on reset or disable.
+    bool complete = hr == S_OK && frame.enabled && receipt.enabled && receipt.tagged && !receipt.reset
+        && receipt.state_valid && receipt.result == sl::Result::eOk && receipt.status == 0
+        && receipt.interpolations == frame.interpolations && receipt.presented == frame.interpolations + 1
+        && receipt.input_fence != nullptr && receipt.input_value != 0;
 #if defined(XEFG_STREAMLINE_TEST_PROVIDER)
     std::printf("provider=%u frame=%llu calls=%u mask=%u disabled=%u rejected=%u incomplete=%d end_us=%lld bind=%d ",
         i, dispatch.backbuffer_frame_id, dispatch.evaluations, dispatch.recorded_mask,
         dispatch.disabled, dispatch.rejected, dispatch.incomplete, end_us.count(), dispatch.feature_bound);
     valid &= dispatch.rejected == 0 && !dispatch.incomplete && (!frame.enabled || dispatch.feature_bound);
-    complete &= dispatch.evaluations != 0 && dispatch.disabled == 0
+    complete &= dispatch.sequence == i && dispatch.feature_bound && !dispatch.incomplete && dispatch.rejected == 0
+        && dispatch.evaluations == frame.interpolations && dispatch.disabled == 0
         && dispatch.recorded_mask == (1u << frame.interpolations) - 1u;
 #endif
-    std::printf("frame=%u hr=%08X token=%u stage=%s result=%d enabled=%d reset=%d n=%u presented=%u status=%u fence=%llu early=%d present_us=%lld\n",
+    std::printf("frame=%u hr=%08X token=%u stage=%s result=%d enabled=%d reset=%d n=%u presented=%u status=%u fence=%llu early=%d present_us=%lld complete=%d\n",
         i, static_cast<unsigned>(hr), receipt.token, receipt.stage, static_cast<int>(receipt.result), receipt.enabled,
         receipt.reset, receipt.interpolations, receipt.presented, receipt.status, receipt.input_value, receipt.early_reflex,
-        present_us.count());
+        present_us.count(), complete);
     if (suspension) valid &= receipt.presented == 1;
     if (i >= 75 && i < 89 && (i - 75) % 4 == 0) valid &= receipt.reset;
     valid &= hr == S_OK && receipt.result == sl::Result::eOk && receipt.status == 0
@@ -330,7 +345,10 @@ int Run(const std::filesystem::path& directory, bool visible, bool debug_layer) 
       valid &= (early_submit ? receipt.submit_start_qpc <= before_work_qpc : receipt.submit_start_qpc >= before_work_qpc);
 #endif
     }
-    if (complete) observed_phases |= (i < 30 ? 1u : (i < 60 ? 2u : 4u));
+    if (complete) {
+      ++complete_groups[frame.interpolations - 1];
+      observed_phases |= (triple ? 8u : (i < 30 ? 1u : (i < 60 ? 2u : 4u)));
+    }
     if (receipt.presented > 1) generated += receipt.presented - 1;
     if (i == 10 || i == 60) {
       // An accepted generated group or base remains consumed after the
@@ -371,23 +389,29 @@ int Run(const std::filesystem::path& directory, bool visible, bool debug_layer) 
     std::printf("D3D12 messages=%llu errors=%u\n", count, errors);
     valid &= errors == 0;
   }
-  valid &= (visible ? (observed_phases == 7 && generated != 0) : generated == 0)
+  valid &= (visible ? observed_phases == (color_only ? 15u : 7u) : generated == 0)
       && sdk_errors == 0 && !host::Host::Owned();
-  std::printf("mode=%s reported_extra=%u verified_phases=%u sdk_errors=%u valid=%d owned=%d\n",
-      (visible ? "foreground" : "hidden"), generated, observed_phases, sdk_errors.load(), valid, host::Host::Owned());
+  std::printf("mode=%s reported_extra=%u verified_phases=%u sdk_errors=%u valid=%d owned=%d "
+              "complete_2x=%u complete_3x=%u complete_4x=%u\n",
+      (visible ? "foreground" : "hidden"), generated, observed_phases, sdk_errors.load(), valid, host::Host::Owned(),
+      complete_groups[0], complete_groups[1], complete_groups[2]);
   return valid ? 0 : 8;
 }
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
   if (argc < 2) return 1;
-  bool visible = false, debug = false;
+  bool visible = false, debug = false, color_only = false;
   for (int i = 2; i < argc; ++i) {
     const std::wstring_view option(argv[i]);
     if (option == L"--foreground") {
       visible = true;
     } else if (option == L"--debug") {
       debug = true;
+#if defined(XEFG_STREAMLINE_TEST_PROVIDER) && !defined(NEXUS_STREAMLINE_TEST_NATIVE_INFERENCE)
+    } else if (option == L"--color-only") {
+      color_only = true;
+#endif
     } else {
       return 1;
     }
@@ -395,7 +419,7 @@ int wmain(int argc, wchar_t** argv) {
   SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   try {
-    return Run(std::filesystem::absolute(argv[1]), visible, debug);
+    return Run(std::filesystem::absolute(argv[1]), visible, debug, color_only);
   } catch (HRESULT) {
     return 9;
   }

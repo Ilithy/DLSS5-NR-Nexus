@@ -283,6 +283,7 @@ DLL 生命周期为 MOCK。NVIDIA GPU 资源通过不表示 NVIDIA NGX／XeFG SD
 ./tools/test-xefg-tensor.ps1 -Multiplier 2,3,4 -Width 3840 -Height 2160 -Warmup 32 -Samples 160
 ./tools/test-xefg-tensor.ps1 -Streamline -Foreground -Multiplier 3 -SourceFps 35 -Warmup 8 -Samples 32
 ./tests/xefg_streamline_host.ps1 -Foreground -DebugLayer
+./tests/xefg_streamline_host.ps1 -Foreground -DebugLayer -ColorOnly
 ```
 
 - 第一条在 NVIDIA GPU 上比较原始与加速的真实 Intel 推理。每个倍率的 `*-comparison.json` 记录逐像素差异、内核调用与源帧吞吐，两份运行记录包含 GPU、驱动和同一队列的 P50／P95。该耗时覆盖队列工作和调度。必须逐图相同、所有匹配层均实际执行且零回退。用 `-DevControl` 检查同一生产路径的诊断构建。
@@ -290,6 +291,8 @@ DLL 生命周期为 MOCK。NVIDIA GPU 资源通过不表示 NVIDIA NGX／XeFG SD
   加上 `-Dx11Bridge` 可用同一显卡的 D3D11 共享纹理测试。两份运行记录应为 `input_api=D3D11_SHARED`。对照 `dx11_bridge` 下的设备 LUID、格式和 `ready_completed / first_read_completed / returned_completed`，逐源查看 `groups[].dx11_bridge` 的共享槽复用与归还。该夹具覆盖深度和运动捕获、D3D12 接收及显示链路。游戏 Hook、输入来源选择和真实窗口重建由实机验证。
 - 前两条的 `base_comparison` 将实际基础帧与同源输入逐像素比较。离屏读取 Intel 回调，Streamline 读取交给 Host 的实际颜色，按 `output` 区分。2× 在计时结束后另测画面跳变、历史重置和暂停补帧，跳变样本核对 HDR10 的四档 alpha。查看逐项 `different_pixels`、`alpha_differences` 与输入输出直方图，和两种推理之间的图像对照分开判断。
 - 第三条单独验证 Streamline 设备、令牌、提交和 NGX 回调，用合成帧代替 XeFG。第 73–88 帧重复四次短暂停用和恢复，检查 `enabled / reset / presented` 和 Host 调用耗时 `present_us`。调试层需本机已有对应支持。真实推理、代理报告和屏幕显示分别验收，前台夹具不测输入到屏幕发光的延迟。
+- 第四条验证 VFG 使用的纯颜色排帧接口。夹具只提供基础颜色与合成插帧，`caller_camera / caller_motion / caller_depth` 均为 0。Host 为 Streamline 准备固定相机和两张 1×1 占位纹理，不运行运动或深度估算。此项不运行 VFG 模型，不可与 `-NativeBaseline` 或 `-NativeInference` 合用。
+  前台依次验证 2×、3×、4× 和恢复后的 2×，要求每段至少有一组 `complete=1`，即排除重置和禁插后，SDK 回报的帧数、外部回调次数、插帧掩码与请求一致，且输入 Fence 已完成。查看 `verified_phases=15` 和 `complete_2x / complete_3x / complete_4x`。单看 `reported_extra` 会计入重复基础帧。去掉 `-Foreground` 仅检查后台不增加送显。
 
 ## 真实 Shader 与参数矩阵
 

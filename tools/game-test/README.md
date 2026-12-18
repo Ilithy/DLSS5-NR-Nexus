@@ -139,6 +139,7 @@ Smoke 必须每轮传 -Save 和当前存档文件名；游戏通过 ListSavedGam
 ```powershell
 & $pythonPath -B ./tools/dev_control.py --pid 42 --process-created 123 status
 & $pythonPath -B ./tools/dev_control.py --pid 42 --process-created 123 set NRHookPoint 1
+& $pythonPath -B ./tools/dev_control.py --pid 42 --process-created 123 set NRIndependentDlssMfgMultiplier 4
 & $pythonPath -B ./tools/dev_control.py --pid 42 --process-created 123 reset-nr
 ```
 

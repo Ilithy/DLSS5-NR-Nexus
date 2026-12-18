@@ -293,7 +293,7 @@ class Timing : public std::enable_shared_from_this<Timing> {
 
   ConfirmedOutput ConfirmedBatch(uint64_t first, UINT outputs, uint32_t source_id, bool legacy_pair = false) noexcept {
     std::shared_lock lock(mutex_);
-    const auto pacing_epoch = pacing_evidence_.load(std::memory_order_relaxed) & ~PACING_CONFIRMED;
+    const auto pacing_epoch = pacing_evidence_.load(std::memory_order_relaxed) & ~PACING_EVIDENCE_MASK;
     // The managed legacy receiver owns physical release even when the optional
     // timer is off. The SDK-only path has no managed writer or confirmed range.
     const bool nexus_legacy_pair = legacy_pair && sdk_relay_writer_ == nullptr && snapshot_count_ == 0 && foreground_writer_
@@ -415,11 +415,12 @@ class Timing : public std::enable_shared_from_this<Timing> {
     }
   }
 
-  void RecordPacingOwner(uint64_t pacing_epoch, PacingOwner owner) noexcept {
+  void RecordPacingOwner(uint64_t pacing_epoch, PacingOwner owner, uint32_t streamline_frames = 0) noexcept {
     auto evidence = pacing_evidence_.load(std::memory_order_relaxed);
-    if ((evidence & ~PACING_CONFIRMED) != pacing_epoch) return;
+    if ((evidence & ~PACING_EVIDENCE_MASK) != pacing_epoch) return;
     const auto expected = (streamline != nullptr ? PacingOwner::STREAMLINE : PacingOwner::NEXUS);
-    const auto next = (owner == expected ? pacing_epoch | PACING_CONFIRMED : pacing_epoch);
+    const auto count = (owner == PacingOwner::STREAMLINE && streamline_frames <= 8 ? streamline_frames : 0u);
+    const auto next = (owner == expected ? pacing_epoch | PACING_CONFIRMED | (uint64_t(count) << 1) : pacing_epoch);
     if (evidence != next) {
       pacing_evidence_.compare_exchange_strong(evidence, next, std::memory_order_relaxed);
     }
@@ -428,6 +429,9 @@ class Timing : public std::enable_shared_from_this<Timing> {
   PacingOwner ReadPacingOwner() const noexcept {
     return ((pacing_evidence_.load(std::memory_order_relaxed) & PACING_CONFIRMED) != 0
             ? (streamline != nullptr ? PacingOwner::STREAMLINE : PacingOwner::NEXUS) : PacingOwner::UNCONFIRMED);
+  }
+  uint32_t ReadStreamlineMultiplier() const noexcept {
+    return static_cast<uint32_t>((pacing_evidence_.load(std::memory_order_relaxed) & PACING_EVIDENCE_MASK) >> 1);
   }
 
   HRESULT Failure() const noexcept { return failure_.load(std::memory_order_acquire); }
@@ -442,11 +446,12 @@ class Timing : public std::enable_shared_from_this<Timing> {
   // The low bit records a confirmed Nexus-paced group. The generation in
   // the remaining bits keeps late worker completions from republishing it.
   static constexpr uint64_t PACING_CONFIRMED = 1;
+  static constexpr uint64_t PACING_EVIDENCE_MASK = 31;
 
   void ResetPacingEvidence() noexcept {
     // All resets hold mutex_ exclusively. The worker only changes the low bit.
-    const auto epoch = pacing_evidence_.load(std::memory_order_relaxed) & ~PACING_CONFIRMED;
-    pacing_evidence_.store(epoch + 2, std::memory_order_relaxed);
+    const auto epoch = pacing_evidence_.load(std::memory_order_relaxed) & ~PACING_EVIDENCE_MASK;
+    pacing_evidence_.store(epoch + PACING_EVIDENCE_MASK + 1, std::memory_order_relaxed);
   }
 
   struct Stamp {
@@ -890,6 +895,7 @@ class SwapChain final : public IDXGISwapChain4 {
   }
   HRESULT Failure() const noexcept { return timing_->Failure(); }
   PacingOwner ReadPacingOwner() const noexcept { return timing_->ReadPacingOwner(); }
+  uint32_t ReadStreamlineMultiplier() const noexcept { return timing_->ReadStreamlineMultiplier(); }
 
   uint64_t BeginConfirmingOutputs() noexcept {
     std::unique_lock lock(work_mutex_);
@@ -2472,7 +2478,7 @@ class SwapChain final : public IDXGISwapChain4 {
       auto owner = PacingOwner::UNCONFIRMED;
       if (streamline != nullptr) {
         if (delivered.interpolated) owner = PacingOwner::STREAMLINE;
-        timing_->RecordPacingOwner(confirmation.pacing_epoch, owner);
+        timing_->RecordPacingOwner(confirmation.pacing_epoch, owner, delivered.interpolated ? delivered.host.presented : 0);
       } else if (!software_mode) {
         if (const auto actual = pacing_attribution.Observe(confirmed_batch, item.sequence, confirmation.nexus_legacy_pair,
                 plan.scheduled && waited && entry >= plan.target, result); actual.has_value()) {

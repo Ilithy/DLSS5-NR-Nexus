@@ -37694,8 +37694,8 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     const auto& installed = *actual.dlss;
     const bool used = actual.first_color_read_submitted && actual.generation_scheduled && actual.consumed_input
         && (installed.model == 0 || vulkan_output || (intel && intel->pacing_owner == temporal_backend::PacingOwner::STREAMLINE));
-    const auto submitted = (private_xefg_live && intel->settings.last_sdk_count_valid
-        ? std::optional(intel->settings.last_sdk_interpolations + 1) : std::nullopt);
+    const auto submitted = (private_xefg_live && intel->streamline_submitted_multiplier != 0
+        ? std::optional(intel->streamline_submitted_multiplier) : std::nullopt);
     ui::RowLabel("NVIDIA DLSS MFG model");
     if (used && (!private_xefg_live || submitted)) {
       ImGui::TextWrapped("%s · %ux · Streamline", panel::kDlssMfgModels.at(installed.model),

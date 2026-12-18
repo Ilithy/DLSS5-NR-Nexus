@@ -141,6 +141,7 @@ struct Diagnostics {
   bool tensor_active = false;
   bool streamline_requested = false;
   bool streamline_hosted = false;
+  uint32_t streamline_submitted_multiplier = 0;
 };
 
 struct DeferredFrame {
@@ -1970,6 +1971,7 @@ inline Diagnostics QueryDiagnostics(void* context) noexcept {
   if (owner.window != nullptr) {
     diagnostics.settings = owner.window->ReadSettings();
     diagnostics.pacing_owner = owner.window->ReadPacingOwner();
+    diagnostics.streamline_submitted_multiplier = owner.window->ReadStreamlineMultiplier();
     diagnostics.tensor_active = diagnostics.tensor_requested && owner.window->TensorStatistics().submitted_launches != 0;
     if (owner.handoff != nullptr && owner.handoff->refused_cold_request.has_value()) {
       diagnostics.settings.requested = *owner.handoff->refused_cold_request;

@@ -1421,6 +1421,12 @@ class Window {
     if (auto* presenter = StagedPresenter(); presenter != nullptr) return presenter->ReadPacingOwner();
     return PacingOwner::UNCONFIRMED;
   }
+  uint32_t ReadStreamlineMultiplier() const noexcept {
+    std::shared_lock lock(mutex_);
+    if (retiring_ || output_retiring_) return 0;
+    if (const auto* presenter = StagedPresenter(); presenter != nullptr) return presenter->ReadStreamlineMultiplier();
+    return 0;
+  }
 
   xefg_swapchain_result_t Prepare(const Frame& source_frame, Receipt* receipt) {
     std::unique_lock lock(mutex_);

@@ -16,7 +16,9 @@ class VulkanMfg {
     VkImage image = VK_NULL_HANDLE;
     VkDeviceMemory memory = VK_NULL_HANDLE;
     VkCommandBuffer export_commands = VK_NULL_HANDLE;
+    VkCommandBuffer acquire_commands = VK_NULL_HANDLE;
     std::unique_ptr<vulkan_backend::SharedBuffer> color;
+    ComPtr<ID3D12Resource> shared_color;
     ComPtr<ID3D12CommandAllocator> allocator;
     ComPtr<ID3D12GraphicsCommandList> commands;
     uint64_t consumed = 0;
@@ -46,6 +48,7 @@ class VulkanMfg {
         PostMessageW(identity_window_, WM_CLOSE, 0, 0);
       }
     }
+    if (acquire_pool_) destroy_pool_(device, acquire_pool_, nullptr);
     if (pool_) destroy_pool_(device, pool_, nullptr);
     for (auto& slot : slots_) {
       if (slot.image) destroy_image_(device, slot.image, nullptr);
@@ -61,6 +64,7 @@ class VulkanMfg {
   std::unique_ptr<Interop> GuideDevice() const { return std::make_unique<Interop>(interop_); }
 
   VkSwapchainKHR Identity() const noexcept { return identity_; }
+  bool UsesSharedColor() const noexcept { return shared_retired_ != nullptr; }
 
   // Optional operations such as waiting for a Vulkan presentation ID
   // require an ICD display queue, not a Streamline DXGI output.
@@ -139,22 +143,50 @@ class VulkanMfg {
         .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
         .usage = info.imageUsage | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT};
     slots_.resize(std::max(3u, info.minImageCount));
-    for (auto& slot : slots_) {
-      if (create_image(native.device, &image, nullptr, &slot.image) != VK_SUCCESS) return Startup::UNSUPPORTED;
-      VkMemoryRequirements req{};
-      requirements(native.device, slot.image, &req);
-      uint32_t type = 0;
-      for (; type < interop_.memory_properties.memoryTypeCount; ++type) {
-        if ((req.memoryTypeBits & (1u << type))
-            && (interop_.memory_properties.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) break;
+    if (hdr && format_ == VK_FORMAT_A2B10G10R10_UNORM_PACK32 && !image.flags && get(queue_idle_, "vkQueueWaitIdle")
+        && create_pool(native.device, &pi, nullptr, &acquire_pool_) == VK_SUCCESS) {
+      auto acquire_info = ai;
+      acquire_info.commandPool = acquire_pool_;
+      try {
+        auto shared_retired = std::make_unique<vulkan_backend::SharedFence>(&interop_);
+        if (std::ranges::all_of(slots_, [&](Slot& slot) {
+              return CreateSharedImage(image, raster, create_image, requirements, bind, slot)
+                  && allocate(native.device, &acquire_info, &slot.acquire_commands) == VK_SUCCESS;
+            })) {
+          retired_ = shared_retired->dx12;
+          shared_retired_ = std::move(shared_retired);
+        }
+      } catch (const std::exception&) {
+        // No image was exposed. Use the existing buffer contract for the whole chain.
       }
-      if (type == interop_.memory_properties.memoryTypeCount) return Startup::UNSUPPORTED;
-      const VkMemoryAllocateInfo alloc{.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-          .allocationSize = req.size, .memoryTypeIndex = type};
-      if (interop_.allocate_memory(native.device, &alloc, nullptr, &slot.memory) != VK_SUCCESS
-          || bind(native.device, slot.image, slot.memory, 0) != VK_SUCCESS
-          || allocate(native.device, &ai, &slot.export_commands) != VK_SUCCESS) return Startup::FAILED;
-      slot.color = std::make_unique<vulkan_backend::SharedBuffer>(&interop_, bytes);
+      if (!shared_retired_) {
+        destroy_pool_(native.device, acquire_pool_, nullptr);
+        acquire_pool_ = VK_NULL_HANDLE;
+        for (auto& slot : slots_) {
+          if (slot.image) destroy_image_(native.device, slot.image, nullptr);
+          if (slot.memory) interop_.free_memory(native.device, slot.memory, nullptr);
+          slot = {};
+        }
+      }
+    }
+    for (auto& slot : slots_) {
+      if (!shared_retired_) {
+        if (create_image(native.device, &image, nullptr, &slot.image) != VK_SUCCESS) return Startup::UNSUPPORTED;
+        VkMemoryRequirements req{};
+        requirements(native.device, slot.image, &req);
+        uint32_t type = 0;
+        for (; type < interop_.memory_properties.memoryTypeCount; ++type) {
+          if ((req.memoryTypeBits & (1u << type))
+              && (interop_.memory_properties.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) break;
+        }
+        if (type == interop_.memory_properties.memoryTypeCount) return Startup::UNSUPPORTED;
+        const VkMemoryAllocateInfo alloc{.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .allocationSize = req.size, .memoryTypeIndex = type};
+        if (interop_.allocate_memory(native.device, &alloc, nullptr, &slot.memory) != VK_SUCCESS
+            || bind(native.device, slot.image, slot.memory, 0) != VK_SUCCESS) return Startup::FAILED;
+        slot.color = std::make_unique<vulkan_backend::SharedBuffer>(&interop_, bytes);
+      }
+      if (allocate(native.device, &ai, &slot.export_commands) != VK_SUCCESS) return Startup::FAILED;
       if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&slot.allocator)))
           || FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, slot.allocator.Get(),
               nullptr, IID_PPV_ARGS(&slot.commands))) || FAILED(slot.commands->Close())) return Startup::FAILED;
@@ -203,6 +235,10 @@ class VulkanMfg {
   void Retire() noexcept {
     if (!frontend_) return;
     Drain();
+    if (shared_retired_) {
+      queue_idle_(interop_.native.acquire_queue);
+      if (unretired_release_) queue_idle_(interop_.native.game_queue);
+    }
     frontend_.Reset();
     NexusStreamlineSession::EndDevice(interop_.dx12.Get());
   }
@@ -248,7 +284,25 @@ class VulkanMfg {
     if (retired_->GetCompletedValue() == UINT64_MAX) return VK_ERROR_DEVICE_LOST;
     // The reserved queue signals the application's acquire objects. No
     // acquisition or present on the private ICD metadata surface.
+    auto& slot = slots_[selected];
+    constexpr VkPipelineStageFlags stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    const VkD3D12FenceSubmitInfoKHR values{.sType = VK_STRUCTURE_TYPE_D3D12_FENCE_SUBMIT_INFO_KHR,
+        .waitSemaphoreValuesCount = 1, .pWaitSemaphoreValues = &oldest};
+    if (shared_retired_) {
+      const VkCommandBufferBeginInfo begin{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+          .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+      if (reset_(slot.acquire_commands, 0) != VK_SUCCESS || begin_(slot.acquire_commands, &begin) != VK_SUCCESS)
+        return VK_ERROR_DEVICE_LOST;
+      TransferOwnership(slot.acquire_commands, slot.image, true, oldest == 0);
+      if (end_(slot.acquire_commands) != VK_SUCCESS) return VK_ERROR_DEVICE_LOST;
+    }
     const VkSubmitInfo signal{.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .pNext = shared_retired_ && oldest ? &values : nullptr,
+        .waitSemaphoreCount = shared_retired_ && oldest ? 1u : 0u,
+        .pWaitSemaphores = shared_retired_ && oldest ? &shared_retired_->semaphore : nullptr,
+        .pWaitDstStageMask = shared_retired_ && oldest ? &stage : nullptr,
+        .commandBufferCount = shared_retired_ ? 1u : 0u,
+        .pCommandBuffers = shared_retired_ ? &slot.acquire_commands : nullptr,
         .signalSemaphoreCount = semaphore ? 1u : 0u, .pSignalSemaphores = semaphore ? &semaphore : nullptr};
     const auto result = submit_(interop_.native.acquire_queue, 1, &signal, fence);
     if (result == VK_SUCCESS) {
@@ -268,8 +322,12 @@ class VulkanMfg {
     const VkCommandBufferBeginInfo begin{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     if (reset_(command, 0) != VK_SUCCESS || begin_(command, &begin) != VK_SUCCESS) return VK_ERROR_DEVICE_LOST;
-    vulkan_backend::ExportPresentedColor(command, barrier_, export_, interop_.native.queue_family,
-        footprint_.Footprint.Format, footprint_, post, slot.color.get());
+    if (shared_retired_) {
+      TransferOwnership(command, slot.image, false);
+    } else {
+      vulkan_backend::ExportPresentedColor(command, barrier_, export_, interop_.native.queue_family,
+          footprint_.Footprint.Format, footprint_, post, slot.color.get());
+    }
     if (end_(command) != VK_SUCCESS) return VK_ERROR_DEVICE_LOST;
     ComPtr<ID3D12Resource> target;
     if (FAILED(frontend_->GetBuffer(frontend_->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&target)))
@@ -279,12 +337,26 @@ class VulkanMfg {
         .Transition = {.pResource = target.Get(), .Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
             .StateBefore = D3D12_RESOURCE_STATE_PRESENT, .StateAfter = D3D12_RESOURCE_STATE_COPY_DEST}};
     list->ResourceBarrier(1, &to_copy);
-    slot.color->Transition(list, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    const D3D12_TEXTURE_COPY_LOCATION from{.pResource = slot.color->dx12.Get(),
-        .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, .PlacedFootprint = footprint_};
+    D3D12_RESOURCE_BARRIER source_copy{.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        .Transition = {.pResource = slot.shared_color.Get(), .Subresource = 0,
+            .StateBefore = D3D12_RESOURCE_STATE_COMMON, .StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE}};
+    D3D12_TEXTURE_COPY_LOCATION from{};
+    if (shared_retired_) {
+      list->ResourceBarrier(1, &source_copy);
+      from = {.pResource = slot.shared_color.Get(), .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+    } else {
+      slot.color->Transition(list, D3D12_RESOURCE_STATE_COPY_SOURCE);
+      from = {.pResource = slot.color->dx12.Get(),
+          .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, .PlacedFootprint = footprint_};
+    }
     const D3D12_TEXTURE_COPY_LOCATION to{.pResource = target.Get(), .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
     list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
-    slot.color->Transition(list, D3D12_RESOURCE_STATE_COMMON);
+    if (shared_retired_) {
+      std::swap(source_copy.Transition.StateBefore, source_copy.Transition.StateAfter);
+      list->ResourceBarrier(1, &source_copy);
+    } else {
+      slot.color->Transition(list, D3D12_RESOURCE_STATE_COMMON);
+    }
     std::swap(to_copy.Transition.StateBefore, to_copy.Transition.StateAfter);
     list->ResourceBarrier(1, &to_copy);
     if (FAILED(list->Close())) return VK_ERROR_DEVICE_LOST;
@@ -297,10 +369,12 @@ class VulkanMfg {
         .signalSemaphoreCount = 1, .pSignalSemaphores = &ready_->semaphore};
     const auto result = submit_(queue, 1, &transfer, VK_NULL_HANDLE);
     if (result != VK_SUCCESS) return result;
+    unretired_release_ = shared_retired_ != nullptr;
     if (FAILED(queue_->Wait(ready_->dx12.Get(), value))) return VK_ERROR_DEVICE_LOST;
     ID3D12CommandList* lists[]{list};
     queue_->ExecuteCommandLists(1, lists);
     if (FAILED(queue_->Signal(retired_.Get(), value))) return VK_ERROR_DEVICE_LOST;
+    unretired_release_ = false;
     {
       std::lock_guard lock(acquire_);
       slot.consumed = value;
@@ -346,6 +420,74 @@ class VulkanMfg {
   }
 
  private:
+  bool CreateSharedImage(VkImageCreateInfo image, D3D12_RESOURCE_DESC raster,
+      PFN_vkCreateImage create, PFN_vkGetImageMemoryRequirements requirements,
+      PFN_vkBindImageMemory bind, Slot& slot) {
+    const auto& native = interop_.native;
+    const auto query = reinterpret_cast<PFN_vkGetPhysicalDeviceImageFormatProperties2>(
+        native.instance_proc(native.instance, "vkGetPhysicalDeviceImageFormatProperties2"));
+    if (!query || !interop_.get_win32_properties) return false;
+    constexpr auto handle_type = VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT;
+    const VkPhysicalDeviceExternalImageFormatInfo external{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,
+        .handleType = handle_type};
+    const VkPhysicalDeviceImageFormatInfo2 input{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
+        .pNext = &external, .format = image.format, .type = image.imageType,
+        .tiling = image.tiling, .usage = image.usage, .flags = image.flags};
+    VkExternalImageFormatProperties caps{.sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES};
+    VkImageFormatProperties2 output{.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2, .pNext = &caps};
+    if (query(native.physical, &input, &output) != VK_SUCCESS
+        || !(caps.externalMemoryProperties.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT)
+        || !(caps.externalMemoryProperties.compatibleHandleTypes & handle_type)
+        || image.extent.width > output.imageFormatProperties.maxExtent.width
+        || image.extent.height > output.imageFormatProperties.maxExtent.height) return false;
+
+    if (image.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) raster.Flags |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    if (image.usage & VK_IMAGE_USAGE_STORAGE_BIT) raster.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT, .CreationNodeMask = 1, .VisibleNodeMask = 1};
+    auto* device = interop_.dx12.Get();
+    if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_SHARED, &raster,
+            D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&slot.shared_color)))) return false;
+    const VkExternalMemoryImageCreateInfo external_image{.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+        .handleTypes = handle_type};
+    image.pNext = &external_image;
+    if (create(native.device, &image, nullptr, &slot.image) != VK_SUCCESS) return false;
+
+    HANDLE handle{};
+    if (FAILED(device->CreateSharedHandle(slot.shared_color.Get(), nullptr, GENERIC_ALL, nullptr, &handle))) return false;
+    VkMemoryWin32HandlePropertiesKHR properties{.sType = VK_STRUCTURE_TYPE_MEMORY_WIN32_HANDLE_PROPERTIES_KHR};
+    VkMemoryRequirements req{};
+    requirements(native.device, slot.image, &req);
+    const VkMemoryDedicatedAllocateInfo dedicated{.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+        .image = slot.image};
+    const VkImportMemoryWin32HandleInfoKHR import{.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR,
+        .pNext = &dedicated, .handleType = handle_type, .handle = handle};
+    const auto compatible = interop_.get_win32_properties(native.device, handle_type, handle, &properties) == VK_SUCCESS
+        ? properties.memoryTypeBits & req.memoryTypeBits : 0u;
+    const VkMemoryAllocateInfo allocation{.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .pNext = &import, .allocationSize = req.size, .memoryTypeIndex = static_cast<uint32_t>(std::countr_zero(compatible))};
+    const auto result = compatible ? interop_.allocate_memory(native.device, &allocation, nullptr, &slot.memory)
+                                   : VK_ERROR_INVALID_EXTERNAL_HANDLE;
+    CloseHandle(handle);
+    return result == VK_SUCCESS && bind(native.device, slot.image, slot.memory, 0) == VK_SUCCESS;
+  }
+
+  void TransferOwnership(VkCommandBuffer command, VkImage image, bool acquire, bool initial = false) const noexcept {
+    const auto family = interop_.native.queue_family;
+    const auto external = VK_QUEUE_FAMILY_EXTERNAL;
+    constexpr auto access = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    const VkImageMemoryBarrier transfer{.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+        .srcAccessMask = acquire ? 0u : VkAccessFlags(access), .dstAccessMask = acquire ? VkAccessFlags(access) : 0u,
+        .oldLayout = acquire ? (initial ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_GENERAL)
+                            : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        .newLayout = acquire ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL,
+        .srcQueueFamilyIndex = acquire ? (initial ? VK_QUEUE_FAMILY_IGNORED : external) : family,
+        .dstQueueFamilyIndex = acquire && initial ? VK_QUEUE_FAMILY_IGNORED : (acquire ? family : external),
+        .image = image, .subresourceRange = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .levelCount = 1, .layerCount = 1}};
+    barrier_(command, acquire ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+        acquire ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0,
+        0, nullptr, 0, nullptr, 1, &transfer);
+  }
+
   // ReShade associates its runtime via vkSetPrivateData immediately after
   // create. Private data and debug labels need a real ICD object, not a
   // pointer to our adapter. A tiny non-visible surface supplies that identity
@@ -443,6 +585,9 @@ class VulkanMfg {
   ComPtr<ID3D12Fence> retired_;
   ComPtr<IDXGISwapChain4> frontend_;
   std::unique_ptr<vulkan_backend::SharedFence> ready_;
+  std::unique_ptr<vulkan_backend::SharedFence> shared_retired_;
+  VkCommandPool acquire_pool_ = VK_NULL_HANDLE;
+  PFN_vkQueueWaitIdle queue_idle_ = nullptr;
   VkCommandPool pool_ = VK_NULL_HANDLE;
   PFN_vkDestroyCommandPool destroy_pool_ = nullptr;
   PFN_vkDestroyImage destroy_image_ = nullptr;
@@ -465,6 +610,7 @@ class VulkanMfg {
   HANDLE event_ = nullptr;
   std::mutex acquire_, counters_;
   vulkan_backend::SdkPresentCounts delivered_;
+  bool unretired_release_ = false;
   uint64_t sequence_ = 0;
   UINT sync_ = 0;
   uint32_t interpolations_ = 0;

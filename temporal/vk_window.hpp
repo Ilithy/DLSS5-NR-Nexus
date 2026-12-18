@@ -742,9 +742,9 @@ inline bool CreateTemporalSwapchain(void*, const vulkan_backend::Device* device,
         }
       }
       Log(window->mfg ? reshade::log::level::info : reshade::log::level::warning,
-          std::format("Vulkan DLSS MFG: surface={} attached={} startup={} format={} flags={} sharing={}",
+          std::format("Vulkan DLSS MFG: surface={} attached={} startup={} format={} flags={} sharing={} hdr_shared_drawable={}",
               hwnd != nullptr, window->mfg != nullptr, static_cast<unsigned>(window->fg_startup), static_cast<int>(info->imageFormat),
-              info->flags, static_cast<int>(info->imageSharingMode)));
+              info->flags, static_cast<int>(info->imageSharingMode), window->mfg && window->mfg->UsesSharedColor()));
     } else if (window->module != nullptr) {
       const auto query = reinterpret_cast<vulkan_backend::QuerySdkApi>(
           GetProcAddress(window->module->image, "NexusTemporalQueryVulkanSdk"));

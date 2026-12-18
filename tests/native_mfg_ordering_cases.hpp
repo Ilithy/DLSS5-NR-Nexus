@@ -302,6 +302,30 @@ inline int Run() {
         native::Transition(gpu.list.Get(),target.image,D3D12_RESOURCE_STATE_COPY_SOURCE,target.state);
         return copy;
       };
+      auto base_canvas = gpu.Texture();
+      auto inside_image = gpu.Texture(3, 2, DXGI_FORMAT_R8G8B8A8_UNORM);
+      auto default_canvas = gpu.Texture();
+      auto inside_canvas = gpu.Texture();
+      gpu.Write(base_canvas.Get(), 64);
+      gpu.Write(inside_image.Get(), 181);
+      gpu.Write(default_canvas.Get(), 99);
+      gpu.Write(inside_canvas.Get(), 99);
+      using native::native_game_xefg::OutsideRegion;
+      using native::native_game_xefg::OutputOutsideRegion;
+      using native::native_game_xefg::Region;
+      constexpr Region full{0, 0, 8, 8}, input{2, 3, 3, 2}, shifted{1, 4, 3, 2};
+      const auto render_region = [&](ID3D12Resource* output, const Region& window, bool only_inside) {
+        if (OutputOutsideRegion(full, input, full, window, only_inside) == OutsideRegion::CopyBase) {
+          native::fg_service::CopyColor(gpu.list.Get(), output, D3D12_RESOURCE_STATE_COMMON,
+                                       base_canvas.Get(), D3D12_RESOURCE_STATE_COMMON);
+        }
+        native::fg_service::CopyColor(gpu.list.Get(), output, D3D12_RESOURCE_STATE_COMMON,
+                                     inside_image.Get(), D3D12_RESOURCE_STATE_COMMON,
+                                     0, 0, window.x, window.y, window.width, window.height);
+        return read_color({output, D3D12_RESOURCE_STATE_COMMON});
+      };
+      auto default_region = render_region(default_canvas.Get(), input, false);
+      auto inside_region = render_region(inside_canvas.Get(), shifted, true);
       auto reference = read_color(copied);
       auto optimized = read_color(direct);
       auto legacy = read_color({legacy_output.Get(),NATIVE_INPUT_STATE});
@@ -311,6 +335,18 @@ inline int Run() {
       Check(expected == gpu.ReadTexture(optimized) && expected == gpu.ReadTexture(legacy)
                 && expected != std::vector<uint8_t>(256,181),
             "Direct output preserves every pixel of the original exact-alpha composition");
+      const auto expect_region = [](const Region& roi, uint8_t outside) {
+        std::vector<uint8_t> pixels(256, outside);
+        for (uint32_t y = roi.y; y < roi.y + roi.height; ++y) {
+          for (uint32_t x = roi.x; x < roi.x + roi.width; ++x) {
+            std::fill_n(pixels.begin() + 4 * (y * 8 + x), 4, 181);
+          }
+        }
+        return pixels;
+      };
+      Check(gpu.ReadTexture(default_region) == expect_region(input, 64)
+                && gpu.ReadTexture(inside_region) == expect_region(shifted, 99),
+            "GPU regional writes fill outside from B or retain all outside pixels by EvalFlags");
       recycle(gpu.list.Get(),gpu.allocator.Get());
       std::cout << "PASS native XeSS direct SDK UAV preserves exact alpha pixel output" << std::endl;
     }

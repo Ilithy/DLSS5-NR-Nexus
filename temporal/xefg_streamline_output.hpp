@@ -96,8 +96,12 @@ class Session : public standalone_xefg_output::PresentationProxy {
   }
 
   HRESULT Disable() noexcept final {
-    const auto hr = host.Disable();
-    if (FAILED(hr)) unavailable_.store(true, std::memory_order_release);
+    return DisableForHandoff(false);
+  }
+
+  HRESULT DisableForHandoff(bool nonblocking) noexcept {
+    const auto hr = host.Disable(nonblocking);
+    if (FAILED(hr) && hr != DXGI_ERROR_WAS_STILL_DRAWING) unavailable_.store(true, std::memory_order_release);
     return hr;
   }
   virtual HRESULT Close() noexcept { return host.Close(); }

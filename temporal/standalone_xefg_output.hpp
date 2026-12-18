@@ -1098,7 +1098,8 @@ class SwapChain final : public IDXGISwapChain4 {
     return RetireSoftwareLocked(output.CanPresent(this));
   }
 
-  bool RetireTo(SwapChain* next, std::deque<BaseFrame>* bases, BaseFrame* retry = nullptr) noexcept {
+  bool RetireTo(SwapChain* next, std::deque<BaseFrame>* bases, BaseFrame* retry = nullptr,
+                bool nonblocking = false) noexcept {
     const auto& output = timing_->physical_;
     if (next == nullptr || output == nullptr || next->timing_->physical_ != output) return false;
     if (retry != nullptr && (bases->empty() || bases->back().delivery != BaseDelivery::PREPARING)) return false;
@@ -1108,12 +1109,21 @@ class SwapChain final : public IDXGISwapChain4 {
     if (timing_->sdk_relay_writer_ != nullptr && (retry != nullptr || !bases->empty() || !present.try_lock())) return false;
     if (next->timing_->sdk_relay_writer_ != nullptr && (!bases->empty() || retry != nullptr)) return false;
     {
-      std::unique_lock work(work_mutex_);
+      std::unique_lock work(work_mutex_, std::defer_lock);
+      if (nonblocking) {
+        if (!work.try_lock()) return false;
+      } else {
+        work.lock();
+      }
       // Only actual physical submissions are serialized across the boundary.
       // The old worker and its staged resources can retire on their own queues.
-      auto submission = output->LockSubmission();
+      auto submission = output->LockSubmission(nonblocking);
+      if (nonblocking && output->ManagedHandoff() && !submission.owns_lock()) return false;
+      std::unique_lock next_work(next->work_mutex_, std::defer_lock);
+      if (nonblocking && !next_work.try_lock()) return false;
       if (software_ && (!output->CanPresent(this) || RetireSoftwareLocked(true) != S_OK)) return false;
-      if (timing_->streamline != nullptr && (!output->CanPresent(this) || FAILED(timing_->streamline->Disable()))) return false;
+      if (timing_->streamline != nullptr
+          && (!output->CanPresent(this) || FAILED(timing_->streamline->DisableForHandoff(nonblocking)))) return false;
       if (!output->ChangeWriter(WriterIdentity(), next->WriterIdentity())) return false;
       std::erase_if(*bases, [](const BaseFrame& base) { return base.PhysicallyAccepted(); });
       // The pending retry has no accepted output. Keep it with the caller;
@@ -1122,10 +1132,9 @@ class SwapChain final : public IDXGISwapChain4 {
         *retry = std::move(bases->back());
         bases->pop_back();
       }
-      {
-        std::unique_lock next_work(next->work_mutex_);
-        next->recovered_bases_.swap(*bases);
-      }
+      if (!nonblocking) next_work.lock();
+      next->recovered_bases_.swap(*bases);
+      next_work.unlock();
       StopWorkerAdmissionLocked();
       timing_->Suspend();
     }

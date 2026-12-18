@@ -767,9 +767,11 @@ inline xefg_swapchain_result_t InitializeWindow(sdk::Window* window, const sdk::
   return retry;
 }
 
-inline bool ActivateHostBaseLocked(Owner& owner, bool pending_retry = false, bool request_changed = false) noexcept {
+inline bool ActivateHostBaseLocked(Owner& owner, bool pending_retry = false, bool request_changed = false,
+                                   bool nonblocking = false) noexcept {
   auto& handoff = *owner.handoff;
-  if (!owner.window->TryHandoffTo(handoff.base.Get(), pending_retry ? &handoff.retry_base : nullptr, request_changed)) return false;
+  if (!owner.window->TryHandoffTo(handoff.base.Get(), pending_retry ? &handoff.retry_base : nullptr,
+                                  request_changed, nonblocking)) return false;
   handoff.base_active = true;
   handoff.native_resize = false;
   handoff.replacement = std::move(owner.window);
@@ -1150,6 +1152,7 @@ inline bool SelectBase(void* context, const sdk::Settings& settings, UINT flags 
   }
   if (owner.handoff == nullptr) return false;
   auto& handoff = *owner.handoff;
+  const bool nonblocking = owner.options.live_multiplier && (flags & DXGI_PRESENT_DO_NOT_WAIT) != 0;
   if (handoff.waiting_for_resize) return handoff.base_active;
   // An ordinary host retry still lives in the host's current virtual slot.
   // Draining previously admitted work does not settle that request.
@@ -1179,7 +1182,7 @@ inline bool SelectBase(void* context, const sdk::Settings& settings, UINT flags 
       if (!handoff.setup.managed_dx11_bridge || !owner.retry_flags.has_value() || flags != *owner.retry_flags) return false;
       const auto applied = owner.window->ReadSettings().requested;
       if (requested.interpolations == applied.interpolations && requested.pacing_mode == applied.pacing_mode) return false;
-      if (!ActivateHostBaseLocked(owner, true, true)) return false;
+      if (!ActivateHostBaseLocked(owner, true, true, nonblocking)) return false;
       handoff.retry_base.interval = owner.retry_interval;
       handoff.retry_base.flags = *owner.retry_flags;
       handoff.transition_read_fence = owner.receipt.first_read_fence;
@@ -1236,7 +1239,7 @@ inline bool SelectBase(void* context, const sdk::Settings& settings, UINT flags 
         }
       }
     }
-    if (!ActivateHostBaseLocked(owner)) return false;
+    if (!ActivateHostBaseLocked(owner, false, false, nonblocking)) return false;
   }
   if (handoff.ready.load(std::memory_order_acquire)) {
     if (handoff.worker.joinable()) handoff.worker.join();
@@ -1604,7 +1607,8 @@ inline HRESULT Present(void* context, UINT sync, UINT flags, WindowReceiptDx12* 
       return present_host_base();
     }
     const auto take_pending_base = [&] {
-      if (owner.handoff == nullptr || !ActivateHostBaseLocked(owner, true)) return false;
+      if (owner.handoff == nullptr || !ActivateHostBaseLocked(owner, true, false,
+          owner.options.live_multiplier && (flags & DXGI_PRESENT_DO_NOT_WAIT) != 0)) return false;
       auto& handoff = *owner.handoff;
       handoff.retry_base.interval = sync;
       handoff.retry_base.flags = flags;

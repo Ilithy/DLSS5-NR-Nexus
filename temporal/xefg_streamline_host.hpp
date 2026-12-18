@@ -308,10 +308,15 @@ class Host {
     return S_FALSE;
   }
 
-  HRESULT Disable() noexcept {
+  HRESULT Disable(bool nonblocking = false) noexcept {
     // BeginFrame keeps its shared lease through Sleep and publication. Once
     // this returns, no start from the old owner can republish an interval.
-    std::unique_lock lifetime(lifetime_);
+    std::unique_lock lifetime(lifetime_, std::defer_lock);
+    if (nonblocking) {
+      if (!lifetime.try_lock()) return DXGI_ERROR_WAS_STILL_DRAWING;
+    } else {
+      lifetime.lock();
+    }
     return ReleasePacing();
   }
 

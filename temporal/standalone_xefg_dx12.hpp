@@ -1285,9 +1285,15 @@ class Window {
   }
   bool TryHandoffTo(standalone_xefg_output::SwapChain* replacement,
                     standalone_xefg_output::BaseFrame* retry_base = nullptr,
-                    bool request_changed = false) noexcept {
-    std::unique_lock lock(mutex_);
+                    bool request_changed = false, bool nonblocking = false) noexcept {
+    std::unique_lock lock(mutex_, std::defer_lock);
+    if (nonblocking) {
+      if (!lock.try_lock()) return false;
+    } else {
+      lock.lock();
+    }
     if (auto* relay = RelayPresenter(); relay != nullptr && relay->RequiresRelaySourceOwnership()) {
+      if (nonblocking) return false;
       if (retry_base == nullptr) {
         if (prepared_) return false;
       } else if (!prepared_ || current_.present_result != DXGI_ERROR_WAS_STILL_DRAWING
@@ -1301,6 +1307,7 @@ class Window {
       return true;
     }
     if (UsesNativeOutput()) {
+      if (nonblocking) return false;
       if (prepared_ || retry_base != nullptr) return false;
       output_retiring_ = true;
       direct_pacing_owner_ = PacingOwner::UNCONFIRMED;
@@ -1344,7 +1351,7 @@ class Window {
     if (UsesNexusSoftwareOutput()) {
       output_retiring_ = true;
     }
-    if (!presenter->RetireTo(replacement, &pending_bases_, retry_base)) return false;
+    if (!presenter->RetireTo(replacement, &pending_bases_, retry_base, nonblocking)) return false;
     prepared_ = false;
     return true;
   }

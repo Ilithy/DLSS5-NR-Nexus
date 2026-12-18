@@ -227,7 +227,7 @@ inline bool SnapshotAliasesCallerOutput(std::span<ID3D12Resource* const> inputs,
   }
   return false;
 }
-inline bool EnsureImages(Session* state, const recording::Configuration& requested, uint32_t count) {
+inline bool PrepareImages(Session* state, const recording::Configuration& requested) {
   if (state->model.Ready() && state->model.Format() != requested) return false;
   const auto prepare_model = [&](ID3D12Device* model_device) {
     return state->model.Setup(image, capacity > 1 ? compatibility::State::ENABLED : compatibility::State::STOCK,
@@ -245,16 +245,6 @@ inline bool EnsureImages(Session* state, const recording::Configuration& request
     state->tensor_adapter.Reset();
   }
   if (!state->model.Ready() && !prepare_model(state->device.Get())) return false;
-  // The model has a fixed maximum, but only the game's actual group size
-  // needs textures. Existing images stay alive when the count drops.
-  for (uint32_t i = 0; i < count; ++i) {
-    if (state->generated[i]) continue;
-    ID3D12Resource* data = nullptr;
-    if (!CreateScratchTexture(state->device.Get(), requested.width, requested.height, requested.format,
-                              D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                              &data, L"" NR_NEXUS_NAME " direct XeSS output")) return false;
-    state->generated[i].Attach(data);
-  }
   if (state->flags) return true;
   constexpr D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_UPLOAD};
   constexpr D3D12_RESOURCE_DESC desc{
@@ -721,7 +711,17 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
     if (SnapshotAliasesCallerOutput(inputs, output_identity, real_identity != base_identity ? real_identity : nullptr)) {
       return reject("caller snapshot aliases writable colour");
     }
-    if (!EnsureImages(&s, requested, count)) { s.invalid = true; return reject("Intel context or output images"); }
+    if (!PrepareImages(&s, requested)) { s.invalid = true; return reject("Intel context or output flags"); }
+    // A failed growth affects only groups that need the missing image. The
+    // already allocated lower rates remain usable on the same context.
+    for (uint32_t i = 0; i < count; ++i) {
+      if (s.generated[i]) continue;
+      ID3D12Resource* data = nullptr;
+      if (!CreateScratchTexture(s.device.Get(), requested.width, requested.height, requested.format,
+                                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, output_state,
+                                &data, L"" NR_NEXUS_NAME " direct XeSS output")) return reject("Intel output image growth");
+      s.generated[i].Attach(data);
+    }
     if (regional && hud && !s.regional_composite) {
       ID3D12Resource* image = nullptr;
       if (!CreateScratchTexture(s.device.Get(),compact.width,compact.height,dst_desc.Format,

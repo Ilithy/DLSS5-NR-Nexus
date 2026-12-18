@@ -35,6 +35,18 @@ inline int Run() {
             "legacy BackbufferSubrect authorizes both source and output");
       Check(OutputRegion(&bounds,tight,input,no_legacy,fields)==region{0,0,2333,1749},
             "packed SDK output starts at the origin");
+      using native::native_game_xefg::OutsideRegion;
+      using native::native_game_xefg::OutputOutsideRegion;
+      constexpr region shifted{17,33,2333,1749};
+      constexpr region packed{0,0,2333,1749};
+      Check(OutputOutsideRegion(no_legacy, input, no_legacy, input, false) == OutsideRegion::CopyBase,
+            "NGX default copies base outside a matching rectangle");
+      Check(OutputOutsideRegion(no_legacy, input, no_legacy, shifted, true) == OutsideRegion::Unchanged,
+            "NGX UpdateOnlyInsideExtents preserves pixels outside even a shifted rectangle");
+      Check(OutputOutsideRegion(no_legacy, input, no_legacy, shifted, false) == OutsideRegion::Unsupported,
+            "default fill may not guess a shifted output's surrounding mapping");
+      Check(OutputOutsideRegion(no_legacy, input, packed, packed, false) == OutsideRegion::Unchanged,
+            "compact output has no surrounding pixels to fill");
       bounds.Set(fields[0],17u);
       bounds.Set(fields[1],33u);
       bounds.Set(fields[2],2333u);

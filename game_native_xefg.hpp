@@ -193,6 +193,14 @@ inline std::optional<Region> OutputRegion(const NVSDK_NGX_Parameter* parameters,
   return region;
 }
 
+enum class OutsideRegion { Unchanged, CopyBase, Unsupported };
+
+inline OutsideRegion OutputOutsideRegion(const Region& base, const Region& input,
+                                         const Region& target, const Region& output, bool only_inside) {
+  if (only_inside || output == target) return OutsideRegion::Unchanged;
+  if (base == target && input == output) return OutsideRegion::CopyBase;
+  return OutsideRegion::Unsupported;
+}
 inline bool SnapshotAliasesCallerOutput(std::span<ID3D12Resource* const> inputs,
                                        const void* interpolated, const void* writable_real) {
   for (auto* input : inputs) {
@@ -491,6 +499,21 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
     if (phase == 1) { s.bypass = true; s.paired = false; return {}; }
     return failed();
   }
+  // NGX's default fills the surrounding pixels from the uninterpolated
+  // base; UpdateOnlyInsideExtents permits existing destination pixels.
+  const bool only_inside = (GetUInt(parameters, NVSDK_NGX_DLSSG_Parameter_EvalFlags)
+                            & NVSDK_NGX_DLSSG_EvalFlags_UpdateOnlyInsideExtents) != 0;
+  const auto base_full = FullRegion(base_desc);
+  const auto output_full = FullRegion(dst_desc);
+  const auto output_outside = OutputOutsideRegion(base_full, *base_window, output_full, *out_window, only_inside);
+  const auto real_outside = real && real_identity != base_identity
+      ? OutputOutsideRegion(base_full, *base_window, FullRegion(real->GetDesc()), *real_window, only_inside)
+      : OutsideRegion::Unchanged;
+  if (output_outside == OutsideRegion::Unsupported || real_outside == OutsideRegion::Unsupported) {
+    ExplainAdmission("no mapping for surrounding base pixels");
+    if (phase == 1) { s.bypass = true; s.paired = false; return {}; }
+    return failed();
+  }
   const Region compact{0, 0, base_window->width, base_window->height};
   constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
   constexpr auto output_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
@@ -721,8 +744,15 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
     fg_service::CopyColor(list,to,output_state,from,source_state,source.x,source.y,
                           target.x,target.y,target.width,target.height);
   };
+  const auto copy_base = [&](ID3D12Resource* to, const Region& target, OutsideRegion outside) {
+    if (outside == OutsideRegion::CopyBase) {
+      copy(to, base_full, base, read, base_full);
+    } else {
+      copy(to, target, base, read, *base_window);
+    }
+  };
   const auto finish = [&]() -> std::optional<NVSDK_NGX_Result> {
-    if (real && !renodx::utils::directx::SameNativeObject(real,base)) copy(real,*real_window,base,read,*base_window);
+    if (real && real_identity != base_identity) copy_base(real, *real_window, real_outside);
     if (flags) {
       submission::TrackUse(list,flags);
       submission::TrackUse(list,s.flags.Get());
@@ -738,7 +768,7 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
   auto* generated=s.generated[phase-1].Get();
   submission::TrackUse(list,&s);
   if (s.skip_generation) {
-    copy(output,*out_window,base,read,*base_window);
+    copy_base(output, *out_window, output_outside);
     return finish();
   }
   const auto& current = *s.current;
@@ -753,7 +783,7 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
     ExplainAdmission("Intel recording failed at an admitted phase");
     s.invalid=true;
     s.skip_generation=true;
-    copy(output,*out_window,base,read,*base_window);
+    copy_base(output, *out_window, output_outside);
     return finish();
   }
   s.model_recording=submission::ObserveRecording(list);
@@ -776,12 +806,16 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
       ExplainAdmission("HUD composition failed at an admitted phase");
       s.invalid=true;
       s.skip_generation=true;
-      copy(output,*out_window,base,read,*base_window);
+      copy_base(output, *out_window, output_outside);
       return finish();
     }
-    if (copy_composite) copy(output,*out_window,write.image,output_state,compact);
+    if (copy_composite) {
+      if (output_outside == OutsideRegion::CopyBase) copy_base(output, *out_window, output_outside);
+      copy(output, *out_window, write.image, output_state, compact);
+    }
   } else {
-    copy(output,*out_window,generated,output_state,compact);
+    if (output_outside == OutsideRegion::CopyBase) copy_base(output, *out_window, output_outside);
+    copy(output, *out_window, generated, output_state, compact);
   }
 #if defined(NR_NEXUS_DEV_CONTROL)
   timing.composition=timing.Now();

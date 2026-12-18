@@ -25,9 +25,9 @@ function Get-ReleaseAllResumeOrigin {
     if ($LASTEXITCODE -ne 0 -or $dirty.Count) { throw 'Partial All resume requires a clean current checkout.' }
     $paths = @(& git --no-optional-locks -C $Repository diff --no-renames --name-only $previous $current)
     if ($LASTEXITCODE -ne 0 -or @($paths | Where-Object {
-        $_ -cnotmatch '^(README\.md|docs/(USER_GUIDE\.md|releases/[^/]+\.md)|tests/[^/]+\.(cpp|hpp))$' -and
+        $_ -cnotmatch '^(README\.md|docs/(USER_GUIDE\.md|releases/[^/]+\.md)|tests/[^/]+\.(cpp|hpp)|dlssnr\.hpp|ui/independent_fg_panel\.hpp|ui/lang/zh-(Hans|Hant)\.hpp)$' -and
         $_ -cnotin @('tools/release-all-resume.ps1','tools/run-tests.ps1','tools/run-release-preflight.ps1','tools/ci-core.ps1')
-    }).Count) { throw 'Partial All resume does not cover changes to production inputs or other test runners.' }
+    }).Count) { throw 'Partial All resume does not cover changes outside the tested fixtures, frame generation UI or reviewed runners.' }
     $compiled = Get-Content -LiteralPath (Join-Path $all 'update/result.json') -Raw | ConvertFrom-Json -AsHashtable
     if ($compiled.buildIdentity.source.commit -cne $previous -or $compiled.buildIdentity.mode -cne 'Off' -or
         $compiled.buildIdentity.softwareOnly -ne $true) { throw 'The prior All compiler receipt is not ordinary Software.' }
@@ -67,6 +67,58 @@ function Test-ReleaseAllManifestInputs {
     return $true
 }
 
+function Test-ReleaseAllLog {
+    param([string]$Directory, [string]$Name, [string]$Pattern = '\S')
+    $path = Join-Path $Directory $Name
+    return ((Test-Path -LiteralPath $path -PathType Leaf) -and
+        [bool](Select-String -LiteralPath $path -Pattern $Pattern -CaseSensitive -Quiet))
+}
+
+function Test-ReleaseAllRunEvidence {
+    param([string]$Directory, [string]$Suite, [string]$Commit)
+    $path = Join-Path $Directory 'result.json'
+    if ($Suite -ceq 'report') {
+        return ((Test-ReleaseAllLog $Directory 'privacy.stdout.log' '^Report privacy and ZIP tests passed$') -and
+            (Test-ReleaseAllLog $Directory 'upload-unit.stdout.log' '^Upload unit tests passed$') -and
+            (Test-ReleaseAllLog $Directory 'upload-success.stdout.log' '^Upload expectation passed; status=200 ') -and
+            (Test-ReleaseAllLog $Directory 'written.stdout.log' '^[1-9][0-9]* checks, 0 failures$'))
+    }
+    if ($Suite -ceq 'profiles') {
+        return ((Test-ReleaseAllLog $Directory 'test.stdout.log' '^[1-9][0-9]* profile store checks passed$') -and
+            (Test-ReleaseAllLog $Directory 'restore.stdout.log' '^[1-9][0-9]* fresh process checks passed$'))
+    }
+    if (!(Test-Path -LiteralPath $path -PathType Leaf)) { return $false }
+    $record = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json -AsHashtable
+    if ($record['build'] -cne 'passed') { return $false }
+    if ($Suite -ceq 'ui') {
+        Assert-ReleaseUiSuiteReceipts $Directory
+        return $record['run'] -ceq 'passed'
+    }
+    $expectedSuite = if ($Suite -ceq 'presets') { 'preset-store' } else { $Suite }
+    if ($record['suite'] -cne $expectedSuite) { return $false }
+    $identity = $record['buildIdentity']
+    if ($identity) {
+        $manifest = Join-Path $Directory 'inputs.json'
+        if ($identity.source.commit -cne $Commit -or $identity.mode -cne 'Off' -or
+            $identity.softwareOnly -ne $true -or (Get-FileHash -LiteralPath $manifest).Hash -cne $identity.inputsSha256) {
+            return $false
+        }
+        if ($identity['harness'] -and (Get-FileHash -LiteralPath (Join-Path $Directory 'harness-inputs.json')).Hash -cne
+            $identity.harness.inputsSha256) { return $false }
+    }
+    if ($Suite -ceq 'vulkan-control-mask') {
+        return ($record['run'] -ceq 'not_run' -and $record['skip_reason'] -ceq 'software_only_native_gpu_required')
+    }
+    if ($record['run'] -cne 'passed') { return $false }
+    if ($Suite -ceq 'update') {
+        return ((Test-ReleaseAllLog $Directory 'unit.stdout.log') -and (Test-ReleaseAllLog $Directory 'loopback.stdout.log'))
+    }
+    if ($Suite -ceq 'update-lifecycle') {
+        return (Test-ReleaseAllLog $Directory 'host-lifecycle.stdout.log' '^NR_RELEASE_PARITY online-update host_unload_nonblocking_rebuild_state=passed$')
+    }
+    return (Test-ReleaseAllLog $Directory 'test.stdout.log')
+}
+
 function Read-ReleaseAllPassedSuite {
     param([hashtable]$Origin, [string]$Suite, [hashtable]$Verified)
     if (!$Origin) { return }
@@ -87,12 +139,7 @@ function Read-ReleaseAllPassedSuite {
             $entries = if ($data -is [Collections.IDictionary]) { $data['inputs'] } else { $data }
             if (!(Test-ReleaseAllManifestInputs @($entries) $Verified $Origin)) { return }
         }
-        if ($Suite -ceq 'ui') { Assert-ReleaseUiSuiteReceipts $directory }
-        $result = Join-Path $directory 'result.json'
-        if (Test-Path -LiteralPath $result -PathType Leaf) {
-            $record = Get-Content -LiteralPath $result -Raw | ConvertFrom-Json -AsHashtable
-            if ($record['build'] -ceq 'failed' -or $record['run'] -ceq 'failed') { return }
-        }
+        if (!(Test-ReleaseAllRunEvidence $directory $Suite $Origin.commit)) { return }
         return $directory
     } catch { Write-Host "Re-testing $Suite (unusable partial All evidence): $($_.Exception.Message)" }
 }

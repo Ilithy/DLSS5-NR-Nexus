@@ -302,9 +302,13 @@ try {
                 (!$differentUi -or ($_.DirectoryName -ne $originalUi -and
                     !$_.DirectoryName.StartsWith($originalUi + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)))
         })
-        foreach ($dir in $partialAllSuites.Values) {
+        foreach ($suite in $partialAllSuites.Keys) {
+            $dir = $partialAllSuites[$suite]
             Assert-TestArtifactPath $dir
-            $unchangedSource = Read-ReleaseAllPassedSuite $partialAllOrigin (Split-Path $dir -Leaf) $verified
+            if ($suite -cnotmatch '^[a-z][a-z0-9-]*$' -or $suite -cne (Split-Path $dir -Leaf)) {
+                throw "Resumed All suite key differs from its original directory: $suite"
+            }
+            $unchangedSource = Read-ReleaseAllPassedSuite $partialAllOrigin $suite $verified
             if (!$unchangedSource -or $unchangedSource -ine $dir) { throw "Unusable resumed All suite: $dir" }
             foreach ($manifest in Get-ChildItem -LiteralPath $dir -Filter '*inputs.json' -File -Recurse) {
                 $partialManifestPaths[$manifest.FullName] = $true

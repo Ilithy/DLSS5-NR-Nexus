@@ -861,6 +861,16 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
   };
   auto* generated=s.generated[phase-1].Get();
   submission::TrackUse(list,&s);
+  if (s.current && s.current->renderer_profile
+      && (ConcreteResourceFormat(dst_desc.Format) != DXGI_FORMAT_R10G10B10A2_UNORM
+          || (dst_desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) == 0)) {
+    ExplainAdmission("renderer HUD phase has no writable interpolation view");
+    // NGX can present the real frame without consuming this I. Do not
+    // transition or copy to a target for which the UAV state is illegal.
+    if (!flags) return failed();
+    s.skip_generation = true;
+    return finish();
+  }
   if (s.skip_generation) {
     // OutputDisableInterpolation makes this late I unobservable; still
     // deliver the known real surface through finish().
@@ -894,7 +904,7 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
     Transition(list, generated, output_state, read);
     Transition(list, output, output_state, read);
     fg_service::DispatchNativeLayers(s.device.Get(), list, s.renderer_pipeline.Get(), current.renderer_heaps[phase-1].Get(),
-        sources, targets, dst_desc.Format, compact.width, compact.height, &*current.renderer_profile);
+        sources, targets, DXGI_FORMAT_R10G10B10A2_UNORM, compact.width, compact.height, &*current.renderer_profile);
     Transition(list, output, read, output_state);
     Transition(list, generated, read, output_state);
     ++s.direct_composites;

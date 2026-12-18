@@ -311,7 +311,8 @@ XeFG Auto 使用同一 `NRNexusXeFGGpu` 提供者的 `StandaloneXeFGDynamicGroup
 - `StandaloneXeFGSdkPaceSpan` 在 DEV 版的已验证 Intel 运行库接入中记录未安装独立驱动控制器时，Intel 内部排帧调用自身的 `BeginQpc / EndQpc`。按生产线程与生成相位关联虚拟接收者的回调，区分 SDK 的同步等待、快照准备和 Streamline 的物理送显。此事件不修改排帧，不记录玩家输入。
 - `StandaloneXeFGStagedSourceUnavailable` 记录暂缓接收下一源的原因。按 `Output` 对齐已有快照／输出事件，用 `Confirmed / Enqueued / Submitted` 区分 SDK 回调未齐与已入队；`Pending` 是仍在软件输出队列或送显调用中的图像数。它不表示物理画面已上屏。
 - DEV 的 `PresentColourBypass.Reason` 区分普通 Present 未执行 NR 的原因，例如缺少 SDK 交接、写入权撤回或本帧由原生补帧处理。配合同线程基础帧事件判断。退出时在 ReShade.log 的 `Streamline output close` 核对私有 SL 关闭前是否仍有 NR 工作待退役，游戏持有 DLSS 时同时核对最后一次释放；`Streamline output creation failed at` 给出私有 SL 失败阶段、SL 返回值及 HRESULT。
-- `StandaloneXeFGStreamline` 的 `Reported` 包含基础帧，`Confirmed` 要求同组的生成相位全部完成、SL 状态和数量匹配且 Present 成功。`NativeDLSSG=1` 记录 NGX 原生求值，`0` 记录 XeFG 相位写入。游戏已启用 Reflex 且私有 SL 负责等待时，`NativeFgOutputReflex` 登记让出等待的游戏帧，实际等待见同段的私有 SL 区间。DEV 版在 ReShade.log 中以 `Streamline output:` 记录私有输出 SDK 启动和运行信息，普通消息及警告/错误各限前 128 条。用 `RecordedMask / Evaluations / Rejected / Incomplete` 检查提供方。Auto 的 `StreamlinePresented` 单独记录这组报告数，不填造逐相 DXGI 时间。`EarlyReflex` 标记提前开始的 Reflex 区间。`SleepBeginQpc / SleepEndQpc` 记录同一令牌的 Reflex 等待区间，`SubmitStartQpc` 记录渲染提交标记时刻。只比较有效非零值，按 QPC 频率换算。这些事件无法给出游戏采样时刻或端到端延迟。系统侧送显分析另核对实际翻转及驱动延时。
+- `StandaloneXeFGStreamline.Reported` 是相邻两次 SL 状态查询间的报告数，包含基础帧。`Confirmed` 要求代理 Present 成功、SL 状态和数量匹配，且同组相位全部由提供方记录。重置前后该报告数可能与同一令牌下的实际调用次数不同。逐组核对时，按 `Token` 关联 NVIDIA 标记和同线程的底层 DXGI Present，再按目标窗口与提交序号确认实际翻转。
+- `NativeDLSSG=1` 表示 NGX 原生求值。`NativeDLSSG=0` 时，`ColorOnly=1` 表示 VFG 颜色输入，`ColorOnly=0` 表示 XeFG 路径。VFG 的 `PackedOutput=1` 表示直接从输出缓冲区读取。游戏已启用 Reflex 且私有 SL 负责等待时，`NativeFgOutputReflex` 登记让出等待的游戏帧，实际等待见同段的私有 SL 区间。DEV 版在 ReShade.log 中以 `Streamline output:` 记录私有输出 SDK 启动和运行信息，普通消息及警告/错误各限前 128 条。用 `RecordedMask / Evaluations / Rejected / Incomplete` 检查提供方。Auto 的 `StreamlinePresented` 单独记录这组报告数，不填造逐相 DXGI 时间。`EarlyReflex` 标记提前开始的 Reflex 区间。`SleepBeginQpc / SleepEndQpc` 记录同一令牌的 Reflex 等待区间，`SubmitStartQpc` 记录渲染提交标记时刻。只比较有效非零值，按 QPC 频率换算。这些事件无法给出游戏采样时刻或端到端延迟。系统侧送显分析另核对实际翻转及驱动延时。
 
 原窗备图的同一 DEV 提供者还记录 `StandaloneVfgOutputPrepare`（开始选择、取得背缓和录制槽、探针自身、录制颜色/GUI、Close、Execute、信号返回的 CPU QPC），以及实际尝试 Present 的 `StandaloneVfgOutputChoice`。提前备图时这两次选择可不同。`FrameGpuStages` 的 `StageGroup=4` 是 VFG 原窗输出列表：同一进程、源代/序号、已认证的复制围栏及值匹配后，`(Gpu1−Gpu0)/Frequency` 为色彩复制/解包，`(Gpu2−Gpu1)/Frequency` 为后续 GUI 区间（须核 `HasGui`）。GPU 原始刻度通过该事件的 CPU/GPU 校准点换算；仅在槽复用且其围栏已完成时读数，不等待 GPU。缺样、无法匹配或回退围栏另记；CPU 的 Execute/Signal 返回、GPU 执行结束与实际翻转分别计量。
 
@@ -630,9 +631,9 @@ DEV 版的 `ReShade.log` 在独立 XeFG DX12 接收器切换全屏时记录 `Ind
 
 《巫师 3》的独立 NVIDIA VFG 诊断可在 `run-fg-acceptance.ps1` 追加 `-RestoreInstallation -NvidiaVfgSdkDirectory <已安装的 SDK 根目录> -NvidiaVfgMultiplier 2`。临时配置选择 NVIDIA VFG 和指定倍率，关闭光流与深度估算。模型档用 `-NvidiaVfgModel` 选择，0、1、2 分别为 Low、Medium、High，默认 Medium。可组合 `-StartNrDisabled -SrOnly -DisableOptiScalerFg`，关闭 Nexus NR、游戏帧生成和 OptiScaler 帧生成，保留游戏原超分及 OptiScaler 其余配置。按显示容量需要，可加 `-NvidiaVfgSourceFps 30` 暂调游戏基础帧上限。`receipt.json` 的 `nvidia_vfg_test` 记录请求档。
 
-DEV `status` 的 `nvidia_vfg` 记录当前原窗的实际倍率、模型和呈现代。按同一呈现代比较 `prepared_sources`、`scheduled_pairs` 与 `generated_presents_accepted` 的增量，可分别核对源帧准备、分组进入生成及中间帧获物理交换链接纳。`preparation` 和 `application_present_flags` 用于解释当前入队条件。
+DEV `status.nvidia_vfg` 记录当前窗口的倍率、模型和呈现代。按同一呈现代比较 `prepared_sources`、`scheduled_pairs` 和 `generated_presents_accepted` 的增量，分别核对源帧准备、分组进入生成和插帧提交。独立 VFG 统计物理交换链接纳的插帧。VFG 走 Streamline 时，统计提供方记录且 SL 确认提交的插帧，底层调用次数和翻转需另行核验。`preparation` 和 `application_present_flags` 用于解释入队条件。
 
-实际 HDR 以该窗口的 DXGI 格式和色彩空间为准。DEV 的 `status.nvidia_vfg` 提供当前窗口、当前呈现代的 `generated_presents_accepted`，以及运行状态、模型和倍率。接纳计数核对实际提交，内容和显示时刻由对应捕获判定。
+实际 HDR 以该窗口的 DXGI 格式和色彩空间为准。画面内容和显示时刻由对应捕获判定。
 同源逐 Pass／链尾对照的《巫师3》FP16 补证可用 `-LookReplaySourceResolution 1920x1080`，须配合受保护的 `-CaptureScript`、`-SrOnly -DisableOptiScalerFg -RestoreInstallation -NrHookPoint 0 -NrPasses 2 -NrPass2Stage 0 -NrCodecMode 3 -NrFeedMode 1`。仅暂调游戏内分辨率和两层 NR 设置，保留无边框和 Windows HDR；实际颜色格式、可读辅助面及逐帧尺寸由 DEV 录制清单核对。结束恢复本次配置；并发新值保留并留证。
 
 实测目标是游戏自己的 DLSS-G 时，使用 `-PassThroughOptiScalerFg -RestoreInstallation` 临时把 OptiScaler 的补帧输入和输出都设为 `NoFG`。只关 `Enabled` 会保留其已选的 DLSS-G 输入拦截。此模式保留 OptiScaler 的 DLL 和其他设置，退出后按原哈希恢复 INI；用实际 SDK 回执确认游戏启用了原生 DLSS-G。DEV 的 `fg_consumer_capture` 用 `native_receiver` 返回当次已登记的唯一句柄及代次；`armed` 表示等待实际消费。读取完成后以原始 SDK 采样中的 `feature_handle`、API 返回及 GPU 回执核对。

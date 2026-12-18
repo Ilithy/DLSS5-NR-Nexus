@@ -104,7 +104,7 @@ inline int Run() {
       const auto old_engine = native::independent_fg_startup_engine.exchange(native::kDlssMfgEngine);
       native::dlss_mfg_startup.store({1,4});
       const bool old_active = active;
-      const auto old_capacity = capacity;
+      const auto old_capacity = capacity.load();
       capacity = 3;
       active = true;
       renodx::addons::dlss5::bridge::OwnedParameters current;
@@ -144,7 +144,7 @@ inline int Run() {
       const auto old_source = input::route.Selected();
       input::route.Configure(input::Source::DLSS_G);
       const bool old_active = active;
-      const auto old_capacity = capacity;
+      const auto old_capacity = capacity.load();
       active = true;
       capacity = 2;
       const auto* feature = reinterpret_cast<const NVSDK_NGX_Handle*>(uintptr_t{0xF07A});

@@ -186,6 +186,7 @@ struct Handoff {
   bool resize_preserves_retry = false;
   std::optional<sdk::Settings> refused_cold_request;
   xefg_swapchain_result_t cold_refusal = XEFG_SWAPCHAIN_RESULT_SUCCESS;
+  std::optional<uint32_t> last_live_interpolations;
 
   bool HasBaseRetry() const noexcept { return retry_base.image != nullptr || retry_base.PhysicallyAccepted(); }
 
@@ -1055,6 +1056,9 @@ inline WindowResult Create(const CreateWindowDx12* info, const Options& options,
         && owner->handoff->setup.retained_output->Proxy() == options.streamline_session.get();
     if (owner->window != nullptr) {
       owner->diagnostics.settings = owner->window->ReadSettings();
+      if (options.live_multiplier && owner->handoff != nullptr && owner->diagnostics.settings.CanUseManagedReceiver()) {
+        owner->handoff->last_live_interpolations = owner->diagnostics.settings.applied_interpolations;
+      }
       owner->diagnostics.low_latency_enabled = owner->diagnostics.settings.xell_low_latency_configured;
       const auto& properties = owner->window->Properties();
       owner->status.gpu_memory_bytes = properties.tempBufferHeapSize + properties.tempTextureHeapSize + properties.constantBufferSize;
@@ -1160,7 +1164,7 @@ inline bool SelectBase(void* context, const sdk::Settings& settings, UINT flags 
     if (requested.interpolations == refused.interpolations && requested.pacing_mode == refused.pacing_mode) {
       if (requested.dynamic.enabled) owner.dynamic.Refused(owner.selected_run);
       // Reuse the legal fallback until the request or window changes.
-      requested.interpolations = 1;
+      requested.interpolations = handoff.last_live_interpolations.value_or(1);
     } else {
       handoff.refused_cold_request.reset();
     }
@@ -1221,6 +1225,9 @@ inline bool SelectBase(void* context, const sdk::Settings& settings, UINT flags 
       } else {
         owner.diagnostics.settings = owner.window->ApplySettings(requested);
         const auto& selection = owner.diagnostics.settings;
+        if (owner.options.live_multiplier && selection.CanUseManagedReceiver() && selection.interpolation_state == sdk::SettingState::APPLIED) {
+          handoff.last_live_interpolations = selection.applied_interpolations;
+        }
         if (selection.interpolation_state == sdk::SettingState::SDK_REJECTED && requested.interpolations > 1) {
           // Rebuild at the count the SDK refused to select between frames.
           maximum_interpolations = requested.interpolations;
@@ -1268,6 +1275,7 @@ inline bool SelectBase(void* context, const sdk::Settings& settings, UINT flags 
         owner.reflex_input = {};
         owner.reflex_ids = {};
         owner.diagnostics.settings = selection;
+        if (owner.options.live_multiplier) handoff.last_live_interpolations = selection.applied_interpolations;
         owner.next_present_id = 1;
         handoff.base_active = false;
         handoff.transition_read_fence.Reset();
@@ -1288,6 +1296,15 @@ inline bool SelectBase(void* context, const sdk::Settings& settings, UINT flags 
       if (handoff.result == XEFG_SWAPCHAIN_RESULT_ERROR_POINTER_STILL_IN_USE) {
         if (!handoff.replacement->ProxyRetired()) return true;
       } else if (same_request && handoff.result != XEFG_SWAPCHAIN_RESULT_ERROR_OPERATION_IN_PROGRESS) {
+        if (owner.options.live_multiplier && handoff.last_live_interpolations
+            && requested.interpolations != *handoff.last_live_interpolations) {
+          handoff.refused_cold_request = requested;
+          handoff.cold_refusal = handoff.result;
+          requested.interpolations = *handoff.last_live_interpolations;
+          handoff.ready.store(false, std::memory_order_relaxed);
+          StartReplacementLocked(owner, requested);
+          return true;
+        }
         if (requested.dynamic.enabled && (handoff.result == XEFG_SWAPCHAIN_RESULT_ERROR_UNSUPPORTED
             || handoff.result == XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT)) owner.dynamic.Refused(owner.selected_run);
         return true;

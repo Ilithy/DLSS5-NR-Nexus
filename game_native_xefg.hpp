@@ -67,6 +67,7 @@ struct Session {
   ComPtr<ID3D12Device> device;
   ComPtr<ID3D12Resource> flags;
   std::array<ComPtr<ID3D12Resource>, 5> generated;
+  ComPtr<ID3D12Resource> regional_composite;
   std::vector<std::unique_ptr<Slot>> slots;
   size_t source_capacity = 3;
   Slot* current = nullptr;
@@ -84,6 +85,7 @@ struct Session {
   uint64_t history_epoch = 0;
   output_framerate::OutputIdentity group_output;
   const void* base_identity = nullptr;
+  temporal_guides::Rect base_window;
 };
 
 inline std::unordered_map<const NVSDK_NGX_Handle*, std::unique_ptr<Session>> sessions;
@@ -148,6 +150,49 @@ inline void Shutdown() {
   fg::xefg::ReleaseStandaloneImages();
 }
 
+using Region = temporal_guides::Rect;
+
+inline bool SimpleTexture(const D3D12_RESOURCE_DESC& desc) {
+  return desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.DepthOrArraySize == 1
+      && desc.MipLevels == 1 && desc.SampleDesc.Count == 1 && desc.Width <= UINT32_MAX
+      && desc.Format != DXGI_FORMAT_UNKNOWN;
+}
+
+inline Region FullRegion(const D3D12_RESOURCE_DESC& desc) {
+  return {0, 0, static_cast<uint32_t>(desc.Width), desc.Height};
+}
+
+inline std::optional<Region> ReadRegion(const NVSDK_NGX_Parameter* parameters,
+    const D3D12_RESOURCE_DESC& desc, const std::array<const char*, 4>& fields, Region fallback) {
+  if (!SimpleTexture(desc)) return std::nullopt;
+  Region window{GetUInt(parameters, fields[0], fallback.x), GetUInt(parameters, fields[1], fallback.y),
+      GetUInt(parameters, fields[2], fallback.width), GetUInt(parameters, fields[3], fallback.height)};
+  if (window == Region{}) window = fallback;
+  if (!SubrectFits(window.x, window.y, window.width, window.height, desc)) return std::nullopt;
+  return window;
+}
+
+inline std::optional<Region> ColourRegion(const NVSDK_NGX_Parameter* parameters,
+    const D3D12_RESOURCE_DESC& desc, const D3D12_RESOURCE_DESC& base_desc,
+    const Region& window, const std::array<const char*, 4>& fields) {
+  if (!SimpleTexture(desc)) return std::nullopt;
+  return NativeFgColourWindow(parameters, desc, base_desc, window, fields);
+}
+
+// NGX's deprecated BackbufferSubrect fields cover both source and outputs.
+// The new InputBackbufferSubrect fields do not authorize an output offset.
+inline std::optional<Region> OutputRegion(const NVSDK_NGX_Parameter* parameters,
+    const D3D12_RESOURCE_DESC& desc, const Region& source, const Region& legacy,
+    const std::array<const char*, 4>& fields) {
+  if (!SimpleTexture(desc) || desc.Width < source.width || desc.Height < source.height) return std::nullopt;
+  const auto compact = desc.Width == source.width && desc.Height == source.height;
+  const Region fallback = compact ? FullRegion(desc)
+      : (legacy.width == source.width && legacy.height == source.height ? legacy : Region{});
+  const auto region = ReadRegion(parameters,desc,fields,fallback);
+  if (!region || region->width != source.width || region->height != source.height) return std::nullopt;
+  return region;
+}
+
 inline bool EnsureImages(Session* state, const recording::Configuration& requested) {
   if (state->model.Ready()) return state->model.Format() == requested;
   const auto prepare_model = [&](ID3D12Device* model_device) {
@@ -196,7 +241,7 @@ struct SnapshotCpuTiming {
 #endif
 
 inline bool CopyInput(ID3D12GraphicsCommandList* list, ID3D12Device* device, ID3D12Resource* source,
-                      D3D12_RESOURCE_STATES source_state, ComPtr<ID3D12Resource>* target, bool depth_plane
+                      D3D12_RESOURCE_STATES source_state, ComPtr<ID3D12Resource>* target, bool depth_plane, const Region* crop
 #if defined(NR_NEXUS_DEV_CONTROL)
                       , SnapshotCpuTiming* timing
 #endif
@@ -212,17 +257,17 @@ inline bool CopyInput(ID3D12GraphicsCommandList* list, ID3D12Device* device, ID3
 #endif
   if (!source) return false;
   const auto desc = source->GetDesc();
-  if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.DepthOrArraySize != 1
-      || desc.MipLevels != 1 || desc.SampleDesc.Count != 1 || desc.Width > UINT32_MAX
-      || desc.Format == DXGI_FORMAT_UNKNOWN) return false;
+  if (!SimpleTexture(desc)) return false;
+  const auto region = (crop != nullptr ? *crop : FullRegion(desc));
+  if (crop != nullptr && (depth_plane || !SubrectFits(region.x, region.y, region.width, region.height, desc))) return false;
   constexpr auto state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
   if (*target) {
     const auto other = (*target)->GetDesc();
-    if (other.Width != desc.Width || other.Height != desc.Height || other.Format != desc.Format) target->Reset();
+    if (other.Width != region.width || other.Height != region.height || other.Format != desc.Format) target->Reset();
   }
   if (!*target) {
     ID3D12Resource* image = nullptr;
-    if (!CreateScratchTexture(device, static_cast<uint32_t>(desc.Width), desc.Height, desc.Format,
+    if (!CreateScratchTexture(device, region.width, region.height, desc.Format,
                               D3D12_RESOURCE_FLAG_NONE, state, &image, L"" NR_NEXUS_NAME " direct XeSS input")) return false;
     target->Attach(image);
   }
@@ -240,7 +285,7 @@ inline bool CopyInput(ID3D12GraphicsCommandList* list, ID3D12Device* device, ID3
     input.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
     copy.pResource=target->Get();
     copy.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-    const D3D12_BOX box{0,0,0,static_cast<UINT>(desc.Width),desc.Height,1};
+    const D3D12_BOX box{region.x,region.y,0,region.x+region.width,region.y+region.height,1};
     list->CopyTextureRegion(&copy,0,0,0,&input,depth_plane ? nullptr : &box);
     record(&SnapshotCpuTiming::copy);
     Transition(list,target->Get(),D3D12_RESOURCE_STATE_COPY_DEST,state,0u);
@@ -265,7 +310,7 @@ inline bool CopyInput(ID3D12GraphicsCommandList* list, ID3D12Device* device, ID3
     Transition(list,target->Get(),D3D12_RESOURCE_STATE_COPY_DEST,state,0u);
     Transition(list,source,D3D12_RESOURCE_STATE_COPY_SOURCE,source_state,0u);
   } else {
-    fg_service::CopyColor(list,target->Get(),state,source,source_state);
+    fg_service::CopyColor(list,target->Get(),state,source,source_state,region.x,region.y,0,0,region.width,region.height);
   }
   return true;
 }
@@ -400,31 +445,43 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
   const auto base_desc = base->GetDesc();
   const auto dst_desc = output->GetDesc();
   const auto compatible = [&base_desc](const D3D12_RESOURCE_DESC& desc) {
-    return desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.DepthOrArraySize == 1
-        && desc.MipLevels == 1 && desc.SampleDesc.Count == 1
-        && desc.Width == base_desc.Width && desc.Height == base_desc.Height
-        && fg_ui_composition::FormatFamily(desc.Format) == fg_ui_composition::FormatFamily(base_desc.Format);
+    return SimpleTexture(desc) && fg_ui_composition::FormatFamily(desc.Format) == fg_ui_composition::FormatFamily(base_desc.Format);
   };
-  if (!compatible(dst_desc) || (real && !compatible(real->GetDesc()))) {
-    ExplainAdmission("caller resources or command-list identity");
+  constexpr std::array backbuffer_fields{NVSDK_NGX_DLSSG_Parameter_InputBackbufferSubrectBaseX,
+      NVSDK_NGX_DLSSG_Parameter_InputBackbufferSubrectBaseY, NVSDK_NGX_DLSSG_Parameter_InputBackbufferSubrectWidth,
+      NVSDK_NGX_DLSSG_Parameter_InputBackbufferSubrectHeight};
+  constexpr std::array legacy_backbuffer_fields{NVSDK_NGX_DLSSG_Parameter_BackbufferSubrectBaseX,
+      NVSDK_NGX_DLSSG_Parameter_BackbufferSubrectBaseY, NVSDK_NGX_DLSSG_Parameter_BackbufferSubrectWidth,
+      NVSDK_NGX_DLSSG_Parameter_BackbufferSubrectHeight};
+  constexpr std::array interpolated_fields{NVSDK_NGX_DLSSG_Parameter_OutputInterpolatedSubrectBaseX,
+      NVSDK_NGX_DLSSG_Parameter_OutputInterpolatedSubrectBaseY, NVSDK_NGX_DLSSG_Parameter_OutputInterpolatedSubrectWidth,
+      NVSDK_NGX_DLSSG_Parameter_OutputInterpolatedSubrectHeight};
+  constexpr std::array real_fields{NVSDK_NGX_DLSSG_Parameter_OutputRealSubrectBaseX,
+      NVSDK_NGX_DLSSG_Parameter_OutputRealSubrectBaseY, NVSDK_NGX_DLSSG_Parameter_OutputRealSubrectWidth,
+      NVSDK_NGX_DLSSG_Parameter_OutputRealSubrectHeight};
+  const auto legacy = ReadRegion(parameters,base_desc,legacy_backbuffer_fields,FullRegion(base_desc));
+  const auto base_window = (legacy ? ReadRegion(parameters,base_desc,backbuffer_fields,*legacy) : std::nullopt);
+  const auto out_window = (base_window ? OutputRegion(parameters,dst_desc,*base_window,*legacy,interpolated_fields)
+                                      : std::nullopt);
+  const auto real_window = (!real || !base_window ? std::optional<Region>{}
+      : OutputRegion(parameters,real->GetDesc(),*base_window,*legacy,real_fields));
+  const auto* output_identity = renodx::utils::directx::NativeIdentity(output);
+  const bool aliases = !output_identity || output_identity == renodx::utils::directx::NativeIdentity(base)
+      || (real && output_identity == renodx::utils::directx::NativeIdentity(real));
+  if (!base_window || !out_window || !compatible(dst_desc) || aliases
+      || (real && (!real_window || !compatible(real->GetDesc())
+                   || (*real_window != *base_window && renodx::utils::directx::SameNativeObject(real, base))))) {
+    ExplainAdmission("caller colour geometry or alias");
     if (phase == 1) { s.bypass = true; s.paired = false; return {}; }
     return failed();
   }
-  const auto whole = [&](const char* x, const char* y, const char* w, const char* h, const D3D12_RESOURCE_DESC& desc) {
-    const auto width = GetUInt(parameters,w), height = GetUInt(parameters,h);
-    return GetUInt(parameters,x) == 0 && GetUInt(parameters,y) == 0
-        && ((width == 0 && height == 0) || (width == desc.Width && height == desc.Height));
-  };
-  if (!whole(NVSDK_NGX_DLSSG_Parameter_InputBackbufferSubrectBaseX,NVSDK_NGX_DLSSG_Parameter_InputBackbufferSubrectBaseY,
-             NVSDK_NGX_DLSSG_Parameter_InputBackbufferSubrectWidth,NVSDK_NGX_DLSSG_Parameter_InputBackbufferSubrectHeight,base_desc)
-      || !whole(NVSDK_NGX_DLSSG_Parameter_OutputInterpolatedSubrectBaseX,NVSDK_NGX_DLSSG_Parameter_OutputInterpolatedSubrectBaseY,
-                NVSDK_NGX_DLSSG_Parameter_OutputInterpolatedSubrectWidth,NVSDK_NGX_DLSSG_Parameter_OutputInterpolatedSubrectHeight,dst_desc)
-      || (real && !whole(NVSDK_NGX_DLSSG_Parameter_OutputRealSubrectBaseX,NVSDK_NGX_DLSSG_Parameter_OutputRealSubrectBaseY,
-                         NVSDK_NGX_DLSSG_Parameter_OutputRealSubrectWidth,NVSDK_NGX_DLSSG_Parameter_OutputRealSubrectHeight,real->GetDesc()))) {
-    ExplainAdmission("color subrect");
+  const bool regional = *base_window != FullRegion(base_desc);
+  if (!regional && (*out_window != FullRegion(dst_desc) || (real && *real_window != FullRegion(real->GetDesc())))) {
+    ExplainAdmission("caller colour geometry or alias");
     if (phase == 1) { s.bypass = true; s.paired = false; return {}; }
     return failed();
   }
+  const Region compact{0, 0, base_window->width, base_window->height};
   constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
   constexpr auto output_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
   constexpr auto producer_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -456,16 +513,38 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
     const bool alpha_plane = alpha != nullptr;
     if (!alpha) alpha = PreFgResource(parameters,NVSDK_NGX_DLSSG_Parameter_UI);
     const bool hud = game_hudless && renodx::utils::directx::NativeIdentity(game_hudless) != base_identity;
-    if (hud && (!alpha || alpha->GetDesc().Width != base_desc.Width || alpha->GetDesc().Height != base_desc.Height
-        || !compatible(game_hudless->GetDesc()))) return reject("actual HUD alpha geometry");
-    if (!motion || !depth || motion->GetDesc().Width != depth->GetDesc().Width
-        || motion->GetDesc().Height != depth->GetDesc().Height
-        || !whole(NVSDK_NGX_DLSSG_Parameter_MVecsSubrectBaseX,NVSDK_NGX_DLSSG_Parameter_MVecsSubrectBaseY,
-                  NVSDK_NGX_DLSSG_Parameter_MVecsSubrectWidth,NVSDK_NGX_DLSSG_Parameter_MVecsSubrectHeight,motion->GetDesc())
-        || !whole(NVSDK_NGX_DLSSG_Parameter_DepthSubrectBaseX,NVSDK_NGX_DLSSG_Parameter_DepthSubrectBaseY,
-                  NVSDK_NGX_DLSSG_Parameter_DepthSubrectWidth,NVSDK_NGX_DLSSG_Parameter_DepthSubrectHeight,depth->GetDesc())) {
-      return reject("motion/depth geometry");
+    constexpr std::array hudless_fields{NVSDK_NGX_DLSSG_Parameter_HUDLessSubrectBaseX,
+        NVSDK_NGX_DLSSG_Parameter_HUDLessSubrectBaseY, NVSDK_NGX_DLSSG_Parameter_HUDLessSubrectWidth,
+        NVSDK_NGX_DLSSG_Parameter_HUDLessSubrectHeight};
+    constexpr std::array ui_fields{NVSDK_NGX_DLSSG_Parameter_UISubrectBaseX,
+        NVSDK_NGX_DLSSG_Parameter_UISubrectBaseY, NVSDK_NGX_DLSSG_Parameter_UISubrectWidth,
+        NVSDK_NGX_DLSSG_Parameter_UISubrectHeight};
+    constexpr std::array alpha_fields{NVSDK_NGX_DLSSG_Parameter_UIAlphaSubrectBaseX,
+        NVSDK_NGX_DLSSG_Parameter_UIAlphaSubrectBaseY, NVSDK_NGX_DLSSG_Parameter_UIAlphaSubrectWidth,
+        NVSDK_NGX_DLSSG_Parameter_UIAlphaSubrectHeight};
+    const auto hudless_window = (hud ? ColourRegion(parameters,game_hudless->GetDesc(),base_desc,*base_window,hudless_fields)
+                                     : base_window);
+    const auto alpha_window = (hud && alpha ? ColourRegion(parameters,alpha->GetDesc(),base_desc,*base_window,
+                                                           alpha_plane ? alpha_fields : ui_fields) : std::nullopt);
+    if (hud && (!alpha_window || !hudless_window || !compatible(game_hudless->GetDesc())
+        || (!regional && (*alpha_window != FullRegion(alpha->GetDesc())
+                         || *hudless_window != FullRegion(game_hudless->GetDesc()))))) {
+      return reject("actual HUD alpha geometry");
     }
+    constexpr std::array motion_fields{NVSDK_NGX_DLSSG_Parameter_MVecsSubrectBaseX,
+        NVSDK_NGX_DLSSG_Parameter_MVecsSubrectBaseY, NVSDK_NGX_DLSSG_Parameter_MVecsSubrectWidth,
+        NVSDK_NGX_DLSSG_Parameter_MVecsSubrectHeight};
+    constexpr std::array depth_fields{NVSDK_NGX_DLSSG_Parameter_DepthSubrectBaseX,
+        NVSDK_NGX_DLSSG_Parameter_DepthSubrectBaseY, NVSDK_NGX_DLSSG_Parameter_DepthSubrectWidth,
+        NVSDK_NGX_DLSSG_Parameter_DepthSubrectHeight};
+    const auto motion_window = (motion ? ReadRegion(parameters,motion->GetDesc(),motion_fields,FullRegion(motion->GetDesc()))
+                                       : std::nullopt);
+    const auto depth_window = (depth ? ReadRegion(parameters,depth->GetDesc(),depth_fields,FullRegion(depth->GetDesc()))
+                                     : std::nullopt);
+    if (!motion_window || !depth_window || motion_window->width != depth_window->width
+        || motion_window->height != depth_window->height
+        || (!regional && (*motion_window != FullRegion(motion->GetDesc())
+                         || *depth_window != FullRegion(depth->GetDesc())))) return reject("motion/depth geometry");
     float xscale=0, yscale=0;
     if (!GetFloatIfPresent(parameters,NVSDK_NGX_DLSSG_Parameter_MvecScaleX,xscale)
         || !GetFloatIfPresent(parameters,NVSDK_NGX_DLSSG_Parameter_MvecScaleY,yscale)
@@ -473,7 +552,7 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
     const bool jittered = GetUInt(parameters,NVSDK_NGX_DLSSG_Parameter_MvecJittered) != 0;
     if (jittered && count > 1) return reject("jittered multi-frame guides");
     const recording::Configuration requested{
-        .width = static_cast<uint32_t>(base_desc.Width), .height = base_desc.Height, .format = dst_desc.Format,
+        .width = compact.width, .height = compact.height, .format = dst_desc.Format,
         .flags = (GetUInt(parameters,NVSDK_NGX_DLSSG_Parameter_DepthInverted) != 0 ? 1u : 0u) | (jittered ? 16u : 0u),
         .interpolations = capacity,
     };
@@ -485,6 +564,13 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
     timing.layout=timing.Now();
 #endif
     if (!EnsureImages(&s,requested)) { s.invalid = true; return reject("Intel context or output images"); }
+    if (regional && hud && !s.regional_composite) {
+      ID3D12Resource* image = nullptr;
+      if (!CreateScratchTexture(s.device.Get(),compact.width,compact.height,dst_desc.Format,
+              D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,output_state,&image,
+              L"" NR_NEXUS_NAME " regional XeSS composite")) return reject("regional composite allocation");
+      s.regional_composite.Attach(image);
+    }
     const auto available_slot = [&s] {
       const auto available = std::ranges::find_if(s.slots,[&s](const auto& slot) {
         return slot.get() != s.current && submission::ResourceReleasable(slot.get());
@@ -518,21 +604,30 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
     timing.transition=timing.Now();
 #endif
     const auto snapshot = [&](ID3D12Resource* source, D3D12_RESOURCE_STATES source_state, size_t destination,
-                              bool depth_plane = false) {
+                              bool depth_plane = false, const Region* crop = nullptr) {
       // WRL's operator& clears the owned image when converted to ComPtr*.
-      return CopyInput(list,s.device.Get(),source,source_state,std::addressof(target.owned[destination]),depth_plane
+      return CopyInput(list,s.device.Get(),source,source_state,std::addressof(target.owned[destination]),depth_plane,crop
 #if defined(NR_NEXUS_DEV_CONTROL)
                        , (timing.begin ? &timing.snapshot_cpu : nullptr)
 #endif
                        );
     };
-    if (!snapshot(clean,clean_state,0) || !snapshot(depth,producer_state,1,true)
+    if (!snapshot(clean,clean_state,0,false,regional ? std::addressof(*hudless_window) : nullptr)
+        || !snapshot(depth,producer_state,1,true)
         || !snapshot(motion,producer_state,2)) return reject("guide snapshots");
 #if defined(NR_NEXUS_DEV_CONTROL)
     timing.guides=timing.Now();
 #endif
-    if (hud && (!snapshot(original_base,read,3) || !snapshot(alpha,producer_state,4)
-                || !snapshot(original_clean,original_clean_state,5))) return reject("HUD snapshots");
+    if (hud) {
+      const auto original_base_window = (prepared.original_backbuffer && regional
+          && prepared.backbuffer_region == *base_window ? compact : *base_window);
+      const auto original_clean_window = (regional ? ColourRegion(parameters,original_clean->GetDesc(),base_desc,
+          *base_window,hudless_fields) : hudless_window);
+      if (!original_clean_window || !snapshot(original_base,read,3,false,regional ? &original_base_window : nullptr)
+          || !snapshot(alpha,producer_state,4,false,regional ? std::addressof(*alpha_window) : nullptr)
+          || !snapshot(original_clean,original_clean_state,5,false,
+                       regional ? std::addressof(*original_clean_window) : nullptr)) return reject("HUD snapshots");
+    }
 #if defined(NR_NEXUS_DEV_CONTROL)
     timing.hud=timing.Now();
 #endif
@@ -545,9 +640,9 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
       return recording::Image{value,0,0,static_cast<uint32_t>(desc.Width),desc.Height};
     };
     target.input.color=describe(target.owned[0].Get());
-    target.input.depth=describe(target.owned[1].Get());
-    target.input.motion=describe(target.owned[2].Get());
-    target.input.resolution={static_cast<float>(base_desc.Width),static_cast<float>(base_desc.Height)};
+    target.input.depth={target.owned[1].Get(),depth_window->x,depth_window->y,depth_window->width,depth_window->height};
+    target.input.motion={target.owned[2].Get(),motion_window->x,motion_window->y,motion_window->width,motion_window->height};
+    target.input.resolution={static_cast<float>(compact.width),static_cast<float>(compact.height)};
     target.input.motion_scale={xscale,yscale};
     target.input.jitter={GetFloat(parameters,NVSDK_NGX_DLSSG_Parameter_JitterOffsetX),
                          GetFloat(parameters,NVSDK_NGX_DLSSG_Parameter_JitterOffsetY)};
@@ -566,18 +661,20 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
     // The SDK need not Evaluate while Off. The first B after resuming must
     // seed the pair even if the game kept the feature and frame numbers.
     const bool continuing_output = s.group_output == owner && s.history_epoch == history_epoch;
+    const bool continuing_viewport = s.base_window == *base_window;
+    s.base_window = *base_window;
     s.group_output=owner;
     s.history_epoch=history_epoch;
     const bool sequence = !frame_id || !s.frame_id || frame_id == s.frame_id + 1;
-    s.skip_generation=reset || !s.source_rendered || !enable || !s.paired || !sequence || !continuing_output;
+    s.skip_generation=reset || !s.source_rendered || !enable || !s.paired || !sequence || !continuing_output || !continuing_viewport;
     s.frame_id = frame_id;
     s.paired=false;
     s.bypass=false;
   }
-  if (phase != s.expected || count != s.total || s.base_identity != base_identity
+  if (phase != s.expected || count != s.total || s.base_identity != base_identity || s.base_window != *base_window
       || s.group_output != owner || (s.frame_id && frame_id && s.frame_id != frame_id)) {
     if (phase != s.expected || count != s.total) ExplainAdmission("nonsequential phase index or count");
-    if (s.base_identity != base_identity) ExplainAdmission("phase changed original backbuffer identity");
+    if (s.base_identity != base_identity || s.base_window != *base_window) ExplainAdmission("phase changed original backbuffer or viewport");
     if (s.group_output != owner || (s.frame_id && frame_id && s.frame_id != frame_id)) {
       ExplainAdmission("phase changed game output or source frame number");
     }
@@ -602,8 +699,13 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
   timing.dependencies=timing.Now();
   gpu.Mark(1);
 #endif
+  const auto copy = [&](ID3D12Resource* to, const Region& target, ID3D12Resource* from,
+                        D3D12_RESOURCE_STATES source_state, const Region& source) {
+    fg_service::CopyColor(list,to,output_state,from,source_state,source.x,source.y,
+                          target.x,target.y,target.width,target.height);
+  };
   const auto finish = [&]() -> std::optional<NVSDK_NGX_Result> {
-    if (real && real != base) fg_service::CopyColor(list,real,output_state,base,read);
+    if (real && !renodx::utils::directx::SameNativeObject(real,base)) copy(real,*real_window,base,read,*base_window);
     if (flags) {
       submission::TrackUse(list,flags);
       submission::TrackUse(list,s.flags.Get());
@@ -619,7 +721,7 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
   auto* generated=s.generated[phase-1].Get();
   submission::TrackUse(list,&s);
   if (s.skip_generation) {
-    fg_service::CopyColor(list,output,output_state,base,read);
+    copy(output,*out_window,base,read,*base_window);
     return finish();
   }
   const auto& current = *s.current;
@@ -634,7 +736,7 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
     ExplainAdmission("Intel recording failed at an admitted phase");
     s.invalid=true;
     s.skip_generation=true;
-    fg_service::CopyColor(list,output,output_state,base,read);
+    copy(output,*out_window,base,read,*base_window);
     return finish();
   }
   s.model_recording=submission::ObserveRecording(list);
@@ -643,24 +745,26 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
   gpu.Mark(2);
 #endif
   if (current.hud) {
-    const NativeFgUiWindow layer{current.owned[4].Get(),
-        {0,0,static_cast<uint32_t>(base_desc.Width),base_desc.Height},current.alpha_plane};
+    const NativeFgUiWindow layer{current.owned[4].Get(),compact,current.alpha_plane};
     bool composited_in_place = false;
-    const NativeFgCompositeTarget write{output,output_state,&composited_in_place};
+    const bool copy_composite = regional;
+    const NativeFgCompositeTarget write{copy_composite ? s.regional_composite.Get() : output,
+                                        output_state,&composited_in_place};
     Transition(list,generated,output_state,read);
     const auto ready=ComposePresentPreFg(list,parameters,current.owned[3].Get(),current.owned[5].Get(),
-                                       base_desc,read,generated,&layer,&write);
+                                       current.owned[3]->GetDesc(),read,generated,&layer,&write);
     Transition(list,generated,read,output_state);
     if (composited_in_place) ++s.direct_composites;
     if (ready != 0) {
       ExplainAdmission("HUD composition failed at an admitted phase");
       s.invalid=true;
       s.skip_generation=true;
-      fg_service::CopyColor(list,output,output_state,base,read);
+      copy(output,*out_window,base,read,*base_window);
       return finish();
     }
+    if (copy_composite) copy(output,*out_window,write.image,output_state,compact);
   } else {
-    fg_service::CopyColor(list,output,output_state,generated,output_state);
+    copy(output,*out_window,generated,output_state,compact);
   }
 #if defined(NR_NEXUS_DEV_CONTROL)
   timing.composition=timing.Now();

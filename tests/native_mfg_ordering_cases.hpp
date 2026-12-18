@@ -15,6 +15,40 @@ inline int Run() {
     reshade::internal::get_reshade_module_handle(GetModuleHandleW(nullptr));
     Gpu gpu;
     model_gpu = &gpu;
+    {
+      using region = native::native_game_xefg::Region;
+      const D3D12_RESOURCE_DESC full{.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D,.Width=3840,.Height=2160,
+          .DepthOrArraySize=1,.MipLevels=1,.Format=DXGI_FORMAT_R10G10B10A2_UNORM,.SampleDesc={1,0}};
+      auto tight = full;
+      tight.Width=2333;
+      tight.Height=1749;
+      constexpr region input{753,205,2333,1749};
+      constexpr region no_legacy{0,0,3840,2160};
+      constexpr std::array fields{NVSDK_NGX_DLSSG_Parameter_OutputInterpolatedSubrectBaseX,
+          NVSDK_NGX_DLSSG_Parameter_OutputInterpolatedSubrectBaseY, NVSDK_NGX_DLSSG_Parameter_OutputInterpolatedSubrectWidth,
+          NVSDK_NGX_DLSSG_Parameter_OutputInterpolatedSubrectHeight};
+      using native::native_game_xefg::OutputRegion;
+      renodx::addons::dlss5::bridge::OwnedParameters bounds;
+      Check(!OutputRegion(&bounds,full,input,no_legacy,fields),
+            "new input-only rectangle cannot authorize a larger SDK output's offset");
+      Check(OutputRegion(&bounds,full,input,input,fields)==input,
+            "legacy BackbufferSubrect authorizes both source and output");
+      Check(OutputRegion(&bounds,tight,input,no_legacy,fields)==region{0,0,2333,1749},
+            "packed SDK output starts at the origin");
+      bounds.Set(fields[0],17u);
+      bounds.Set(fields[1],33u);
+      bounds.Set(fields[2],2333u);
+      bounds.Set(fields[3],1749u);
+      Check(OutputRegion(&bounds,full,input,no_legacy,fields)==region{17,33,2333,1749},
+            "SDK output has its own independently declared window");
+      bounds.Set(fields[0],1510u);
+      Check(!OutputRegion(&bounds,full,input,no_legacy,fields),
+            "out-of-bounds destination is rejected before recording");
+      bounds.Set(fields[0],17u);
+      bounds.Set(fields[3],1750u);
+      Check(!OutputRegion(&bounds,full,input,no_legacy,fields),
+            "conversion does not rescale an incompatible destination rectangle");
+    }
     native::enabled.store(true);
     native::hooks_enabled.store(true);
     native::hook_point.store(native::kHookPresent);

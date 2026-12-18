@@ -26,7 +26,7 @@ function Get-ReleaseAllResumeOrigin {
     $paths = @(& git --no-optional-locks -C $Repository diff --no-renames --name-only $previous $current)
     if ($LASTEXITCODE -ne 0 -or @($paths | Where-Object {
         $_ -cnotmatch '^(README\.md|docs/(USER_GUIDE\.md|releases/[^/]+\.md)|tests/[^/]+\.(cpp|hpp)|dlssnr\.hpp|ui/independent_fg_panel\.hpp|ui/lang/zh-(Hans|Hant)\.hpp)$' -and
-        $_ -cnotin @('tools/release-all-resume.ps1','tools/run-tests.ps1','tools/run-release-preflight.ps1','tools/ci-core.ps1')
+        $_ -cnotin @('tools/release-all-resume.ps1','tools/run-tests.ps1','tools/run-release-preflight.ps1','tools/ci-core.ps1','tools/check-release-experiment-parity.ps1')
     }).Count) { throw 'Partial All resume does not cover changes outside the tested fixtures, frame generation UI or reviewed runners.' }
     $compiled = Get-Content -LiteralPath (Join-Path $all 'update/result.json') -Raw | ConvertFrom-Json -AsHashtable
     if ($compiled.buildIdentity.source.commit -cne $previous -or $compiled.buildIdentity.mode -cne 'Off' -or

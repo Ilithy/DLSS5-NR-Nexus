@@ -58,7 +58,7 @@ function Get-ReleaseParityBuildContext([string]$SourceRoot, [string]$HostRoot) {
     }
 }
 
-function Assert-ReleaseParityBuildPair([string]$Suite, [string]$OffDirectory, [string]$OnDirectory, $BuildContext) {
+function Assert-ReleaseParityBuildPair([string]$Suite, [string]$OffDirectory, [string]$OnDirectory, $BuildContext, $OrdinaryContext) {
     $pair = [ordered]@{}
     foreach ($mode in 'Off','On') {
         $directory = if ($mode -eq 'Off') { $OffDirectory } else { $OnDirectory }
@@ -120,8 +120,9 @@ function Assert-ReleaseParityBuildPair([string]$Suite, [string]$OffDirectory, [s
                 if (-not $harnessInputs.ContainsKey($file)) { throw "Harness compiler input has no hash: $file" }
             }
         }
+        $expectedContext = if ($mode -ceq 'Off' -and $OrdinaryContext) { $OrdinaryContext } else { $BuildContext }
         if ((Get-FileHash -LiteralPath $identity.compiler).Hash -cne $identity.compilerSha256 -or
-            ($identity.source | ConvertTo-Json -Depth 5 -Compress) -cne ($BuildContext | ConvertTo-Json -Depth 5 -Compress)) {
+            ($identity.source | ConvertTo-Json -Depth 5 -Compress) -cne ($expectedContext | ConvertTo-Json -Depth 5 -Compress)) {
             throw "$Suite $mode does not identify the core commit and locked dependencies."
         }
         $commonArguments = @($arguments | Where-Object {

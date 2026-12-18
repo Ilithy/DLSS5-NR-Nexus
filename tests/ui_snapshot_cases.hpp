@@ -478,6 +478,41 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     runtime::ui_language_choice = scenario.language;
     runtime::RefreshUiLanguage();
     runtime::ui_menu_page = (fg_panel_snapshot ? static_cast<int>(fg_panel::Page::QUALITY) : scenario.page);
+    struct UnboundDxgiChain final : IDXGISwapChain {
+      unsigned live_rate_reads = 0;
+      HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
+        if (out == nullptr) return E_POINTER;
+        *out = nullptr;
+        if (iid != __uuidof(IUnknown) && iid != __uuidof(IDXGIObject) && iid != __uuidof(IDXGIDeviceSubObject)
+            && iid != __uuidof(IDXGISwapChain)) return E_NOINTERFACE;
+        *out = static_cast<IDXGISwapChain*>(this);
+        AddRef();
+        return S_OK;
+      }
+      ULONG STDMETHODCALLTYPE AddRef() override { return 1; }
+      ULONG STDMETHODCALLTYPE Release() override { return 1; }
+      HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID, UINT, const void*) override { return E_NOTIMPL; }
+      HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID, const IUnknown*) override { return E_NOTIMPL; }
+      HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID key, UINT*, void*) override {
+        if (key == renodx::addons::dlss5::temporal_backend::dlss_mfg::LIVE_RATE_DXGI) {
+          ++live_rate_reads;
+        }
+        return DXGI_ERROR_NOT_FOUND;
+      }
+      HRESULT STDMETHODCALLTYPE GetParent(REFIID, void**) override { return E_NOTIMPL; }
+      HRESULT STDMETHODCALLTYPE GetDevice(REFIID, void**) override { return E_NOTIMPL; }
+      HRESULT STDMETHODCALLTYPE Present(UINT, UINT) override { return E_NOTIMPL; }
+      HRESULT STDMETHODCALLTYPE GetBuffer(UINT, REFIID, void**) override { return E_NOTIMPL; }
+      HRESULT STDMETHODCALLTYPE SetFullscreenState(BOOL, IDXGIOutput*) override { return E_NOTIMPL; }
+      HRESULT STDMETHODCALLTYPE GetFullscreenState(BOOL*, IDXGIOutput**) override { return E_NOTIMPL; }
+      HRESULT STDMETHODCALLTYPE GetDesc(DXGI_SWAP_CHAIN_DESC*) override { return E_NOTIMPL; }
+      HRESULT STDMETHODCALLTYPE ResizeBuffers(UINT, UINT, UINT, DXGI_FORMAT, UINT) override { return E_NOTIMPL; }
+      HRESULT STDMETHODCALLTYPE ResizeTarget(const DXGI_MODE_DESC*) override { return E_NOTIMPL; }
+      HRESULT STDMETHODCALLTYPE GetContainingOutput(IDXGIOutput**) override { return E_NOTIMPL; }
+      HRESULT STDMETHODCALLTYPE GetFrameStatistics(DXGI_FRAME_STATISTICS*) override { return E_NOTIMPL; }
+      HRESULT STDMETHODCALLTYPE GetLastPresentCount(UINT*) override { return E_NOTIMPL; }
+    };
+    std::optional<UnboundDxgiChain> fg_native;
     std::optional<OutputRuntimeFixture> fg_runtime;
     fg_panel::Settings saved_fg_confirmation;
     decltype(runtime::independent_fg_saved.parameters) saved_fg_parameters;
@@ -560,7 +595,10 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         setting->Store(requested_fg_settings[index]);
         setting->Persist();
       }
-      fg_runtime.emplace();
+      if (fg_dlss_mfg_snapshot) {
+        fg_native.emplace();
+      }
+      fg_runtime.emplace(true, fg_native ? &*fg_native : nullptr);
       overlay_runtime_fixture = &*fg_runtime;
       check(static_cast<bool>(fg_runtime->output), "FG UI fixture resolves the current mock output");
       const auto now = runtime::SteadyNowNs();
@@ -1925,6 +1963,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                     "synthetic AMD-owned DX12 window, no generation or display evidence";
     } else if (fg_dlss_mfg_snapshot) {
       fit_settings_page();
+      check(fg_native && fg_native->live_rate_reads != 0,
+            "the private DLSS MFG window queries an actual DXGI interface with no live-rate provider");
       const auto* window = find("open_fg_diagnostics").window;
       choose_setting(window, runtime::kSetDlssMfgMultiplier, "6x");
       check(wait_for_fg_disk(6u, &fg_panel::Settings::dlss_multiplier), "DLSS-G can request 6x");

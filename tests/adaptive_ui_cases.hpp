@@ -84,7 +84,8 @@ struct OutputRuntimeFixture : reshade::api::effect_runtime {
 
   const bool has_output;
 
-  explicit OutputRuntimeFixture(bool register_output = true) : has_output(register_output) {
+  explicit OutputRuntimeFixture(bool register_output = true, IDXGISwapChain* native = nullptr)
+      : bound_native(reinterpret_cast<uintptr_t>(native)), has_output(register_output) {
     if (!has_output) return;
     saved_cadence = std::make_unique<fixture_runtime::MonitorCadence>(fixture_runtime::monitor_cadence);
     auto initial_cadence = std::make_unique<fixture_runtime::MonitorCadence>();
@@ -97,8 +98,7 @@ struct OutputRuntimeFixture : reshade::api::effect_runtime {
     device.description.texture.width = 3840;
     device.description.texture.height = 2160;
     const std::array<uintptr_t, 2> back_buffers{buffers[0].handle, buffers[1].handle};
-    fixture_rate::RegisterPresentOutput(reinterpret_cast<uintptr_t>(this), device.get_native(),
-        reinterpret_cast<uintptr_t>(this), back_buffers);
+    fixture_rate::RegisterPresentOutput(get_native(), device.get_native(), get_native(), back_buffers);
     output = fixture_runtime::MatchRuntimeOutput(this);
     fixture_runtime::monitor_runtime = this;
     initial_cadence->owner = this;

@@ -47,6 +47,18 @@ inline int Run() {
             "default fill may not guess a shifted output's surrounding mapping");
       Check(OutputOutsideRegion(no_legacy, input, packed, packed, false) == OutsideRegion::Unchanged,
             "compact output has no surrounding pixels to fill");
+      using native::native_game_xefg::ChoosePhaseColourDelivery;
+      using native::native_game_xefg::PhaseColourDelivery;
+      Check(ChoosePhaseColourDelivery(OutsideRegion::Unsupported, OutsideRegion::CopyBase, 2, true)
+                == PhaseColourDelivery::BaseOnly,
+            "known real frame still delivered using the SDK disable buffer in an already-owned group");
+      Check(ChoosePhaseColourDelivery(OutsideRegion::Unsupported, OutsideRegion::CopyBase, 1, true)
+                == PhaseColourDelivery::Unsupported
+                && ChoosePhaseColourDelivery(OutsideRegion::Unsupported, OutsideRegion::CopyBase, 2, false)
+                == PhaseColourDelivery::Unsupported
+                && ChoosePhaseColourDelivery(OutsideRegion::Unsupported, OutsideRegion::Unsupported, 2, true)
+                == PhaseColourDelivery::Unsupported,
+            "before ownership, without an SDK flag, or with an unmappable B there is no safe substitution");
       bounds.Set(fields[0],17u);
       bounds.Set(fields[1],33u);
       bounds.Set(fields[2],2333u);

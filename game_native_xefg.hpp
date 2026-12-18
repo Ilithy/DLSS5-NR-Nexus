@@ -201,6 +201,15 @@ inline OutsideRegion OutputOutsideRegion(const Region& base, const Region& input
   if (base == target && input == output) return OutsideRegion::CopyBase;
   return OutsideRegion::Unsupported;
 }
+enum class PhaseColourDelivery { Interpolate, BaseOnly, Unsupported };
+
+inline PhaseColourDelivery ChoosePhaseColourDelivery(OutsideRegion interpolated, OutsideRegion real,
+                                                      uint32_t phase, bool can_disable) {
+  if (real == OutsideRegion::Unsupported) return PhaseColourDelivery::Unsupported;
+  if (interpolated != OutsideRegion::Unsupported) return PhaseColourDelivery::Interpolate;
+  // The feature is already owned after phase one; never mix models mid-pair.
+  return phase > 1 && can_disable ? PhaseColourDelivery::BaseOnly : PhaseColourDelivery::Unsupported;
+}
 inline bool SnapshotAliasesCallerOutput(std::span<ID3D12Resource* const> inputs,
                                        const void* interpolated, const void* writable_real) {
   for (auto* input : inputs) {
@@ -509,7 +518,8 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
   const auto real_outside = real && real_identity != base_identity
       ? OutputOutsideRegion(base_full, *base_window, FullRegion(real->GetDesc()), *real_window, only_inside)
       : OutsideRegion::Unchanged;
-  if (output_outside == OutsideRegion::Unsupported || real_outside == OutsideRegion::Unsupported) {
+  const auto colour_delivery = ChoosePhaseColourDelivery(output_outside, real_outside, phase, flags != nullptr);
+  if (colour_delivery == PhaseColourDelivery::Unsupported) {
     ExplainAdmission("no mapping for surrounding base pixels");
     if (phase == 1) { s.bypass = true; s.paired = false; return {}; }
     return failed();
@@ -731,7 +741,7 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
     }
     return failed();
   }
-  if (!enable) s.skip_generation = true;
+  if (!enable || colour_delivery == PhaseColourDelivery::BaseOnly) s.skip_generation = true;
 #if defined(NR_NEXUS_DEV_CONTROL)
   if (timing.begin) {
     const auto snapshot_end = phase_trace::ReadThreadPoint();
@@ -779,7 +789,9 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
   auto* generated=s.generated[phase-1].Get();
   submission::TrackUse(list,&s);
   if (s.skip_generation) {
-    copy_base(output, *out_window, output_outside);
+    // OutputDisableInterpolation makes this late I unobservable; still
+    // deliver the known real surface through finish().
+    if (colour_delivery != PhaseColourDelivery::BaseOnly) copy_base(output, *out_window, output_outside);
     return finish();
   }
   const auto& current = *s.current;

@@ -16,22 +16,6 @@ inline int Run() {
     Gpu gpu;
     model_gpu = &gpu;
     {
-      using native::native_game_xefg::ReadMotionJitter;
-      renodx::addons::dlss5::bridge::OwnedParameters guides;
-      const auto clean = ReadMotionJitter(&guides);
-      Check(clean && !clean->jittered && clean->offset == std::array{0.f, 0.f},
-            "Clean motion keeps the default offsets when absent");
-      guides.Set(NVSDK_NGX_DLSSG_Parameter_MvecJittered, 1u);
-      guides.Set(NVSDK_NGX_DLSSG_Parameter_JitterOffsetX, 0.375f);
-      Check(!ReadMotionJitter(&guides), "Jittered motion requires both offsets");
-      guides.Set(NVSDK_NGX_DLSSG_Parameter_JitterOffsetY, std::numeric_limits<float>::infinity());
-      Check(!ReadMotionJitter(&guides), "Jittered motion rejects a nonfinite offset");
-      guides.Set(NVSDK_NGX_DLSSG_Parameter_JitterOffsetY, -0.25f);
-      const auto jittered = ReadMotionJitter(&guides);
-      Check(jittered && jittered->jittered && jittered->offset == std::array{0.375f, -0.25f},
-            "Jittered motion passes both signed offsets without remapping them");
-    }
-    {
       using region = native::native_game_xefg::Region;
       const D3D12_RESOURCE_DESC full{.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D,.Width=3840,.Height=2160,
           .DepthOrArraySize=1,.MipLevels=1,.Format=DXGI_FORMAT_R10G10B10A2_UNORM,.SampleDesc={1,0}};

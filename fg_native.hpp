@@ -4045,6 +4045,9 @@ inline ID3D12Resource* RunNativePreFg(ID3D12GraphicsCommandList* list,
     bool output_ready = false;
     std::array<NrRecording, 2> recordings;
     PresentTarget target = owner->prefg_target;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    target.native_prefg_gpu_trace = (index == 1);
+#endif
     target.native_prefg_resolution_pair = resolution_pair;
     target.game_frame_observed = native_edit_source;
     if (native_edit_source) {

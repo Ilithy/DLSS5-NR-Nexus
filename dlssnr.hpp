@@ -1488,6 +1488,9 @@ struct PresentTarget {
   D3D12_RESOURCE_STATES source_color_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
   uint64_t hdr_temporary_bytes = 0;
   bool hdr_statistics_unshaped = false;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  bool native_prefg_gpu_trace = false;
+#endif
 };
 
 inline HMODULE addon_module = nullptr;
@@ -18360,6 +18363,16 @@ inline bool RecordInline(
       command_list, device, present != nullptr ? "present" : "after", width, height, group);
   if (timers_active) BindComparisonContext(feature, current, hdr_mode, width, height, output_format, plan, present);
 #if defined(NR_NEXUS_DEV_CONTROL)
+  if (timers_active && present != nullptr && present->native_prefg_gpu_trace
+      && temporal_backend::xefg_stage_timing::Enabled()) {
+    auto& timing = gpu_timers::internal::segments[gpu_timers::internal::current.idx];
+    if (timing.measure) {
+      const auto recording = submission::RecordingIdentity(command_list);
+      if (recording.first != 0 && (recording.first >> 63) == 0 && recording.second != 0) {
+        timing.native_prefg_recording = recording;
+      }
+    }
+  }
   namespace sr_benchmark = control_mask_capture::benchmark;
   auto* benchmark_frame = sr_benchmark::current;
   if (benchmark_frame != nullptr

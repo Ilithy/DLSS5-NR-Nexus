@@ -268,6 +268,8 @@ DX12 在直达或明确复制关系不可用时会自动匹配主视图，不需
 
 同一提供者的 `GameNativeXeFgPhaseGpu` 每四个有效源采样一次。事件仅在原游戏命令录制已退役并取到真实队列时发布，以 `Frame / Phase` 对应 Nexus 记录的同一 Intel 生成源，游戏无需提供 SDK Frame ID；`Begin → Snapshots → Model → Hud → Tail` 是实际队列 GPU 时间戳，`CopiedReal` 标注本相是否额外写回基础画面。
 
+开启 DEV 的 `NRGpuTimers=1` 与同一 ETW 提供者时，`NativePreFgNrGpuStages` 记录游戏原生 FG 第 1 相借用命令列表上的已完成 NR 链。以 `List / Recording` 对齐 `GameNativeXeFgPhaseCpu`，再用同一队列的校准时间对照首相 GPU 时间戳。仅带实际 Evaluate 位的 `EvaluateUs` 有效；该耗时包含 GPU 调度，并非 NVIDIA 内部 kernel 独占时间。
+
 在 DEV 版使用同一 `NRNexusXeFGGpu` 提供者可采集 `StandaloneVfgDx12Present`。按进程、线程、`PhysicalSwapChain`、`WindowGeneration` 和提交 QPC 区间关联同次 DXGI Present，再使用该物理链的显示事件确认实际翻转。`SourceEpoch / SourceSequence` 标识右端基础帧，`ReferenceSequence` 标识生成图的左端，`Phase=0` 表示基础帧，生成图的目标相位是 `Phase / Multiplier`。`ImageReadyQpc` 记录生成图已可读的时点，`CopyFence / CopyFenceValue` 用于关联背缓复制退休。`OnlinePixelWitnessAvailable=false` 表示该构建没有实时像素见证，缺字段保留为未知。像素见证缺失时仍可用唯一的 DXGI 与显示事件分别核对接纳和实显。判断图像内容须另有同图像素，缺显示事件则实显状态未知。
 
 在同一 DEV 会话中，`StandaloneVfgDynamicGroup` 记录每个动态源组真正承诺的倍率、请求代、真实物理成功掩码和驱动排帧掩码；`BasePresentOrdinal` 为末 B 的实际提交号（零为缺少可归属序号，是否接纳看掩码与返回）。`Preparation`、`RefusedModes` 与 `BaseResult` 用于区别暖机、拒绝和仅基础帧。`StandaloneVfgDynamicWindow` 记录已结的两段同工况统计，`AcceptedFps`、基础帧龄和间隔均以唯一物理接纳为代理；实扫仍从同窗 Present ordinal 关联显示事件。普通构建不需要打开采集。

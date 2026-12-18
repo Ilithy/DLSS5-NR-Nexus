@@ -45,6 +45,7 @@
 #include <cstring>
 #include <memory>
 #include <string>
+#include <utility>
 
 #include <d3d12.h>
 
@@ -223,6 +224,7 @@ struct Segment {
   BridgeSource bridge_source;
   BridgeClock bridge_clock;
   uint64_t dx12_present_generation = 0, dx12_present_source = 0;
+  std::pair<uint64_t, uint64_t> native_prefg_recording;
   uint64_t native_xefg_source = 0;
   uint32_t native_xefg_phase = 0;
   bool native_xefg_wrote_real = false;
@@ -723,7 +725,7 @@ inline bool Publish(const Segment& s, bool log, const void* queue) {
   if (complete && s.pass_count <= kTimerMaxPasses && s.bridge_clock.cpu != 0) {
     if (s.bridge_source) {
       TraceBridgeStages(s, next, q, queue);
-    } else if (s.dx12_present_source != 0) {
+    } else if (s.dx12_present_source != 0 || s.native_prefg_recording.first != 0) {
       namespace trace = temporal_backend::xefg_stage_timing;
       std::array<uint32_t, kTimerMaxPasses> eval_us{};
       uint32_t evaluation_mask = 0;
@@ -733,19 +735,34 @@ inline bool Publish(const Segment& s, bool log, const void* queue) {
         eval_us[pass] = measured.eval_us;
         evaluation_mask |= 1u << measured.id;
       }
-      TraceLoggingWrite(trace::Provider(), "Dx12NrPresentGpuStages", TraceLoggingLevel(5),
-          TraceLoggingUInt64(s.dx12_present_generation, "SourceGeneration"),
-          TraceLoggingUInt64(s.dx12_present_source, "SourceSequence"),
-          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(queue), "Queue"),
-          TraceLoggingUInt64(static_cast<uint64_t>(frequency), "GpuFrequency"),
-          TraceLoggingUInt64(s.bridge_clock.cpu, "CpuCalibration"),
-          TraceLoggingUInt64(s.bridge_clock.gpu, "GpuCalibration"),
-          TraceLoggingUInt64(q[kSlotFrameStart], "GpuBegin"),
-          TraceLoggingUInt64(q[kSlotCopyBackEnd], "GpuEnd"),
-          TraceLoggingUInt32(s.pass_begin, "PassBegin"), TraceLoggingUInt32(s.pass_count, "PassCount"),
-          TraceLoggingUInt32(evaluation_mask, "EvaluationMask"),
-          TraceLoggingUInt32(next.total_us, "TotalUs"),
-          TraceLoggingUInt32Array(eval_us.data(), s.pass_count, "EvaluateUs"));
+      if (s.native_prefg_recording.first != 0) {
+        TraceLoggingWrite(trace::Provider(), "NativePreFgNrGpuStages", TraceLoggingLevel(5),
+            TraceLoggingUInt64(s.native_prefg_recording.first, "List"),
+            TraceLoggingUInt64(s.native_prefg_recording.second, "Recording"),
+            TraceLoggingUInt64(reinterpret_cast<uintptr_t>(queue), "Queue"),
+            TraceLoggingUInt64(static_cast<uint64_t>(frequency), "GpuFrequency"),
+            TraceLoggingUInt64(s.bridge_clock.cpu, "CpuCalibration"),
+            TraceLoggingUInt64(s.bridge_clock.gpu, "GpuCalibration"),
+            TraceLoggingUInt64(q[kSlotFrameStart], "GpuBegin"),
+            TraceLoggingUInt64(q[kSlotCopyBackEnd], "GpuEnd"),
+            TraceLoggingUInt32(s.pass_begin, "PassBegin"), TraceLoggingUInt32(s.pass_count, "PassCount"),
+            TraceLoggingUInt32(evaluation_mask, "EvaluationMask"),
+            TraceLoggingUInt32Array(eval_us.data(), s.pass_count, "EvaluateUs"));
+      } else {
+        TraceLoggingWrite(trace::Provider(), "Dx12NrPresentGpuStages", TraceLoggingLevel(5),
+            TraceLoggingUInt64(s.dx12_present_generation, "SourceGeneration"),
+            TraceLoggingUInt64(s.dx12_present_source, "SourceSequence"),
+            TraceLoggingUInt64(reinterpret_cast<uintptr_t>(queue), "Queue"),
+            TraceLoggingUInt64(static_cast<uint64_t>(frequency), "GpuFrequency"),
+            TraceLoggingUInt64(s.bridge_clock.cpu, "CpuCalibration"),
+            TraceLoggingUInt64(s.bridge_clock.gpu, "GpuCalibration"),
+            TraceLoggingUInt64(q[kSlotFrameStart], "GpuBegin"),
+            TraceLoggingUInt64(q[kSlotCopyBackEnd], "GpuEnd"),
+            TraceLoggingUInt32(s.pass_begin, "PassBegin"), TraceLoggingUInt32(s.pass_count, "PassCount"),
+            TraceLoggingUInt32(evaluation_mask, "EvaluationMask"),
+            TraceLoggingUInt32(next.total_us, "TotalUs"),
+            TraceLoggingUInt32Array(eval_us.data(), s.pass_count, "EvaluateUs"));
+      }
     }
   }
 #endif
@@ -985,6 +1002,7 @@ inline bool Begin(
   s.bridge_source = {};
   s.bridge_clock = {};
   s.dx12_present_generation = s.dx12_present_source = 0;
+  s.native_prefg_recording = {};
   s.native_xefg_source = 0;
   s.native_xefg_phase = 0;
   s.native_xefg_wrote_real = false;
@@ -1293,7 +1311,7 @@ inline void Poll(bool exact_proofs, bool log) {
               internal::frequency = static_cast<double>(rate);
               measured_queue = queue;
 #if defined(NR_NEXUS_DEV_CONTROL)
-              if ((s.native_xefg_phase != 0 || (log && (s.bridge_source || s.dx12_present_source != 0)))
+              if ((s.native_xefg_phase != 0 || (log && (s.bridge_source || s.dx12_present_source != 0 || s.native_prefg_recording.first != 0)))
                   && temporal_backend::xefg_stage_timing::Enabled()
                   && FAILED(queue->GetClockCalibration(&s.bridge_clock.gpu, &s.bridge_clock.cpu))) {
                 s.bridge_clock = {};

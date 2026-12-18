@@ -583,6 +583,44 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
     if (hud && (!alpha_window || !hudless_window || !compatible(game_hudless->GetDesc())
         || (!regional && (*alpha_window != FullRegion(alpha->GetDesc())
                          || *hudless_window != FullRegion(game_hudless->GetDesc()))))) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+      static bool geometry_reported = false;  // Guarded by the native recorder's runtime lock.
+      if (!geometry_reported) {
+        geometry_reported = true;
+        const auto describe = [](ID3D12Resource* resource, const std::optional<Region>& resolved,
+                                 const std::array<const char*, 4>& keys, const NVSDK_NGX_Parameter* parameters) {
+          std::ostringstream text;
+          if (resource) {
+            const auto desc = resource->GetDesc();
+            text << desc.Width << 'x' << desc.Height << '/' << static_cast<uint32_t>(desc.Format);
+          } else {
+            text << "absent";
+          }
+          text << " declared=";
+          for (const auto* key : keys) {
+            uint32_t field = 0;
+            if (GetUIntIfPresent(parameters, key, &field)) {
+              text << field;
+            } else {
+              text << '-';
+            }
+            text << '/';
+          }
+          if (resolved) {
+            text << " resolved=" << resolved->x << '/' << resolved->y << '/' << resolved->width << '/' << resolved->height;
+          } else {
+            text << " resolved=unavailable";
+          }
+          return text.str();
+        };
+        std::ostringstream evidence;
+        evidence << "native XeSS HUD input: B=" << describe(base,base_window,backbuffer_fields,parameters)
+                 << " H=" << describe(game_hudless,hudless_window,hudless_fields,parameters)
+                 << " A=" << describe(alpha,alpha_window,alpha_plane ? alpha_fields : ui_fields,parameters)
+                 << " alpha_plane=" << alpha_plane << " regional=" << regional << " count=" << count;
+        LogPresent(reshade::log::level::info,evidence.str());
+      }
+#endif
       return reject("actual HUD alpha geometry");
     }
     constexpr std::array motion_fields{NVSDK_NGX_DLSSG_Parameter_MVecsSubrectBaseX,

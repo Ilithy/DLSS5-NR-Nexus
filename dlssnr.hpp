@@ -37701,7 +37701,13 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
       ImGui::TextWrapped("%s · %ux · Streamline", panel::kDlssMfgModels.at(installed.model),
                          submitted.value_or(installed.multiplier));
     }
-    if (!used || (private_xefg_live && submitted != dlss_mfg_multiplier.load())) {
+    const auto requested = dlss_mfg_multiplier.load();
+    const bool private_refused = private_xefg_live
+        && intel->settings.requested.interpolations + 1 == requested
+        && intel->settings.interpolation_state == temporal_backend::standalone_xefg::SettingState::SDK_REJECTED;
+    if (private_refused) {
+      ImGui::TextWrapped("%s %ux: %s", ui::Tr(kMultiplierLabel), requested, ui::Tr("Unsupported"));
+    } else if (!used || (private_xefg_live && submitted != requested)) {
       ImGui::TextUnformatted(ui::Tr("Pending confirmation"));
     }
     restart(installed.model != dlss_mfg_model.load(), "NVIDIA DLSS MFG model");

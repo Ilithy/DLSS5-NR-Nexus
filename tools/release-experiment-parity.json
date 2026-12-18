@@ -1875,6 +1875,8 @@
     "dlssnr.hpp ObserveSrBenchmarkResult": "diagnostic",
     "dlssnr.hpp reshade::register_event<reshade::addon_event::destroy_resource>(internal::OnPremiseResourceDestroyed)": "diagnostic",
     "fg_native.hpp fg::native_options::ObservesPresentDecisions": "diagnostic",
+    "dlssnr.hpp fg::native_options::ObserveDriverSleepOnPresent": "diagnostic",
+    "fg_native_options.hpp ObserveDriverSleepOnPresent": "diagnostic",
     "fg_xefg.hpp edit_fg_observation::ObserveRecording": "diagnostic",
     "fg_xefg.hpp edit_fg_observation::ObserveResource": "diagnostic",
     "fg_xefg.hpp ObserveEditPresent": "diagnostic",

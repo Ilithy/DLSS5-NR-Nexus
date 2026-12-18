@@ -122,6 +122,64 @@ inline int Run() {
       native::independent_fg_startup_engine.store(old_engine);
       sessions.erase(interrupted);
     }
+    {
+      using namespace native::native_game_xefg;
+      namespace rate = renodx::addons::dlss5::output_framerate;
+      namespace input = renodx::addons::dlss5::fg::input;
+      struct SizedChain final : ReceiptSwapchain {
+        using ReceiptSwapchain::ReceiptSwapchain;
+        UINT buffers = 6, queries = 0;
+        HRESULT STDMETHODCALLTYPE GetDesc(DXGI_SWAP_CHAIN_DESC* out) override {
+          ++queries;
+          *out = {};
+          out->BufferCount = buffers;
+          return S_OK;
+        }
+      };
+      ComPtr<SizedChain> chain;
+      chain.Attach(new SizedChain(gpu.device.Get()));
+      const auto device = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(gpu.device.Get()));
+      const auto physical = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(chain.Get()));
+      const auto old_enabled = native::independent_fg_enabled.exchange(1);
+      const auto old_source = input::route.Selected();
+      input::route.Configure(input::Source::DLSS_G);
+      const bool old_active = active;
+      const auto old_capacity = capacity;
+      active = true;
+      capacity = 2;
+      const auto* feature = reinterpret_cast<const NVSDK_NGX_Handle*>(uintptr_t{0xF07A});
+      renodx::addons::dlss5::bridge::OwnedParameters parameters;
+      parameters.Set(NVSDK_NGX_DLSSG_Parameter_MultiFrameCount, 2u);
+      parameters.Set(NVSDK_NGX_DLSSG_Parameter_MultiFrameIndex, 1u);
+      Check(!Evaluate(gpu.list.Get(), feature, &parameters, {}, nullptr, {}, 0)
+                && sessions.at(feature)->source_capacity == 3 && chain->queries == 0,
+            "setup does not require an output or allocate slots before a valid source");
+      constexpr uintptr_t output_key = 0xAF700, buffer = 0xAF701;
+      rate::RegisterPresentOutput(output_key, device + 1, physical, {&buffer, 1});
+      native::NativePreFgBindings prepared{.observed_output = rate::MatchPresentOutput(output_key, buffer)};
+      Evaluate(gpu.list.Get(), feature, &parameters, prepared, nullptr, {}, 0);
+      Check(sessions.at(feature)->source_capacity == 3 && chain->queries == 0,
+            "wrong-device output cannot affect this recorder's budget");
+      rate::RegisterPresentOutput(output_key, device, physical, {&buffer, 1});
+      prepared.observed_output = rate::MatchPresentOutput(output_key, buffer);
+      Evaluate(gpu.list.Get(), feature, &parameters, prepared, nullptr, {}, 0);
+      Check(sessions.at(feature)->source_capacity == 7 && sessions.at(feature)->slots.empty() && chain->queries == 1,
+            "an exact six-buffer owner raises the late budget without allocating source slots");
+      Evaluate(gpu.list.Get(), feature, &parameters, prepared, nullptr, {}, 0);
+      Check(chain->queries == 1, "a stable output generation does not query DXGI per frame");
+      chain->buffers = 2;
+      rate::RegisterPresentOutput(output_key, device, physical, {&buffer, 1});
+      prepared.observed_output = rate::MatchPresentOutput(output_key, buffer);
+      Evaluate(gpu.list.Get(), feature, &parameters, prepared, nullptr, {}, 0);
+      Check(sessions.at(feature)->source_capacity == 7 && sessions.at(feature)->slots.empty() && chain->queries == 2,
+            "a new generation refreshes the budget without shrinking retained resources");
+      rate::DestroyPresentOutput(output_key);
+      sessions.erase(feature);
+      active = old_active;
+      capacity = old_capacity;
+      input::route.Configure(old_source);
+      native::independent_fg_enabled.store(old_enabled);
+    }
     native::enabled.store(true);
     native::hooks_enabled.store(true);
     native::hook_point.store(native::kHookPresent);

@@ -3760,7 +3760,22 @@ inline temporal_backend::WindowResult CreateStandaloneDlssMfg(
   }
 }
 
-inline constexpr auto kDlssMfgFunctions = temporal_backend::dlss_mfg::Functions(&CreateStandaloneDlssMfg<true>);
+inline constexpr auto kDlssMfgFunctions = temporal_backend::dlss_mfg::Functions(
+    +[](const temporal_backend::CreateWindowDx12* info, void** owner, IDXGISwapChain4** output) noexcept {
+      using namespace temporal_backend;
+      const auto result = CreateStandaloneDlssMfg<true>(info, owner, output);
+      if (result != WindowResult::READY) return result;
+      // Streamline makes its output waitable even for non-waitable games. Reuse
+      // the frontend's latency contract to keep that internal flag and handle
+      // private; the proxy itself still handles the original ResizeBuffers flags.
+      auto* latency = static_cast<IDXGISwapChain2*>(*output);
+      if (SUCCEEDED((*output)->SetPrivateData(XEFG_APPLICATION_LATENCY_CHAIN_DXGI, sizeof(latency), &latency))) {
+        return result;
+      }
+      std::exchange(*output, nullptr)->Release();
+      delete static_cast<dlss_mfg::Window*>(std::exchange(*owner, nullptr));
+      return WindowResult::FAILED;
+    });
 
 inline temporal_backend::WindowResult PrepareStandaloneXeFGWindow(
     void* context, const temporal_backend::WindowFrameDx12* frame, temporal_backend::WindowReceiptDx12* receipt,

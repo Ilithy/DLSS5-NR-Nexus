@@ -108,6 +108,13 @@ function Resume-CoreParityFinalization {
                 $null = Get-CoreCaseReceipt $suite (Join-Path $dir 'run.log') '^status=passed$'
                 $map = Get-Content -LiteralPath (Join-Path $dir 'input-hashes.json') -Raw | ConvertFrom-Json -AsHashtable
                 $inputs = @($map.GetEnumerator() | ForEach-Object { @{path=$_.Key;sha256=$_.Value} })
+            } elseif ($suite -ceq 'lifecycle') {
+                $exit = Get-Content -LiteralPath (Join-Path $dir 'host-exit.json') -Raw | ConvertFrom-Json -AsHashtable
+                $null = Get-CoreCaseReceipt $suite (Join-Path $dir 'host.stdout.log') '^[1-9][0-9]* checks, 0 failures; process exit naturally reclaims pinned DLLs$'
+                $outputs = @(Get-Content -LiteralPath (Join-Path $dir 'outputs.json') -Raw | ConvertFrom-Json -AsHashtable)
+                if ($exit.exit_code -ne 0 -or !(Test-ReleaseAllManifestInputs $outputs $hashes $null)) { throw 'Lifecycle output differs.' }
+                $inputs = @(Get-Content -LiteralPath (Join-Path $dir 'inputs.json') -Raw | ConvertFrom-Json -AsHashtable) +
+                    @(Get-Content -LiteralPath (Join-Path $dir 'dependency-inputs.json') -Raw | ConvertFrom-Json -AsHashtable)
             } else {
                 $record = Get-Content -LiteralPath (Join-Path $dir 'result.json') -Raw | ConvertFrom-Json -AsHashtable
                 if ($record.suite -cne $suite -or $record.build -cne 'passed' -or $record.run -cne 'passed') {
@@ -176,15 +183,19 @@ function Resume-CoreParityFinalization {
     $caseDirs = @{}
     $seen = @{}
     foreach ($case in $independentCases.Keys) {
+        $completed = @($prior.independent | Where-Object name -CEQ $case)
         $fresh = $ReusableIndependentCases[$case]
-        if (!$fresh -or $fresh.executableSha256 -cne $builds['fg-native'].Off.executableSha256) {
+        if ($completed.Count -ne 1 -or $completed[0].executableSha256 -cne $builds['fg-native'].Off.executableSha256) {
             throw "Finalization needs the verified independent checkpoint: $case."
         }
-        Assert-TestArtifactPath $fresh.logs
-        $done = Get-Content -LiteralPath (Join-Path $fresh.logs 'artifact-lifecycle.json') -Raw | ConvertFrom-Json -AsHashtable
-        if ($done.status -cne 'Passed' -or $done.sourceCommit -cne $CurrentContext.commit) { throw "Independent checkpoint is not current: $case." }
-        $caseDirs[$case] = $fresh.logs
-        $log = Join-Path $fresh.logs 'test.stdout.log'
+        if ($fresh -and $fresh.executableSha256 -cne $completed[0].executableSha256) { throw "Independent EXE differs: $case." }
+        $caseDir = if ($fresh) { $fresh.logs } else { $completed[0].logs }
+        $caseSource = if ($fresh) { $CurrentContext.commit } else { $previous }
+        Assert-TestArtifactPath $caseDir
+        $done = Get-Content -LiteralPath (Join-Path $caseDir 'artifact-lifecycle.json') -Raw | ConvertFrom-Json -AsHashtable
+        if ($done.status -cne 'Passed' -or $done.sourceCommit -cne $caseSource) { throw "Independent checkpoint source differs: $case." }
+        $caseDirs[$case] = $caseDir
+        $log = Join-Path $caseDir 'test.stdout.log'
         $seen[$case] = Get-CoreCaseReceipt $case $log $independentCases[$case]
         if ($adaptiveContractReceipts.ContainsKey($case)) { foreach ($pattern in $adaptiveContractReceipts[$case]) { $null = Get-CoreCaseReceipt $case $log $pattern } }
     }

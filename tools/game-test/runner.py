@@ -1002,7 +1002,7 @@ class Session:
     def check_mod(self):
         paths = desktop.modules(self.window)
         expected = expected_addon_path(self.cfg)
-        matches = addon_mapping_matches(self.cfg, paths, expected)
+        matches = [str(path) for path in addon_mapping_matches(self.cfg, paths, expected)]
         if self.cfg.get('addon_absent_control'):
             matches = [p for p in paths if Path(p).name.lower() == expected.name.lower()]
             dump(self.out / 'loaded-modules.json', dict(time=stamp(), process=self.window,

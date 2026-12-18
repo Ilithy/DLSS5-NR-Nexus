@@ -720,7 +720,7 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
     target.renderer_profile = std::nullopt;
     if (renderer != nullptr) {
       for (uint32_t index = 0; index < count; ++index) {
-        if (!EnsureNativeLayerHeap(s.device.Get(), target.renderer_heaps[index].GetAddressOf())) {
+        if (!fg_service::EnsureNativeLayerHeap(s.device.Get(), target.renderer_heaps[index].GetAddressOf())) {
           return reject("renderer HUD descriptors");
         }
       }
@@ -893,7 +893,7 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
     const std::array<ID3D12Resource*, 2> targets{output, nullptr};
     Transition(list, generated, output_state, read);
     Transition(list, output, output_state, read);
-    DispatchNativeLayers(s.device.Get(), list, s.renderer_pipeline.Get(), current.renderer_heaps[phase-1].Get(),
+    fg_service::DispatchNativeLayers(s.device.Get(), list, s.renderer_pipeline.Get(), current.renderer_heaps[phase-1].Get(),
         sources, targets, dst_desc.Format, compact.width, compact.height, &*current.renderer_profile);
     Transition(list, output, read, output_state);
     Transition(list, generated, read, output_state);

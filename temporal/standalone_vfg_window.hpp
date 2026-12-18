@@ -1003,7 +1003,7 @@ class Window {
   HRESULT PresentStreamline(Pending& pending, UINT sync, UINT flags, WindowReceiptDx12* receipt, bool* base_attempted,
                             const Backpressure* backpressure) noexcept;
   void CloseInterpolation(Pending& pending, InterpolationEnd reason) noexcept;
-  void WaitForTarget(Clock::time_point target, const Backpressure* backpressure) noexcept;
+  void WaitForTarget(Clock::time_point target, const Backpressure* backpressure, uint64_t display_copy = 0) noexcept;
   void ObserveBaseReadiness(BaseReadiness* base, Clock::time_point now) noexcept;
   HRESULT PrepareBaseCopy(Pending& pending, bool nonblocking) noexcept;
   void ObserveOutput() noexcept;
@@ -2294,9 +2294,8 @@ inline void Window::PublishStatus() noexcept {
   }
 }
 
-inline void Window::WaitForTarget(Clock::time_point target, const Backpressure* backpressure) noexcept {
-  const auto remaining = target - Clock::now();
-  if (remaining <= Clock::duration::zero()) return;
+inline void Window::WaitForTarget(Clock::time_point target, const Backpressure* backpressure, uint64_t display_copy) noexcept {
+  if (target <= Clock::now()) return;
   const auto changed = worker_->output_changed.get();
   if (pending_ && pending_->base_readiness.Pending()
       && pending_->base_readiness.value != armed_base_) {
@@ -2306,10 +2305,13 @@ inline void Window::WaitForTarget(Clock::time_point target, const Backpressure* 
     }
   }
   if (pending_ && pending_->copied_to && pending_->base_readiness.display_ready == Clock::time_point{}) {
-    const auto copy = pending_->base_readiness.display_copy;
-    if (copy != 0 && copy != armed_display_copy_
-        && SUCCEEDED(worker_->d3d_done->SetEventOnCompletion(copy, changed))) {
-      armed_display_copy_ = copy;
+    display_copy = pending_->base_readiness.display_copy;
+  }
+  if (display_copy != 0 && display_copy != armed_display_copy_) {
+    if (SUCCEEDED(worker_->d3d_done->SetEventOnCompletion(display_copy, changed))) {
+      armed_display_copy_ = display_copy;
+    } else {
+      target = std::min(target, Clock::now() + std::chrono::milliseconds(1));
     }
   }
   if (backpressure != nullptr) {
@@ -2319,6 +2321,9 @@ inline void Window::WaitForTarget(Clock::time_point target, const Backpressure* 
       armed_snapshot_ = next->value;
     }
   }
+  // Registering the queue notifications also spends this offer's time.
+  const auto remaining = target - Clock::now();
+  if (remaining <= Clock::duration::zero()) return;
   const auto nanoseconds = std::chrono::duration_cast<std::chrono::nanoseconds>(remaining).count();
   LARGE_INTEGER due{};
   due.QuadPart = -std::max(int64_t{1}, nanoseconds / 100);
@@ -3896,6 +3901,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       }
     }
     std::optional<playout::DriverReturnBudget> driver_output;
+    uint64_t predecessor_copy = 0;
     if (driver_group) {
       playout::PresentationWork image{.record_ms = Milliseconds(copy_cost_), .gpu_copy_ms = Milliseconds(base_copy_gpu_cost_),
           .submit_ms = Milliseconds(submit_cost_), .after_receipt_ms = Milliseconds(post_driver_return_[1])};
@@ -3926,6 +3932,12 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
             const auto expected = base.CopyReadyAt(Milliseconds(copy_start), queued_base_copy_ready);
             if (done == UINT64_MAX || copy.Pending() || copy.completed == UINT64_MAX
                 || copy_start == Clock::time_point{} || expected <= now) {
+              // A pending B can otherwise force another immediate B every turn.
+              // Recheck the queue when its copy retires or a usable ETA arrives.
+              if (done != UINT64_MAX && copy.completed != UINT64_MAX && !pending.run.dynamic
+                  && !nonblocking && !pending.retry_phase && !pending.copied_to && !pending.generated_copy) {
+                predecessor_copy = queued[count - 1]->display_copy;
+              }
               queued_base_copy_ready = std::numeric_limits<double>::infinity();
               break;
             }
@@ -3938,7 +3950,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
           .local_call_floor = Milliseconds(local_floor), .following_local_floor = Milliseconds(after_image), .wake_tail_ms = timer_tail,
           .grant_lateness_ms = Milliseconds(physical_return_clock_.ObservedGrantLateness()), .pacing_source_return = driver_paces_source,
           .full_scan_ms = full_scan_ms, .first_scan_at = earliest_distinct_scan,
-          .queued_base_copy_ready_at = queued_base_copy_ready});
+          .queued_base_copy_ready_at = queued_base_copy_ready, .pending_predecessor = predecessor_copy != 0});
     }
     const bool external_tearing = driver_output && cap == 0 && sync == 0 && allow_tearing;
     const bool observe_early_snapshot = external_tearing && prefer_driver_pacing && flip_target_;
@@ -4665,7 +4677,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       if (nonblocking) return DXGI_ERROR_WAS_STILL_DRAWING;
       const auto target = (choice.wake_at && *choice.wake_at > now
                                ? TimeAt(*choice.wake_at) : sampled + std::chrono::milliseconds(1));
-      WaitForTarget(target, backpressure);
+      WaitForTarget(target, backpressure, predecessor_copy);
 #if defined(NR_NEXUS_DEV_CONTROL)
       if (xefg_stage_timing::Enabled()) {
         ++pending.playout_wake_count;

@@ -1292,6 +1292,66 @@ inline void CheckDriverGrants() {
     Check(Choose(bounded, frame).action == Action::BASE, "the 2x live-export offer changed an existing higher-tier grant");
   }
   {
+    // A pending B can outlive the next source arrival on the DX11 bridge.
+    // Use the measured I1 forecast and B deadline, with synthetic copy costs.
+    constexpr double forecast = 20.396;
+    const Group pair{.source = src, .base_at = 38.463, .step_ms = 10.604, .multiplier = 2, .timing = Timing::MEASURED};
+    const Opportunity open{.display_at = .5, .writable_at = .5};
+    Phase i1{.index = 1, .state = PhaseState::IN_FLIGHT, .readable_at = forecast};
+    DriverReturnBudget meter{.period_ms = p, .image = work, .base = work, .wake_tail_ms = .12,
+                             .queued_base_copy_ready_at = std::numeric_limits<double>::infinity(),
+                             .pending_predecessor = true};
+    Observation frame{.source = src, .now = open.writable_at, .opportunities = {&open, 1}, .phases = {&i1, 1},
+                      .base_source_pending = true, .driver_output = meter};
+    const auto first = Choose(pair, frame);
+    Check(first.action == Action::WAIT && first.wake_at == forecast && *first.wake_at > frame.now,
+          "a live predecessor closed a feasible 2x pair before the input fence could signal");
+    frame.successor_base_at = 35.;
+    Check(Choose(pair, frame).action == Action::BASE, "predecessor recovery borrowed the successor's physical grant");
+    frame.successor_base_at.reset();
+    i1.readable_at = pair.base_at - p;
+    Check(Choose(pair, frame).action == Action::BASE, "an unreachable I + B waited for a predecessor");
+    i1.readable_at.reset();
+    Check(Choose(pair, frame).action == Action::BASE, "an unsubmitted I with no forecast delayed B");
+    i1.export_submitted = true;
+    const auto submitted = Choose(pair, frame);
+    Check(submitted.action == Action::WAIT && submitted.wake_at && *submitted.wake_at > frame.now
+              && *submitted.wake_at < pair.base_at - p,
+          "a queued CUDA export lost its bounded opportunity behind an outstanding B");
+    i1.export_submitted = false;
+
+    frame.base_source_pending = false;
+    frame.base_ready = true;
+    frame.now = forecast;
+    i1.state = PhaseState::READABLE;
+    i1.readable_at = forecast;
+    const auto held = Choose(pair, frame);
+    // With this fixture the next driver grant dominates both GPU copies.
+    const auto cutoff = pair.base_at - work.record_ms - work.submit_ms - p - work.after_receipt_ms - meter.wake_tail_ms;
+    Check(held.action == Action::WAIT && held.wake_at && *held.wake_at > frame.now
+              && std::abs(*held.wake_at - cutoff) < 1e-8,
+          "readable I ignored the predecessor or failed to reserve B and the measured wake tail");
+    auto expired = frame;
+    expired.now = *held.wake_at;
+    Check(Choose(pair, expired).action == Action::BASE, "the same unretired predecessor renewed its wait at the cutoff");
+    auto retry = frame;
+    retry.base_retry = true;
+    Check(Choose(pair, retry).action == Action::RETRY_BASE, "a busy B was held for a predecessor");
+    retry.base_retry = false;
+    retry.retry_phase = 1;
+    Check(Choose(pair, retry).action == Action::BASE, "a busy I reopened the predecessor wait");
+    auto higher = pair;
+    higher.multiplier = 3;
+    Check(Choose(higher, frame).action == Action::IMAGE, "2x predecessor recovery delayed a higher multiplier");
+
+    frame.driver_output->queued_base_copy_ready_at.reset();
+    frame.driver_output->pending_predecessor = false;
+    const auto ready = Choose(pair, frame);
+    Check(ready.action == Action::IMAGE && ready.phase == 1, "retiring the predecessor did not release a feasible I1");
+    frame.last_phase = 1;
+    Check(Choose(pair, frame).action == Action::BASE, "the recovered pair did not finish with its original B");
+  }
+  {
     // Stray #2209: the driver had not accepted the next picture when I2
     // published. Holding a staged B is revocable; an early DXGI B is not.
     Group salvage{.source = src, .base_at = 45.906, .step_ms = p, .multiplier = 3};

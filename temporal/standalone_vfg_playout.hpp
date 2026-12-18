@@ -286,6 +286,7 @@ struct DriverReturnBudget {
   bool pacing_source_return = false;
   double full_scan_ms = 0., first_scan_at = 0.;
   std::optional<double> queued_base_copy_ready_at;
+  bool pending_predecessor = false;  // An accepted B has an observable, unretired copy fence.
 
   double EntryFloor(const PresentationWork& work, double requested, double preceding_return) const noexcept {
     // Leave the driver enough time to show that it still owns this cadence;
@@ -673,9 +674,14 @@ inline Choice ChooseDriverGroup(const Group& group, const Observation& in, const
   double wake = std::numeric_limits<double>::infinity();
   double revocable_until = writable;
   const bool single_image = group.multiplier == 2;
+  // An unknown queue tail cannot authorize I. For a live predecessor only,
+  // test whether even immediate retirement would leave time for I and B.
+  // Wait on its fence within that offer, then price the real queue again.
+  const bool recheck = single_image && meter.pending_predecessor && !in.base_retry && !in.retry_phase
+      && !in.invalidated && meter.queued_base_copy_ready_at == std::numeric_limits<double>::infinity();
+  const auto copy_floor = (recheck ? std::optional(in.now) : single_image ? meter.queued_base_copy_ready_at : std::nullopt);
   const auto project_image = [&](const PresentationWork& work, double start, double floor) {
-    return meter.Project(work, start, floor, meter.last_return, {},
-                         single_image ? meter.queued_base_copy_ready_at : std::nullopt);
+    return meter.Project(work, start, floor, meter.last_return, {}, copy_floor);
   };
   const auto project_base = [&](const PresentationWork::Projection& preceding) {
     return meter.Project(meter.base, preceding.accepted_at, meter.following_local_floor,
@@ -686,7 +692,7 @@ inline Choice ChooseDriverGroup(const Group& group, const Observation& in, const
     if (phase.index <= in.last_phase || phase.index >= group.multiplier || phase.state == PhaseState::UNAVAILABLE
         || (in.retry_phase && in.retry_phase != phase.index)) continue;
     const auto work = meter.image.WithCopyProgress(phase.copy_enqueued, phase.copy_retired);
-    if (!in.base_retry && phase.state == PhaseState::IN_FLIGHT && next > writable) {
+    if (!recheck && !in.base_retry && phase.state == PhaseState::IN_FLIGHT && next > writable) {
       // The driver will hold an early DXGI call without allowing us to change
       // the image. Keep B staged instead, but only inside that same grant and
       // only if an actual publication could still buy I plus the following B.
@@ -750,7 +756,7 @@ inline Choice ChooseDriverGroup(const Group& group, const Observation& in, const
     }
     const auto entry = meter.EntryFloor(work, call_floor, meter.last_return);
     if (image.display_at >= due || base.display_at > due || (in.base_retry && entry > in.now)) continue;
-    if (phase.state == PhaseState::READABLE && start <= in.now) {
+    if (!recheck && phase.state == PhaseState::READABLE && start <= in.now) {
       return {.action = Action::IMAGE, .phase = phase.index, .display_at = image.display_at, .call_at = entry};
     }
     auto latest = due - meter.base.after_receipt_ms
@@ -762,6 +768,7 @@ inline Choice ChooseDriverGroup(const Group& group, const Observation& in, const
       const auto late_image = project_image(work, due, meter.local_call_floor);
       const auto late_base = project_base(late_image);
       latest = due - (std::max(late_image.display_at, late_base.display_at) - due);
+      if (recheck) latest -= meter.wake_tail_ms;
     }
     if (in.now < latest) wake = std::min(wake, start > in.now ? std::min(start, latest) : latest);
   }

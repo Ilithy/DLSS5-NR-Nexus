@@ -153,7 +153,7 @@ Compatible DX11 Bridge and DX12 windows default to **Intel XeSS-FG**. Vulkan def
 **Use a game's built-in frame generation with another engine (DX12).** **FG input** tells Nexus where to get motion and depth. **FG engine** chooses which engine creates the extra frames. Existing profiles use **Nexus FG**: leave the game's own frame generation off for this mode.
 
 1. For native input, turn on the game's frame generation. In Nexus, choose **Intel XeSS-FG** or **NVIDIA DLSS MFG** as the engine and select the matching input: **DLSS-G** (Streamline 2), **FSR FG** (FidelityFX API), **FSR 3.0 FG** (older SDK) or **XeSS-FG**. The list depends on the detected interface and selected engine.
-2. Turn on **Frame generation**, set **FG multiplier** and restart to apply the selected engine and input. The selected engine replaces the game's interpolation; the two multipliers do not stack, and optical flow estimation is unnecessary for this input. With **NVIDIA DLSS MFG** and compatible **DLSS-G** input, either model can use the game's own Streamline output and retain game-controlled Reflex. With other supported inputs, NVIDIA DLSS MFG uses Nexus's bundled Streamline output. With **standalone Intel XeSS-FG** and DLSS-G input, the game keeps its Streamline session and Nexus uses another pacing mode.
+2. Turn on **Frame generation**, set **FG multiplier** and restart to apply the selected engine and input. The two multipliers do not stack, and optical flow estimation is unnecessary for this input. With **NVIDIA DLSS MFG** and compatible **DLSS-G** input, either model can use the game's own Streamline output and retain game-controlled Reflex. The DLSS-G model keeps the game's original generation and lets Nexus control the multiplier; the XeSS-FG model uses Intel to generate the extra frames. With other supported inputs, NVIDIA DLSS MFG uses Nexus's bundled Streamline output. With **standalone Intel XeSS-FG** and DLSS-G input, the game keeps its Streamline session and Nexus uses another pacing mode.
 3. Check **This window** for the input and engine in use. With no matching motion and depth after handover, Nexus shows base frames only. To switch back, choose **Nexus FG**, turn off the game's frame generation and restart.
 
 All four game inputs have been tested with Intel XeSS-FG at 3× on DX12. DX11 and Vulkan accept only **Nexus FG** as input. AMD FSR and NVIDIA VFG engines also require **Nexus FG**.
@@ -929,7 +929,7 @@ Nexus 适配了 DX11 下特定的 FSR 3.1.2 和 3.1.4 SDK 接口。Vulkan 下的
 **给游戏自带的补帧换引擎（DX12）。** **补帧输入**决定从哪里取运动矢量和深度，**补帧引擎**决定由谁生成插帧。旧配置默认使用 **Nexus FG**，这种模式请关闭游戏内补帧。
 
 1. 要使用原生输入，先在游戏内开启补帧。到 Nexus 选择 **Intel XeSS-FG** 或 **NVIDIA DLSS MFG** 引擎，再选对应的输入：**DLSS-G**（Streamline 2）、**FSR FG**（FidelityFX API）、**FSR 3.0 FG**（旧版 SDK）或 **XeSS-FG**。可选项取决于识别到的游戏接口和所选引擎。
-2. 开启**补帧**、选择**补帧倍率**，重启以应用所选引擎与输入。由新引擎替代游戏的插帧，两边的倍率不叠加，此类输入无需光流估算。**NVIDIA DLSS MFG** 接兼容的游戏原生 **DLSS-G** 时，两种模型均可沿用游戏的 Streamline 和由游戏控制的 Reflex；其他已支持输入使用 Nexus 自带的 Streamline 输出。**独立 Intel XeSS-FG** 接 DLSS-G 时，Streamline 保持由游戏使用，Nexus 走其他排帧方式。
+2. 开启**补帧**、选择**补帧倍率**，重启以应用所选引擎与输入。两边的倍率不叠加，此类输入无需光流估算。**NVIDIA DLSS MFG** 接兼容的游戏原生 **DLSS-G** 时，两种模型均可沿用游戏的 Streamline 和由游戏控制的 Reflex。选 DLSS-G 模型会保留游戏原有生成，倍率由 Nexus 控制；选 XeSS-FG 模型才改用 Intel 生成插帧。其他已支持输入使用 Nexus 自带的 Streamline 输出。**独立 Intel XeSS-FG** 接 DLSS-G 时，Streamline 保持由游戏使用，Nexus 走其他排帧方式。
 3. 查看**本局**显示的实际输入和引擎。接管后，如果当帧缺少匹配的运动矢量和深度，就只显示基础帧。要换回原来的模式，选择 **Nexus FG**，关闭游戏内补帧并重启。
 
 DX12 下，四种游戏原生输入均已实测 Intel XeSS-FG 3×。DX11 和 Vulkan 仅支持 **Nexus FG** 输入；使用 AMD FSR 或 NVIDIA VFG 引擎时，输入也只能是 **Nexus FG**。

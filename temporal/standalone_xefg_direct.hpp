@@ -182,7 +182,7 @@ class Gate {
     worker_.join();
   }
 
-  bool TryOpenForHandoff(bool nonblocking) noexcept {
+  bool TryOpenForHandoff(bool nonblocking = false) noexcept {
     std::unique_lock lock(mutex_, std::defer_lock);
     if (nonblocking) {
       if (!lock.try_lock()) return false;

@@ -80,7 +80,7 @@ function Resume-CoreParityFinalization {
     $tree = (& git --no-optional-locks -C $Repository rev-parse "$previous^{tree}").Trim()
     $changed = @(& git --no-optional-locks -C $Repository diff --name-only $previous $CurrentContext.commit)
     if ($LASTEXITCODE -ne 0 -or $tree -cne $prior.sourceTree -or @($changed | Where-Object {
-        $_ -cnotin @('tools/ci-core.ps1','tools/check-release-experiment-parity.ps1','tools/release-all-resume.ps1')
+        $_ -cnotin @('tools/ci-core.ps1','tools/check-release-experiment-parity.ps1','tools/release-all-resume.ps1','tools/run-release-preflight.ps1')
     }).Count -or @(git --no-optional-locks -C $Repository status --porcelain=v1 --untracked-files=all).Count) { return }
 
     $setup = Get-Content -LiteralPath (Join-Path (Split-Path -Parent $PriorDirectory) 'all-origin.json') -Raw | ConvertFrom-Json -AsHashtable
@@ -89,6 +89,8 @@ function Resume-CoreParityFinalization {
     $ordinary = Get-Content -LiteralPath (Join-Path $PriorDirectory 'ordinary-origins.json') -Raw | ConvertFrom-Json -AsHashtable
     $dev = Get-Content -LiteralPath (Join-Path $PriorDirectory 'dev-origins.json') -Raw | ConvertFrom-Json -AsHashtable
     $hashes = @{}
+    $readerPath = Join-Path $PSScriptRoot 'check-release-experiment-parity.ps1'
+    $reader = @{runnerPath=$readerPath;runnerHashes=@(Get-ReleasePairReaderHashes $Repository $previous)}
     foreach ($suite in $suites) {
         $dir = $ordinary[$suite]
         Assert-TestArtifactPath $dir
@@ -102,10 +104,18 @@ function Resume-CoreParityFinalization {
                 throw "Unverified prior source for ordinary suite: $suite."
             }
         } else {
-            $record = Get-Content -LiteralPath (Join-Path $dir 'result.json') -Raw | ConvertFrom-Json -AsHashtable
-            $inputs = @(Get-Content -LiteralPath (Join-Path $dir 'inputs.json') -Raw | ConvertFrom-Json -AsHashtable)
-            if ($record.suite -cne $suite -or $record.build -cne 'passed' -or $record.run -cne 'passed' -or
-                !(Test-ReleaseAllManifestInputs $inputs $hashes $null)) { throw "Ordinary suite inputs changed: $suite." }
+            if ($suite -cin @('config','constants')) {
+                $null = Get-CoreCaseReceipt $suite (Join-Path $dir 'run.log') '^status=passed$'
+                $map = Get-Content -LiteralPath (Join-Path $dir 'input-hashes.json') -Raw | ConvertFrom-Json -AsHashtable
+                $inputs = @($map.GetEnumerator() | ForEach-Object { @{path=$_.Key;sha256=$_.Value} })
+            } else {
+                $record = Get-Content -LiteralPath (Join-Path $dir 'result.json') -Raw | ConvertFrom-Json -AsHashtable
+                if ($record.suite -cne $suite -or $record.build -cne 'passed' -or $record.run -cne 'passed') {
+                    throw "Missing ordinary suite evidence: $suite."
+                }
+                $inputs = @(Get-Content -LiteralPath (Join-Path $dir 'inputs.json') -Raw | ConvertFrom-Json -AsHashtable)
+            }
+            if (!(Test-ReleaseAllManifestInputs $inputs $hashes $reader)) { throw "Ordinary suite inputs changed: $suite." }
         }
     }
     $ordinary['bridge-motion'] = Join-Path $PriorDirectory 'bridge-suites/bridge-motion'
@@ -151,7 +161,7 @@ function Resume-CoreParityFinalization {
                 $partialTree = (& git --no-optional-locks -C $Repository rev-parse "$($Partial.commit)^{tree}").Trim()
                 $offContext = Get-ReleaseUiPriorBuildContext $CurrentContext @{commit=$Partial.commit;tree=$partialTree}
             }
-            $pair = Assert-ReleaseParityBuildPair $suite $off $on $previousContext $offContext
+            $pair = Assert-ReleaseParityBuildPair $suite $off $on $previousContext $offContext $reader.runnerHashes
             Assert-ReleaseUiCompilerIdentity $pair.Off $compiler
             Assert-ReleaseUiCompilerIdentity $pair.On $compiler
             $builds[$suite] = $pair
@@ -176,7 +186,7 @@ function Resume-CoreParityFinalization {
         $caseDirs[$case] = $fresh.logs
         $log = Join-Path $fresh.logs 'test.stdout.log'
         $seen[$case] = Get-CoreCaseReceipt $case $log $independentCases[$case]
-        foreach ($pattern in $adaptiveContractReceipts[$case]) { $null = Get-CoreCaseReceipt $case $log $pattern }
+        if ($adaptiveContractReceipts.ContainsKey($case)) { foreach ($pattern in $adaptiveContractReceipts[$case]) { $null = Get-CoreCaseReceipt $case $log $pattern } }
     }
     $bridgeLog = Join-Path $ordinary['bridge-motion'] 'warp-edit-reuse-production.stdout.log'
     $null = Get-CoreCaseReceipt 'bridge-edit-reuse-production' $bridgeLog '^PASS case=bridge-edit-reuse-production evidence=WARP\+MOCK dev=0$'
@@ -200,6 +210,7 @@ function Resume-CoreParityFinalization {
     $accumulationDir = Join-Path $PriorDirectory 'look-accumulation'
     $accState = Get-Content -LiteralPath (Join-Path $accumulationDir 'artifact-lifecycle.json') -Raw | ConvertFrom-Json -AsHashtable
     $accInputs = Get-Content -LiteralPath (Join-Path $accumulationDir 'inputs.json') -Raw | ConvertFrom-Json -AsHashtable -NoEnumerate
+    $accInputs = @($accInputs.GetEnumerator() | ForEach-Object { @{path=$_.Key;sha256=$_.Value} })
     if ($accState.sourceCommit -cne $previous -or $accState.status -cne 'Passed' -or
         !(Test-ReleaseAllManifestInputs @($accInputs) $hashes $null)) { throw 'NR edit accumulation inputs changed.' }
     $result = Get-Content -LiteralPath (Join-Path $PriorDirectory 'look-accumulation/result.json') -Raw | ConvertFrom-Json -AsHashtable

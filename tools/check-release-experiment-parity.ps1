@@ -58,7 +58,7 @@ function Get-ReleaseParityBuildContext([string]$SourceRoot, [string]$HostRoot) {
     }
 }
 
-function Assert-ReleaseParityBuildPair([string]$Suite, [string]$OffDirectory, [string]$OnDirectory, $BuildContext, $OrdinaryContext) {
+function Assert-ReleaseParityBuildPair([string]$Suite, [string]$OffDirectory, [string]$OnDirectory, $BuildContext, $OrdinaryContext, [string[]]$PriorPairReaderHashes=@()) {
     $pair = [ordered]@{}
     foreach ($mode in 'Off','On') {
         $directory = if ($mode -eq 'Off') { $OffDirectory } else { $OnDirectory }
@@ -92,7 +92,9 @@ function Assert-ReleaseParityBuildPair([string]$Suite, [string]$OffDirectory, [s
         }
         $currentInputs = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::OrdinalIgnoreCase)
         foreach ($input in $inputs) {
-            if ((Get-FileHash -LiteralPath $input.path).Hash -cne $input.sha256) { throw "Test input changed: $($input.path)" }
+            $pairReader = ($input.path -ieq (Join-Path $PSScriptRoot 'check-release-experiment-parity.ps1') -and
+                $input.sha256 -in $PriorPairReaderHashes)
+            if (!$pairReader -and (Get-FileHash -LiteralPath $input.path).Hash -cne $input.sha256) { throw "Test input changed: $($input.path)" }
             $currentInputs.Add($input.path, $input.sha256)
         }
         $closure = (Get-Content -LiteralPath $dependenciesPath -Raw | ConvertFrom-Json).Data

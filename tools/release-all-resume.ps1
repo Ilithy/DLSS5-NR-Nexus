@@ -146,3 +146,25 @@ function Read-ReleaseAllPassedSuite {
         return $directory
     } catch { Write-Host "Re-testing $Suite (unusable partial All evidence): $($_.Exception.Message)" }
 }
+
+# These are release evidence readers, not compiler inputs. The fixtures use
+# Get-ReleaseParityBuildContext; that function and the rest of the file must
+# stay byte-identical outside final ordinary/DEV pairing.
+function Get-ReleasePairReaderHashes([string]$Repository, [string]$Previous) {
+    if ($Previous -cnotmatch '^[0-9a-f]{40}$') { return }
+    $relative = 'tools/check-release-experiment-parity.ps1'
+    $oldLines = @(& git --no-optional-locks -C $Repository show "${Previous}:$relative")
+    if ($LASTEXITCODE -ne 0 -or !$oldLines.Count) { return }
+    $old = ($oldLines -join "`n") + "`n"
+    $now = [IO.File]::ReadAllText((Join-Path $Repository $relative)).Replace("`r`n","`n")
+    function Remove-PairReader([string]$Text) {
+        $start = $Text.IndexOf('function Assert-ReleaseParityBuildPair(')
+        $end = $Text.IndexOf('function Compare-ReleaseParityCase(', $start)
+        if ($start -lt 0 -or $end -le $start) { throw 'Release parity checker function boundaries changed.' }
+        return $Text.Remove($start, $end-$start)
+    }
+    if ((Remove-PairReader $old) -cne (Remove-PairReader $now)) { return }
+    return @($old,$old.Replace("`n","`r`n") | ForEach-Object {
+        [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($_)))
+    })
+}

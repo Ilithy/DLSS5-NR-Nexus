@@ -296,6 +296,8 @@ try {
         $differentUi = $uiDirectory -ne $originalUi
         $verified = @{}
         $checkoutEquivalent = @{}
+        $pairReaderPath = Join-Path $PSScriptRoot 'check-release-experiment-parity.ps1'
+        $pairReaderHashes = if ($ReuseAllOutputDirectory) { @(Get-ReleasePairReaderHashes $repo $allState.sourceCommit) } else { @() }
         $partialManifestPaths = @{}
         $inputFiles = @(Get-ChildItem -LiteralPath $all -Filter '*inputs.json' -File -Recurse | Where-Object {
             (!$differentFg -or $_.DirectoryName -ne $originalFg) -and
@@ -326,6 +328,7 @@ try {
                     $verified[$inputRecord.path] = (Get-FileHash -LiteralPath $inputRecord.path).Hash
                 }
                 if ($verified[$inputRecord.path] -ne $inputRecord.sha256) {
+                    if ($inputRecord.path -ieq $pairReaderPath -and $inputRecord.sha256 -in $pairReaderHashes) { continue }
                     if ($partialManifestPaths[$file.FullName] -and $inputRecord.path -ieq $partialAllOrigin.runnerPath -and
                         $inputRecord.sha256 -in $partialAllOrigin.runnerHashes) { continue }
                     # A branch checkout can turn the same committed LF input
@@ -404,6 +407,37 @@ try {
         $reusableCases = @{}
         $runnerHashes = @((Get-FileHash -LiteralPath $PSCommandPath).Hash,
             (Get-FileHash -LiteralPath (Join-Path $repo 'tests/test-support.ps1')).Hash)
+        $priorRunnerHashes = @()
+        if ($ResumeFrom -and $sameSetup -and $all -eq $resumeAll -and $prior.sourceCommit -cmatch '^[0-9a-f]{40}$') {
+            $previousScript = @(& git --no-optional-locks -C $repo show "$($prior.sourceCommit):tools/run-release-preflight.ps1")
+            if ($LASTEXITCODE -eq 0 -and $previousScript.Count) {
+                # The runner SHA is a coarse guard. Recover old fingerprints
+                # only when the actual independent plan and invocation are unchanged.
+                $oldText = ($previousScript -join "`n") + "`n"
+                $nowText = [IO.File]::ReadAllText($PSCommandPath).Replace("`r`n","`n")
+                $marker = '        $runtimeIdentity = [ordered]@{'
+                $oldStart = $oldText.LastIndexOf($marker)
+                $oldCore = $oldText.Substring($oldStart, $oldText.LastIndexOf('        $extraOutcome =')-$oldStart)
+                $nowStart = $nowText.LastIndexOf($marker)
+                $nowCore = $nowText.Substring($nowStart, $nowText.LastIndexOf('        $extraOutcome =')-$nowStart)
+                $start = '        $extra = Initialize-TestOutput'
+                $end = '        $runnerHashes ='
+                function Get-IndependentPlan([string]$Text) {
+                    $from = $Text.IndexOf($start); $to = $Text.IndexOf($end, $from)
+                    return $Text.Substring($from, $to-$from)
+                }
+                $first = $nowCore.IndexOf('                if (!$checkpoint -and $priorRunnerHashes.Count) {')
+                $next = $nowCore.IndexOf("`n                if ("+'$checkpoint'+') {', $first)
+                $normalized = $nowCore.Remove($first, $next-$first+1)
+                if (($normalized -ceq $oldCore) -and (Get-IndependentPlan $oldText) -ceq (Get-IndependentPlan $nowText)) {
+                    $priorResultBody = Get-Content -LiteralPath (Join-Path $ResumeFrom 'result.json') -Raw | ConvertFrom-Json -AsHashtable
+                    $originalSha = [string]$priorResultBody.entrySha256
+                    $priorRunnerHashes = @($oldText,$oldText.Replace("`n","`r`n") | ForEach-Object {
+                        [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($_)))
+                    } | Where-Object { $_ -ceq $originalSha })
+                }
+            }
+        }
         $runtimeIdentity = [ordered]@{
             os=[Environment]::OSVersion.VersionString
             architecture=[Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
@@ -434,6 +468,17 @@ try {
                 $record['executableSha256'] = $caseInputs[$case.exe][0]
                 $oldCase = if ($ResumeFrom) { Join-Path $ResumeFrom "independent/$($case.log)" }
                 $checkpoint = Read-IndependentCheckpoint $oldCase $fingerprint
+                if (!$checkpoint -and $priorRunnerHashes.Count) {
+                    $priorFingerprints = @(foreach ($oldHash in $priorRunnerHashes) {
+                        $oldIdentity = ConvertTo-Json -InputObject @($case.name,$case.arguments,
+                            @($oldHash,$runnerHashes[1]),$runtimeIdentity,$caseInputs[$case.exe]) -Compress -Depth 5
+                        [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($oldIdentity)))
+                    })
+                    foreach ($priorFingerprint in $priorFingerprints) {
+                        $checkpoint = Read-IndependentCheckpoint $oldCase $priorFingerprint
+                        if ($checkpoint) { break }
+                    }
+                }
                 if ($checkpoint) {
                     foreach ($name in @('test.stdout.log','test.stderr.log')) {
                         Copy-Item -LiteralPath (Join-Path $oldCase $name) -Destination (Join-Path $caseOutput $name)

@@ -3626,9 +3626,14 @@ class NexusStreamlineSession final : public temporal_backend::standalone_xefg::s
     {
       RuntimeLock lock(runtime_mutex);
       const bool nr_drain = teardown_pending.load(std::memory_order_acquire) || teardown_owned.load(std::memory_order_acquire);
-      const bool nr_lease = nr_drain && (parameter_runtime_via_core.load() || std::ranges::any_of(retired_nr_features,
-          [](const RetiredNrFeature& feature) { return feature.via_core; }));
-      if (reuse && !nr_drain) {
+      const bool nr_core_in_use = parameter_runtime_via_core.load() || std::ranges::any_of(retired_nr_features,
+          [](const RetiredNrFeature& feature) { return feature.via_core; });
+      const bool nr_lease = nr_drain && nr_core_in_use;
+      // An unused private core must shut down with its drained output, not
+      // from ReShade's D3D12 device destructor. Keep reuse only while an
+      // existing NGX consumer still needs the initialized core.
+      if (reuse && !nr_drain && (nr_core_in_use || !create_contracts.empty()
+          || game_dlss_releases_in_flight != 0 || ngx_serial::inside.load(std::memory_order_acquire) != 0)) {
         keep_alive_ = weak_from_this().lock();
         if (!keep_alive_) return E_UNEXPECTED;
         idle_ = this;
@@ -3643,7 +3648,13 @@ class NexusStreamlineSession final : public temporal_backend::standalone_xefg::s
         return S_OK;
       }
     }
-    return Session::Close();
+    const auto closed = Session::Close();
+    if (reuse) {
+      Log(SUCCEEDED(closed) ? reshade::log::level::info : reshade::log::level::error,
+          SUCCEEDED(closed) ? "Private Streamline closed at output retirement"
+                            : "Private Streamline shutdown failed at output retirement");
+    }
+    return closed;
   }
 
   HRESULT Present(IDXGISwapChain4* chain, UINT interval, UINT flags,

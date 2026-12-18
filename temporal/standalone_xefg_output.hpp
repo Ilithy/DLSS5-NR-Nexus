@@ -1740,9 +1740,20 @@ class SwapChain final : public IDXGISwapChain4 {
       timing_->EndOutputChange();
       return DXGI_ERROR_INVALID_CALL;
     }
-    {
+    const auto idle = [this] { return stopping_ || (pending_ == 0 && recovered_bases_.empty() && !presenting_); };
+    for (;;) {
       std::unique_lock work(work_mutex_);
-      work_changed_.wait(work, [this] { return stopping_ || (pending_ == 0 && recovered_bases_.empty() && !presenting_); });
+      if (idle()) break;
+      // An already accepted XeFG job can still need its SDK Present callback.
+      // Let it through, then recheck quiescence with admission excluded.
+      lock.unlock();
+      work_changed_.wait(work, idle);
+      work.unlock();
+      lock.lock();
+      if (output != nullptr && !output->CanPresent(expected_writer)) {
+        timing_->EndOutputChange();
+        return DXGI_ERROR_INVALID_CALL;
+      }
     }
     // The SDK can call a relay method while the outer host already holds the
     // physical lock. The relay's present lock and writer identity serialize it.

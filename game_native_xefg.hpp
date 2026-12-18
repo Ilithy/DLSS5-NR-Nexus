@@ -545,7 +545,8 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
     auto* alpha = PreFgResource(parameters,NVSDK_NGX_DLSSG_Parameter_UIAlpha);
     const bool alpha_plane = alpha != nullptr;
     if (!alpha) alpha = PreFgResource(parameters,NVSDK_NGX_DLSSG_Parameter_UI);
-    const bool hud = game_hudless && renodx::utils::directx::NativeIdentity(game_hudless) != base_identity;
+    const auto* hudless_identity = game_hudless ? renodx::utils::directx::NativeIdentity(game_hudless) : nullptr;
+    const bool hud = game_hudless && hudless_identity != base_identity;
     constexpr std::array hudless_fields{NVSDK_NGX_DLSSG_Parameter_HUDLessSubrectBaseX,
         NVSDK_NGX_DLSSG_Parameter_HUDLessSubrectBaseY, NVSDK_NGX_DLSSG_Parameter_HUDLessSubrectWidth,
         NVSDK_NGX_DLSSG_Parameter_HUDLessSubrectHeight};
@@ -555,6 +556,16 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
     constexpr std::array alpha_fields{NVSDK_NGX_DLSSG_Parameter_UIAlphaSubrectBaseX,
         NVSDK_NGX_DLSSG_Parameter_UIAlphaSubrectBaseY, NVSDK_NGX_DLSSG_Parameter_UIAlphaSubrectWidth,
         NVSDK_NGX_DLSSG_Parameter_UIAlphaSubrectHeight};
+    auto* application_hudless = prepared.inputs[0].original ? prepared.inputs[0].original.Get() : game_hudless;
+    const auto* application_hudless_identity = application_hudless == game_hudless ? hudless_identity
+        : renodx::utils::directx::NativeIdentity(application_hudless);
+    if (application_hudless && application_hudless_identity == base_identity) {
+      const auto application_window = ColourRegion(parameters, application_hudless->GetDesc(), base_desc,
+                                                    *base_window, hudless_fields);
+      // A second view of B is not the same image if it names a different
+      // rectangle. Preserve the application's compositor for that layout.
+      if (!application_window || *application_window != *base_window) return reject("aliased HUD-less viewport");
+    }
     const auto hudless_window = (hud ? ColourRegion(parameters,game_hudless->GetDesc(),base_desc,*base_window,hudless_fields)
                                      : base_window);
     const auto alpha_window = (hud && alpha ? ColourRegion(parameters,alpha->GetDesc(),base_desc,*base_window,

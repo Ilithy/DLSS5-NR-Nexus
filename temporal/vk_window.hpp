@@ -673,7 +673,10 @@ inline bool CreateTemporalSwapchain(void*, const vulkan_backend::Device* device,
       const auto old = PresentWindowFor(device->device, info->oldSwapchain);
       if (old && old->mfg) {
         std::unique_lock calls(old->calls);
-        old->mfg->Retire();
+        if (!old->mfg->Retire()) {
+          *result = VK_ERROR_DEVICE_LOST;
+          return true;
+        }
         adjusted.oldSwapchain = VK_NULL_HANDLE;
       }
     }

@@ -222,6 +222,7 @@ class VulkanMfg {
       return result == WindowResult::INVALID_INPUT ? Startup::UNSUPPORTED : Startup::FAILED;
     }
     if (hdr && FAILED(frontend_->SetColorSpace1(color_space))) return Startup::UNSUPPORTED;
+    exposed_ = true;
     return Startup::UNKNOWN;
   }
 
@@ -232,15 +233,29 @@ class VulkanMfg {
     return SUCCEEDED(retired_->SetEventOnCompletion(final, nullptr));
   }
 
-  void Retire() noexcept {
-    if (!frontend_) return;
-    Drain();
-    if (shared_retired_) {
-      queue_idle_(interop_.native.acquire_queue);
-      if (unretired_release_) queue_idle_(interop_.native.game_queue);
+  bool Retire() noexcept {
+    if (!frontend_) return true;
+    const bool drained = Drain();
+    if (shared_retired_ && exposed_) {
+      if (!drained && SUCCEEDED(interop_.dx12->GetDeviceRemovedReason())) return false;
+      const auto idle = [&](VkQueue queue) {
+        const auto result = queue_idle_(queue);
+        return result == VK_SUCCESS || result == VK_ERROR_DEVICE_LOST;
+      };
+      if (!idle(interop_.native.acquire_queue)
+          || ((!drained || unretired_release_) && !idle(interop_.native.game_queue))) return false;
     }
     frontend_.Reset();
     NexusStreamlineSession::EndDevice(interop_.dx12.Get());
+    return true;
+  }
+
+  static void Destroy(void* proxy) noexcept {
+    auto* self = static_cast<VulkanMfg*>(proxy);
+    // Terminal queue errors without device removal give no completion proof.
+    // Keep the interop resources alive rather than free objects still in use.
+    if (self->Retire()) delete self;
+    else Log(reshade::log::level::error, "Vulkan DLSS MFG: interop retirement failed; retaining in-flight resources");
   }
 
   VkResult Images(uint32_t* count, VkImage* images) const noexcept {
@@ -615,6 +630,7 @@ class VulkanMfg {
   HANDLE event_ = nullptr;
   std::mutex acquire_, counters_;
   vulkan_backend::SdkPresentCounts delivered_;
+  bool exposed_ = false;
   bool unretired_release_ = false;
   uint64_t sequence_ = 0;
   UINT sync_ = 0;
@@ -623,7 +639,7 @@ class VulkanMfg {
 };
 
 inline constexpr vulkan_backend::SdkApi kVulkanMfgApi{
-    .destroy = +[](void* proxy) noexcept { delete static_cast<VulkanMfg*>(proxy); },
+    .destroy = VulkanMfg::Destroy,
     .images = +[](void* proxy, uint32_t* count, VkImage* images) noexcept {
       return static_cast<VulkanMfg*>(proxy)->Images(count, images);
     },

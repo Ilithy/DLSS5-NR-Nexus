@@ -3594,9 +3594,10 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       runtime::independent_xefg_dynamic.store(saved_dynamic_xefg);
       set_dynamic_receipt({});
       set_live_group(false, 0);
+      publish_groups(3);
       settle();
       check(runtime::monitor_snapshot.monitor.summary.fg == "4x",
-            "returning to fixed XeFG restores its normal observed multiplier readout");
+            "a fresh complete group restores the normal fixed XeFG readout");
       std::puts("PASS F11 XeFG Auto pending, base-only and physical confirmation");
 
       constexpr uintptr_t other_window = 0xF11203;

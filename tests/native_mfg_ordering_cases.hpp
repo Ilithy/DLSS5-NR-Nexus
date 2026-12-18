@@ -101,6 +101,7 @@ inline int Run() {
       earlier->group_output = prior_output;
       sessions.emplace(interrupted, std::move(earlier));
       const auto old_startup = native::dlss_mfg_startup.load();
+      const auto old_engine = native::independent_fg_startup_engine.exchange(native::kDlssMfgEngine);
       native::dlss_mfg_startup.store({1,4});
       const bool old_active = active;
       const auto old_capacity = capacity;
@@ -109,14 +110,16 @@ inline int Run() {
       renodx::addons::dlss5::bridge::OwnedParameters current;
       current.Set(NVSDK_NGX_DLSSG_Parameter_MultiFrameCount, 3u);
       current.Set(NVSDK_NGX_DLSSG_Parameter_MultiFrameIndex, 1u);
-      Check(!native::TryNativeGameXeFG(gpu.list.Get(), interrupted, &current, {}, nullptr, {}),
-            "unbound new phase one belongs to game NGX");
+      Check(!native::TryNativeGameXeFG(gpu.list.Get(), interrupted, &current, {}, nullptr, {})
+                && sessions.at(interrupted)->bypass,
+            "a rejected new phase one invalidates the interrupted XeSS group before falling back to NGX");
       current.Set(NVSDK_NGX_DLSSG_Parameter_MultiFrameIndex, 2u);
       Check(!native::TryNativeGameXeFG(gpu.list.Get(), interrupted, &current, {}, nullptr, {}),
             "an aborted XeSS group cannot capture a later game's NGX phase");
       active = old_active;
       capacity = old_capacity;
       native::dlss_mfg_startup.store(old_startup);
+      native::independent_fg_startup_engine.store(old_engine);
       sessions.erase(interrupted);
     }
     native::enabled.store(true);

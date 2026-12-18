@@ -193,6 +193,15 @@ inline std::optional<Region> OutputRegion(const NVSDK_NGX_Parameter* parameters,
   return region;
 }
 
+inline bool SnapshotAliasesCallerOutput(std::span<ID3D12Resource* const> inputs,
+                                       const void* interpolated, const void* writable_real) {
+  for (auto* input : inputs) {
+    if (!input) continue;
+    const auto* identity = renodx::utils::directx::NativeIdentity(input);
+    if (identity && (identity == interpolated || identity == writable_real)) return true;
+  }
+  return false;
+}
 inline bool EnsureImages(Session* state, const recording::Configuration& requested) {
   if (state->model.Ready()) return state->model.Format() == requested;
   const auto prepare_model = [&](ID3D12Device* model_device) {
@@ -466,8 +475,9 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
   const auto real_window = (!real || !base_window ? std::optional<Region>{}
       : OutputRegion(parameters,real->GetDesc(),*base_window,*legacy,real_fields));
   const auto* output_identity = renodx::utils::directx::NativeIdentity(output);
+  const auto* real_identity = real ? renodx::utils::directx::NativeIdentity(real) : nullptr;
   const bool aliases = !output_identity || output_identity == renodx::utils::directx::NativeIdentity(base)
-      || (real && output_identity == renodx::utils::directx::NativeIdentity(real));
+      || output_identity == real_identity;
   if (!base_window || !out_window || !compatible(dst_desc) || aliases
       || (real && (!real_window || !compatible(real->GetDesc())
                    || (*real_window != *base_window && renodx::utils::directx::SameNativeObject(real, base))))) {
@@ -563,6 +573,20 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
 #if defined(NR_NEXUS_DEV_CONTROL)
     timing.layout=timing.Now();
 #endif
+    auto* clean = (hud ? game_hudless : base);
+    const auto clean_state = (prepared.inputs[0].replacement.Get() == clean || !hud ? read : producer_state);
+    // The SDK's exact original clean and composite color are consumed for
+    // alpha residuals. The model sees the NR-edited clean color separately.
+    auto* original_base = (prepared.original_backbuffer ? prepared.original_backbuffer.Get() : base);
+    auto* original_clean = (prepared.inputs[0].original ? prepared.inputs[0].original.Get() : clean);
+    const auto original_clean_state = (original_clean==clean ? clean_state : producer_state);
+    // All caller colour windows address subresource zero. Disjoint rectangles
+    // still cannot serve as both a shader-read snapshot and a UAV destination.
+    const std::array inputs{motion, depth, hud ? clean : nullptr, hud ? alpha : nullptr,
+                            hud ? original_base : nullptr, hud ? original_clean : nullptr};
+    if (SnapshotAliasesCallerOutput(inputs, output_identity, real_identity != base_identity ? real_identity : nullptr)) {
+      return reject("caller snapshot aliases writable colour");
+    }
     if (!EnsureImages(&s,requested)) { s.invalid = true; return reject("Intel context or output images"); }
     if (regional && hud && !s.regional_composite) {
       ID3D12Resource* image = nullptr;
@@ -591,13 +615,6 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
 #if defined(NR_NEXUS_DEV_CONTROL)
     timing.slot=timing.Now();
 #endif
-    auto* clean = (hud ? game_hudless : base);
-    const auto clean_state = (prepared.inputs[0].replacement.Get() == clean || !hud ? read : producer_state);
-    // The SDK's exact original clean and composite color are consumed for
-    // alpha residuals. The model sees the NR-edited clean color separately.
-    auto* original_base = (prepared.original_backbuffer ? prepared.original_backbuffer.Get() : base);
-    auto* original_clean = (prepared.inputs[0].original ? prepared.inputs[0].original.Get() : clean);
-    const auto original_clean_state = (original_clean==clean ? clean_state : producer_state);
     submission::TrackUse(list,&s);
     submission::TrackUse(list,&target);
 #if defined(NR_NEXUS_DEV_CONTROL)

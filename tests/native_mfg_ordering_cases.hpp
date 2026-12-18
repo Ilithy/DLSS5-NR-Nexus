@@ -49,6 +49,19 @@ inline int Run() {
       Check(!OutputRegion(&bounds,full,input,no_legacy,fields),
             "conversion does not rescale an incompatible destination rectangle");
     }
+    {
+      auto hudless = gpu.Texture();
+      auto interpolated = gpu.Texture();
+      auto real = gpu.Texture();
+      const std::array<ID3D12Resource*, 2> snapshots{hudless.Get(), nullptr};
+      const auto* i_id = renodx::utils::directx::NativeIdentity(interpolated.Get());
+      const auto* real_id = renodx::utils::directx::NativeIdentity(real.Get());
+      const auto* h_id = renodx::utils::directx::NativeIdentity(hudless.Get());
+      using native::native_game_xefg::SnapshotAliasesCallerOutput;
+      Check(!SnapshotAliasesCallerOutput(snapshots, i_id, real_id), "separate subresources admit snapshot and outputs");
+      Check(SnapshotAliasesCallerOutput(snapshots, h_id, real_id), "HUD and interpolation cannot share one subresource");
+      Check(SnapshotAliasesCallerOutput(snapshots, i_id, h_id), "HUD and writable real cannot share one subresource");
+    }
     native::enabled.store(true);
     native::hooks_enabled.store(true);
     native::hook_point.store(native::kHookPresent);

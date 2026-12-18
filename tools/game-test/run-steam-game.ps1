@@ -4,6 +4,7 @@ param(
     [string]$Scene = 'window',
     [string]$SaveName,
     [string]$CandidateDirectory,
+    [string]$ExternalAddonPath,
     [string]$ReferenceDirectory,
     [switch]$BridgeCurseFsr2,
     [ValidateSet('auto','controller','keyboard')][string]$InputMode = 'auto',
@@ -32,6 +33,7 @@ try {
     if ($SaveName) { $arguments += @('--save-name', $SaveName) }
     if ($OutputRoot) { $arguments += @('--output-root', $OutputRoot) }
     if ($CandidateDirectory) { $arguments += @('--candidate-dir', $CandidateDirectory) }
+    if ($ExternalAddonPath) { $arguments += @('--external-addon-path', $ExternalAddonPath) }
     if ($ReferenceDirectory) { $arguments += @('--reference-dir', $ReferenceDirectory) }
     if ($BridgeCurseFsr2) { $arguments += '--bridge-curse-fsr2' }
     $arguments += @('--input-mode', $InputMode)

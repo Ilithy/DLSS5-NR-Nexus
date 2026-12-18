@@ -250,6 +250,66 @@ def confirm_game_exit(cfg, out, owned, startup_deadline):
 
 
 @contextmanager
+def bg3_external_addon_config(cfg, out):
+    external = cfg.get('external_addon_path')
+    if external is None:
+        yield
+        return
+    path = independent_fixture_file(Path(cfg['executable']).parent / 'ReShade.ini')
+    backup = out / 'external-addon-original.ini'
+    original = path.read_bytes()
+    ending = b'\r\n' if b'\r\n' in original else b'\n'
+    def update(data, name, settings):
+        header = rb'(?m)^\[' + re.escape(name) + rb'\][ \t]*(?:\r?\n|$)'
+        matches = list(re.finditer(header, data))
+        if len(matches) != 1:
+            raise ValueError(f'Expected one ReShade INI section: {name!r}')
+        first = matches[0].end()
+        following = re.search(rb'(?m)^\[', data[first:])
+        end = first + following.start() if following else len(data)
+        section = data[first:end]
+        for key, value in settings.items():
+            expression = rb'(?mi)^' + re.escape(key) + rb'=[^\r\n]*'
+            line = key + b'=' + value
+            section, count = re.subn(expression, lambda _: line, section)
+            if count > 1:
+                raise ValueError(f'Duplicate ReShade setting: {key!r}')
+            if not count:
+                section = line + ending + section
+        return data[:first] + section + data[end:]
+    staged = update(original, b'ADDON', {b'AddonPath': str(Path(external).parent).encode('utf8')})
+    staged = update(staged, b'RenoDX.DLSS5', {
+        b'NeuralUplift': b'1', b'NRTemporalGuideEstimation': b'1', b'NRIndependentFG': b'1',
+        b'NRIndependentFGBackend': b'3', b'NRDLSSMFGModel': b'1', b'NRDLSSMFGMultiplier': b'3',
+        b'NRFrameGenerationInput': b'0', b'NRIndependentFGOutputFps': b'0',
+        b'NRPasses': b'2', b'NRPass2Stage': b'3', b'NRHookPoint': b'2', b'NRPresentBlockHudless': b'1',
+    })
+    if process_inventory(cfg['executable']) or process_inventory('bg3_dx11.exe'):
+        raise RuntimeError('Existing BG3 process cannot be adopted')
+    with backup.open('xb') as file:
+        file.write(original)
+        file.flush()
+        os.fsync(file.fileno())
+    if backup.read_bytes() != original or path.read_bytes() != original:
+        raise RuntimeError('External add-on fixture original changed before staging')
+    original_mtime = path.stat().st_mtime_ns
+    try:
+        path.write_bytes(staged)
+        if path.read_bytes() != staged:
+            raise RuntimeError('External add-on fixture was not staged exactly')
+        yield
+    finally:
+        wait_for_fixture_exit(cfg, out)
+        current = path.read_bytes()
+        if current != staged and current != original:
+            raise RuntimeError(f'Unexpected ReShade.ini bytes; original retained at {backup}')
+        path.write_bytes(backup.read_bytes())
+        if path.read_bytes() != original:
+            raise RuntimeError('External add-on fixture restoration hash mismatch')
+        os.utime(path, ns=(path.stat().st_atime_ns, original_mtime))
+        dump(out / 'external-addon-restored.json', dict(path=str(path), sha256=sha(path), restored=True))
+
+@contextmanager
 def protected_game_run(cfg, out, protected):
     from guard import ProtectedFiles
 
@@ -258,7 +318,7 @@ def protected_game_run(cfg, out, protected):
         config, backup = Path(fixture['path']), Path(fixture['backup'])
         protected.remove(config)
         protected.append(backup)
-    with ProtectedFiles(protected, out / 'protected') as guard:
+    with bg3_external_addon_config(cfg, out), ProtectedFiles(protected, out / 'protected') as guard:
         if fixture:
             backup_entry = next(entry for entry in guard.manifest if Path(entry['path']) == backup)
             if (backup_entry['sha256'] != fixture['original_sha256']
@@ -930,6 +990,11 @@ class Session:
     def check_mod(self):
         paths = desktop.modules(self.window)
         expected = Path(self.cfg['executable']).parent / self.cfg['required_module']
+        if self.cfg.get('external_addon_path'):
+            expected = Path(self.cfg['external_addon_path'])
+            same_name = [Path(p) for p in paths if Path(p).name.casefold() == expected.name.casefold()]
+            if same_name != [expected]:
+                raise RuntimeError('external_addon_identity_mismatch')
         matches = [p for p in paths if Path(p) == expected]
         if self.cfg.get('addon_absent_control'):
             matches = [p for p in paths if Path(p).name.lower() == expected.name.lower()]

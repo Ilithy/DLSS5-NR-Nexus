@@ -857,6 +857,16 @@ def resolve_target(args):
     saves = sorted(savedir.glob(save_glob)) if savedir is not None and savedir.is_dir() else []
     protected += [str(path) for path in saves]
     primary = MODULES[0]
+    external = getattr(args, 'external_addon_path', None)
+    if external is not None:
+        if args.game != 'bg3-vulkan' or args.candidate_dir or not external.is_absolute():
+            raise ValueError("External add-on requires a standalone absolute BG3 Vulkan fixture")
+        from guard import _plain_path
+        external = _plain_path(external, file=True)
+        external = external.resolve(strict=True)
+        if (external.name != primary or not external.is_relative_to(runner.ROOT / 'tmp')
+                or not external.is_file()):
+            raise ValueError("External add-on must be inside the repository tmp directory")
     if not args.candidate_dir and not (binary / primary).is_file() and profile.get("installed_mod"):
         primary = profile["installed_mod"]
     modules = (primary, *MODULES[1:])
@@ -873,6 +883,14 @@ def resolve_target(args):
             if relative == primary or path.is_file():
                 if relative not in expected or runner.sha(path) != expected[relative]:
                     raise ValueError("Selected candidate is not installed: " + relative)
+    if external is not None:
+        expected[primary] = runner.sha(external)
+        protected.append(str(external))
+        for relative in MODULES[1:]:
+            path = _plain_path(external.parent / relative, file=True)
+            expected.pop(relative, None)
+            expected[str(path)] = runner.sha(path)
+            protected.append(str(path))
     cfg = dict(game=args.game, platform="steam", steam_scene=args.scene, app_id=profile["app_id"],
                control_backend="desktop", scenario="smoke", executable=str(exe), install=str(install),
                steam=str(steam / "steam.exe"), steam_args=args.launch_arg, steam_build_id=build_id,
@@ -882,6 +900,8 @@ def resolve_target(args):
                candidate_dir=str(args.candidate_dir.resolve()) if args.candidate_dir else None,
                startup_timeout=65, load_timeout=70, capture_hold_seconds=args.capture_seconds,
                run_timeout=175 + args.capture_seconds)
+    if external is not None:
+        cfg['external_addon_path'] = str(external)
     if profile.get("steam_uri"):
         if args.launch_arg:
             raise ValueError("This Steam launch option is fixed; app arguments are not added to its URI")
@@ -1077,6 +1097,7 @@ def main():
     parser.add_argument("--controller-path", type=Path)
     parser.add_argument("--launch-arg", action="append", default=[])
     parser.add_argument("--candidate-dir", type=Path, help="Require files to match this installed candidate")
+    parser.add_argument("--external-addon-path", type=Path, help="Verify an explicitly configured BG3 Vulkan add-on fixture")
     parser.add_argument("--output-root", type=Path, default=runner.ROOT / "tmp/game-test")
     parser.add_argument("--capture-script", type=Path)
     parser.add_argument("--capture-seconds", type=int, default=0)

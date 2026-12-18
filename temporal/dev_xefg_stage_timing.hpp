@@ -51,6 +51,19 @@ inline bool FixedGuideSamplesEnabled() noexcept {
   return TraceLoggingProviderEnabled(&provider, 5, 0);
 }
 
+// Sampling SDK calls serializes Sleep and SetOptions. Keep it off in GPU timing captures.
+inline bool GameReflexObservationEnabled() noexcept {
+  TRACELOGGING_DEFINE_PROVIDER_STORAGE(
+      provider, "NRNexusGameReflexObservationControl",
+      (0x170ec09d, 0xde31, 0x4f42, 0x85, 0xf1, 0x8b, 0x85, 0x79, 0x38, 0x17, 0x06));
+  struct Registration {
+    Registration() noexcept { TraceLoggingRegister(&provider); }
+    ~Registration() { TraceLoggingUnregister(&provider); }
+  };
+  static const Registration registration;
+  return TraceLoggingProviderEnabled(&provider, 5, 0);
+}
+
 inline void CurrentDepthGraphSelected(ID3D12CommandQueue* queue, bool packed_attention) noexcept {
   if (!Enabled()) return;
   TraceLoggingWrite(

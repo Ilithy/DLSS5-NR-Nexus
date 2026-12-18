@@ -1122,8 +1122,9 @@ inline void PollReflexTranslation(bool output = false) {
   const bool native_translation = native_reflex::active.load(std::memory_order_acquire)
                                   && input::route.Selected() == input::Source::DLSS_G;
 #if defined(NR_NEXUS_DEV_CONTROL)
-  const bool observe_sleep = temporal_backend::xefg_stage_timing::Enabled()
-                             && input::route.Selected() == input::Source::DLSS_G;
+  const bool observe_sleep = input::route.Selected() == input::Source::DLSS_G
+                             && temporal_backend::xefg_stage_timing::Enabled()
+                             && temporal_backend::xefg_stage_timing::GameReflexObservationEnabled();
 #else
   constexpr bool observe_sleep = false;
 #endif

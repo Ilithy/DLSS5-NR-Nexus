@@ -617,13 +617,12 @@ class SteamSession(runner.Session):
     def verify_module(self):
         # Candidate matching and module loading are separate evidence; neither
         # implies that NR or FG ran. Companions can load later, in the collector.
-        required = Path(self.cfg["executable"]).parent / self.cfg.get("required_module", MODULES[0])
+        required = runner.expected_addon_path(self.cfg, MODULES[0])
         deadline = time.monotonic() + 12
         while time.monotonic() < deadline:
             if not desktop.same_process(self.window):
                 raise RuntimeError("Game exited before module verification")
-            mapped = {Path(path) for path in desktop.modules(self.window)}
-            if required in mapped:
+            if runner.addon_mapping_matches(self.cfg, desktop.modules(self.window), required):
                 digest = runner.sha(required)
                 if digest != self.cfg["addon_sha256"]:
                     raise RuntimeError("Installed add-on changed after preflight")

@@ -132,6 +132,18 @@ def independent_fixture_file(path):
         raise ValueError(f'Update preferences fixture requires an independent file: {path}')
     return path
 
+def expected_addon_path(cfg, fallback=None):
+    return (Path(cfg['external_addon_path']) if cfg.get('external_addon_path')
+            else Path(cfg['executable']).parent / (cfg.get('required_module') or fallback))
+
+def addon_mapping_matches(cfg, paths, expected):
+    if not cfg.get('external_addon_path'):
+        return [Path(path) for path in paths if Path(path) == expected]
+    same_name = [Path(path) for path in paths if Path(path).name.casefold() == expected.name.casefold()]
+    if same_name and same_name != [expected]:
+        raise RuntimeError('external_addon_identity_mismatch')
+    return same_name
+
 def update_preferences_fixture(cfg, receipt_path, *, preflight=False):
     receipt_path = independent_fixture_file(receipt_path)
     run = receipt_path.parent
@@ -989,13 +1001,8 @@ class Session:
 
     def check_mod(self):
         paths = desktop.modules(self.window)
-        expected = Path(self.cfg['executable']).parent / self.cfg['required_module']
-        if self.cfg.get('external_addon_path'):
-            expected = Path(self.cfg['external_addon_path'])
-            same_name = [Path(p) for p in paths if Path(p).name.casefold() == expected.name.casefold()]
-            if same_name != [expected]:
-                raise RuntimeError('external_addon_identity_mismatch')
-        matches = [p for p in paths if Path(p) == expected]
+        expected = expected_addon_path(self.cfg)
+        matches = addon_mapping_matches(self.cfg, paths, expected)
         if self.cfg.get('addon_absent_control'):
             matches = [p for p in paths if Path(p).name.lower() == expected.name.lower()]
             dump(self.out / 'loaded-modules.json', dict(time=stamp(), process=self.window,

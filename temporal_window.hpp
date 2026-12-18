@@ -4250,7 +4250,7 @@ inline HRESULT CreateIndependentDxgi(
         uint32_t installed = 0;
         UINT size = sizeof(installed);
         if (SUCCEEDED(chain->GetPrivateData(kIndependentFrontendEngine, &size, &installed))) return std::nullopt;
-        ComPtr<ID3D12Device> device;
+        Microsoft::WRL::ComPtr<ID3D12Device> device;
         if (FAILED(chain->GetDevice(IID_PPV_ARGS(&device)))
             || output.device != reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(device.Get()))) {
           return std::nullopt;

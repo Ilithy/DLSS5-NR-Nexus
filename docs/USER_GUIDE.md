@@ -150,9 +150,11 @@ New profiles select **NVIDIA DLSS MFG** with the **XeSS-FG** model. Existing sav
 
 **NVIDIA DLSS MFG.** Select it under **FG engine**, then choose **DLSS-G** or **XeSS-FG** as the model. Both models support 2×–6× where the GPU, driver and DLSS-G runtime allow it; the default is 3× (two extra frames per rendered frame). Restart after selecting the engine or model. Once the output is active, compatible DX11 Bridge, DX12 and Vulkan paths can change **FG multiplier** during play. DX11 Bridge and Vulkan use **Nexus FG**; DX12 also supports the game inputs below. **This window** shows the last confirmed model and rate. It may show a pending change or briefly display only base frames during the switch.
 
-**NVIDIA VFG with Streamline (experimental, development builds only).** On a compatible DX11 Bridge or DX12 window, turn off the game’s frame generation. Choose **Nexus FG** for **FG input**, **NVIDIA DLSS MFG** for **FG engine** and **NVIDIA VFG** for **NVIDIA DLSS MFG model**. Enable frame generation and restart. Once active, you can manually change **FG multiplier** during play within the supported range (2×–6×).
+**NVIDIA VFG with Streamline (experimental, unreleased).** On a compatible DX11 Bridge or DX12 window, turn off the game’s frame generation. Choose **Nexus FG** for **FG input**, **NVIDIA DLSS MFG** for **FG engine** and **NVIDIA VFG** for **NVIDIA DLSS MFG model**. Enable frame generation and restart. Once active, you can manually change **FG multiplier** during play within the supported range (2×–6×).
 
 VFG uses only two consecutive color frames. You can leave optical flow and depth estimation off. For Streamline pacing, Nexus tags two fixed 1×1 placeholder textures for motion and depth. **NVIDIA VFG model** sets the quality for both this mode and the [standalone NVIDIA VFG engine](#en-nvidia-vfg). Choose the standalone engine for dynamic multipliers, scRGB HDR, Nexus pacing or NVIDIA driver pacing.
+
+If the driver caps total output at 116 FPS and you reach that cap at a full 3×, the game renders about 39 FPS (116 ÷ 3). If controls feel sluggish, try 2× in the same scene and compare responsiveness.
 
 **Use a game's built-in frame generation with another engine (DX12).** **FG input** tells Nexus where to get motion and depth. **FG engine** chooses which engine creates the extra frames. Existing profiles use **Nexus FG**: leave the game's own frame generation off for this mode.
 
@@ -186,7 +188,7 @@ You can also select **Nexus pacing** at 3× and above. Intel generates the inter
 
 For **XeSS-FG**, set the frame rate limit in your graphics driver or RTSS to **3–4 FPS below your display’s refresh rate** and **enable VSync**. For a 120 Hz display, that is 116–117 FPS. Selecting **Prefer NVIDIA driver** or **NVIDIA driver** also allows driver pacing with in-game VSync on. F11 shows which provider handled the latest confirmed interpolation.
 
-For **NVIDIA VFG**, turn off in-game VSync. With the default **Nexus pacing**, use Nexus’s **FG output FPS limit** instead of a driver or RTSS cap. If you enable **Prefer NVIDIA driver**, use NVIDIA Control Panel’s **Max Frame Rate** if you want a cap, and set the Nexus limit to 0. The Nexus limit counts base and generated frames together; 0 adds no Nexus cap.
+For the **standalone NVIDIA VFG engine**, turn off in-game VSync. With the default **Nexus pacing**, use Nexus’s **FG output FPS limit** instead of a driver or RTSS cap. If you enable **Prefer NVIDIA driver**, use NVIDIA Control Panel’s **Max Frame Rate** if you want a cap, and set the Nexus limit to 0. The Nexus limit counts base and generated frames together; 0 adds no Nexus cap.
 
 In **F11**, the FG cell shows the XeSS-FG multiplier and its latest confirmed pacing owner. For VFG, it shows the mode once the current output has accepted a generated frame in that mode. **Pending confirmation** appears while a new mode is awaiting its first attributable submission.
 
@@ -930,9 +932,11 @@ Nexus 适配了 DX11 下特定的 FSR 3.1.2 和 3.1.4 SDK 接口。Vulkan 下的
 
 **NVIDIA DLSS MFG。** 在**补帧引擎**选 NVIDIA DLSS MFG，再选 **DLSS-G** 或 **XeSS-FG** 模型。显卡、驱动和 DLSS-G 运行库支持时，两者均可选 2×–6×，默认 3×（每帧插两张）。改选引擎或模型后重启游戏；输出生效后，可在兼容的 DX11 Bridge、DX12 和 Vulkan 路径中直接调整**补帧倍率**。DX11 Bridge 和 Vulkan 使用 **Nexus FG**，DX12 也支持下文的游戏原生输入。**本局**显示已确认的模型和倍率；切换中可能显示待确认，或短暂只显示基础帧。
 
-**用 Streamline 为 NVIDIA VFG 排帧（实验性，仅开发版）。** 在兼容的 DX11 Bridge 或 DX12 窗口中，关闭游戏内补帧。将**补帧输入**设为 **Nexus FG**，**补帧引擎**选 **NVIDIA DLSS MFG**，再将 **NVIDIA DLSS MFG 模型**设为 **NVIDIA VFG**。开启补帧并重启游戏。生效后，可在游戏中手动调整**补帧倍率**，可选范围由设备决定（2×–6×）。
+**用 Streamline 为 NVIDIA VFG 排帧（实验性，尚未发布）。** 在兼容的 DX11 Bridge 或 DX12 窗口中，关闭游戏内补帧。将**补帧输入**设为 **Nexus FG**，**补帧引擎**选 **NVIDIA DLSS MFG**，再将 **NVIDIA DLSS MFG 模型**设为 **NVIDIA VFG**。开启补帧并重启游戏。生效后，可在游戏中手动调整**补帧倍率**，可选范围由设备决定（2×–6×）。
 
 VFG 只用相邻两张颜色帧生成插帧，无需开启光流或深度估算。Nexus 使用自带的 Streamline 排帧，并为运动矢量和深度分别标记一张固定的 1×1 占位纹理。**NVIDIA VFG 模型**控制画质，此设置与[独立 NVIDIA VFG 引擎](#zh-nvidia-vfg)共用。需要动态倍率、scRGB HDR、Nexus 排帧或 NVIDIA 驱动排帧时，选择独立引擎。
+
+例如，驱动将总输出限制在 116 FPS，完整 3× 补帧达到这个上限时，游戏基础帧率约为 39 FPS（116 ÷ 3）。如果操作感觉迟缓，可在同一场景降到 2×，对比操作响应。
 
 **给游戏自带的补帧换引擎（DX12）。** **补帧输入**决定从哪里取运动矢量和深度，**补帧引擎**决定由谁生成插帧。旧配置默认使用 **Nexus FG**，这种模式请关闭游戏内补帧。
 
@@ -966,7 +970,7 @@ DX12 下，Nexus 会自动将游戏提供的运动矢量和深度与主画面匹
 
 使用 **XeSS-FG** 时，建议在显卡驱动或 RTSS 中将帧率上限设为**比显示器刷新率低 3–4 FPS**，并**开启垂直同步**，以获得最佳体验。例如，120 Hz 显示器可设为 116–117 FPS。选择 **NVIDIA 驱动优先**或 **NVIDIA 驱动**时，开启游戏内垂直同步也会尝试驱动排帧。按 F11 可查看最近一批已确认的插帧实际由谁排帧。
 
-使用 **NVIDIA VFG** 时，建议关闭游戏内垂直同步。默认使用 **Nexus 排帧**，用 Nexus 的 **补帧输出上限（FPS）** 限帧，不用驱动或 RTSS 限帧。开启 **NVIDIA 驱动优先** 时，如需限帧，用 NVIDIA 控制面板的「最大帧率」，Nexus 上限填 0。Nexus 上限按基础帧和插帧合计，填 0 表示 Nexus 不限帧。
+使用**独立 NVIDIA VFG 引擎**时，建议关闭游戏内垂直同步。默认使用 **Nexus 排帧**，用 Nexus 的 **补帧输出上限（FPS）** 限帧，不用驱动或 RTSS 限帧。开启 **NVIDIA 驱动优先** 时，如需限帧，用 NVIDIA 控制面板的「最大帧率」，Nexus 上限填 0。Nexus 上限按基础帧和插帧合计，填 0 表示 Nexus 不限帧。
 
 **F11** 的补帧栏显示 XeSS-FG 倍率和最近确认的排帧方。使用 VFG 时，当前窗口成功接纳该档第一张插帧后显示生效倍率。新档仍在等待可归属的插帧时显示**待确认**。
 

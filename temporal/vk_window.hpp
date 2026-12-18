@@ -742,7 +742,7 @@ inline bool CreateTemporalSwapchain(void*, const vulkan_backend::Device* device,
         }
       }
       Log(window->mfg ? reshade::log::level::info : reshade::log::level::warning,
-          std::format("Vulkan DLSS MFG: surface={} attached={} startup={} format={} flags={} sharing={} hdr_shared_transfer={}",
+          std::format("Vulkan DLSS MFG: surface={} attached={} startup={} format={} flags={} sharing={} shared_texture_transfer={}",
               hwnd != nullptr, window->mfg != nullptr, static_cast<unsigned>(window->fg_startup), static_cast<int>(info->imageFormat),
               info->flags, static_cast<int>(info->imageSharingMode), window->mfg && window->mfg->UsesSharedColor()));
     } else if (window->module != nullptr) {

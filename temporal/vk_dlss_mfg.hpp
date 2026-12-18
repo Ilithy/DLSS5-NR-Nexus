@@ -149,9 +149,11 @@ class VulkanMfg {
         .usage = info.imageUsage | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT};
     slots_.resize(std::max(3u, info.minImageCount));
     // Keep ordinary app drawables and replace only the bridge's transfer target.
-    if (hdr && format_ == VK_FORMAT_A2B10G10R10_UNORM_PACK32 && device->GetNodeCount() == 1
+    const auto transfer_format = SharedTransferFormat(format_, hdr);
+    if (transfer_format != VK_FORMAT_UNDEFINED && device->GetNodeCount() == 1
         && get(copy_image_, "vkCmdCopyImage")) {
       auto transfer_image = image;
+      transfer_image.format = transfer_format;
       transfer_image.flags = 0;
       transfer_image.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
       try {
@@ -403,6 +405,19 @@ class VulkanMfg {
   }
 
  private:
+  static constexpr VkFormat SharedTransferFormat(VkFormat source, bool hdr) noexcept {
+    if (hdr) return source == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ? source : VK_FORMAT_UNDEFINED;
+    // Image copies preserve the already encoded sRGB bytes. Match the channel
+    // order and typed UNORM format used by the D3D12 swapchain.
+    switch (source) {
+      case VK_FORMAT_R8G8B8A8_SRGB:
+      case VK_FORMAT_R8G8B8A8_UNORM: return VK_FORMAT_R8G8B8A8_UNORM;
+      case VK_FORMAT_B8G8R8A8_SRGB:
+      case VK_FORMAT_B8G8R8A8_UNORM: return VK_FORMAT_B8G8R8A8_UNORM;
+      default: return VK_FORMAT_UNDEFINED;
+    }
+  }
+
   bool CreateSharedImage(VkImageCreateInfo image, D3D12_RESOURCE_DESC raster,
       PFN_vkCreateImage create, PFN_vkGetImageMemoryRequirements requirements,
       PFN_vkBindImageMemory bind, SharedColor& color) {

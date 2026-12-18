@@ -116,6 +116,9 @@ function Test-ReleaseAllRunEvidence {
     if ($Suite -ceq 'update-lifecycle') {
         return (Test-ReleaseAllLog $Directory 'host-lifecycle.stdout.log' '^NR_RELEASE_PARITY online-update host_unload_nonblocking_rebuild_state=passed$')
     }
+    if ($Suite -ceq 'foveated-nr') {
+        return (Test-ReleaseAllLog $Directory 'geometry-warp.stdout.log' '^PASS warp foveated guides ')
+    }
     return (Test-ReleaseAllLog $Directory 'test.stdout.log')
 }
 

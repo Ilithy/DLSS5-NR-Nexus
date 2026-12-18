@@ -1693,7 +1693,8 @@ inline HRESULT Present(void* context, UINT sync, UINT flags, WindowReceiptDx12* 
       const auto requested = owner.diagnostics.settings.requested;
       // The returning receipt can still be read after the old Window closes.
       owner.handoff->transition_read_fence = owner.receipt.first_read_fence;
-      if (ActivateHostBaseLocked(owner)) {
+      if (ActivateHostBaseLocked(owner, false, false,
+          owner.options.live_multiplier && (flags & DXGI_PRESENT_DO_NOT_WAIT) != 0)) {
         owner.receipt.result = WindowResult::WARMING;
         StartReplacementLocked(owner, requested);
       }

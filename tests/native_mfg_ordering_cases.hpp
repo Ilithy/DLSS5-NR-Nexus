@@ -284,14 +284,27 @@ inline int Run() {
       rate::RegisterPresentOutput(output_id, device, output_id, {&destination_id, 1});
       const auto output = rate::MatchPresentOutput(output_id, destination_id);
       recorder::ArmSlotCopyObservation(1, device, source.Get(), nullptr);
-      recorder::ObserveSlotCandidateCopy(gpu.list.Get(), unrelated_id, destination_id, true);
-      recorder::ObserveSlotCandidateCopy(gpu.list.Get(), source_id, destination_id, false);
-      Check(!recorder::slot_copy_observation.copy.recording, "Slot witness refuses unrelated and partial copies");
-      recorder::ObserveSlotCandidateCopy(gpu.list.Get(), source_id, destination_id, true);
-      recorder::ObserveSlotCandidateCopy(gpu.list.Get(), unrelated_id, destination_id, false);
-      Check(!recorder::slot_copy_observation.copy.recording, "An observed overwrite invalidates the earlier copy candidate");
+      const auto untracked_before = submission::Snapshot();
+      recorder::ObserveSlotCandidateCopy(consumer.Get(), source.Get(), destination.Get(), source_id, destination_id, true);
+      Check(!recorder::slot_copy_observation.copy.list && submission::Snapshot().lists == untracked_before.lists,
+            "An untracked list gains no tracking from a copy observation");
+      submission::TrackUse(gpu.list.Get(), source.Get());  // Existing owner receipt, independent of this observer.
+      const auto observed_before = submission::Snapshot();
+      auto small = gpu.Texture(4, 4);
+      const auto small_id = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(small.Get()));
+      recorder::ArmSlotCopyObservation(1, device, small.Get(), nullptr);
+      recorder::ObserveSlotCandidateCopy(gpu.list.Get(), small.Get(), destination.Get(), small_id, destination_id, true);
+      Check(!recorder::slot_copy_observation.copy.list, "A no-box small source does not cover the physical output");
+      recorder::ArmSlotCopyObservation(1, device, source.Get(), nullptr);
+      recorder::ObserveSlotCandidateCopy(gpu.list.Get(), unrelated.Get(), destination.Get(), unrelated_id, destination_id, true);
+      recorder::ObserveSlotCandidateCopy(gpu.list.Get(), source.Get(), destination.Get(), source_id, destination_id, false);
+      Check(!recorder::slot_copy_observation.copy.list, "Slot witness refuses unrelated and partial copies");
+      recorder::ObserveSlotCandidateCopy(gpu.list.Get(), source.Get(), destination.Get(), source_id, destination_id, true);
+      recorder::ObserveSlotCandidateCopy(gpu.list.Get(), unrelated.Get(), destination.Get(), unrelated_id, destination_id, false);
+      Check(!recorder::slot_copy_observation.copy.list, "An observed overwrite invalidates the earlier copy candidate");
       gpu.list->CopyResource(destination.Get(), source.Get());
-      recorder::ObserveSlotCandidateCopy(gpu.list.Get(), source_id, destination_id, true);
+      recorder::ObserveSlotCandidateCopy(gpu.list.Get(), source.Get(), destination.Get(), source_id, destination_id, true);
+      Check(submission::Snapshot().live_uses == observed_before.live_uses, "Slot diagnostics add no recording use");
       const auto begin = recorder::slot_copy_observation.copy.recorded_ns + 1;
       Check(begin > 1, "Track the actual candidate copy recording");
       recorder::ObserveSlotCandidatePresent(output, destination_id, output_id, 1, 1, begin, true);

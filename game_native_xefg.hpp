@@ -72,7 +72,9 @@ struct SlotCopyObservation {
     uintptr_t destination = 0;
     output_framerate::OutputIdentity output;
     int64_t recorded_ns = 0;
-    std::shared_ptr<submission::RecordingStatus> recording;
+    uint64_t list = 0;
+    uint64_t generation = 0;
+    std::shared_ptr<const submission::RecordingStatus> status;
     uint64_t accepted_scope = 0;
     bool completed_before_present = false;
   } copy;
@@ -94,7 +96,8 @@ inline void ArmSlotCopyObservation(uintptr_t feature, uintptr_t device,
   state.armed.store(true, std::memory_order_release);
 }
 
-inline void ObserveSlotCandidateCopy(ID3D12GraphicsCommandList* list, uintptr_t source, uintptr_t destination, bool whole) {
+inline void ObserveSlotCandidateCopy(ID3D12GraphicsCommandList* list, ID3D12Resource* source_resource, ID3D12Resource* destination_resource,
+    uintptr_t source, uintptr_t destination, bool whole) {
   auto& state = slot_copy_observation;
   if (!state.armed.load(std::memory_order_acquire) || !source || !destination || source == destination) return;
   std::lock_guard lock(state.mutex);
@@ -104,8 +107,8 @@ inline void ObserveSlotCandidateCopy(ID3D12GraphicsCommandList* list, uintptr_t 
     state.copy = {};
     return;
   }
-  if (state.copy.recording && state.copy.destination == destination) state.copy = {};
-  if (!whole || state.copy.recording || std::ranges::find(state.sdk_outputs, source) == state.sdk_outputs.end()) return;
+  if (state.copy.list && state.copy.destination == destination) state.copy = {};
+  if (!whole || state.copy.list || std::ranges::find(state.sdk_outputs, source) == state.sdk_outputs.end()) return;
   const auto output = output_framerate::FindPresentOutput(state.device, destination);
   if (!output || output.device != state.device) {
     if (!state.reported_intermediate) {
@@ -117,10 +120,21 @@ inline void ObserveSlotCandidateCopy(ID3D12GraphicsCommandList* list, uintptr_t 
     }
     return;
   }
-  const auto recording = submission::ObserveRecording(list);
-  if (!recording->list || (recording->list >> 63) || !recording->generation) return;
-  submission::TrackUse(list, recording.get());
-  state.copy = {.source = source, .destination = destination, .output = output, .recorded_ns = now, .recording = recording};
+  const auto from = source_resource->GetDesc();
+  const auto to = destination_resource->GetDesc();
+  if (from.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || from.Dimension != to.Dimension
+      || from.Width != to.Width || from.Height != to.Height || from.Format != to.Format
+      || from.MipLevels != 1 || to.MipLevels != 1 || from.DepthOrArraySize != 1 || to.DepthOrArraySize != 1
+      || from.SampleDesc.Count != 1 || to.SampleDesc.Count != 1 || from.SampleDesc.Quality != to.SampleDesc.Quality) return;
+  const auto identity = submission::ListIdentity(list, false);
+  if (!identity || (identity >> 63)) return;
+  const std::lock_guard tracker_lock(submission::tracker_mutex);
+  const auto tracked = submission::tracked_lists.find(identity);
+  if (tracked == submission::tracked_lists.end()) return;
+  const auto recording = tracked->second.generations.find(tracked->second.current);
+  if (recording == tracked->second.generations.end() || recording->second.uses.empty()) return;
+  state.copy = {.source = source, .destination = destination, .output = output, .recorded_ns = now,
+      .list = identity, .generation = recording->first, .status = recording->second.status};
 }
 
 inline void ObserveSlotCandidatePresent(const output_framerate::OutputIdentity& output, uintptr_t backbuffer,
@@ -134,18 +148,23 @@ inline void ObserveSlotCandidatePresent(const output_framerate::OutputIdentity& 
     return;
   }
   auto& copy = state.copy;
-  if (!copy.recording || copy.output != output || copy.destination != backbuffer || copy.recorded_ns >= begin_ns) return;
+  if (!copy.list || copy.output != output || copy.destination != backbuffer || copy.recorded_ns >= begin_ns) return;
   if (before_present) {
-    std::vector<std::pair<FenceRef, uint64_t>> tokens;
-    const auto proof = submission::UseSubmissionTokens(copy.recording.get(), &tokens, copy.recording.get(), true);
-    copy.completed_before_present = proof == submission::UseSubmission::kRetiredOnce;
-    const bool unique_queued = proof == submission::UseSubmission::kTokens && tokens.size() == 1;
-    if (unique_queued) {
-      const auto& [fence, value] = tokens.front();
-      const auto complete = fence->GetCompletedValue();
-      copy.completed_before_present = complete != UINT64_MAX && complete >= value;
+    // Read a proof the real owner already created. No tracking, fence or GPU work is added.
+    const std::lock_guard tracker_lock(submission::tracker_mutex);
+    copy.completed_before_present = copy.status && copy.status->completed_healthy
+        && copy.status->completed_native_forward && copy.status->completed_submission_count == 1;
+    bool queued_once = false;
+    if (const auto tracked = submission::tracked_lists.find(copy.list); tracked != submission::tracked_lists.end()) {
+      const auto recording = tracked->second.generations.find(copy.generation);
+      if (recording != tracked->second.generations.end() && !recording->second.unreserved_submissions
+          && recording->second.submissions.size() == 1 && recording->second.submissions.front().healthy_native_forward) {
+        const auto fact = submission::ReadSubmission(recording->second.submissions.front());
+        copy.completed_before_present = fact.state == submission::SubmissionProofState::kComplete;
+        queued_once = fact.state == submission::SubmissionProofState::kInFlight;
+      }
     }
-    if (copy.completed_before_present || unique_queued) copy.accepted_scope = scope;
+    if (copy.completed_before_present || queued_once) copy.accepted_scope = scope;
     return;
   }
   if (copy.accepted_scope != scope) return;
@@ -159,8 +178,8 @@ inline void ObserveSlotCandidatePresent(const output_framerate::OutputIdentity& 
       TraceLoggingUInt64(sdk_chain, "SdkSwapchain"),
       TraceLoggingUInt64(output.device, "Device"),
       TraceLoggingUInt64(output.generation, "OutputGeneration"),
-      TraceLoggingUInt64(copy.recording->list, "CopyList"),
-      TraceLoggingUInt64(copy.recording->generation, "CopyRecording"),
+      TraceLoggingUInt64(copy.list, "CopyList"),
+      TraceLoggingUInt64(copy.generation, "CopyRecording"),
       TraceLoggingUInt64(scope, "SdkPresentCall"),
       TraceLoggingUInt64(physical, "PhysicalPresentCall"),
       TraceLoggingInt64(copy.recorded_ns, "CopyRecordedNs"),

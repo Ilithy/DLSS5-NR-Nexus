@@ -6479,7 +6479,7 @@ inline void ObservePresentSourceCopy(ID3D12GraphicsCommandList* list, ID3D12Reso
   if (input == nullptr || output == nullptr || input == output) return;
 #if defined(NR_NEXUS_DEV_CONTROL)
   if (native_game_xefg::slot_copy_observation.armed.load(std::memory_order_acquire)) {
-    native_game_xefg::ObserveSlotCandidateCopy(list, reinterpret_cast<uintptr_t>(input),
+    native_game_xefg::ObserveSlotCandidateCopy(list, source, destination, reinterpret_cast<uintptr_t>(input),
         reinterpret_cast<uintptr_t>(output), full && PresentSourceUnpredicated(list));
   }
 #endif

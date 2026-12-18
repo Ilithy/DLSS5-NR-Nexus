@@ -4232,6 +4232,35 @@ inline HRESULT CreateIndependentDxgi(
     if (const auto route = route_retirement(RecheckStandaloneXeFGWindowRetirement(request->window)); route != S_OK) return route;
     if (!IndependentFgEnabledForEngine(engine)) return decline(Startup::NOT_REQUESTED);
     if (!AllowsFgInput(fg::input::route.Selected())) return decline(Startup::UNSUPPORTED);
+    if (dlss_mfg && independent_fg_startup_engine.load(std::memory_order_acquire) == kDlssMfgEngine
+        && fg::input::route.Selected() == fg::input::Source::DLSS_G) {
+      fg::native_options::ConfigureGameMfg(+[](IDXGISwapChain* chain) noexcept -> std::optional<uint32_t> {
+        temporal_dxgi::StartupReceipt receipt;
+        UINT size = sizeof(receipt);
+        if (!chain || FAILED(chain->GetPrivateData(temporal_dxgi::INDEPENDENT_STARTUP_INFO, &size, &receipt))
+            || size != sizeof(receipt) || receipt.outcome != Startup::GAME_DLSS_MFG) return std::nullopt;
+        return IndependentFgEnabledForEngine(kDlssMfgEngine)
+            ? dlss_mfg_startup.load(std::memory_order_acquire).multiplier : 0u;
+      }, +[](IDXGISwapChain* chain, const output_framerate::OutputIdentity& output,
+              fg::native_options::GameMfgPresentPhase phase) noexcept -> std::optional<uint32_t> {
+        if (!chain || !output_framerate::IsCurrentOutput(output)
+            || !IndependentFgEnabledForEngine(kDlssMfgEngine)
+            || independent_fg_startup_engine.load(std::memory_order_acquire) != kDlssMfgEngine
+            || fg::input::route.Selected() != fg::input::Source::DLSS_G) return std::nullopt;
+        uint32_t installed = 0;
+        UINT size = sizeof(installed);
+        if (SUCCEEDED(chain->GetPrivateData(kIndependentFrontendEngine, &size, &installed))) return std::nullopt;
+        ComPtr<ID3D12Device> device;
+        if (FAILED(chain->GetDevice(IID_PPV_ARGS(&device)))
+            || output.device != reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(device.Get()))) {
+          return std::nullopt;
+        }
+        if (phase == fg::native_options::GameMfgPresentPhase::ACCEPTED) {
+          temporal_dxgi::RecordUnwrappedStartup(chain, {.outcome = Startup::GAME_DLSS_MFG, .engine = kDlssMfgEngine});
+        }
+        return dlss_mfg_startup.load(std::memory_order_acquire).multiplier;
+      });
+    }
     // An upstream FG provider can reach the native factory through ReShade's
     // trampoline. Its own creation must not acquire a second presenting owner.
     // A provider DLL merely loaded in the process does not claim this call.
@@ -4304,14 +4333,6 @@ inline HRESULT CreateIndependentDxgi(
           }
         }
         // The physical output, Reflex and frame tokens remain the game's.
-        fg::native_options::ConfigureGameMfg(+[](IDXGISwapChain* chain) noexcept -> std::optional<uint32_t> {
-          temporal_dxgi::StartupReceipt receipt;
-          UINT size = sizeof(receipt);
-          if (!chain || FAILED(chain->GetPrivateData(temporal_dxgi::INDEPENDENT_STARTUP_INFO, &size, &receipt))
-              || size != sizeof(receipt) || receipt.outcome != Startup::GAME_DLSS_MFG) return std::nullopt;
-          return IndependentFgEnabledForEngine(kDlssMfgEngine)
-              ? dlss_mfg_startup.load(std::memory_order_acquire).multiplier : 0u;
-        });
         return decline(Startup::GAME_DLSS_MFG);
       }
     }

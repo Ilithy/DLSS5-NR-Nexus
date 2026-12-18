@@ -50,6 +50,9 @@ enum class PresentPhase { SDK_BEGIN, SDK_FORWARD, SDK_HANDLED, SDK_FAILED };
 // nullopt leaves this swap chain to the game; zero turns an adopted output
 // off; any other value is the requested number of physical frames per base.
 using GameMfgMultiplier = std::optional<uint32_t> (*)(IDXGISwapChain*) noexcept;
+enum class GameMfgPresentPhase { PREPARE, ACCEPTED };
+using GameMfgPresent = std::optional<uint32_t> (*)(IDXGISwapChain*,
+    const output_framerate::OutputIdentity&, GameMfgPresentPhase) noexcept;
 
 namespace internal {
 using OptionsChanged = void (*)(bool enabled) noexcept;
@@ -59,6 +62,7 @@ using Present1 = HRESULT (*)(IDXGISwapChain*, UINT, UINT, const DXGI_PRESENT_PAR
 static std::atomic<OptionsChanged> options_changed{nullptr};
 static std::atomic<PresentObserved> present_observed{nullptr};
 static std::atomic<GameMfgMultiplier> game_mfg_multiplier{nullptr};
+static std::atomic<GameMfgPresent> game_mfg_present{nullptr};
 
 struct GameMfgViewport {
   sl::DLSSGOptions requested;
@@ -615,7 +619,9 @@ static sl::Result HookedSetOptions(const sl::ViewportHandle& viewport, const sl:
                           : input::route.Begin(input::Source::DLSS_G, view, 0, native_output);
   const auto control = (observing ? game_mfg_multiplier.load(std::memory_order_acquire) : nullptr);
   std::unique_lock cache(game_mfg_options.mutex, std::defer_lock);
-  if (control) cache.lock();
+  const bool keep_options = observing
+      && (control || game_mfg_present.load(std::memory_order_acquire) != nullptr);
+  if (keep_options) cache.lock();
   auto controlled_output = entered_output;
   if (control && !controlled_output) {
     if (const auto previous = game_mfg_options.viewports.find(view); previous != game_mfg_options.viewports.end()) {
@@ -627,8 +633,9 @@ static sl::Result HookedSetOptions(const sl::ViewportHandle& viewport, const sl:
   const auto requested = (control && native_output != 0
       && SUCCEEDED(reinterpret_cast<IUnknown*>(native_output)->QueryInterface(IID_PPV_ARGS(&native_chain)))
           ? control(native_chain.Get()) : std::nullopt);
-  const auto bytes = (ticket || control ? ProbeOptionsBytes(options.structVersion) : 0);
-  const bool cacheable = control && !ticket && bytes != 0 && options.next == nullptr;
+  const auto bytes = (keep_options || ticket ? ProbeOptionsBytes(options.structVersion) : 0);
+  // A game may submit its options before the first output can be adopted.
+  const bool cacheable = keep_options && !ticket && bytes != 0 && options.next == nullptr;
   sl::DLSSGOptions copy;
   if (bytes != 0) {
     std::memcpy(&copy, &options, bytes);
@@ -682,37 +689,52 @@ static sl::Result HookedSetOptions(const sl::ViewportHandle& viewport, const sl:
 
 inline void UpdateGameMfgBeforePresent(IDXGISwapChain* swapchain, UINT flags) noexcept {
   const auto control = game_mfg_multiplier.load(std::memory_order_acquire);
-  if (!control || stopped.load(std::memory_order_acquire) || (flags & DXGI_PRESENT_TEST) != 0) return;
-  const auto desired = control(swapchain);
-  if (!desired) return;
+  const auto late = game_mfg_present.load(std::memory_order_acquire);
+  if ((!control && !late) || stopped.load(std::memory_order_acquire) || (flags & DXGI_PRESENT_TEST) != 0) return;
+  auto desired = control ? control(swapchain) : std::nullopt;
   auto output = output_framerate::MatchNativeSwapchain(
       reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(swapchain)));
-  if (!output) {
+  const bool matched_swapchain = static_cast<bool>(output);
+  if (!output && desired) {
     output = output_framerate::FindPresentOutput(0, CurrentNativeBackbuffer(swapchain));
   }
-  if (!output) return;
+  if (!output || (!desired && !late)) return;
   const auto official_view = output_framerate::NativeViewport(output);
   uint32_t selected_view = 0;
   sl::DLSSGOptions applied;
+  bool adopted = false;
   {
     std::unique_lock lock(game_mfg_options.mutex);
-    auto entry = game_mfg_options.viewports.end();
-    if (official_view) {
-      entry = game_mfg_options.viewports.find(*official_view);
-    } else {
-      // This callback is from the admitted game's DLSS-G Present owner,
-      // not a module-load guess. Some engines pass only HUDless tags and
-      // never bind a viewport by backbuffer; use its sole active options
-      // record only when there is no second active viewport to confuse it.
+    const auto find_options = [&] {
+      auto entry = game_mfg_options.viewports.end();
+      if (official_view) return game_mfg_options.viewports.find(*official_view);
+      // An authenticated game Present identifies the swapchain, not the
+      // viewport. Untagged options may be used only if there is one live view.
       for (auto candidate = game_mfg_options.viewports.begin(); candidate != game_mfg_options.viewports.end(); ++candidate) {
         if (!candidate->second.submitted || candidate->second.requested.mode == sl::DLSSGMode::eOff) continue;
-        if (entry != game_mfg_options.viewports.end()) return;
+        if (entry != game_mfg_options.viewports.end()) return game_mfg_options.viewports.end();
         entry = candidate;
       }
-    }
+      return entry;
+    };
+    auto entry = find_options();
     if (entry == game_mfg_options.viewports.end()) return;
-    auto& saved = entry->second;
     selected_view = entry->first;
+    if (!desired) {
+      if (!matched_swapchain || entry->second.requested.mode == sl::DLSSGMode::eOff
+          || (entry->second.output && entry->second.output != output)) return;
+      lock.unlock();
+      desired = late(swapchain, output, GameMfgPresentPhase::PREPARE);
+      if (!desired || *desired < 2 || !output_framerate::IsCurrentOutput(output)
+          || output_framerate::NativeViewport(output) != official_view) return;
+      lock.lock();
+      entry = find_options();
+      if (entry == game_mfg_options.viewports.end() || entry->first != selected_view
+          || entry->second.requested.mode == sl::DLSSGMode::eOff
+          || (entry->second.output && entry->second.output != output)) return;
+      adopted = true;
+    }
+    auto& saved = entry->second;
     if (saved.output && (saved.output.swapchain != output.swapchain || saved.output.device != output.device)) return;
     // An app may set its mode before the first tag establishes the viewport
     // binding. Apply that preserved request on its first known Present.
@@ -720,6 +742,9 @@ inline void UpdateGameMfgBeforePresent(IDXGISwapChain* swapchain, UINT flags) no
     applied = ControlledGameMfgOptions(saved.requested, *desired);
     if (state.real(sl::ViewportHandle(selected_view), applied) != sl::Result::eOk) return;
     SaveAppliedGameMfgOptions(saved, output, desired, applied);
+  }
+  if (adopted) {
+    late(swapchain, output, GameMfgPresentPhase::ACCEPTED);
   }
   // The game's Present proves which swapchain may receive options, not
   // which resources its viewport tagged. Use the saved control association
@@ -783,7 +808,8 @@ static const detour_guard::Hook PRESENT_HOOKS[] = {
 };
 }  // namespace internal
 
-inline void ConfigureGameMfg(GameMfgMultiplier control) noexcept {
+inline void ConfigureGameMfg(GameMfgMultiplier control, GameMfgPresent present = nullptr) noexcept {
+  internal::game_mfg_present.store(present, std::memory_order_release);
   internal::game_mfg_multiplier.store(control, std::memory_order_release);
 }
 

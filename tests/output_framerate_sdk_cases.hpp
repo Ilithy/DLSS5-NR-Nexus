@@ -43,7 +43,13 @@ inline void Run() {
     static uint32_t requested_game_multiplier = 4;
     requested_game_multiplier = 4;
     native_adapter::state.real = +[](const sl::ViewportHandle&, const sl::DLSSGOptions&) { return sl::Result::eOk; };
+    static bool accepted_late_present = false;
+    accepted_late_present = false;
     fg::native_options::ConfigureGameMfg(+[](IDXGISwapChain*) noexcept -> std::optional<uint32_t> {
+      return accepted_late_present ? std::optional(requested_game_multiplier) : std::nullopt;
+    }, +[](IDXGISwapChain*, const rate::OutputIdentity&, fg::native_options::GameMfgPresentPhase phase)
+        noexcept -> std::optional<uint32_t> {
+      if (phase == fg::native_options::GameMfgPresentPhase::ACCEPTED) accepted_late_present = true;
       return requested_game_multiplier;
     });
     constexpr uint32_t untagged_view = 77;
@@ -52,8 +58,18 @@ inline void Run() {
     const auto binding = rate::NativeBindingGeneration(output);
     Check(native_adapter::HookedSetOptions(sl::ViewportHandle(untagged_view), requested) == sl::Result::eOk,
           "game options arrive without a backbuffer tag");
+    constexpr uint32_t other_view = 78;
+    Check(native_adapter::HookedSetOptions(sl::ViewportHandle(other_view), requested) == sl::Result::eOk,
+          "a second active untagged viewport is admitted by the original SDK");
     native_adapter::UpdateGameMfgBeforePresent(proxy.Get(), 0);
-    Check(fg::native_options::GameMfgAppliedMultiplier(output) == 4
+    Check(!accepted_late_present && !fg::native_options::GameMfgAppliedMultiplier(output),
+          "an unidentified viewport cannot take either of two active option records");
+    auto inactive = requested;
+    inactive.mode = sl::DLSSGMode::eOff;
+    Check(native_adapter::HookedSetOptions(sl::ViewportHandle(other_view), inactive) == sl::Result::eOk,
+          "the second viewport reports Off");
+    native_adapter::UpdateGameMfgBeforePresent(proxy.Get(), 0);
+    Check(accepted_late_present && fg::native_options::GameMfgAppliedMultiplier(output) == 4
               && !rate::NativeViewportOutput(untagged_view) && rate::NativeBindingGeneration(output) == binding,
           "the game writer accepts 4x without binding an untagged viewport to NR");
     const auto initial = fg::native_options::ReadGameMfgAppliedOptions(output);
@@ -94,6 +110,7 @@ inline void Run() {
     {
       std::unique_lock lock(native_adapter::game_mfg_options.mutex);
       native_adapter::game_mfg_options.viewports.erase(untagged_view);
+      native_adapter::game_mfg_options.viewports.erase(other_view);
     }
     rate::ReleaseNativeViewport(untagged_view);
     native_adapter::state.real = original;

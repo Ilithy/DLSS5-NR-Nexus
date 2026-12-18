@@ -721,6 +721,8 @@ inline void UpdateGameMfgBeforePresent(IDXGISwapChain* swapchain, UINT flags) no
     if (entry == game_mfg_options.viewports.end()) return;
     selected_view = entry->first;
     if (!desired) {
+      const auto tagged_output = output_framerate::NativeViewportOutput(selected_view);
+      if (tagged_output && tagged_output != output) return;
       if (!matched_swapchain || entry->second.requested.mode == sl::DLSSGMode::eOff
           || (entry->second.output && entry->second.output != output)) return;
       lock.unlock();
@@ -729,6 +731,8 @@ inline void UpdateGameMfgBeforePresent(IDXGISwapChain* swapchain, UINT flags) no
           || output_framerate::NativeViewport(output) != official_view) return;
       lock.lock();
       entry = find_options();
+      const auto current_tag = output_framerate::NativeViewportOutput(selected_view);
+      if (current_tag && current_tag != output) return;
       if (entry == game_mfg_options.viewports.end() || entry->first != selected_view
           || entry->second.requested.mode == sl::DLSSGMode::eOff
           || (entry->second.output && entry->second.output != output)) return;

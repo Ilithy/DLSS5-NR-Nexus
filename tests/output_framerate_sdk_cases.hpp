@@ -68,6 +68,19 @@ inline void Run() {
     inactive.mode = sl::DLSSGMode::eOff;
     Check(native_adapter::HookedSetOptions(sl::ViewportHandle(other_view), inactive) == sl::Result::eOk,
           "the second viewport reports Off");
+    // The options cache had no output, but the actual backbuffer tag
+    // independently proved this view belongs to another chain.
+    constexpr uintptr_t other_owner = 0xAF002;
+    const uintptr_t other_buffer = reinterpret_cast<uintptr_t>(source_face->native_identity.Get());
+    rate::RegisterPresentOutput(other_owner, reinterpret_cast<uintptr_t>(device.Get()), other_owner, {&other_buffer, 1});
+    const auto tagged_other = rate::MatchPresentOutput(other_owner, other_buffer);
+    rate::BindNativeOutput(tagged_other, untagged_view);
+    Check(rate::NativeViewportOutput(untagged_view) == tagged_other, "the view belongs to the other physical chain");
+    native_adapter::UpdateGameMfgBeforePresent(proxy.Get(), 0);
+    Check(!accepted_late_present && !fg::native_options::GameMfgAppliedMultiplier(output),
+          "an untagged Present cannot change another output's proved options");
+    rate::ReleaseNativeViewport(untagged_view);
+    rate::DestroyPresentOutput(other_owner);
     native_adapter::UpdateGameMfgBeforePresent(proxy.Get(), 0);
     Check(accepted_late_present && fg::native_options::GameMfgAppliedMultiplier(output) == 4
               && !rate::NativeViewportOutput(untagged_view) && rate::NativeBindingGeneration(output) == binding,

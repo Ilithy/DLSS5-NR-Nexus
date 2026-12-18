@@ -50,6 +50,7 @@ struct Slot {
   ID3D12Resource* native_depth_plane = nullptr;
   ID3D12DescriptorHeap* color_heap = nullptr;
   bool color_inputs_prepared = false;
+  bool renderer_composition_recorded = false;
   bool pipeline_pending = false;
   bool model_preparation_pending = false;
   bool private_work_recorded = false;
@@ -503,7 +504,7 @@ inline void DispatchNativeLayers(ID3D12Device* device, ID3D12GraphicsCommandList
                                  ID3D12PipelineState* pipeline, ID3D12DescriptorHeap* heap,
                                  const std::array<ID3D12Resource*, 5>& sources,
                                  const std::array<ID3D12Resource*, 2>& outputs, DXGI_FORMAT format,
-                                 uint32_t width, uint32_t height, const native_renderer::Snapshot* renderer = nullptr) {
+                                 uint32_t width, uint32_t height, const native_hdr_pair::Profile* renderer = nullptr) {
   constexpr auto kRead = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
   const auto cpu = heap->GetCPUDescriptorHandleForHeapStart();
   const auto stride = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -548,8 +549,8 @@ inline void DispatchNativeLayers(ID3D12Device* device, ID3D12GraphicsCommandList
                          renderer == nullptr ? max_code : 0u};
   list->SetComputeRoot32BitConstants(2, 4, size, 0);
   if (renderer != nullptr) {
-    static_assert(sizeof(renderer->profile) == 4 * sizeof(float));
-    list->SetComputeRoot32BitConstants(2, 4, &renderer->profile, 4);
+    static_assert(sizeof(*renderer) == 4 * sizeof(float));
+    list->SetComputeRoot32BitConstants(2, 4, renderer, 4);
   }
   list->Dispatch((width + 15) / 16, (height + 15) / 16, 1);
   for (auto* resource : outputs) {
@@ -636,7 +637,7 @@ inline void RecordNativeColorInputs(Stream* stream, Slot* slot, ID3D12GraphicsCo
   }
   DispatchNativeLayers(stream->device, list, renderer ? stream->renderer_pipeline : stream->color_pipeline,
       slot->color_heap, sources, outputs, renderer ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R16G16B16A16_UNORM,
-      input.color_width, input.color_height, renderer);
+      input.color_width, input.color_height, renderer ? &renderer->profile : nullptr);
   if (renderer != nullptr) {
     Transition(list, input.hudless, kRead, input.hudless_state);
     Transition(list, input.backbuffer, kRead, input.backbuffer_state);
@@ -757,6 +758,7 @@ inline fg::Result Record(Stream* stream, Slot* slot, ID3D12GraphicsCommandList* 
   slot->look_deliveries = {};
   slot->adaptive_recording = {};
   slot->color_inputs_prepared = false;
+  slot->renderer_composition_recorded = false;
   slot->pipeline_pending = false;
   slot->model_preparation_pending = false;
   slot->private_work_recorded = false;
@@ -1652,6 +1654,7 @@ inline fg::Result Record(Stream* stream, Slot* slot, ID3D12GraphicsCommandList* 
     if (i == 1 && renderer_ready && recording.model_recorded && recording.group_complete && recording.model_pass_mask == 3u
         && recording.model_evaluate_mask == 3u && renderer->current.load(std::memory_order_acquire)) {
       RecordNativeColorInputs(stream, slot, list, input, renderer);
+      slot->renderer_composition_recorded = true;
       composed_roles |= 1u;
       break;
     }
@@ -3844,6 +3847,7 @@ inline ID3D12Resource* RunNativePreFg(ID3D12GraphicsCommandList* list,
     display_recording.preserve_current = true;
     return nullptr;
   }
+  std::shared_ptr<native_renderer::Snapshot> renderer_hud;
   if (index > 1 || repeated_frame) {
     if (stream.native_input_observation == fg_service::NativeInputObservation::OVERWRITTEN) {
       diagnostic.reason = "synchronous_mfg_inputs_overwritten";
@@ -4129,6 +4133,12 @@ inline ID3D12Resource* RunNativePreFg(ID3D12GraphicsCommandList* list,
       display_recording.result = result;
       return nullptr;
     }
+    if (bindings && slot->renderer_composition_recorded && renderer_source
+        && independent_fg_startup_engine.load(std::memory_order_acquire) == kDlssMfgEngine
+        && dlss_mfg_startup.load(std::memory_order_acquire).model == 1
+        && fg::input::route.Selected() == fg::input::Source::DLSS_G) {
+      renderer_hud = std::move(renderer_source);
+    }
     // MFG lists share this application image read-only. Save raw B once so
     // their recordings cannot overwrite a snapshot used by another queue.
     fg_service::CopyColor(list, slot->original_backbuffer, input_state, backbuffer, input_state,
@@ -4192,6 +4202,7 @@ inline ID3D12Resource* RunNativePreFg(ID3D12GraphicsCommandList* list,
     if (bindings == nullptr) bindings = &stream.native_legacy_bindings;
     *bindings = {};
     bindings->backbuffer = backbuffer;
+    bindings->renderer_hud = std::move(renderer_hud);
     bindings->original_backbuffer = stream.cached->original_backbuffer;
     bindings->backbuffer_region = backbuffer_region;
     bindings->list = list;

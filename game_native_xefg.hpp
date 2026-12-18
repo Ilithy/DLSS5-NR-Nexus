@@ -55,7 +55,9 @@ inline bool Prepare(const std::filesystem::path& source_fg, const std::filesyste
 struct Slot {
   recording::Source input;
   std::shared_ptr<submission::RecordingStatus> capture;
-  std::array<ComPtr<ID3D12Resource>, 6> owned;
+  std::array<ComPtr<ID3D12Resource>, 7> owned;
+  std::optional<native_hdr_pair::Profile> renderer_profile;
+  std::array<ComPtr<ID3D12DescriptorHeap>, 5> renderer_heaps;
   bool alpha_plane = false;
   bool hud = false;
 };
@@ -68,6 +70,7 @@ struct Session {
   ComPtr<ID3D12Resource> flags;
   std::array<ComPtr<ID3D12Resource>, 5> generated;
   ComPtr<ID3D12Resource> regional_composite;
+  ComPtr<ID3D12PipelineState> renderer_pipeline;
   std::vector<std::unique_ptr<Slot>> slots;
   size_t source_capacity = 3;
   Slot* current = nullptr;
@@ -578,8 +581,27 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
     }
     const auto hudless_window = (hud ? ColourRegion(parameters,game_hudless->GetDesc(),base_desc,*base_window,hudless_fields)
                                      : base_window);
-    const auto alpha_window = (hud && alpha ? ColourRegion(parameters,alpha->GetDesc(),base_desc,*base_window,
-                                                           alpha_plane ? alpha_fields : ui_fields) : std::nullopt);
+    // NR may already have proved and consumed the game's renderer UI layer.
+    // This exact snapshot does not depend on an optional NGX UI parameter.
+    const auto* renderer = (hud && !alpha && !regional ? prepared.renderer_hud.get() : nullptr);
+    if (renderer != nullptr) {
+      const auto scene = renderer->scene->GetDesc();
+      const auto ui = renderer->ui->GetDesc();
+      if (dst_desc.Format != DXGI_FORMAT_R10G10B10A2_UNORM
+          || (dst_desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) == 0
+          || !prepared.original_backbuffer || !prepared.inputs[0].original
+          || scene.Width != base_desc.Width || scene.Height != base_desc.Height
+          || ui.Width != base_desc.Width || ui.Height != base_desc.Height) return reject("renderer HUD layout");
+      if (!s.renderer_pipeline
+          && (!EnsureCodecRootSignature(s.device.Get())
+              || !CreateCodecPipelineState(s.device.Get(), __present_renderer_recompose,
+                  s.renderer_pipeline.GetAddressOf(), L"" NR_NEXUS_NAME " XeSS renderer HUD",
+                  "XeSS renderer HUD", codec_pipeline.root_signature, true))) return reject("renderer HUD pipeline");
+      alpha = renderer->ui.Get();
+    }
+    const auto alpha_window = (renderer != nullptr ? std::optional(FullRegion(alpha->GetDesc()))
+        : hud && alpha ? ColourRegion(parameters,alpha->GetDesc(),base_desc,*base_window,
+                                      alpha_plane ? alpha_fields : ui_fields) : std::nullopt);
     if (hud && (!alpha_window || !hudless_window || !compatible(game_hudless->GetDesc())
         || (!regional && (*alpha_window != FullRegion(alpha->GetDesc())
                          || *hudless_window != FullRegion(game_hudless->GetDesc()))))) {
@@ -665,7 +687,8 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
     // All caller colour windows address subresource zero. Disjoint rectangles
     // still cannot serve as both a shader-read snapshot and a UAV destination.
     const std::array inputs{motion, depth, hud ? clean : nullptr, hud ? alpha : nullptr,
-                            hud ? original_base : nullptr, hud ? original_clean : nullptr};
+                            hud ? original_base : nullptr, hud ? original_clean : nullptr,
+                            renderer ? renderer->scene.Get() : nullptr};
     if (SnapshotAliasesCallerOutput(inputs, output_identity, real_identity != base_identity ? real_identity : nullptr)) {
       return reject("caller snapshot aliases writable colour");
     }
@@ -694,6 +717,14 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
     }
     if (!next) return reject("all source recordings still retained");
     auto& target = *next;
+    target.renderer_profile = std::nullopt;
+    if (renderer != nullptr) {
+      for (uint32_t index = 0; index < count; ++index) {
+        if (!EnsureNativeLayerHeap(s.device.Get(), target.renderer_heaps[index].GetAddressOf())) {
+          return reject("renderer HUD descriptors");
+        }
+      }
+    }
 #if defined(NR_NEXUS_DEV_CONTROL)
     timing.slot=timing.Now();
 #endif
@@ -726,6 +757,10 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
           || !snapshot(alpha,producer_state,4,false,regional ? std::addressof(*alpha_window) : nullptr)
           || !snapshot(original_clean,original_clean_state,5,false,
                        regional ? std::addressof(*original_clean_window) : nullptr)) return reject("HUD snapshots");
+      if (renderer != nullptr) {
+        if (!snapshot(renderer->scene.Get(),native_renderer::kSnapshotState,6)) return reject("renderer scene snapshot");
+        target.renderer_profile = renderer->profile;
+      }
     }
 #if defined(NR_NEXUS_DEV_CONTROL)
     timing.hud=timing.Now();
@@ -852,7 +887,18 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
   timing.model=timing.Now();
   gpu.Mark(2);
 #endif
-  if (current.hud) {
+  if (current.renderer_profile) {
+    const std::array sources{current.owned[3].Get(), current.owned[5].Get(), generated,
+                             current.owned[6].Get(), current.owned[4].Get()};
+    const std::array<ID3D12Resource*, 2> targets{output, nullptr};
+    Transition(list, generated, output_state, read);
+    Transition(list, output, output_state, read);
+    DispatchNativeLayers(s.device.Get(), list, s.renderer_pipeline.Get(), current.renderer_heaps[phase-1].Get(),
+        sources, targets, dst_desc.Format, compact.width, compact.height, &*current.renderer_profile);
+    Transition(list, output, read, output_state);
+    Transition(list, generated, read, output_state);
+    ++s.direct_composites;
+  } else if (current.hud) {
     const NativeFgUiWindow layer{current.owned[4].Get(),compact,current.alpha_plane};
     bool composited_in_place = false;
     const bool copy_composite = regional;

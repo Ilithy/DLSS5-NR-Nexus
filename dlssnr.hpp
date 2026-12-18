@@ -23279,8 +23279,12 @@ inline bool NativeEvaluateCanOwnPresent(const output_framerate::OutputIdentity& 
   return output ? output_framerate::NativeMode(output) != 0u : !native_fg_public_off.load(std::memory_order_acquire);
 }
 
+// The renderer's state depends on the later command-list tracking hooks.
+namespace native_renderer { struct Snapshot; }
+
 // Native pre-FG bindings retain the original inputs until the SDK evaluate returns.
 struct NativePreFgBindings {
+  std::shared_ptr<native_renderer::Snapshot> renderer_hud;
   struct ColorBinding {
     Microsoft::WRL::ComPtr<ID3D12Resource> original;
     Microsoft::WRL::ComPtr<ID3D12Resource> replacement;

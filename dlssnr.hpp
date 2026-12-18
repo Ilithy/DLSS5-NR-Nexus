@@ -37489,18 +37489,23 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
       }
       draw_target_limit(kSetIndependentXeFGTargetLimit, dynamic != nullptr ? dynamic->external_output : 0u,
                         intel && intel->driver_limit_configured);
+      const bool confirms_groups = intel && intel->live_rate;
+      const auto legacy_delivered = (dynamic == nullptr ? 0u : (dynamic->BaseOnly() ? 1u : dynamic->applied));
+      const auto delivered = (confirms_groups ? intel->delivered_multiplier : legacy_delivered);
       ImGui::TextWrapped("%s: %s", ui::Tr("This window"),
-          dynamic == nullptr ? ui::Tr("Unconfirmed") : dynamic->BaseOnly()
-              ? ui::Tr("Base frames only") : multiplier_label(dynamic->applied));
-      if (dynamic == nullptr || (dynamic->applied == 0 && !dynamic_pacing_unavailable)) {
+          delivered == 1 ? ui::Tr("Base frames only") : multiplier_label(delivered));
+      const auto confirmed = (delivered >= 2 ? delivered : 0u);
+      const bool confirming = dynamic != nullptr && !dynamic_pacing_unavailable
+          && (confirmed == 0 || (confirms_groups && confirmed != dynamic->desired));
+      if (dynamic == nullptr || confirming) {
         ImGui::TextWrapped("%s", ui::Tr(dynamic != nullptr
             && dynamic->delivery == temporal_backend::standalone_xefg::DynamicDelivery::UNAVAILABLE
             ? "The selected multiplier could not be applied." : "Pending confirmation"));
       }
       if (dynamic != nullptr) {
-        if (dynamic->applied != dynamic->desired) {
+        if (confirmed != dynamic->desired) {
           ImGui::TextWrapped("%s: %s", ui::Tr("Requested"), multiplier_label(dynamic->desired));
-          if (dynamic->last_confirmed >= 2) {
+          if (!confirms_groups && dynamic->last_confirmed >= 2) {
             ImGui::TextWrapped("%s: %s", ui::Tr("Last confirmed multiplier"), multiplier_label(dynamic->last_confirmed));
           }
         }

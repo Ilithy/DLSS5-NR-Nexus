@@ -84,6 +84,7 @@ struct MonitorCadence {
   } vfg;
   struct XeFGSample {
     bool dynamic = false;
+    bool confirms_groups = false;
     uint32_t multiplier = 0;
     bool base_only = false;
     bool streamline_hosted = false;
@@ -647,9 +648,11 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
             const bool dynamic_xefg = fg_requested && cadence.independent_xefg && !dlss_mfg
                 && independent_xefg_dynamic.load(std::memory_order_relaxed) != 0;
             const auto& facts = stream->second.temporal_xefg_ui;
+            const bool confirms_groups = cadence.independent_xefg && !dlss_mfg && facts && facts->live_rate;
             cadence.xefg = {.dynamic = dynamic_xefg,
-                .multiplier = dynamic_xefg && facts ? facts->dynamic.applied : 0u,
-                .base_only = dynamic_xefg && facts && facts->dynamic.BaseOnly(),
+                .confirms_groups = confirms_groups,
+                .multiplier = confirms_groups ? facts->delivered_multiplier : (dynamic_xefg && facts ? facts->dynamic.applied : 0u),
+                .base_only = confirms_groups ? facts->delivered_multiplier == 1 : (dynamic_xefg && facts && facts->dynamic.BaseOnly()),
                 .streamline_hosted = dlss_mfg || (cadence.independent_xefg && facts && facts->streamline_hosted)};
             if (need_monitor && fg_requested && cadence.independent_xefg && cadence.independent_frontend != 0) {
               const auto actual_owner = (dlss_mfg && actual.dlss && actual.dlss->model == 0
@@ -672,7 +675,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
       }
       // A busy runtime is not a transfer of ownership. The frontend publication
       // independently expires its measurement; retain the selected identity only.
-      if ((cadence.independent_vfg || cadence.xefg.dynamic) && !fg_requested) {
+      if ((cadence.independent_vfg || cadence.xefg.dynamic || cadence.xefg.confirms_groups) && !fg_requested) {
         cadence.ClearIndependentOutput();
       }
       if (cadence.independent_frontend != 0 && cadence.independent_rates.output == output) {
@@ -685,7 +688,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
           if (vfg_confirmed()) {
             output_rates.vfg_applied_multiplier = cadence.vfg.multiplier;
           }
-        } else if (cadence.xefg.dynamic) {
+        } else if (cadence.xefg.dynamic || cadence.xefg.confirms_groups) {
           output_rates.accepted_multiplier = 0.;
           if (cadence.xefg.multiplier >= 2) {
             output_rates.xefg_applied_multiplier = cadence.xefg.multiplier;

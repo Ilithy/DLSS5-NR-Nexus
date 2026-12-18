@@ -3566,8 +3566,34 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                 && !runtime::monitor_snapshot.monitor.output_rates.xefg_base_only
                 && runtime::monitor_snapshot.monitor.fg_pacing_owner == backend::PacingOwner::STREAMLINE,
             "F11 accepts an Auto SL group with one actual Nexus physical call");
+      const auto set_live_group = [&](bool enabled, uint32_t delivered) {
+        {
+          renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+          auto& observed = *runtime::present_streams.at(owner_key).temporal_xefg_ui;
+          observed.live_rate = enabled;
+          observed.delivered_multiplier = delivered;
+        }
+        std::this_thread::sleep_for(std::chrono::nanoseconds(runtime::kIndependentHeadlineRefreshNs));
+        settle();
+      };
+      set_dynamic_receipt({.intent = 7, .source_epoch = 1, .source_sequence = 11, .desired = 6,
+          .applied = 6, .last_confirmed = 6, .multiplier_seen = 6, .accepted_mask = 3,
+          .delivery = backend::standalone_xefg::DynamicDelivery::CONFIRMED,
+          .first_owner = backend::PacingOwner::NEXUS});
+      set_live_group(true, 0);
+      check(runtime::monitor_snapshot.monitor.summary.fg == ui::Tr("Pending confirmation")
+                && runtime::monitor_snapshot.monitor.fg_pacing_owner == backend::PacingOwner::UNCONFIRMED,
+            "Auto can learn from B and I1 but F11 waits for all five generated phases before displaying 6x");
+      set_live_group(true, 6);
+      check(runtime::monitor_snapshot.monitor.summary.fg == "6x",
+            "F11 displays a complete 6x group rather than a rolling average");
+      runtime::independent_xefg_dynamic.store(0);
+      set_live_group(true, 1);
+      check(runtime::monitor_snapshot.monitor.summary.fg == ui::Tr("Base frames only"),
+            "fixed XeFG uses the same group receipt and labels transition bases explicitly");
       runtime::independent_xefg_dynamic.store(saved_dynamic_xefg);
       set_dynamic_receipt({});
+      set_live_group(false, 0);
       settle();
       check(runtime::monitor_snapshot.monitor.summary.fg == "4x",
             "returning to fixed XeFG restores its normal observed multiplier readout");

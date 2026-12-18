@@ -286,8 +286,11 @@ class VulkanMfg {
     // acquisition or present on the private ICD metadata surface.
     auto& slot = slots_[selected];
     constexpr VkPipelineStageFlags stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    constexpr uint64_t binary_value = 0;
     const VkD3D12FenceSubmitInfoKHR values{.sType = VK_STRUCTURE_TYPE_D3D12_FENCE_SUBMIT_INFO_KHR,
-        .waitSemaphoreValuesCount = 1, .pWaitSemaphoreValues = &oldest};
+        .waitSemaphoreValuesCount = 1, .pWaitSemaphoreValues = &oldest,
+        .signalSemaphoreValuesCount = semaphore ? 1u : 0u,
+        .pSignalSemaphoreValues = semaphore ? &binary_value : nullptr};
     if (shared_retired_) {
       const VkCommandBufferBeginInfo begin{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
           .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
@@ -361,7 +364,9 @@ class VulkanMfg {
     list->ResourceBarrier(1, &to_copy);
     if (FAILED(list->Close())) return VK_ERROR_DEVICE_LOST;
     const std::vector<VkPipelineStageFlags> stages(request.waitSemaphoreCount, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+    const std::vector<uint64_t> binary_wait_values(request.waitSemaphoreCount, 0);
     const VkD3D12FenceSubmitInfoKHR values{.sType = VK_STRUCTURE_TYPE_D3D12_FENCE_SUBMIT_INFO_KHR,
+        .waitSemaphoreValuesCount = request.waitSemaphoreCount, .pWaitSemaphoreValues = binary_wait_values.data(),
         .signalSemaphoreValuesCount = 1, .pSignalSemaphoreValues = &value};
     const VkSubmitInfo transfer{.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .pNext = &values,
         .waitSemaphoreCount = request.waitSemaphoreCount, .pWaitSemaphores = request.pWaitSemaphores,

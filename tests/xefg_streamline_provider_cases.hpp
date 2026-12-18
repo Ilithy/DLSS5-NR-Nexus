@@ -272,6 +272,42 @@ void Run(const Check& check, bool hardware, bool debug_layer) {
     provider.End(0);
     check(Provider::OnRelease(handle), "release native DLSS-G after a rejected evaluation");
     provider.Close();
+    if (hardware) {
+      // Use two distinct device faces and emulate the verified identity
+      // callback's result for an aliased face without sending foreign GPU work.
+      d3d12_test::Gpu alternate;
+      static IUnknown* verified_alias = nullptr;
+      static IUnknown* canonical_device = nullptr;
+      verified_alias = alternate.device.Get();
+      canonical_device = gpu.device.Get();
+      check(verified_alias != canonical_device, "device identity fixture has distinct interface addresses");
+      const auto identity = +[](IUnknown* device) noexcept -> const void* {
+        return device == verified_alias ? canonical_device : device;
+      };
+      d3d12_test::Check(provider.Initialize(gpu.device.Get(), identity, true), "initialize canonical native provider");
+      ++batch.sequence;
+      auto* alias_list = alternate.list.Get();
+      d3d12_test::Check(provider.Begin(batch) && Provider::OnCreate(alias_list, fg, NVSDK_NGX_Result_Success, handle),
+                        "bind a recording whose wrapper resolves to the same device");
+      bool alias_called = false;
+      const auto alias_result = Provider::TryEvaluate(alias_list, handle, &parameters, -1, [&] {
+        alias_called = true;
+        return NVSDK_NGX_Result_Success;
+      });
+      check(alias_called && alias_result == NVSDK_NGX_Result_Success, "native Evaluate accepts the same canonical device as Create");
+      verified_alias = nullptr;
+      bool foreign_called = false;
+      const auto foreign_result = Provider::TryEvaluate(alias_list, handle, &parameters, -1, [&] {
+        foreign_called = true;
+        return NVSDK_NGX_Result_Success;
+      });
+      check(!foreign_called && foreign_result == NVSDK_NGX_Result_FAIL_InvalidParameter,
+            "native Evaluate rejects an unassociated recording device before entering NGX");
+      provider.End(0);
+      check(Provider::OnRelease(handle), "retire canonical native provider binding");
+      provider.Close();
+      canonical_device = nullptr;
+    }
     if (info) {
       const auto messages = info->GetNumStoredMessages();
       for (UINT64 i = 0; i < messages; ++i) {

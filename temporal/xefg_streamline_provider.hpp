@@ -193,10 +193,7 @@ class Provider {
     // execute on other threads. A late result belongs only to its original batch.
     std::optional<NVSDK_NGX_Result> native;
     if (provider.native_inference_) {
-      Microsoft::WRL::ComPtr<ID3D12Device> face;
-      if (list == nullptr || FAILED(list->GetDevice(IID_PPV_ARGS(&face))) || face.Get() != provider.device_.Get()) {
-        return NVSDK_NGX_Result_FAIL_InvalidParameter;
-      }
+      if (!provider.SameDevice(list)) return NVSDK_NGX_Result_FAIL_InvalidParameter;
       const auto sequence = provider.batch_.sequence;
       lock.unlock();
       native = evaluate();

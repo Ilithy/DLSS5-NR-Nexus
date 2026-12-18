@@ -4951,19 +4951,34 @@ inline std::optional<NVSDK_NGX_Result> TryNativeGameXeFG(ID3D12GraphicsCommandLi
     if (bound && !output_framerate::NativeSwapchain(bound)) bound = {};
     if (!output && bound) output = bound;
     if (!output) output = fg::native_options::UniqueControlledGameMfgOutput(device);
-    if (output && (output.device != device || (bound && bound != output))) output = {};
+    if (output && (output.device != device || (bound && bound != output))) return decline();
     if (output) feature->second.output = output;
   }
-  if (!output) {
-    native_game_xefg::ExplainAdmission("unbound game DLSS-G feature and backbuffer");
-    return decline();
+  if (phase == 1 && (!IndependentFgEnabledForEngine(kDlssMfgEngine)
+      || fg::input::route.Selected() != fg::input::Source::DLSS_G || fg::xefg::OwnsStream())) return decline();
+  if (!InstallCommandListStateHooks(list)) return decline();
+  if (!native_game_xefg::active) {
+    std::filesystem::path assets;
+    {
+      std::shared_lock lock(temporal_backend::client::modules.mutex);
+      if (const auto& companion = temporal_backend::client::modules.current) {
+        assets = companion->assets;
+      }
+    }
+    if (assets.empty() || !fg::PinRuntimeCallback()) return decline();
+    const auto request = dlss_mfg_startup.load(std::memory_order_acquire).multiplier;
+    const auto tensor_asset = standalone_xefg_tensor_core.load(std::memory_order_relaxed)
+        ? assets / L"xefg_cuda_layers.fatbin" : std::filesystem::path{};
+    if (!native_game_xefg::Prepare(assets / L"libxess_fg.dll", assets / L"libxell.dll", tensor_asset, request - 1)) {
+      return decline();
+    }
   }
-  const auto applied = fg::native_options::ReadGameMfgAppliedOptions(output);
-  if (!applied || applied->multiplier < 2 || !InstallCommandListStateHooks(list)) {
-    native_game_xefg::ExplainAdmission("original game options did not authorize generation or list tracking is unavailable");
-    return decline();
-  }
-  const auto evaluated = native_game_xefg::Evaluate(list,handle,parameters,prepared,source_identity,output,applied->history_epoch);
+  // The application's NGX call supplies its own command list and output
+  // textures. A physical output registration improves attribution and
+  // retirement, but does not authorize writing those caller-owned textures.
+  const auto applied = output ? fg::native_options::ReadGameMfgAppliedOptions(output) : std::nullopt;
+  const auto evaluated = native_game_xefg::Evaluate(list,handle,parameters,prepared,source_identity,output,
+      applied ? applied->history_epoch : 0);
   if (!evaluated) return decline();
   return evaluated;
 }

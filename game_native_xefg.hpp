@@ -397,7 +397,7 @@ struct ScopedPhaseCpuTiming {
 inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Handle* handle,
     const NVSDK_NGX_Parameter* parameters, const NativePreFgBindings& prepared,
     const void* source_identity, const output_framerate::OutputIdentity& owner, uint64_t history_epoch) {
-  if (!active || !owner || !list || !handle || !parameters) return {};
+  if (!active || !list || !handle || !parameters) return {};
   auto found = sessions.find(handle);
   uint32_t count = 1, phase = 1;
   GetUIntIfPresent(parameters, NVSDK_NGX_DLSSG_Parameter_MultiFrameCount, &count);
@@ -448,7 +448,7 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
   ComPtr<ID3D12Device> caller_device;
   if (FAILED(list->GetDevice(IID_PPV_ARGS(&caller_device)))
       || renodx::utils::directx::NativeIdentity(s.device.Get()) != renodx::utils::directx::NativeIdentity(caller_device.Get())
-      || owner.device != reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(caller_device.Get()))) {
+      || (owner && owner.device != reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(caller_device.Get())))) {
     ExplainAdmission("NGX command list device does not own the admitted game output");
     if (phase == 1) { s.bypass = true; s.paired = false; return {}; }
     return failed();

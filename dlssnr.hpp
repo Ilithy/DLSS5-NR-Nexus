@@ -36994,6 +36994,8 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   temporal_backend::VfgPacingDxgi vfg_pacing;
   const auto output = MatchRuntimeOutput(runtime);
   const auto* display_device = runtime != nullptr ? runtime->get_device() : nullptr;
+  bool vk_xefg_live_rate = false;
+  uint32_t vk_xefg_submitted_rate = 0;
   const bool vulkan_output = display_device != nullptr && display_device->get_api() == reshade::api::device_api::vulkan;
   if (vulkan_output && runtime->get_back_buffer_count() != 0) {
     const auto observation = vk::ReadPresentOutputReceipt(
@@ -37009,6 +37011,8 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
       actual.generated_submitted = observation.generated_submitted;
       if (observation.mfg) {
         actual.dlss = dlss_mfg_startup.load(std::memory_order_acquire);
+        vk_xefg_live_rate = observation.mfg_xefg_live_rate;
+        vk_xefg_submitted_rate = observation.mfg_xefg_submitted_rate;
         if (observation.generated_submitted) {
           actual.first_color_read_submitted = actual.generation_scheduled = true;
           actual.consumed_input = fg::input::Source::NEXUS;
@@ -37274,9 +37278,9 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   };
   constexpr char kMultiplierLabel[] = "FG multiplier";
   constexpr const char* kMultipliers[] = {"2x", "3x", "4x", "5x", "6x", "7x", "8x"};
-  const bool private_xefg_live = !vulkan_output && actual.owner == panel::Owner::NEXUS_DLSS_MFG
+  const bool private_xefg_live = actual.owner == panel::Owner::NEXUS_DLSS_MFG
       && !actual.dlss_native_xefg && actual.dlss && actual.dlss->model == 1
-      && intel && intel->streamline_hosted;
+      && (vk_xefg_live_rate || (intel && intel->streamline_hosted));
   if (dlss_controls && mfg_modes) {
     constexpr uint32_t kValues[]{2, 3, 4, 5, 6};
     constexpr const char* kRestart = "The change takes effect after restarting the game.";
@@ -37694,15 +37698,16 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     const auto& installed = *actual.dlss;
     const bool used = actual.first_color_read_submitted && actual.generation_scheduled && actual.consumed_input
         && (installed.model == 0 || vulkan_output || (intel && intel->pacing_owner == temporal_backend::PacingOwner::STREAMLINE));
-    const auto submitted = (private_xefg_live && intel->streamline_submitted_multiplier != 0
-        ? std::optional(intel->streamline_submitted_multiplier) : std::nullopt);
+    const auto submitted_rate = (vk_xefg_live_rate ? vk_xefg_submitted_rate
+        : (intel ? intel->streamline_submitted_multiplier : 0u));
+    const auto submitted = (private_xefg_live && submitted_rate != 0 ? std::optional(submitted_rate) : std::nullopt);
     ui::RowLabel("NVIDIA DLSS MFG model");
     if (used && (!private_xefg_live || submitted)) {
       ImGui::TextWrapped("%s · %ux · Streamline", panel::kDlssMfgModels.at(installed.model),
                          submitted.value_or(installed.multiplier));
     }
     const auto requested = dlss_mfg_multiplier.load();
-    const bool private_refused = private_xefg_live
+    const bool private_refused = private_xefg_live && intel
         && intel->settings.requested.interpolations + 1 == requested
         && intel->settings.interpolation_state == temporal_backend::standalone_xefg::SettingState::SDK_REJECTED;
     if (private_refused) {

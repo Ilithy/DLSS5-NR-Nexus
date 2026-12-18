@@ -87,7 +87,27 @@ class Session : public standalone_xefg_output::PresentationProxy {
   explicit Session(bool ordered_snapshot_queue = false) noexcept : ordered_snapshot_queue_(ordered_snapshot_queue) {}
   bool UsesOrderedSnapshotQueue() const noexcept { return ordered_snapshot_queue_; }
   bool Unavailable() const noexcept { return unavailable_.load(std::memory_order_acquire); }
-  void EnableLiveMultiplier(bool allowed) noexcept {
+  struct OutputEvidence {
+    uint64_t Generated() const noexcept { return submitted_.load(std::memory_order_relaxed) >> 4; }
+    uint32_t Multiplier() const noexcept { return static_cast<uint32_t>(submitted_.load(std::memory_order_relaxed) & 15u); }
+
+    void Confirm(uint32_t multiplier) noexcept {
+      auto old = submitted_.load(std::memory_order_relaxed);
+      // A Vulkan window retains the same evidence across physical writer
+      // handoff; counting the confirmed group does not sample its request.
+      do {
+        const auto total = (old >> 4) + multiplier - 1;
+        if (submitted_.compare_exchange_weak(old, (total << 4) | multiplier,
+                                            std::memory_order_relaxed)) break;
+      } while (true);
+    }
+
+   private:
+    std::atomic_uint64_t submitted_{0};
+  };
+
+  void EnableLiveMultiplier(bool allowed, std::shared_ptr<OutputEvidence> evidence = {}) noexcept {
+    output_evidence_ = std::move(evidence);
     live_multiplier_.store(allowed, std::memory_order_relaxed);
     rejected_interpolations_.store(0, std::memory_order_relaxed);
   }
@@ -141,6 +161,9 @@ class Session : public standalone_xefg_output::PresentationProxy {
         && recorded.feature_bound && !recorded.incomplete
         && recorded.rejected == 0 && recorded.disabled == 0 && recorded.evaluations != 0
         && recorded.recorded_mask == ((1u << batch.interpolations) - 1u);
+    if (submission->interpolated && output_evidence_ != nullptr) {
+      output_evidence_->Confirm(receipt.presented);
+    }
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (xefg_stage_timing::Enabled()) {
       TraceLoggingWrite(xefg_stage_timing::Provider(), "StandaloneXeFGStreamline", TraceLoggingLevel(5),
@@ -203,6 +226,8 @@ class Session : public standalone_xefg_output::PresentationProxy {
   std::atomic_bool unavailable_{false};
   std::atomic_bool live_multiplier_{false};
   std::atomic_uint32_t rejected_interpolations_{0};
+  // Installed before starting a physical writer; preserved across its runtime rate changes.
+  std::shared_ptr<OutputEvidence> output_evidence_;
 };
 
 }  // namespace renodx::addons::dlss5::temporal_backend::standalone_xefg::streamline

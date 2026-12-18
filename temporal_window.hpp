@@ -3815,7 +3815,8 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
     StandaloneXeFGHandoff handoff, bool dlss_mfg,
     temporal_backend::standalone_xefg_output::BridgeCopyOrder* dx11_copy_order = nullptr,
     temporal_backend::standalone_xefg_present::ResolveInputs resolve = &ResolveStandaloneXeFGInputs,
-    bool native_render_queue = false, bool live_multiplier = false) noexcept {
+    bool native_render_queue = false, bool live_multiplier = false,
+    std::shared_ptr<temporal_backend::standalone_xefg::streamline::Session::OutputEvidence> output_evidence = {}) noexcept {
   using namespace temporal_backend;
   const bool managed_handoff = handoff == StandaloneXeFGHandoff::DX11 || handoff == StandaloneXeFGHandoff::DX12;
   const bool dx11 = handoff == StandaloneXeFGHandoff::DX11 || handoff == StandaloneXeFGHandoff::DX11_LEGACY;
@@ -3980,7 +3981,9 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
     if (options.streamline_presentation && managed_handoff && bind_application_latency != nullptr) {
       options.streamline_session = NexusStreamlineSession::Acquire(frame_generation_path.parent_path() / L"streamline",
           window->queue, false, dlss_mfg && !dx11, dlss_mfg);
-      if (options.streamline_session != nullptr) options.streamline_session->EnableLiveMultiplier(live_multiplier);
+      if (options.streamline_session != nullptr) {
+        options.streamline_session->EnableLiveMultiplier(live_multiplier, std::move(output_evidence));
+      }
     }
     // Window vtables live in the companion; these concrete calls are owned
     // by this add-on and must remain valid while the application has a window.

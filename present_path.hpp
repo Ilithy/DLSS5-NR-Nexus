@@ -4922,13 +4922,25 @@ inline std::optional<NVSDK_NGX_Result> TryNativeGameXeFG(ID3D12GraphicsCommandLi
       return {};
     }
   }
+  const auto decline = [&]() -> std::optional<NVSDK_NGX_Result> {
+    if (phase == 1) {
+      // Once the game takes this source, a cancelled older tail can neither
+      // claim this source's later phases nor seed a subsequent XeSS pair.
+      if (const auto previous = native_game_xefg::sessions.find(handle);
+          previous != native_game_xefg::sessions.end()) {
+        previous->second->bypass = true;
+        previous->second->paired = false;
+      }
+    }
+    return {};
+  };
   auto output = owner;
   // Streamline can pass an internal alias of the physical backbuffer to NGX.
   // Its current physical Present is stronger evidence than resource shape.
   const auto presenting = fg::native_options::ActivePresentOutput();
   if (presenting && output && output != presenting) {
     native_game_xefg::ExplainAdmission("conflicting feature and Streamline Present outputs");
-    return {};
+    return decline();
   }
   if (!output) output = presenting;
   if (!output) output = output_framerate::NativeFeatureOutput(reinterpret_cast<uintptr_t>(handle));
@@ -4944,14 +4956,16 @@ inline std::optional<NVSDK_NGX_Result> TryNativeGameXeFG(ID3D12GraphicsCommandLi
   }
   if (!output) {
     native_game_xefg::ExplainAdmission("unbound game DLSS-G feature and backbuffer");
-    return {};
+    return decline();
   }
   const auto applied = fg::native_options::ReadGameMfgAppliedOptions(output);
   if (!applied || applied->multiplier < 2 || !InstallCommandListStateHooks(list)) {
     native_game_xefg::ExplainAdmission("original game options did not authorize generation or list tracking is unavailable");
-    return {};
+    return decline();
   }
-  return native_game_xefg::Evaluate(list,handle,parameters,prepared,source_identity,output,applied->history_epoch);
+  const auto evaluated = native_game_xefg::Evaluate(list,handle,parameters,prepared,source_identity,output,applied->history_epoch);
+  if (!evaluated) return decline();
+  return evaluated;
 }
 
 // Transfer the final base edit while the unmodified B is still available.

@@ -86,6 +86,39 @@ inline int Run() {
       Check(SnapshotAliasesCallerOutput(snapshots, h_id, real_id), "HUD and interpolation cannot share one subresource");
       Check(SnapshotAliasesCallerOutput(snapshots, i_id, h_id), "HUD and writable real cannot share one subresource");
     }
+    {
+      using namespace native::native_game_xefg;
+      const auto* interrupted = reinterpret_cast<const NVSDK_NGX_Handle*>(uintptr_t{0xF079});
+      const renodx::addons::dlss5::output_framerate::OutputIdentity prior_output{.swapchain=1,.device=reinterpret_cast<uintptr_t>(
+          renodx::utils::directx::NativeIdentity(gpu.device.Get())),.generation=3};
+      // The first I of an earlier three-I frame was recorded by XeSS. Its
+      // remaining callbacks were cancelled when the game changed options.
+      auto earlier = std::make_unique<Session>();
+      earlier->device = gpu.device;
+      earlier->expected = 2;
+      earlier->total = 3;
+      earlier->paired = false;
+      earlier->group_output = prior_output;
+      sessions.emplace(interrupted, std::move(earlier));
+      const auto old_startup = native::dlss_mfg_startup.load();
+      native::dlss_mfg_startup.store({1,4});
+      const bool old_active = active;
+      const auto old_capacity = capacity;
+      capacity = 3;
+      active = true;
+      renodx::addons::dlss5::bridge::OwnedParameters current;
+      current.Set(NVSDK_NGX_DLSSG_Parameter_MultiFrameCount, 3u);
+      current.Set(NVSDK_NGX_DLSSG_Parameter_MultiFrameIndex, 1u);
+      Check(!native::TryNativeGameXeFG(gpu.list.Get(), interrupted, &current, {}, nullptr, {}),
+            "unbound new phase one belongs to game NGX");
+      current.Set(NVSDK_NGX_DLSSG_Parameter_MultiFrameIndex, 2u);
+      Check(!native::TryNativeGameXeFG(gpu.list.Get(), interrupted, &current, {}, nullptr, {}),
+            "an aborted XeSS group cannot capture a later game's NGX phase");
+      active = old_active;
+      capacity = old_capacity;
+      native::dlss_mfg_startup.store(old_startup);
+      sessions.erase(interrupted);
+    }
     native::enabled.store(true);
     native::hooks_enabled.store(true);
     native::hook_point.store(native::kHookPresent);

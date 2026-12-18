@@ -42,11 +42,14 @@ inline void Run() {
     const auto original = native_adapter::state.real;
     static uint32_t requested_game_multiplier = 4;
     static uint32_t sdk_options_calls = 0;
+    static uint32_t last_sdk_frames = 0;
+    static bool sdk_reject = false;
     requested_game_multiplier = 4;
     sdk_options_calls = 0;
-    native_adapter::state.real = +[](const sl::ViewportHandle&, const sl::DLSSGOptions&) {
+    native_adapter::state.real = +[](const sl::ViewportHandle&, const sl::DLSSGOptions& options) {
       ++sdk_options_calls;
-      return sl::Result::eOk;
+      last_sdk_frames = options.numFramesToGenerate;
+      return sdk_reject ? sl::Result::eErrorInvalidParameter : sl::Result::eOk;
     };
     static bool accepted_late_present = false;
     static bool writes_startup_receipt = false;
@@ -113,6 +116,23 @@ inline void Run() {
     const auto steady = fg::native_options::ReadGameMfgAppliedOptions(output);
     Check(steady && steady->history_epoch == initial->history_epoch,
           "steady game Presents keep the previous real guide pair valid");
+    requested_game_multiplier = 6;
+    sdk_reject = true;
+    native_adapter::UpdateGameMfgBeforePresent(proxy.Get(), 0);
+    Check(last_sdk_frames == 5 && fg::native_options::GameMfgAppliedMultiplier(output) == 4,
+          "rejected live request keeps the old accepted multiplier");
+    sdk_reject = false;
+    native_adapter::UpdateGameMfgBeforePresent(proxy.Get(), 0);
+    const auto raised = fg::native_options::ReadGameMfgAppliedOptions(output);
+    Check(raised && raised->multiplier == 6 && raised->history_epoch == initial->history_epoch
+              && last_sdk_frames == 5,
+          "6x takes effect on the same output without throwing away the previous source");
+    requested_game_multiplier = 2;
+    native_adapter::UpdateGameMfgBeforePresent(proxy.Get(), 0);
+    const auto lowered = fg::native_options::ReadGameMfgAppliedOptions(output);
+    Check(lowered && lowered->multiplier == 2 && lowered->history_epoch == initial->history_epoch
+              && last_sdk_frames == 1,
+          "2x takes effect on the same output after decreasing the multiplier");
     requested_game_multiplier = 0;
     native_adapter::UpdateGameMfgBeforePresent(proxy.Get(), 0);
     Check(fg::native_options::GameMfgAppliedMultiplier(output) == 0

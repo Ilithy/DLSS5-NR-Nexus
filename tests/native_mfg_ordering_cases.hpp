@@ -290,10 +290,10 @@ inline int Run() {
             "An untracked list gains no tracking from a copy observation");
       submission::TrackUse(gpu.list.Get(), source.Get());  // Existing owner receipt, independent of this observer.
       const auto observed_before = submission::Snapshot();
-      auto small = gpu.Texture(4, 4);
-      const auto small_id = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(small.Get()));
-      recorder::ArmSlotCopyObservation(1, device, small.Get(), nullptr);
-      recorder::ObserveSlotCandidateCopy(gpu.list.Get(), small.Get(), destination.Get(), small_id, destination_id, true);
+      auto reduced_source = gpu.Texture(4, 4);
+      const auto small_id = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(reduced_source.Get()));
+      recorder::ArmSlotCopyObservation(1, device, reduced_source.Get(), nullptr);
+      recorder::ObserveSlotCandidateCopy(gpu.list.Get(), reduced_source.Get(), destination.Get(), small_id, destination_id, true);
       Check(!recorder::slot_copy_observation.copy.list, "A no-box small source does not cover the physical output");
       recorder::ArmSlotCopyObservation(1, device, source.Get(), nullptr);
       recorder::ObserveSlotCandidateCopy(gpu.list.Get(), unrelated.Get(), destination.Get(), unrelated_id, destination_id, true);

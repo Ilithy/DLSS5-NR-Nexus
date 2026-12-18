@@ -74,6 +74,9 @@ struct Session {
   std::vector<std::unique_ptr<Slot>> slots;
   size_t source_capacity = 3;
   output_framerate::OutputIdentity capacity_output;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  bool reported_slot_pressure = false;
+#endif
   Slot* current = nullptr;
   Slot* previous = nullptr;
   uint64_t bases_prepared = 0, groups_recorded = 0, phases_recorded = 0, direct_composites = 0;
@@ -448,14 +451,25 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
     if (phase == 1) { s.bypass = true; s.paired = false; return {}; }
     return failed();
   }
+  const auto capacity_owner = (owner ? owner : prepared.observed_output);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  uintptr_t capacity_native = 0;
+  HRESULT capacity_result = S_FALSE;
+  uint32_t reported_buffers = 0;
+#endif
   if (phase == 1) {
-    const auto capacity_owner = (owner ? owner : prepared.observed_output);
     if (capacity_owner && capacity_owner != s.capacity_output && capacity_owner.device == device_identity) {
       if (const auto native = output_framerate::NativeSwapchain(capacity_owner)) {
         ComPtr<IDXGISwapChain> swapchain;
         DXGI_SWAP_CHAIN_DESC desc{};
-        if (SUCCEEDED(reinterpret_cast<IUnknown*>(native)->QueryInterface(IID_PPV_ARGS(&swapchain)))
-            && SUCCEEDED(swapchain->GetDesc(&desc)) && desc.BufferCount != 0
+        auto query = reinterpret_cast<IUnknown*>(native)->QueryInterface(IID_PPV_ARGS(&swapchain));
+        if (SUCCEEDED(query)) query = swapchain->GetDesc(&desc);
+#if defined(NR_NEXUS_DEV_CONTROL)
+        capacity_native = native;
+        capacity_result = query;
+        reported_buffers = desc.BufferCount;
+#endif
+        if (SUCCEEDED(query) && desc.BufferCount != 0
             && desc.BufferCount <= DXGI_MAX_SWAP_CHAIN_BUFFERS) {
           // Keep the previous source in addition to the physical ring. A
           // higher budget allows demand allocation, never eager recreation.
@@ -724,7 +738,26 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
     if (!next && s.slots.size() < s.source_capacity) {
       next = s.slots.emplace_back(std::make_unique<Slot>()).get();
     }
-    if (!next) return reject("all source recordings still retained");
+    if (!next) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+      namespace timing = temporal_backend::xefg_stage_timing;
+      if (!s.reported_slot_pressure && timing::Enabled()) {
+        s.reported_slot_pressure = true;
+        TraceLoggingWrite(timing::Provider(), "NativeFgXeFGSlotPressure", TraceLoggingLevel(5),
+            TraceLoggingUInt64(reinterpret_cast<uintptr_t>(handle), "Feature"),
+            TraceLoggingUInt64(device_identity, "Device"),
+            TraceLoggingUInt64(capacity_owner.swapchain, "CapacityOwner"),
+            TraceLoggingUInt64(capacity_owner.device, "CapacityOwnerDevice"),
+            TraceLoggingUInt64(capacity_owner.generation, "CapacityOwnerGeneration"),
+            TraceLoggingUInt64(s.capacity_output.generation, "AppliedGeneration"),
+            TraceLoggingUInt64(capacity_native, "QueriedNativeSwapchain"),
+            TraceLoggingHResult(capacity_result, "QueryResult"),
+            TraceLoggingUInt32(reported_buffers, "ReportedBuffers"),
+            TraceLoggingUInt32(static_cast<uint32_t>(s.source_capacity), "Capacity"));
+      }
+#endif
+      return reject("all source recordings still retained");
+    }
     auto& target = *next;
     target.renderer_profile = std::nullopt;
     if (renderer != nullptr) {

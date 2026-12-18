@@ -294,21 +294,22 @@ inline int Run() {
       recorder::ObserveSlotCandidateCopy(gpu.list.Get(), source_id, destination_id, true);
       const auto begin = recorder::slot_copy_observation.copy.recorded_ns + 1;
       Check(begin > 1, "Track the actual candidate copy recording");
-      recorder::ObserveSlotCandidatePresent(output, destination_id, 1, 1, begin, true);
+      recorder::ObserveSlotCandidatePresent(output, destination_id, output_id, 1, 1, begin, true);
       Check(recorder::slot_copy_observation.copy.accepted_scope == 0, "Unsubmitted copy cannot enter a Present receipt");
       Check(SUCCEEDED(gpu.list->Close()), "Close exact slot witness copy list");
       execute(gpu.list.Get());
-      recorder::ObserveSlotCandidatePresent(output, unrelated_id, 2, 2, begin, true);
+      recorder::ObserveSlotCandidatePresent(output, unrelated_id, output_id, 2, 2, begin, true);
       Check(recorder::slot_copy_observation.copy.accepted_scope == 0, "Other physical image cannot confirm a candidate copy");
-      recorder::ObserveSlotCandidatePresent(output, destination_id, 3, 3, begin, true);
-      Check(recorder::slot_copy_observation.copy.accepted_scope == 3, "Match before Present only after healthy real GPU submission");
-      recorder::ObserveSlotCandidatePresent(output, destination_id, 4, 4, begin, false);
+      recorder::ObserveSlotCandidatePresent(output, destination_id, output_id, 3, 3, begin, true);
+      Check(recorder::slot_copy_observation.copy.accepted_scope == 3 && recorder::slot_copy_observation.copy.completed_before_present,
+            "The real GPU copy completed before the exact SDK Present scope");
+      recorder::ObserveSlotCandidatePresent(output, destination_id, output_id, 4, 4, begin, false);
       Check(recorder::slot_copy_observation.armed.load(), "A different completed SDK scope cannot claim the receipt");
-      recorder::ObserveSlotCandidatePresent(output, destination_id, 3, 3, begin, false);
+      recorder::ObserveSlotCandidatePresent(output, destination_id, output_id, 3, 3, begin, false);
       Check(!recorder::slot_copy_observation.armed.load(), "Successful matching physical scope consumes one receipt");
       rate::DestroyPresentOutput(output_id);
       recycle(gpu.list.Get(), gpu.allocator.Get());
-      std::puts("PASS native XeSS slot copy witness: real forwarded WARP copy, exact physical scope");
+      std::puts("PASS native XeSS slot copy candidate: completed WARP copy, exact SDK scope");
     }
 #endif
     {

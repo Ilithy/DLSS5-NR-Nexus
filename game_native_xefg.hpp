@@ -74,7 +74,7 @@ struct SlotCopyObservation {
     int64_t recorded_ns = 0;
     std::shared_ptr<submission::RecordingStatus> recording;
     uint64_t accepted_scope = 0;
-    bool retired_before_present = false;
+    bool completed_before_present = false;
   } copy;
 };
 inline SlotCopyObservation slot_copy_observation;
@@ -124,7 +124,7 @@ inline void ObserveSlotCandidateCopy(ID3D12GraphicsCommandList* list, uintptr_t 
 }
 
 inline void ObserveSlotCandidatePresent(const output_framerate::OutputIdentity& output, uintptr_t backbuffer,
-    uint64_t scope, uint64_t physical, int64_t begin_ns, bool before_present) {
+    uintptr_t sdk_chain, uint64_t scope, uint64_t physical, int64_t begin_ns, bool before_present) {
   auto& state = slot_copy_observation;
   if (!output || !scope || !physical || !state.armed.load(std::memory_order_acquire)) return;
   std::lock_guard lock(state.mutex);
@@ -138,19 +138,25 @@ inline void ObserveSlotCandidatePresent(const output_framerate::OutputIdentity& 
   if (before_present) {
     std::vector<std::pair<FenceRef, uint64_t>> tokens;
     const auto proof = submission::UseSubmissionTokens(copy.recording.get(), &tokens, copy.recording.get(), true);
-    copy.retired_before_present = proof == submission::UseSubmission::kRetiredOnce;
-    if (copy.retired_before_present || (proof == submission::UseSubmission::kTokens && tokens.size() == 1)) {
-      copy.accepted_scope = scope;
+    copy.completed_before_present = proof == submission::UseSubmission::kRetiredOnce;
+    const bool unique_queued = proof == submission::UseSubmission::kTokens && tokens.size() == 1;
+    if (unique_queued) {
+      const auto& [fence, value] = tokens.front();
+      const auto complete = fence->GetCompletedValue();
+      copy.completed_before_present = complete != UINT64_MAX && complete >= value;
     }
+    if (copy.completed_before_present || unique_queued) copy.accepted_scope = scope;
     return;
   }
   if (copy.accepted_scope != scope) return;
   namespace timing = temporal_backend::xefg_stage_timing;
-  TraceLoggingWrite(timing::Provider(), "NativeFgXeFGCopyPresentWitness", TraceLoggingLevel(5),
+  // SDK success is not physical DXGI delivery. The ETL reader joins it separately.
+  TraceLoggingWrite(timing::Provider(), "NativeFgXeFGCopySdkCandidate", TraceLoggingLevel(5),
       TraceLoggingUInt64(state.feature, "Feature"),
       TraceLoggingUInt64(copy.source, "SdkOutput"),
       TraceLoggingUInt64(copy.destination, "CopiedPhysicalBackbuffer"),
       TraceLoggingUInt64(output.swapchain, "Output"),
+      TraceLoggingUInt64(sdk_chain, "SdkSwapchain"),
       TraceLoggingUInt64(output.device, "Device"),
       TraceLoggingUInt64(output.generation, "OutputGeneration"),
       TraceLoggingUInt64(copy.recording->list, "CopyList"),
@@ -159,7 +165,7 @@ inline void ObserveSlotCandidatePresent(const output_framerate::OutputIdentity& 
       TraceLoggingUInt64(physical, "PhysicalPresentCall"),
       TraceLoggingInt64(copy.recorded_ns, "CopyRecordedNs"),
       TraceLoggingInt64(begin_ns, "PresentBeganNs"),
-      TraceLoggingBool(copy.retired_before_present, "ClosedAndRetiredOnce"));
+      TraceLoggingBool(copy.completed_before_present, "CompletedBeforeSdkPresent"));
   state.armed.store(false, std::memory_order_release);
   state.copy = {};
 }

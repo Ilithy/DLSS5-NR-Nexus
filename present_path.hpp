@@ -9125,7 +9125,7 @@ inline void OnNativePresentObserved(IDXGISwapChain* swapchain, UINT flags,
     if (const auto* present = fg::native_options::internal::PresentDecisionScope::diagnostic_opening) {
       GuardHook([&] {
         native_game_xefg::ObserveSlotCandidatePresent(present->output_identity, present->sdk_back_buffer,
-            present->present_call, present->physical_call, present->diagnostic_began_ns, true);
+            present->native_swapchain, present->present_call, present->physical_call, present->diagnostic_began_ns, true);
       });
     }
 #endif
@@ -9140,7 +9140,7 @@ inline void OnNativePresentObserved(IDXGISwapChain* swapchain, UINT flags,
 #if defined(NR_NEXUS_DEV_CONTROL)
       if (phase == fg::native_options::PresentPhase::SDK_FORWARD || phase == fg::native_options::PresentPhase::SDK_HANDLED) {
         native_game_xefg::ObserveSlotCandidatePresent(present->output_identity, present->sdk_back_buffer,
-            present->present_call, present->physical_call, present->diagnostic_began_ns, false);
+            present->native_swapchain, present->present_call, present->physical_call, present->diagnostic_began_ns, false);
       }
 #endif
       native_tag_source::ExpirePresent(*present);

@@ -193,6 +193,23 @@ inline std::optional<Region> OutputRegion(const NVSDK_NGX_Parameter* parameters,
   return region;
 }
 
+struct MotionJitter {
+  std::array<float, 2> offset{};
+  bool jittered = false;
+};
+
+inline std::optional<MotionJitter> ReadMotionJitter(const NVSDK_NGX_Parameter* parameters) {
+  MotionJitter value{.jittered = GetUInt(parameters, NVSDK_NGX_DLSSG_Parameter_MvecJittered) != 0};
+  const bool has_x = GetFloatIfPresent(parameters, NVSDK_NGX_DLSSG_Parameter_JitterOffsetX, value.offset[0]);
+  const bool has_y = GetFloatIfPresent(parameters, NVSDK_NGX_DLSSG_Parameter_JitterOffsetY, value.offset[1]);
+  // Keep the recorder flag and its source offsets together. Never
+  // relabel jittered vectors as clean or supply a guessed camera offset.
+  if (value.jittered && (!has_x || !has_y || !std::isfinite(value.offset[0]) || !std::isfinite(value.offset[1]))) {
+    return std::nullopt;
+  }
+  return value;
+}
+
 enum class OutsideRegion { Unchanged, CopyBase, Unsupported };
 
 inline OutsideRegion OutputOutsideRegion(const Region& base, const Region& input,
@@ -603,11 +620,11 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
     if (!GetFloatIfPresent(parameters,NVSDK_NGX_DLSSG_Parameter_MvecScaleX,xscale)
         || !GetFloatIfPresent(parameters,NVSDK_NGX_DLSSG_Parameter_MvecScaleY,yscale)
         || !std::isfinite(xscale) || !std::isfinite(yscale) || !xscale || !yscale) return reject("motion scales");
-    const bool jittered = GetUInt(parameters,NVSDK_NGX_DLSSG_Parameter_MvecJittered) != 0;
-    if (jittered && count > 1) return reject("jittered multi-frame guides");
+    const auto jitter = ReadMotionJitter(parameters);
+    if (!jitter) return reject("jitter offsets missing or invalid");
     const recording::Configuration requested{
         .width = compact.width, .height = compact.height, .format = dst_desc.Format,
-        .flags = (GetUInt(parameters,NVSDK_NGX_DLSSG_Parameter_DepthInverted) != 0 ? 1u : 0u) | (jittered ? 16u : 0u),
+        .flags = (GetUInt(parameters,NVSDK_NGX_DLSSG_Parameter_DepthInverted) != 0 ? 1u : 0u) | (jitter->jittered ? 16u : 0u),
         .interpolations = capacity,
     };
     if (s.model.Ready() && s.model.Format() != requested) {
@@ -705,8 +722,7 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
     target.input.motion={target.owned[2].Get(),motion_window->x,motion_window->y,motion_window->width,motion_window->height};
     target.input.resolution={static_cast<float>(compact.width),static_cast<float>(compact.height)};
     target.input.motion_scale={xscale,yscale};
-    target.input.jitter={GetFloat(parameters,NVSDK_NGX_DLSSG_Parameter_JitterOffsetX),
-                         GetFloat(parameters,NVSDK_NGX_DLSSG_Parameter_JitterOffsetY)};
+    target.input.jitter = jitter->offset;
     void* projection=nullptr;
     if (NVSDK_NGX_SUCCEED(parameters->Get(NVSDK_NGX_DLSSG_Parameter_CameraViewToClip,&projection)) && projection) {
       std::memcpy(target.input.projection.data(),projection,sizeof(target.input.projection));

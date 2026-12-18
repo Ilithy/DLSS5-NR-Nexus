@@ -82,7 +82,7 @@ static GameMfgOptions game_mfg_options;
 
 #if defined(NR_NEXUS_DEV_CONTROL)
 struct DriverSleepRead {
-  Microsoft::WRL::ComPtr<ID3D12Device> device;
+  const void* device_identity;
   uint64_t source_qpc;
   uint32_t sample;
 };
@@ -1064,14 +1064,8 @@ inline void Stop() noexcept {
   fg_output_probe::StopNative();
 #endif
   internal::stopped.store(true, std::memory_order_release);
-#if defined(NR_NEXUS_DEV_CONTROL)
-  std::optional<internal::DriverSleepRead> abandoned_sleep_read;
-  {
-    std::unique_lock lock(internal::driver_sleep_read_mutex);
-    abandoned_sleep_read.swap(internal::pending_driver_sleep_read);
-  }
-  abandoned_sleep_read.reset();
-#endif
+  // A pending driver read holds only an identity and scalars. Detach must
+  // abandon it without taking the observation mutex under the loader lock.
   input::Expose(input::Source::DLSS_G, false);
   output_framerate::ReleaseNative();
   frame_source::Stop();
@@ -1339,12 +1333,48 @@ inline bool PrepareOutputReflex() {
 }
 
 #if defined(NR_NEXUS_DEV_CONTROL)
-inline void QueueDriverSleepRead(Microsoft::WRL::ComPtr<ID3D12Device> device, uint32_t sample) noexcept {
+inline void QueueDriverSleepRead(const void* device_identity, uint32_t sample) noexcept {
   std::unique_lock lock(internal::driver_sleep_read_mutex);
-  if (!internal::stopped.load(std::memory_order_acquire) && !internal::pending_driver_sleep_read) {
-    internal::pending_driver_sleep_read = internal::DriverSleepRead{.device = std::move(device),
+  if (device_identity && !internal::stopped.load(std::memory_order_acquire) && !internal::pending_driver_sleep_read) {
+    internal::pending_driver_sleep_read = internal::DriverSleepRead{.device_identity = device_identity,
         .source_qpc = temporal_backend::xefg_stage_timing::Qpc(), .sample = sample};
   }
+}
+
+// The caller is the live ReShade DX12 Present callback, outside runtime and
+// options locks. The queued identity is only compared, never dereferenced.
+inline void ObserveDriverSleepOnPresent(IUnknown* device) noexcept {
+  namespace reflex_timing = temporal_backend::xefg_stage_timing;
+  if (!device || internal::stopped.load(std::memory_order_acquire)
+      || !reflex_timing::Enabled() || !reflex_timing::GameReflexObservationEnabled()) return;
+  {
+    std::shared_lock lock(internal::driver_sleep_read_mutex);
+    if (!internal::pending_driver_sleep_read) return;
+  }
+  const auto identity = renodx::utils::directx::NativeIdentity(device);
+  std::optional<internal::DriverSleepRead> request;
+  {
+    std::unique_lock lock(internal::driver_sleep_read_mutex);
+    if (internal::pending_driver_sleep_read && internal::pending_driver_sleep_read->device_identity == identity) {
+      request.swap(internal::pending_driver_sleep_read);
+    }
+  }
+  if (!request || internal::stopped.load(std::memory_order_acquire)) return;
+  renodx::utils::directx::NativeFromReShadeProxy(&device);
+  Microsoft::WRL::ComPtr<ID3D12Device> native_device;
+  if (!device || FAILED(device->QueryInterface(IID_PPV_ARGS(&native_device)))) return;
+  const temporal_backend::standalone_vfg::DisplayVrrProbe probe;
+  const auto state = probe.ReadSleepStatus(native_device.Get());
+  const auto luid = native_device->GetAdapterLuid();
+  DWORD foreground = 0;
+  GetWindowThreadProcessId(GetForegroundWindow(), &foreground);
+  TraceLoggingWrite(reflex_timing::Provider(), "NativeFgReflexDriverSleepStatus", TraceLoggingLevel(5),
+      TraceLoggingInt32(state.result, "NvapiResult"), TraceLoggingBool(state.low_latency, "DriverLowLatency"),
+      TraceLoggingBool(state.game_sleep, "GameSleepObserved"), TraceLoggingBool(state.driver_vsync, "DriverVsync"),
+      TraceLoggingUInt32(state.interval_us, "IntervalUs"),
+      TraceLoggingUInt32(luid.LowPart, "AdapterLow"), TraceLoggingInt32(luid.HighPart, "AdapterHigh"),
+      TraceLoggingBool(foreground == GetCurrentProcessId(), "ForegroundProcess"),
+      TraceLoggingUInt64(request->source_qpc, "SourceQpc"), TraceLoggingUInt32(request->sample, "Sample"));
 }
 #endif
 
@@ -1355,32 +1385,6 @@ inline void QueueDriverSleepRead(Microsoft::WRL::ComPtr<ID3D12Device> device, ui
 inline void Poll(ActiveOptions (*active_options_lookup)() noexcept = nullptr) {
   if (internal::stopped.load(std::memory_order_acquire)
       || internal::options_changed.load(std::memory_order_acquire) == nullptr) return;
-#if defined(NR_NEXUS_DEV_CONTROL)
-  namespace reflex_timing = temporal_backend::xefg_stage_timing;
-  if (reflex_timing::Enabled() && reflex_timing::GameReflexObservationEnabled()) {
-    std::optional<internal::DriverSleepRead> request;
-    {
-      std::unique_lock lock(internal::driver_sleep_read_mutex);
-      request.swap(internal::pending_driver_sleep_read);
-    }
-    if (request && !internal::stopped.load(std::memory_order_acquire)) {
-      // NVAPI module initialization and release are outside the runtime and
-      // options locks. The retained device is exactly the game's source list.
-      const temporal_backend::standalone_vfg::DisplayVrrProbe probe;
-      const auto state = probe.ReadSleepStatus(request->device.Get());
-      const auto luid = request->device->GetAdapterLuid();
-      DWORD foreground = 0;
-      GetWindowThreadProcessId(GetForegroundWindow(), &foreground);
-      TraceLoggingWrite(reflex_timing::Provider(), "NativeFgReflexDriverSleepStatus", TraceLoggingLevel(5),
-          TraceLoggingInt32(state.result, "NvapiResult"), TraceLoggingBool(state.low_latency, "DriverLowLatency"),
-          TraceLoggingBool(state.game_sleep, "GameSleepObserved"), TraceLoggingBool(state.driver_vsync, "DriverVsync"),
-          TraceLoggingUInt32(state.interval_us, "IntervalUs"),
-          TraceLoggingUInt32(luid.LowPart, "AdapterLow"), TraceLoggingInt32(luid.HighPart, "AdapterHigh"),
-          TraceLoggingBool(foreground == GetCurrentProcessId(), "ForegroundProcess"),
-          TraceLoggingUInt64(request->source_qpc, "SourceQpc"), TraceLoggingUInt32(request->sample, "Sample"));
-    }
-  }
-#endif
   // The borrowed reference can be released only after dropping state.mutex.
   internal::OptionsImage active_image;
   internal::ImageReference common_image(nullptr, FreeLibrary);

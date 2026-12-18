@@ -33188,6 +33188,9 @@ inline void OnPresent(
       } else if (present_device->get_api()
                  == reshade::api::device_api::d3d12) {
         d3d12_present_seen.store(true, std::memory_order_relaxed);
+#if defined(NR_NEXUS_DEV_CONTROL)
+        fg::native_options::ObserveDriverSleepOnPresent(reinterpret_cast<IUnknown*>(present_device->get_native()));
+#endif
       } else {
         (present_device->get_api() == reshade::api::device_api::vulkan
              ? vulkan_present_seen

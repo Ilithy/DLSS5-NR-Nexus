@@ -4257,10 +4257,7 @@ inline ID3D12Resource* RunNativePreFg(ID3D12GraphicsCommandList* list,
       if (now >= next_sleep_sample) {
         next_sleep_sample = now + 2'000'000'000;
         ++sleep_samples;
-        Microsoft::WRL::ComPtr<ID3D12Device> source_device;
-        if (SUCCEEDED(list->GetDevice(IID_PPV_ARGS(&source_device)))) {
-          fg::native_options::QueueDriverSleepRead(std::move(source_device), sleep_samples);
-        }
+        fg::native_options::QueueDriverSleepRead(identity, sleep_samples);
       }
     }
   }

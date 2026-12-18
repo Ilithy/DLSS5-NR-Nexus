@@ -1884,6 +1884,8 @@
     "nr_xefg_present_probe.hpp ConfigureCapture": "test",
     "nr_xefg_present_probe.hpp detour_guard::AttachAll": "test",
     "nr_xefg_present_probe.hpp InstallOutput": "test",
+    "present_path.hpp native_game_xefg::ObserveSlotCandidateCopy": "diagnostic",
+    "present_path.hpp native_game_xefg::ObserveSlotCandidatePresent": "diagnostic",
     "present_path.hpp InstallNativePremiseBarrierHooks": "diagnostic",
     "present_path.hpp native_tag_source::ObservePremiseBarrierCall": "diagnostic",
     "present_path.hpp native_tag_source::ObservePremiseCopy": "diagnostic",

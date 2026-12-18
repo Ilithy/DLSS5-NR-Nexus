@@ -6477,6 +6477,12 @@ inline void ObservePresentSourceCopy(ID3D12GraphicsCommandList* list, ID3D12Reso
   const auto input = renodx::utils::directx::NativeIdentity(source);
   const auto output = renodx::utils::directx::NativeIdentity(destination);
   if (input == nullptr || output == nullptr || input == output) return;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (native_game_xefg::slot_copy_observation.armed.load(std::memory_order_acquire)) {
+    native_game_xefg::ObserveSlotCandidateCopy(list, reinterpret_cast<uintptr_t>(input),
+        reinterpret_cast<uintptr_t>(output), full && PresentSourceUnpredicated(list));
+  }
+#endif
   if (output == renodx::utils::directx::NativeIdentity(native_tag_source::NativeBackbufferWrite::destination)) return;
   if (full) ObserveStandaloneSrAccess(list, source, StandaloneSrRead::Use::COPY, UINT_MAX, UINT_MAX, UINT_MAX, true);
   std::optional<RuntimeLock> lock;
@@ -9115,6 +9121,14 @@ inline void OnNativePresentObserved(IDXGISwapChain* swapchain, UINT flags,
   }
 #endif
   if (phase == fg::native_options::PresentPhase::SDK_BEGIN) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (const auto* present = fg::native_options::internal::PresentDecisionScope::diagnostic_opening) {
+      GuardHook([&] {
+        native_game_xefg::ObserveSlotCandidatePresent(present->output_identity, present->sdk_back_buffer,
+            present->present_call, present->physical_call, present->diagnostic_began_ns, true);
+      });
+    }
+#endif
     native_passthrough_identity = nullptr;
     native_passthrough_input = {};
     native_sdk_present_input = {.identity = renodx::utils::directx::NativeIdentity(swapchain),
@@ -9123,6 +9137,12 @@ inline void OnNativePresentObserved(IDXGISwapChain* swapchain, UINT flags,
   }
   try {
     if (const auto* present = fg::native_options::internal::PresentDecisionScope::publishing) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (phase == fg::native_options::PresentPhase::SDK_FORWARD || phase == fg::native_options::PresentPhase::SDK_HANDLED) {
+        native_game_xefg::ObserveSlotCandidatePresent(present->output_identity, present->sdk_back_buffer,
+            present->present_call, present->physical_call, present->diagnostic_began_ns, false);
+      }
+#endif
       native_tag_source::ExpirePresent(*present);
     }
     const void* const identity = renodx::utils::directx::NativeIdentity(swapchain);

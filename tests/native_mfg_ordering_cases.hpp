@@ -269,6 +269,48 @@ inline int Run() {
       const renodx::addons::dlss5::RuntimeLock lock(native::runtime_mutex);
       native::PruneCompletedSubmissionUses();
     };
+#if defined(NR_NEXUS_DEV_CONTROL)
+    {
+      namespace recorder = native::native_game_xefg;
+      namespace rate = renodx::addons::dlss5::output_framerate;
+      auto source = gpu.Texture();
+      auto destination = gpu.Texture();
+      auto unrelated = gpu.Texture();
+      const auto source_id = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(source.Get()));
+      const auto destination_id = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(destination.Get()));
+      const auto unrelated_id = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(unrelated.Get()));
+      const auto device = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(gpu.device.Get()));
+      constexpr uintptr_t output_id = 0xAF730;
+      rate::RegisterPresentOutput(output_id, device, output_id, {&destination_id, 1});
+      const auto output = rate::MatchPresentOutput(output_id, destination_id);
+      recorder::ArmSlotCopyObservation(1, device, source.Get(), nullptr);
+      recorder::ObserveSlotCandidateCopy(gpu.list.Get(), unrelated_id, destination_id, true);
+      recorder::ObserveSlotCandidateCopy(gpu.list.Get(), source_id, destination_id, false);
+      Check(!recorder::slot_copy_observation.copy.recording, "Slot witness refuses unrelated and partial copies");
+      recorder::ObserveSlotCandidateCopy(gpu.list.Get(), source_id, destination_id, true);
+      recorder::ObserveSlotCandidateCopy(gpu.list.Get(), unrelated_id, destination_id, false);
+      Check(!recorder::slot_copy_observation.copy.recording, "An observed overwrite invalidates the earlier copy candidate");
+      gpu.list->CopyResource(destination.Get(), source.Get());
+      recorder::ObserveSlotCandidateCopy(gpu.list.Get(), source_id, destination_id, true);
+      const auto begin = recorder::slot_copy_observation.copy.recorded_ns + 1;
+      Check(begin > 1, "Track the actual candidate copy recording");
+      recorder::ObserveSlotCandidatePresent(output, destination_id, 1, 1, begin, true);
+      Check(recorder::slot_copy_observation.copy.accepted_scope == 0, "Unsubmitted copy cannot enter a Present receipt");
+      Check(SUCCEEDED(gpu.list->Close()), "Close exact slot witness copy list");
+      execute(gpu.list.Get());
+      recorder::ObserveSlotCandidatePresent(output, unrelated_id, 2, 2, begin, true);
+      Check(recorder::slot_copy_observation.copy.accepted_scope == 0, "Other physical image cannot confirm a candidate copy");
+      recorder::ObserveSlotCandidatePresent(output, destination_id, 3, 3, begin, true);
+      Check(recorder::slot_copy_observation.copy.accepted_scope == 3, "Match before Present only after healthy real GPU submission");
+      recorder::ObserveSlotCandidatePresent(output, destination_id, 4, 4, begin, false);
+      Check(recorder::slot_copy_observation.armed.load(), "A different completed SDK scope cannot claim the receipt");
+      recorder::ObserveSlotCandidatePresent(output, destination_id, 3, 3, begin, false);
+      Check(!recorder::slot_copy_observation.armed.load(), "Successful matching physical scope consumes one receipt");
+      rate::DestroyPresentOutput(output_id);
+      recycle(gpu.list.Get(), gpu.allocator.Get());
+      std::puts("PASS native XeSS slot copy witness: real forwarded WARP copy, exact physical scope");
+    }
+#endif
     {
       // The SDK may record each interpolation on another list or queue.
       // Retain the exact producer and hold its real queue at a known fence.

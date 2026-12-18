@@ -58,6 +58,112 @@ inline bool Prepare(const std::filesystem::path& source_fg, const std::filesyste
   return false;
 }
 
+#if defined(NR_NEXUS_DEV_CONTROL)
+struct SlotCopyObservation {
+  std::shared_mutex mutex;
+  std::atomic_bool armed = false;
+  uintptr_t feature = 0;
+  uintptr_t device = 0;
+  std::array<uintptr_t, 2> sdk_outputs{};
+  int64_t expires_ns = 0;
+  bool reported_intermediate = false;
+  struct Copy {
+    uintptr_t source = 0;
+    uintptr_t destination = 0;
+    output_framerate::OutputIdentity output;
+    int64_t recorded_ns = 0;
+    std::shared_ptr<submission::RecordingStatus> recording;
+    uint64_t accepted_scope = 0;
+    bool retired_before_present = false;
+  } copy;
+};
+inline SlotCopyObservation slot_copy_observation;
+
+inline void ArmSlotCopyObservation(uintptr_t feature, uintptr_t device,
+    ID3D12Resource* real, ID3D12Resource* interpolated) {
+  auto& state = slot_copy_observation;
+  std::lock_guard lock(state.mutex);
+  state.feature = feature;
+  state.device = device;
+  state.sdk_outputs = {
+      reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(real)),
+      reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(interpolated))};
+  state.expires_ns = output_framerate::NowNs() + 2'000'000'000;
+  state.reported_intermediate = false;
+  state.copy = {};
+  state.armed.store(true, std::memory_order_release);
+}
+
+inline void ObserveSlotCandidateCopy(ID3D12GraphicsCommandList* list, uintptr_t source, uintptr_t destination, bool whole) {
+  auto& state = slot_copy_observation;
+  if (!state.armed.load(std::memory_order_acquire) || !source || !destination || source == destination) return;
+  std::lock_guard lock(state.mutex);
+  const auto now = output_framerate::NowNs();
+  if (now >= state.expires_ns) {
+    state.armed.store(false, std::memory_order_release);
+    state.copy = {};
+    return;
+  }
+  if (state.copy.recording && state.copy.destination == destination) state.copy = {};
+  if (!whole || state.copy.recording || std::ranges::find(state.sdk_outputs, source) == state.sdk_outputs.end()) return;
+  const auto output = output_framerate::FindPresentOutput(state.device, destination);
+  if (!output || output.device != state.device) {
+    if (!state.reported_intermediate) {
+      namespace timing = temporal_backend::xefg_stage_timing;
+      state.reported_intermediate = true;
+      TraceLoggingWrite(timing::Provider(), "NativeFgXeFGCopyIntermediate", TraceLoggingLevel(5),
+          TraceLoggingUInt64(state.feature, "Feature"), TraceLoggingUInt64(source, "SdkOutput"),
+          TraceLoggingUInt64(destination, "UnregisteredDestination"));
+    }
+    return;
+  }
+  const auto recording = submission::ObserveRecording(list);
+  if (!recording->list || (recording->list >> 63) || !recording->generation) return;
+  submission::TrackUse(list, recording.get());
+  state.copy = {.source = source, .destination = destination, .output = output, .recorded_ns = now, .recording = recording};
+}
+
+inline void ObserveSlotCandidatePresent(const output_framerate::OutputIdentity& output, uintptr_t backbuffer,
+    uint64_t scope, uint64_t physical, int64_t begin_ns, bool before_present) {
+  auto& state = slot_copy_observation;
+  if (!output || !scope || !physical || !state.armed.load(std::memory_order_acquire)) return;
+  std::lock_guard lock(state.mutex);
+  if (output_framerate::NowNs() >= state.expires_ns) {
+    state.armed.store(false, std::memory_order_release);
+    state.copy = {};
+    return;
+  }
+  auto& copy = state.copy;
+  if (!copy.recording || copy.output != output || copy.destination != backbuffer || copy.recorded_ns >= begin_ns) return;
+  if (before_present) {
+    std::vector<std::pair<FenceRef, uint64_t>> tokens;
+    const auto proof = submission::UseSubmissionTokens(copy.recording.get(), &tokens, copy.recording.get(), true);
+    copy.retired_before_present = proof == submission::UseSubmission::kRetiredOnce;
+    if (copy.retired_before_present || (proof == submission::UseSubmission::kTokens && tokens.size() == 1)) {
+      copy.accepted_scope = scope;
+    }
+    return;
+  }
+  if (copy.accepted_scope != scope) return;
+  namespace timing = temporal_backend::xefg_stage_timing;
+  TraceLoggingWrite(timing::Provider(), "NativeFgXeFGCopyPresentWitness", TraceLoggingLevel(5),
+      TraceLoggingUInt64(state.feature, "Feature"),
+      TraceLoggingUInt64(copy.source, "SdkOutput"),
+      TraceLoggingUInt64(copy.destination, "CopiedPhysicalBackbuffer"),
+      TraceLoggingUInt64(output.swapchain, "Output"),
+      TraceLoggingUInt64(output.device, "Device"),
+      TraceLoggingUInt64(output.generation, "OutputGeneration"),
+      TraceLoggingUInt64(copy.recording->list, "CopyList"),
+      TraceLoggingUInt64(copy.recording->generation, "CopyRecording"),
+      TraceLoggingUInt64(scope, "SdkPresentCall"),
+      TraceLoggingUInt64(physical, "PhysicalPresentCall"),
+      TraceLoggingInt64(copy.recorded_ns, "CopyRecordedNs"),
+      TraceLoggingInt64(begin_ns, "PresentBeganNs"),
+      TraceLoggingBool(copy.retired_before_present, "ClosedAndRetiredOnce"));
+  state.armed.store(false, std::memory_order_release);
+  state.copy = {};
+}
+#endif
 struct Slot {
   recording::Source input;
   std::shared_ptr<submission::RecordingStatus> capture;
@@ -754,6 +860,7 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
       namespace timing = temporal_backend::xefg_stage_timing;
       if (!s.reported_slot_pressure && timing::Enabled()) {
         s.reported_slot_pressure = true;
+        ArmSlotCopyObservation(reinterpret_cast<uintptr_t>(handle), device_identity, real, output);
         TraceLoggingWrite(timing::Provider(), "NativeFgXeFGSlotPressure", TraceLoggingLevel(5),
             TraceLoggingUInt64(reinterpret_cast<uintptr_t>(handle), "Feature"),
             TraceLoggingUInt64(device_identity, "Device"),

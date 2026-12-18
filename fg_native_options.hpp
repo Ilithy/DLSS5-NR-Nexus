@@ -390,6 +390,9 @@ inline uintptr_t CurrentNativeBackbuffer(IUnknown* chain) {
 struct PresentDecisionScope {
   static inline thread_local const PresentDecisionScope* active = nullptr;
   static inline thread_local const PresentDecisionScope* publishing = nullptr;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  static inline thread_local const PresentDecisionScope* diagnostic_opening = nullptr;
+#endif
 
   IDXGISwapChain* swapchain;
   UINT flags;
@@ -399,6 +402,9 @@ struct PresentDecisionScope {
   uint64_t binding_generation = 0;
   uint64_t present_call = 0;
   uint64_t physical_call = 0;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  int64_t diagnostic_began_ns = 0;
+#endif
   uintptr_t sdk_back_buffer = 0;
   uintptr_t application_back_buffer = 0;
   bool application_tags_conflicting = false;
@@ -419,6 +425,9 @@ struct PresentDecisionScope {
       binding_generation = call.binding;
       present_call = call.serial;
       physical_call = call.physical_serial;
+#if defined(NR_NEXUS_DEV_CONTROL)
+      diagnostic_began_ns = output_framerate::NowNs();
+#endif
     }
     frame_scope.emplace(native_swapchain, observing && (!outermost || output_identity), NowNs());
     if (outermost && observing) {
@@ -447,7 +456,13 @@ struct PresentDecisionScope {
 #endif
       callback = present_observed.load(std::memory_order_acquire);
       if (callback != nullptr) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+        const auto* opening = std::exchange(diagnostic_opening, this);
+#endif
         callback(swapchain, flags, PresentPhase::SDK_BEGIN);
+#if defined(NR_NEXUS_DEV_CONTROL)
+        diagnostic_opening = opening;
+#endif
       }
     }
     active = (!outermost && observing && previous != nullptr && previous->native_swapchain == native_swapchain

@@ -562,9 +562,10 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
     s.expected=1;
     s.total=count;
     s.base_identity=base_identity;
+    const bool continuing_output = s.group_output == owner;
     s.group_output=owner;
     const bool sequence = !frame_id || !s.frame_id || frame_id == s.frame_id + 1;
-    s.skip_generation=reset || !s.source_rendered || !enable || !s.paired || !sequence;
+    s.skip_generation=reset || !s.source_rendered || !enable || !s.paired || !sequence || !continuing_output;
     s.frame_id = frame_id;
     s.paired=false;
     s.bypass=false;

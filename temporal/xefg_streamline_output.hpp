@@ -90,6 +90,8 @@ class Session : public standalone_xefg_output::PresentationProxy {
   struct OutputEvidence {
     uint64_t Generated() const noexcept { return submitted_.load(std::memory_order_relaxed) >> 4; }
     uint32_t Multiplier() const noexcept { return static_cast<uint32_t>(submitted_.load(std::memory_order_relaxed) & 15u); }
+    uint32_t RejectedMultiplier() const noexcept { return rejected_.load(std::memory_order_relaxed); }
+    void SetRejectedMultiplier(uint32_t multiplier) noexcept { rejected_.store(multiplier, std::memory_order_relaxed); }
 
     void Confirm(uint32_t multiplier) noexcept {
       auto old = submitted_.load(std::memory_order_relaxed);
@@ -104,6 +106,7 @@ class Session : public standalone_xefg_output::PresentationProxy {
 
    private:
     std::atomic_uint64_t submitted_{0};
+    std::atomic_uint32_t rejected_{0};
   };
 
   void EnableLiveMultiplier(bool allowed, std::shared_ptr<OutputEvidence> evidence = {}) noexcept {
@@ -112,6 +115,9 @@ class Session : public standalone_xefg_output::PresentationProxy {
     rejected_interpolations_.store(0, std::memory_order_relaxed);
   }
   uint32_t TakeRejectedInterpolations() noexcept { return rejected_interpolations_.exchange(0); }
+  void PublishRejectedMultiplier(uint32_t multiplier) noexcept {
+    if (output_evidence_ != nullptr) output_evidence_->SetRejectedMultiplier(multiplier);
+  }
 
   HRESULT BeginFrame(uint64_t epoch, uint64_t sequence, bool before_input = true) noexcept {
     return Unavailable() ? S_FALSE : host.BeginFrame(epoch, sequence, before_input);

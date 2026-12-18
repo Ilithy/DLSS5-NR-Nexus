@@ -189,6 +189,16 @@ struct Handoff {
   xefg_swapchain_result_t cold_refusal = XEFG_SWAPCHAIN_RESULT_SUCCESS;
   std::optional<uint32_t> last_live_interpolations;
 
+  void RefuseRate(const sdk::Settings& request, xefg_swapchain_result_t result) noexcept {
+    refused_cold_request = request;
+    cold_refusal = result;
+    if (setup.streamline_session != nullptr) setup.streamline_session->PublishRejectedMultiplier(request.interpolations + 1);
+  }
+  void ClearRateRefusal() noexcept {
+    refused_cold_request.reset();
+    if (setup.streamline_session != nullptr) setup.streamline_session->PublishRejectedMultiplier(0);
+  }
+
   bool HasBaseRetry() const noexcept { return retry_base.image != nullptr || retry_base.PhysicallyAccepted(); }
 
   bool RefreshOutput(const void* sdk_writer = nullptr) noexcept {
@@ -959,8 +969,7 @@ inline WindowResult Create(const CreateWindowDx12* info, const Options& options,
     if (!foreign_physical_receiver && setup.streamline_session == nullptr && setup.managed_dx11_bridge && requested > 1
         && (result == XEFG_SWAPCHAIN_RESULT_ERROR_UNSUPPORTED || result == XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT)) {
       auto& handoff = *owner->handoff;
-      handoff.refused_cold_request = setup.settings;
-      handoff.cold_refusal = result;
+      handoff.RefuseRate(setup.settings, result);
       result = owner->window->Close();
       if (result >= 0) {
         // Nothing is published yet. Try the legacy pair on a retainable
@@ -1167,8 +1176,7 @@ inline bool SelectBase(void* context, const sdk::Settings& settings, UINT flags 
     }
     const auto rejected = owner.options.streamline_session->TakeRejectedInterpolations();
     if (rejected != 0 && requested.interpolations == rejected) {
-      handoff.refused_cold_request = requested;
-      handoff.cold_refusal = XEFG_SWAPCHAIN_RESULT_ERROR_UNSUPPORTED;
+      handoff.RefuseRate(requested, XEFG_SWAPCHAIN_RESULT_ERROR_UNSUPPORTED);
     }
   }
   if (handoff.refused_cold_request.has_value()) {
@@ -1178,7 +1186,7 @@ inline bool SelectBase(void* context, const sdk::Settings& settings, UINT flags 
       // Reuse the legal fallback until the request or window changes.
       requested.interpolations = handoff.last_live_interpolations.value_or(1);
     } else {
-      handoff.refused_cold_request.reset();
+      handoff.ClearRateRefusal();
     }
   }
   if (sdk::ResolvePacingAdmission(requested.pacing_mode, requested.interpolations) == sdk::PacingAdmission::UNSUPPORTED) {
@@ -1306,8 +1314,7 @@ inline bool SelectBase(void* context, const sdk::Settings& settings, UINT flags 
       } else if (same_request && handoff.result != XEFG_SWAPCHAIN_RESULT_ERROR_OPERATION_IN_PROGRESS) {
         if (owner.options.live_multiplier && handoff.last_live_interpolations
             && requested.interpolations != *handoff.last_live_interpolations) {
-          handoff.refused_cold_request = requested;
-          handoff.cold_refusal = handoff.result;
+          handoff.RefuseRate(requested, handoff.result);
           requested.interpolations = *handoff.last_live_interpolations;
           handoff.ready.store(false, std::memory_order_relaxed);
           StartReplacementLocked(owner, requested);
@@ -1914,7 +1921,7 @@ inline WindowResult EndResize(void* context, DXGI_COLOR_SPACE_TYPE color_space) 
     auto& setup = owner.handoff->setup;
     if (!owner.handoff->RefreshOutput()) return WindowResult::FAILED;
     if (FAILED(owner.handoff->base->SetColorSpace1(color_space))) return WindowResult::FAILED;
-    owner.handoff->refused_cold_request.reset();
+    owner.handoff->ClearRateRefusal();
     setup.color_space = color_space;
     return WindowResult::READY;
   }

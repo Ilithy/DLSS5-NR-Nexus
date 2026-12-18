@@ -36996,6 +36996,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   const auto* display_device = runtime != nullptr ? runtime->get_device() : nullptr;
   bool vk_xefg_live_rate = false;
   uint32_t vk_xefg_submitted_rate = 0;
+  uint32_t vk_xefg_rejected_rate = 0;
   const bool vulkan_output = display_device != nullptr && display_device->get_api() == reshade::api::device_api::vulkan;
   if (vulkan_output && runtime->get_back_buffer_count() != 0) {
     const auto observation = vk::ReadPresentOutputReceipt(
@@ -37013,6 +37014,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
         actual.dlss = dlss_mfg_startup.load(std::memory_order_acquire);
         vk_xefg_live_rate = observation.mfg_xefg_live_rate;
         vk_xefg_submitted_rate = observation.mfg_xefg_submitted_rate;
+        vk_xefg_rejected_rate = observation.mfg_xefg_rejected_rate;
         if (observation.generated_submitted) {
           actual.first_color_read_submitted = actual.generation_scheduled = true;
           actual.consumed_input = fg::input::Source::NEXUS;
@@ -37707,9 +37709,9 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
                          submitted.value_or(installed.multiplier));
     }
     const auto requested = dlss_mfg_multiplier.load();
-    const bool private_refused = private_xefg_live && intel
-        && intel->settings.requested.interpolations + 1 == requested
-        && intel->settings.interpolation_state == temporal_backend::standalone_xefg::SettingState::SDK_REJECTED;
+    const bool private_refused = private_xefg_live && (vk_xefg_live_rate ? vk_xefg_rejected_rate == requested
+        : (intel && intel->settings.requested.interpolations + 1 == requested
+            && intel->settings.interpolation_state == temporal_backend::standalone_xefg::SettingState::SDK_REJECTED));
     if (private_refused) {
       ImGui::TextWrapped("%s %ux: %s", ui::Tr(kMultiplierLabel), requested, ui::Tr("Unsupported"));
     } else if (!used || (private_xefg_live && submitted != requested)) {

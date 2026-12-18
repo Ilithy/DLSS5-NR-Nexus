@@ -393,6 +393,9 @@ class VulkanMfg {
   uint32_t XeFGSubmittedRate() const noexcept {
     return (xefg_output_ != nullptr ? xefg_output_->Multiplier() : 0u);
   }
+  uint32_t XeFGRejectedRate() const noexcept {
+    return (xefg_output_ != nullptr ? xefg_output_->RejectedMultiplier() : 0u);
+  }
 
   static constexpr DXGI_HDR_METADATA_HDR10 EncodeHdr10(const VkHdrMetadataEXT& metadata) noexcept {
     const auto unit = [](float v) { return static_cast<UINT16>(std::clamp(v, 0.f, 1.f) * 50000.f + 0.5f); };

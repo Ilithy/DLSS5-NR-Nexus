@@ -46,8 +46,12 @@ int main(int argc, char** argv) {
   check(window.Generated() == 0 && window.Multiplier() == 0, "no Vulkan rate before an actual private delivery");
   window.Confirm(3);
   check(window.Generated() == 2 && window.Multiplier() == 3, "actual Vulkan 3x adds two generated images");
+  window.SetRejectedMultiplier(4);
+  check(window.Generated() == 2 && window.Multiplier() == 3 && window.RejectedMultiplier() == 4,
+        "a refused Vulkan rate preserves the last real output");
+  window.SetRejectedMultiplier(0);
   window.Confirm(4);
-  check(window.Generated() == 5 && window.Multiplier() == 4, "the same window grows from 3x to 4x");
+  check(window.Generated() == 5 && window.Multiplier() == 4 && window.RejectedMultiplier() == 0, "the same window grows from 3x to 4x");
   window.Confirm(3);
   check(window.Generated() == 7 && window.Multiplier() == 3
             && replacement.Generated() == 0 && replacement.Multiplier() == 0,

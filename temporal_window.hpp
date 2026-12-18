@@ -853,10 +853,10 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
         const auto accepted = fg::native_options::GameMfgAppliedMultiplier(output);
         const auto schedule = output_framerate::Read(output, now);
         const bool native_xefg = dlss_mfg_startup.load(std::memory_order_acquire).model == 1;
-        actual.dlss_native_xefg = native_xefg;
-        actual.dlss_native_xefg_multiplier_live = native_xefg
-            && native_game_xefg::capacity.load(std::memory_order_acquire) == native_game_xefg::kLiveCapacity;
-        if (native_xefg) actual.dlss_game_multiplier_accepted = accepted;
+        actual.dlss_game_streamline = true;
+        actual.dlss_game_multiplier_live = !native_xefg
+            || native_game_xefg::capacity.load(std::memory_order_acquire) == native_game_xefg::kLiveCapacity;
+        actual.dlss_game_multiplier_accepted = accepted;
         actual.enabled = (accepted ? std::optional(*accepted > 1) : std::nullopt);
         actual.generation_scheduled = accepted && *accepted > 1 && schedule.declared_multiplier >= 2;
         actual.generated_submitted = accepted && *accepted > 1 && schedule.source == output_framerate::Source::NATIVE_STATE
@@ -871,8 +871,14 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
           if (direct) {
             actual.dlss = panel::DlssMfgChoice{.model = 1, .multiplier = native_game_xefg::recorded_multiplier};
           }
-        } else if (accepted && *accepted > 1) {
-          actual.dlss = panel::DlssMfgChoice{.model = 0, .multiplier = *accepted};
+        } else {
+          actual.dlss.reset();
+          // The game's existing GetState and matching NGX Evaluate identify
+          // the active count. A driver override can differ from SetOptions.
+          if (actual.generated_submitted && schedule.declared_multiplier > 1
+              && std::abs(schedule.observed_multiplier - schedule.declared_multiplier) < 0.1) {
+            actual.dlss = panel::DlssMfgChoice{.model = 0, .multiplier = schedule.declared_multiplier};
+          }
         }
       }
     }
@@ -4261,8 +4267,8 @@ inline HRESULT CreateIndependentDxgi(
             || size != sizeof(receipt) || receipt.outcome != Startup::GAME_DLSS_MFG) return std::nullopt;
         if (!IndependentFgEnabledForEngine(kDlssMfgEngine)) return 0u;
         const auto installed = dlss_mfg_startup.load(std::memory_order_acquire);
-        return installed.model == 1
-                && native_game_xefg::capacity.load(std::memory_order_acquire) == native_game_xefg::kLiveCapacity
+        return (installed.model == 0
+                    || native_game_xefg::capacity.load(std::memory_order_acquire) == native_game_xefg::kLiveCapacity)
             ? dlss_mfg_multiplier.load(std::memory_order_relaxed) : installed.multiplier;
       }, +[](IDXGISwapChain* chain, const output_framerate::OutputIdentity& output,
               fg::native_options::GameMfgPresentPhase phase) noexcept -> std::optional<uint32_t> {
@@ -4285,8 +4291,8 @@ inline HRESULT CreateIndependentDxgi(
           return std::nullopt;
         }
         const auto model = dlss_mfg_startup.load(std::memory_order_acquire);
-        return model.model == 1
-                && native_game_xefg::capacity.load(std::memory_order_acquire) == native_game_xefg::kLiveCapacity
+        return (model.model == 0
+                    || native_game_xefg::capacity.load(std::memory_order_acquire) == native_game_xefg::kLiveCapacity)
             ? dlss_mfg_multiplier.load(std::memory_order_relaxed) : model.multiplier;
       });
     }

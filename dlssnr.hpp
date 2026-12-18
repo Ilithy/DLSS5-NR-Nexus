@@ -37281,14 +37281,14 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   constexpr char kMultiplierLabel[] = "FG multiplier";
   constexpr const char* kMultipliers[] = {"2x", "3x", "4x", "5x", "6x", "7x", "8x"};
   const bool private_xefg_live = actual.owner == panel::Owner::NEXUS_DLSS_MFG
-      && !actual.dlss_native_xefg && actual.dlss && actual.dlss->model == 1
+      && !actual.dlss_game_streamline && actual.dlss && actual.dlss->model == 1
       && (vk_xefg_live_rate || (intel && intel->streamline_hosted));
   if (dlss_controls && mfg_modes) {
     constexpr uint32_t kValues[]{2, 3, 4, 5, 6};
     constexpr const char* kRestart = "The change takes effect after restarting the game.";
     ChoiceSetting(text, kSetDlssMfgModel, "NVIDIA DLSS MFG model", panel::kDlssMfgModels, kRestart);
     ChoiceSetting(text, kSetDlssMfgMultiplier, kMultiplierLabel, std::span(panel::kDlssMfgMultipliers).first(mfg_modes),
-        (actual.dlss_native_xefg_multiplier_live || private_xefg_live) ? nullptr : kRestart,
+        (actual.dlss_game_multiplier_live || private_xefg_live) ? nullptr : kRestart,
         {}, std::span(kValues).first(mfg_modes));
     if (dlss_mfg_model.load() == 1) {
       ToggleSetting(text, kSetXeFGTensorCore, "Tensor Core acceleration (experimental)", kRestart, true);
@@ -37683,19 +37683,19 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   restart(status.enable_restart, "Independent frame generation");
   restart(status.engine_restart, "FG engine");
   restart(settings.input.NeedsRestart(), "FG input");
-  if (actual.dlss_native_xefg) {
+  if (actual.dlss_game_streamline) {
     ui::RowLabel("NVIDIA DLSS MFG model");
     if (actual.dlss) {
-      ImGui::TextWrapped("%s · %ux", panel::kDlssMfgModels.at(1), actual.dlss->multiplier);
+      ImGui::TextWrapped("%s · %ux", panel::kDlssMfgModels.at(actual.dlss->model), actual.dlss->multiplier);
     }
     const auto requested = dlss_mfg_multiplier.load();
-    if (!actual.dlss || (actual.dlss_native_xefg_multiplier_live
+    if (!actual.dlss || (actual.dlss_game_multiplier_live
         && (actual.dlss->multiplier != requested || actual.dlss_game_multiplier_accepted != requested))) {
       ImGui::TextUnformatted(ui::Tr("Pending confirmation"));
     }
-    restart(!actual.dlss_native_xefg_multiplier_live
+    restart(!actual.dlss_game_multiplier_live
             && dlss_mfg_startup.load(std::memory_order_acquire).multiplier != requested, kMultiplierLabel);
-    restart(dlss_mfg_model.load() != 1, "NVIDIA DLSS MFG model");
+    restart(dlss_mfg_model.load() != dlss_mfg_startup.load(std::memory_order_acquire).model, "NVIDIA DLSS MFG model");
   } else if (actual.owner == panel::Owner::NEXUS_DLSS_MFG && actual.dlss) {
     const auto& installed = *actual.dlss;
     const bool used = actual.first_color_read_submitted && actual.generation_scheduled && actual.consumed_input

@@ -110,6 +110,7 @@ int main(int argc, char** argv) {
       }
       if (!ordered_input_only) {
         vfg::WindowPacingFixture::CheckReusableSourceSnapshots(&gpu);
+        vfg::WindowPacingFixture::CheckAsyncDriverResume(&gpu, hidden.get());
         RunAsyncIntake(&gpu, hidden.get());
         RunAsyncIntake(&gpu, hidden.get(), true);
         RunAsyncModelPreparation(&gpu, hidden.get(), AsyncModelCase::DYNAMIC_TWO);

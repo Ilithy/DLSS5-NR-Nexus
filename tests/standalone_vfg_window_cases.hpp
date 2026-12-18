@@ -20,6 +20,7 @@
 #include <shared_mutex>
 #include <span>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -747,7 +748,10 @@ struct ModelInputGate {
 
 enum class AsyncModelCase { PREFEED, DISABLED, DELAYED_PRODUCER, BUSY_BASE, DYNAMIC_TWO };
 
-inline void RunAsyncModelPreparation(d3d12_test::Gpu* gpu, HWND hwnd, AsyncModelCase scenario = AsyncModelCase::PREFEED) {
+template <typename DriverProbe = std::nullptr_t>
+inline void RunAsyncModelPreparation(d3d12_test::Gpu* gpu, HWND hwnd, AsyncModelCase scenario = AsyncModelCase::PREFEED,
+                                     DriverProbe probe = nullptr) {
+  constexpr bool driver = !std::is_same_v<DriverProbe, std::nullptr_t>;
   const bool disable = scenario == AsyncModelCase::DISABLED;
   const bool dynamic_two = scenario == AsyncModelCase::DYNAMIC_TWO;
   const bool delayed = scenario == AsyncModelCase::DELAYED_PRODUCER || dynamic_two;
@@ -813,6 +817,10 @@ inline void RunAsyncModelPreparation(d3d12_test::Gpu* gpu, HWND hwnd, AsyncModel
   ComPtr<IDXGISwapChain1> swapchain;
   Case test{.gpu = gpu, .settings = {.enabled = true, .multiplier = 2,
       .dynamic = {.enabled = dynamic_two, .maximum = 2}}, .mock_physical_present = true};
+  if constexpr (driver) {
+    test.settings.multiplier = 3;
+    test.mock_held_index = 1;
+  }
   Check(gpu->device->CreateCommandQueue(&desc, IID_PPV_ARGS(&output)) == S_OK
             && gpu->factory->CreateSwapChainForHwnd(output.Get(), hwnd, &DESCRIPTION, nullptr, nullptr, &swapchain) == S_OK
             && SUCCEEDED(swapchain.As(&test.physical)), "VFG async model physical chain");
@@ -896,6 +904,13 @@ inline void RunAsyncModelPreparation(d3d12_test::Gpu* gpu, HWND hwnd, AsyncModel
       .source_epoch = 1, .source_sequence = 1, .color_version = 1,
       .frame_time_ms = (delayed || busy_base ? 80.f : 100.f), .color_space = SDR_SPACE,
       .ui = gui.Get(), .complete_base = base.Get()};
+  if constexpr (driver) {
+    Check(gpu->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&producer_gate)) == S_OK,
+          "VFG creates a driver input gate");
+    release_model();
+    probe(window, frame, producer_gate.Get(), release_physical);
+    return;
+  }
   backend::WindowReceiptDx12 receipt;
   window.Prepare(frame, &receipt);
   if (delayed) {

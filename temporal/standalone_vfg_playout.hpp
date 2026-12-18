@@ -370,6 +370,16 @@ struct Choice {
   std::optional<double> retained_paid_base_at;
 };
 
+// The whole preceding B, including its producer, scanned sooner than the
+// current ready-B estimate alone. Use that scan to discard the old
+// estimate while keeping its upstream work out of ready-call samples.
+inline bool StaleDriverBaseCost(const Group& group, const Choice& choice, double source_arrival,
+                                double preceding_arrival, std::optional<double> preceding_scan, double base_cost) noexcept {
+  return group.multiplier > 2 && choice.action == Action::BASE && choice.display_at && *choice.display_at > group.base_at
+      && preceding_scan && preceding_arrival < *preceding_scan && *preceding_scan <= source_arrival
+      && *preceding_scan - preceding_arrival < base_cost;
+}
+
 // Called once at source admission. No displayed/accepted previous-B time enters
 // the new source clock. A new lateness observation cannot extend an admitted D.
 inline Group Admit(const Admission& input, const DriverReturnBudget* driver = nullptr) noexcept {

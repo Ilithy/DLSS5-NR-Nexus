@@ -726,6 +726,180 @@ struct WindowPacingFixture {
     }
   }
 
+  static void CheckAsyncDriverResume(d3d12_test::Gpu* gpu, HWND hwnd) {
+    using namespace std::chrono_literals;
+    using namespace standalone_vfg_window_cases;
+    enum class Trial { QUEUED, EXPIRED, CURRENT };
+    for (const auto trial : {Trial::QUEUED, Trial::EXPIRED, Trial::CURRENT}) {
+      const auto probe = [&](AsyncWindow& input, WindowFrameDx12 frame, ID3D12Fence* gate, auto release_physical) {
+        constexpr UINT flags = DXGI_PRESENT_ALLOW_TEARING;
+        // The physical Present is mocked. Do not take a disjoint clock
+        // or a scan from the underlying chain that never received that Present.
+        feedback = {};
+        native_statistics = reinterpret_cast<GetStatistics>((*reinterpret_cast<void***>(active->physical.Get()))[16]);
+        const detours::Hook hook{"test VFG async driver feedback", reinterpret_cast<void**>(&native_statistics),
+                                 reinterpret_cast<void*>(&ObserveStatistics), &statistics_record};
+        size_t failed = 0;
+        Check(detours::AttachAll(std::array{hook}, &failed) == 1, "VFG holds the synthetic driver epoch");
+        const auto detach = [&](void*) { detours::Detach(hook); };
+        const std::unique_ptr<void, decltype(detach)> bound(active, detach);
+        auto& output = input.output_;
+        const auto submit = [&] {
+          WindowReceiptDx12 receipt;
+          input.Prepare(frame, &receipt);
+          Check(input.Present(0, flags, &receipt) == S_OK && receipt.backend_sequence == frame.source_sequence,
+                "VFG accepts the driver recovery source once");
+        };
+        const auto await_base = [&] {
+          std::unique_lock lock(input.mutex_);
+          Check(input.wake_.wait_for(lock, 2s, [&] { return input.status_.base_callbacks == frame.source_sequence; }),
+                "VFG driver recovery reaches the physical consumer");
+        };
+        submit();
+        await_base();
+        // Scale the source clock to keep scheduler jitter away from the
+        // deadline. The old B scanned early, yet the B estimate exceeds D.
+        const auto now = Clock::now();
+        const auto settings = active->settings;
+        output.PublishDriverClock(2);
+        const auto clock = output.DriverClock(0, flags);
+        Check(clock && output.history_, "VFG seeds a driver clock and a preceding B");
+        output.history_->arrival = output.history_->source_clock = now - 750ms;
+        output.last_output_submitted_ = now - 700ms;
+        output.previous_base_scan_ = Window::BaseTime{frame.source_epoch, frame.source_sequence, output.pacing_epoch_, now - 350ms};
+        output.source_to_output_ = 400ms;
+        output.post_driver_return_[0] = 4s;
+        {
+          auto& worker = *output.worker_;
+          std::unique_lock lock(worker.mutex);
+          const Batch planned{.multiplier = 3};
+          worker.Timings(planned).playout_service_times[0].Record(500.);
+          if (trial == Trial::QUEUED) {
+            worker.active_batch = std::make_shared<Batch>();
+            worker.active_batch->inputs_retired.store(true);
+          }
+        }
+        auto& source = input.source_feedback_;
+        source = {.settings = settings, .epoch = frame.source_epoch, .sequence = frame.source_sequence};
+        for (int n = 0; n < 4; ++n) source.Observe(0, 3, clock, flags, false);
+        input.source_cadence_ = {.settings = settings, .driver_clock = clock, .epoch = frame.source_epoch,
+                                 .sequence = frame.source_sequence, .anchor = output.last_output_submitted_};
+        Check(source.suspended && input.producer_->Wait(gate, 1) == S_OK, "VFG suspends the budget and holds the new B");
+        ++frame.source_sequence;
+        ++frame.color_version;
+        submit();
+        Check(active->physical_entered->try_acquire_for(2s), "VFG attempts B while the new source fence is pending");
+        {
+          std::scoped_lock lock(input.mutex_);
+          Check(input.presenting_ != nullptr, "VFG keeps the B owner through physical return");
+          auto& slot = *input.presenting_;
+          Check(slot.source_driver_clock == clock && !slot.source_budget.Current() && slot.source_budget_due > Clock::now()
+                    && slot.model.batch && slot.model.batch->queued_behind_model == (trial == Trial::QUEUED)
+                    && input.copied_->GetCompletedValue() < slot.copy_value,
+                "VFG reaches the suspended driver path with the intended model backlog and source deadline");
+          // Admission was timely. Only the physical return misses its deadline.
+          if (trial == Trial::EXPIRED) slot.source_budget_due = Clock::now() - 1ms;
+        }
+        release_physical();
+        await_base();
+        Check(active->present_count == 2 && !input.status_.generated_callbacks && output.DriverClock(0, flags) == clock
+                  && source.suspended == (trial != Trial::CURRENT)
+                  && source.retried_driver_clock == (trial == Trial::CURRENT ? clock : 0)
+                  && output.LastClosedMode().stale_driver_clock == (trial == Trial::EXPIRED ? clock : 0),
+              "VFG restores only an idle, current driver group and preserves the already accepted B");
+      };
+      RunAsyncModelPreparation(gpu, hwnd, AsyncModelCase::PREFEED, probe);
+    }
+  }
+
+  static void CheckDriverResume(AsyncWindow& input) {
+    using namespace pacing::playout;
+    using namespace std::chrono_literals;
+    using d3d12_test::Check;
+    // DX12 3x, in ms relative to source arrival. Split the
+    // observed B projection into a synthetic submit and post-return cost.
+    constexpr double period = 1000. / 116.;
+    constexpr double previous = -11.5312, scan = -5.620;
+    const Group group{.source = {9, 3, 1643, 7}, .base_at = 17.934, .step_ms = period, .multiplier = 3,
+                      .timing = Timing::MEASURED, .natural_base_at = 6.403};
+    const Opportunity slot{.display_at = 6.403, .writable_at = .1656};
+    const Phase i1{.index = 1, .state = PhaseState::IN_FLIGHT, .readable_at = 11.654};
+    const DriverReturnBudget driver{.period_ms = period, .last_return = previous + 1.0973,
+                                    .base = {.submit_ms = .1074, .after_receipt_ms = 28.886}};
+    const auto cost = driver.base.after_receipt_ms;
+    const auto choice = Choose(group, {.source = group.source, .now = slot.writable_at, .opportunities = {&slot, 1},
+                                      .phases = {&i1, 1}, .base_source_pending = true, .driver_output = driver});
+    const bool stale = StaleDriverBaseCost(group, choice, 0., previous, scan, cost);
+    Check(choice.action == Action::BASE && choice.display_at && std::abs(*choice.display_at - 29.159) < 1e-8 && stale,
+          "VFG detects a B-only driver projection disproved by the preceding scan");
+    Check(!StaleDriverBaseCost(group, choice, 0., previous, std::nullopt, cost)
+              && !StaleDriverBaseCost(group, choice, 0., previous, .5, cost)
+              && !StaleDriverBaseCost(group, choice, 0., previous, scan, 5.5),
+          "VFG cannot retry without a matched early scan or when actual GPU work explains the cost");
+    // Healthy 3x #1244 delivered I1 and I2 and projected B before its deadline.
+    const Group healthy{.source = {9, 3, 1244, 7}, .base_at = 42.079, .step_ms = period, .multiplier = 3};
+    const Choice on_time{.action = Action::BASE, .display_at = 33.556};
+    Check(!StaleDriverBaseCost(healthy, on_time, 0., -25.6146, 7.619, cost)
+              && !StaleDriverBaseCost(healthy, on_time, 0., previous, scan, cost),
+          "VFG leaves a feasible B projection alone");
+
+    constexpr UINT flags = DXGI_PRESENT_ALLOW_TEARING;
+    auto& output = input.output_;
+    output.PublishDriverClock(116);
+    const auto clock = output.DriverClock(0, flags);
+    const auto other = clock + (1ull << 32);
+    output.closed_mode_.stale_driver_clock = clock;
+    output.submit_cost_ = 1ms;
+    output.post_driver_return_ = {28ms, 2ms};
+    output.base_copy_gpu_cost_ = 3ms;
+    output.DiscardStaleDriverCost(other);
+    Check(clock && output.submit_cost_ == 1ms && output.post_driver_return_[0] == 28ms,
+          "VFG discarded a cost on the wrong driver clock");
+    auto& state = input.source_feedback_;
+    state = {.settings = {.enabled = true, .multiplier = 3, .prefer_driver_pacing = true}, .epoch = 3};
+    const auto available = [&] { return input.SourceBudgetAvailable(state.settings, state.epoch); };
+    const auto suspend = [&] {
+      for (unsigned n = 1; n <= 4; ++n) {
+        Check(!state.Observe(0, 3, clock, flags, stale) && available() == (n < 4),
+              "VFG preserves all four empty groups before suspending the source budget");
+      }
+    };
+    suspend();
+    Check(!state.Observe(0, 3, clock, flags, false) && !state.Observe(0, 3, clock, flags | DXGI_PRESENT_DO_NOT_WAIT, stale)
+              && !state.Observe(0, 3, 0, flags, stale) && state.suspended,
+          "VFG cannot retry an unproven, nonblocking or unclocked source");
+    auto two = state;
+    two.settings.multiplier = 2;
+    auto dynamic = state;
+    dynamic.run.dynamic = true;
+    Check(!two.Observe(0, 2, clock, flags, stale) && !dynamic.Observe(0, 3, clock, flags, stale),
+          "VFG fixed driver recovery leaked into 2x or dynamic admission");
+    Check(state.Observe(0, 3, clock, flags, stale) && available(),
+          "VFG did not restore the next source budget after a proven stale projection");
+    output.DiscardStaleDriverCost(clock);
+    Check(output.submit_cost_ == 1ms && output.post_driver_return_[0] == 0ms && output.post_driver_return_[1] == 2ms
+              && output.base_copy_gpu_cost_ == 3ms && output.DriverClock(0, flags) == clock
+              && !output.LastClosedMode().stale_driver_clock,
+          "VFG recovery must clear only the stale B cost and keep GPU work and the external cadence");
+    suspend();
+    Check(!state.Observe(0, 3, clock, flags, stale) && state.suspended,
+          "VFG retried the same driver generation indefinitely");
+    auto renewed = state;
+    Check(renewed.Observe(0, 3, other, flags, stale) && !renewed.suspended,
+          "VFG confused a new driver clock with a spent same-rate clock");
+    Check(!state.Observe(1, 3, clock, flags, false) && state.suspended
+              && !state.Observe(1, 3, clock, flags, false) && !state.suspended,
+          "VFG lost the existing two productive group recovery");
+    suspend();
+    Check(!state.Observe(0, 3, clock, flags, stale) && state.suspended,
+          "VFG partial groups renewed a consumed driver retry");
+    Check(!state.Observe(2, 3, clock, flags, false) && !state.suspended,
+          "VFG did not resume after a complete 3x group");
+    suspend();
+    Check(state.Observe(0, 3, clock, flags, stale) && !state.suspended,
+          "VFG did not rearm after confirmed full delivery");
+  }
+
   static void CheckSourceAnchor() {
     using namespace std::chrono_literals;
     Window window(nullptr);
@@ -781,6 +955,7 @@ struct WindowPacingFixture {
     inactive.dynamic.maximum = 7;
     d3d12_test::Check(SameSourceBudget(manual, inactive, false),
                       "editing an inactive maximum leaves the original fixed clock in place");
+    CheckDriverResume(input);
   }
 
   static void Run(d3d12_test::Gpu* gpu, HWND hwnd, Scenario scenario) {

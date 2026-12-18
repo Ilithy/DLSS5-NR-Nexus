@@ -96,6 +96,34 @@ class AsyncWindow {
     uint64_t epoch = 0, sequence = 0;
     uint32_t empty_pairs = 0, productive_pairs = 0;
     bool suspended = false;
+    uint64_t retried_driver_clock = 0;
+
+    bool Observe(uint64_t generated, uint32_t multiplier, uint64_t driver_clock, UINT flags, bool stale_driver_cost) noexcept {
+      constexpr uint32_t EMPTY_PAIRS_BEFORE_SUSPEND = 4;
+      constexpr uint32_t PRODUCTIVE_PAIRS_BEFORE_RESUME = 2;
+      const bool complete = generated >= multiplier - 1;
+      const bool fixed_driver = driver_clock && multiplier > vfg::MIN_MULTIPLIER && !run.dynamic && !settings.dynamic.enabled
+          && (flags & ~DXGI_PRESENT_ALLOW_TEARING) == 0;
+      if (complete && fixed_driver && driver_clock == retried_driver_clock) retried_driver_clock = 0;
+      if (!suspended) {
+        empty_pairs = (generated == 0 ? empty_pairs + 1 : 0);
+        suspended = empty_pairs >= EMPTY_PAIRS_BEFORE_SUSPEND;
+        return false;
+      }
+
+      // The current B is already sealed. A disproved physical cost can give
+      // later sources one ordinary warm-up on this driver clock. A partial
+      // delivery may resume normal cadence, but cannot rearm that trial.
+      const bool retry = generated == 0 && stale_driver_cost && fixed_driver && driver_clock != retried_driver_clock;
+      if (retry) retried_driver_clock = driver_clock;
+      productive_pairs = (generated != 0 ? productive_pairs + 1 : 0);
+      if (retry || complete || productive_pairs >= PRODUCTIVE_PAIRS_BEFORE_RESUME) {
+        suspended = false;
+        empty_pairs = 0;
+        productive_pairs = 0;
+      }
+      return retry;
+    }
   };
 
   struct DynamicScope {
@@ -1166,7 +1194,7 @@ inline void AsyncWindow::CancelModelPreparation() noexcept {
   if (dynamic_.intent != 0) dynamic_ = {};
   if (dynamic_status_.intent != 0) PublishDynamicStatus(output_.OutputSettings());
   source_cadence_ = {};
-  source_feedback_ = {};
+  source_feedback_ = {.retried_driver_clock = source_feedback_.retried_driver_clock};
   source_status_ = {};
   if (presenting_ != nullptr) presenting_->source_budget.Publish(0);
   if (queued_ != nullptr) queued_->source_budget.Publish(0);
@@ -1322,14 +1350,16 @@ inline void AsyncWindow::Consume() noexcept {
     }
 #endif
     const auto multiplier = slot.run.Multiplier(settings);
+    bool backend_ready = false;
     bool backend_became_ready = false;
     if (frame.enabled && (settings.output_fps != 0 || SourceDriverClock(settings, slot.sync, slot.flags)) && !slot.model_cancelled.load(std::memory_order_acquire)) {
       VfgStatusDxgi vfg_status{};
       UINT status_size = sizeof(vfg_status);
       if (SUCCEEDED(chain_->GetPrivateData(NVIDIA_VFG_STATUS_DXGI, &status_size, &vfg_status))
           && status_size == sizeof(vfg_status)) {
-        backend_became_ready = vfg_status.availability == VfgAvailability::READY
-            && vfg_status.model == settings.model && vfg_status.multiplier == multiplier
+        backend_ready = vfg_status.availability == VfgAvailability::READY
+            && vfg_status.model == settings.model && vfg_status.multiplier == multiplier;
+        backend_became_ready = backend_ready
             && source_status_.model == vfg_status.model && source_status_.multiplier == vfg_status.multiplier
             && source_status_.availability != VfgAvailability::DISABLED
             && source_status_.availability != VfgAvailability::READY;
@@ -1348,30 +1378,23 @@ inline void AsyncWindow::Consume() noexcept {
         || !SameSourceBudget(slot.source_settings, settings, slot.run.multiplier != 0)
         || status_.last_source_epoch != frame.source_epoch
         || status_.last_source_sequence != frame.source_sequence || status_.generated_callbacks < generated_before) {
-      source_feedback_ = {};
+      source_feedback_ = {.retried_driver_clock = source_feedback_.retried_driver_clock};
     } else if (backend_became_ready || !SameSourceBudget(source_feedback_.settings, settings, slot.run.multiplier != 0)
                || source_feedback_.run.Multiplier(source_feedback_.settings) != multiplier
                || source_feedback_.epoch != frame.source_epoch || source_feedback_.sequence != frame.source_sequence - 1) {
       // A loaded or recovered backend gets one new chance at the full source cadence.
-      source_feedback_ = {.settings = settings, .run = slot.run, .epoch = frame.source_epoch, .sequence = frame.source_sequence};
+      source_feedback_ = {.settings = settings, .run = slot.run, .epoch = frame.source_epoch, .sequence = frame.source_sequence,
+                          .retried_driver_clock = source_feedback_.retried_driver_clock};
     } else {
-      constexpr uint32_t EMPTY_PAIRS_BEFORE_SUSPEND = 4;
-      constexpr uint32_t PRODUCTIVE_PAIRS_BEFORE_RESUME = 2;
       auto& feedback = source_feedback_;
       feedback.sequence = frame.source_sequence;
       const auto generated = status_.generated_callbacks - generated_before;
-      if (feedback.suspended) {
-        feedback.productive_pairs = (generated != 0 ? feedback.productive_pairs + 1 : 0);
-        if (generated >= multiplier - 1 || feedback.productive_pairs >= PRODUCTIVE_PAIRS_BEFORE_RESUME) {
-          feedback.suspended = false;
-          feedback.empty_pairs = 0;
-          feedback.productive_pairs = 0;
-        }
-      } else {
-        // Give model startup and a transient gap several physical turns.
-        feedback.empty_pairs = (generated == 0 ? feedback.empty_pairs + 1 : 0);
-        feedback.suspended = feedback.empty_pairs >= EMPTY_PAIRS_BEFORE_SUSPEND;
-      }
+      const auto clock = slot.source_driver_clock;
+      const bool stale = feedback.suspended && backend_ready && !session_ && !model_reset_requested_
+          && !frame.discontinuity && !frame.media.identified && !slot.run.dynamic && !settings.dynamic.enabled
+          && clock && output_.LastClosedMode().stale_driver_clock == clock && Clock::now() < slot.source_budget_due
+          && SourceDriverClock(settings, slot.sync, slot.flags) == clock && SourceBudgetEligible(settings, slot.run);
+      if (feedback.Observe(generated, multiplier, clock, slot.flags, stale)) output_.DiscardStaleDriverCost(clock);
     }
     // The preceding result can withdraw the offer while this B is already
     // queued and its application's source wait has not returned yet.
@@ -1438,7 +1461,7 @@ inline WindowResult AsyncWindow::EndResize(DXGI_COLOR_SPACE_TYPE space) noexcept
   if (FAILED(resize_drain_)) return WindowResult::FAILED;
   const auto result = output_.EndResize(space);
   source_cadence_ = {};
-  source_feedback_ = {};
+  source_feedback_ = {.retried_driver_clock = source_feedback_.retried_driver_clock};
   source_status_ = {};
   source_surface_ = {};
   if (result == WindowResult::READY) {

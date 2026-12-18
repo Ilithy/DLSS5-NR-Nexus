@@ -875,7 +875,15 @@ class Window {
   WindowResult EndResize(DXGI_COLOR_SPACE_TYPE space) noexcept { return ConfigureSurface(space, false); }
   struct ClosedMode {
     uint32_t multiplier = 0, model = 0;
+    uint64_t stale_driver_clock = 0;
   };
+  void DiscardStaleDriverCost(uint64_t clock) noexcept {
+    if (!clock || closed_mode_.stale_driver_clock != clock || driver_clock_.load(std::memory_order_acquire) != clock) return;
+    // The observed scan contradicts the B return tail alone. The shared
+    // submit estimate can contain valid I samples and should survive.
+    post_driver_return_[0] = {};
+    closed_mode_.stale_driver_clock = 0;
+  }
   ClosedMode LastClosedMode() const noexcept { return closed_mode_; }
   std::optional<DynamicDelivery> TakeDynamicDelivery() noexcept { return std::exchange(dynamic_delivery_, std::nullopt); }
   void Query(WindowStatusDx12* status) const noexcept { *status = counters_; }
@@ -4095,6 +4103,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     std::optional<double> successor_due, capped_successor_natural;
     std::optional<FlipMeterPlan> flip_candidate;
     bool flip_paces = false;
+    bool stale_driver_cost = false;
     bool flip_starts_at_physical_floor = false, prepare_uncapped_flip_first = false;
     double flip_first_tail = 0.;
     std::optional<double> flip_latest_meter_call, flip_prepared_copy_ready;
@@ -4405,6 +4414,14 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
                                            ? std::optional(base_start) : std::nullopt),
                                        .prepare_continuous = prepare_continuous, .source_credit = source_credit,
                                        .driver_output = driver_output});
+      stale_driver_cost = driver_group && cap == 0 && !pending.run.dynamic && !nonblocking && !invalid
+          && backpressure && backpressure->driver_clock == driver_token && backpressure->accepted_before_source_due
+          && !backpressure->source_admission && !pending.retry_phase && !failed && !batch->queued_behind_model
+          && !pending.generated_copy && !pending.flip_meter_refused && !finished && base_source_pending
+          && last_is_reference_base && !last_output_metered_ && history_->arrival != Clock::time_point{}
+          && playout::StaleDriverBaseCost(group, choice, Milliseconds(pending.source.arrival),
+                                         Milliseconds(history_->arrival), previous_base_output,
+                                         Milliseconds(post_driver_return_[0]));
       // Both source-group planners have already priced the following B
       // against the physical rolling write and the group's own meter.
       if (cap != 0 && !driver_output && !use_paid && !source_credit && choice.action == playout::Action::IMAGE && base_slot_ready) {
@@ -4928,6 +4945,13 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       const bool has_interpolation = (pending.delivery.accepted & ~1u) != 0;
       closed_mode_ = (has_interpolation && batch != nullptr
                           ? ClosedMode{.multiplier = batch->multiplier, .model = batch->model} : ClosedMode{});
+      // Recheck the real input after the successful B. A pending fence
+      // excludes even a first submission, including a failed Run.
+      if (stale_driver_cost && !has_interpolation && !last_output_metered_ && external == driver_token
+          && pending.base_readiness.pending_at_present
+          && pending.images->input_ready->GetCompletedValue() < batch->input_value) {
+        closed_mode_.stale_driver_clock = external;
+      }
       last_fixed_slot_ = chosen_slot;
       if (last_fixed_slot_ && sync > 1) *last_fixed_slot_ += sync - 1;
       last_picture_ = {pending.source.sequence, pacing::BASE_PHASE};

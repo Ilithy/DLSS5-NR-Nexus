@@ -127,9 +127,9 @@ struct PresentWindow {
   bool fg_accepted_output_owner = false;
   int64_t fg_accepted_output_bound_ns = 0;
   vulkan_backend::SdkPresentCounts fg_driver_counts{};
-  bool mfg_xefg_live_rate = false;
-  uint32_t mfg_xefg_submitted_rate = 0;
-  uint32_t mfg_xefg_rejected_rate = 0;
+  bool mfg_live_rate = false;
+  uint32_t mfg_submitted_rate = 0;
+  uint32_t mfg_rejected_rate = 0;
   std::mutex fg_sampler_wait_mutex;
   std::condition_variable_any fg_sampler_wait;
   std::jthread fg_sampler;
@@ -251,9 +251,9 @@ struct PresentOutputReceipt {
   bool companion_available = false;
   temporal_dxgi::StartupOutcome fg_startup = temporal_dxgi::StartupOutcome::UNKNOWN;
   bool generated_submitted = false;
-  bool mfg_xefg_live_rate = false;
-  uint32_t mfg_xefg_submitted_rate = 0;
-  uint32_t mfg_xefg_rejected_rate = 0;
+  bool mfg_live_rate = false;
+  uint32_t mfg_submitted_rate = 0;
+  uint32_t mfg_rejected_rate = 0;
   PresentDlaaReceipt dlaa;
   double submitted_fps = 0.;
   std::optional<double> accepted_output_fps;
@@ -310,9 +310,9 @@ inline PresentOutputReceipt ReadPresentOutputReceipt(VkDevice device, VkImage im
                                .reason = "vulkan_dlaa_device_restart_required"};
       }
       receipt.ffx_pacing = window->ffx_pacing;
-      receipt.mfg_xefg_live_rate = window->mfg_xefg_live_rate;
-      receipt.mfg_xefg_submitted_rate = window->mfg_xefg_submitted_rate;
-      receipt.mfg_xefg_rejected_rate = window->mfg_xefg_rejected_rate;
+      receipt.mfg_live_rate = window->mfg_live_rate;
+      receipt.mfg_submitted_rate = window->mfg_submitted_rate;
+      receipt.mfg_rejected_rate = window->mfg_rejected_rate;
       receipt.submitted_fps = window->fg_submitted.Read(now);
       receipt.accepted_output_owner = window->fg_accepted_output_owner;
       if (receipt.accepted_output_owner) {
@@ -739,7 +739,7 @@ inline bool CreateTemporalSwapchain(void*, const vulkan_backend::Device* device,
           window->fg_startup = candidate->Create(adjusted, *window->module, hwnd);
           if (window->fg_startup == Startup::UNKNOWN) {
             window->prepared_interop = candidate->GuideDevice();
-            window->mfg_xefg_live_rate = candidate->XeFGLiveRate();
+            window->mfg_live_rate = candidate->LiveRateEnabled();
             window->sdk = kVulkanMfgApi;
             window->mfg = candidate.release();
             window->proxy = window->mfg;
@@ -1571,9 +1571,9 @@ inline VkResult PresentTemporalFrame(PresentWindow* window, VkQueue native_queue
       const auto now = SteadyNowNs();
       if (pacing.supported_fields != 0) window->ffx_pacing = pacing;
       window->output_limit = (limit_bound ? std::optional{limit} : std::nullopt);
-      if (window->mfg_xefg_live_rate) {
-        window->mfg_xefg_submitted_rate = window->mfg->XeFGSubmittedRate();
-        window->mfg_xefg_rejected_rate = window->mfg->XeFGRejectedRate();
+      if (window->mfg_live_rate) {
+        window->mfg_submitted_rate = window->mfg->SubmittedRate();
+        window->mfg_rejected_rate = window->mfg->RejectedRate();
       }
       const auto submitted = counts.base + counts.generated;
       if (window->fg_accepted_output_owner != fg) {

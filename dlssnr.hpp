@@ -36994,9 +36994,9 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   temporal_backend::VfgPacingDxgi vfg_pacing;
   const auto output = MatchRuntimeOutput(runtime);
   const auto* display_device = runtime != nullptr ? runtime->get_device() : nullptr;
-  bool vk_xefg_live_rate = false;
-  uint32_t vk_xefg_submitted_rate = 0;
-  uint32_t vk_xefg_rejected_rate = 0;
+  bool vk_mfg_live_rate = false;
+  uint32_t vk_mfg_submitted_rate = 0;
+  uint32_t vk_mfg_rejected_rate = 0;
   const bool vulkan_output = display_device != nullptr && display_device->get_api() == reshade::api::device_api::vulkan;
   if (vulkan_output && runtime->get_back_buffer_count() != 0) {
     const auto observation = vk::ReadPresentOutputReceipt(
@@ -37012,9 +37012,9 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
       actual.generated_submitted = observation.generated_submitted;
       if (observation.mfg) {
         actual.dlss = dlss_mfg_startup.load(std::memory_order_acquire);
-        vk_xefg_live_rate = observation.mfg_xefg_live_rate;
-        vk_xefg_submitted_rate = observation.mfg_xefg_submitted_rate;
-        vk_xefg_rejected_rate = observation.mfg_xefg_rejected_rate;
+        vk_mfg_live_rate = observation.mfg_live_rate;
+        vk_mfg_submitted_rate = observation.mfg_submitted_rate;
+        vk_mfg_rejected_rate = observation.mfg_rejected_rate;
         if (observation.generated_submitted) {
           actual.first_color_read_submitted = actual.generation_scheduled = true;
           actual.consumed_input = fg::input::Source::NEXUS;
@@ -37280,15 +37280,23 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   };
   constexpr char kMultiplierLabel[] = "FG multiplier";
   constexpr const char* kMultipliers[] = {"2x", "3x", "4x", "5x", "6x", "7x", "8x"};
+  temporal_backend::dlss_mfg::LiveRateStatus dxgi_nvidia_rate;
+  UINT rate_bytes = sizeof(dxgi_nvidia_rate);
+  auto* native_chain = (!vulkan_output && runtime != nullptr ? reinterpret_cast<IDXGISwapChain*>(runtime->get_native()) : nullptr);
+  const bool private_nvidia_live = actual.owner == panel::Owner::NEXUS_DLSS_MFG && !actual.dlss_game_streamline
+      && actual.dlss && actual.dlss->model == 0 && native_chain != nullptr
+      && native_chain->GetPrivateData(temporal_backend::dlss_mfg::LIVE_RATE_DXGI, &rate_bytes, &dxgi_nvidia_rate) == S_OK
+      && rate_bytes == sizeof(dxgi_nvidia_rate);
   const bool private_xefg_live = actual.owner == panel::Owner::NEXUS_DLSS_MFG
       && !actual.dlss_game_streamline && actual.dlss && actual.dlss->model == 1
-      && (vk_xefg_live_rate || (intel && intel->streamline_hosted));
+      && intel && intel->streamline_hosted;
+  const bool private_live = vk_mfg_live_rate || private_nvidia_live || private_xefg_live;
   if (dlss_controls && mfg_modes) {
     constexpr uint32_t kValues[]{2, 3, 4, 5, 6};
     constexpr const char* kRestart = "The change takes effect after restarting the game.";
     ChoiceSetting(text, kSetDlssMfgModel, "NVIDIA DLSS MFG model", panel::kDlssMfgModels, kRestart);
     ChoiceSetting(text, kSetDlssMfgMultiplier, kMultiplierLabel, std::span(panel::kDlssMfgMultipliers).first(mfg_modes),
-        (actual.dlss_game_multiplier_live || private_xefg_live) ? nullptr : kRestart,
+        (actual.dlss_game_multiplier_live || private_live) ? nullptr : kRestart,
         {}, std::span(kValues).first(mfg_modes));
     if (dlss_mfg_model.load() == 1) {
       ToggleSetting(text, kSetXeFGTensorCore, "Tensor Core acceleration (experimental)", kRestart, true);
@@ -37700,25 +37708,26 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     const auto& installed = *actual.dlss;
     const bool used = actual.first_color_read_submitted && actual.generation_scheduled && actual.consumed_input
         && (installed.model == 0 || vulkan_output || (intel && intel->pacing_owner == temporal_backend::PacingOwner::STREAMLINE));
-    const auto submitted_rate = (vk_xefg_live_rate ? vk_xefg_submitted_rate
-        : (intel ? intel->streamline_submitted_multiplier : 0u));
-    const auto submitted = (private_xefg_live && submitted_rate != 0 ? std::optional(submitted_rate) : std::nullopt);
+    const auto submitted_rate = (vk_mfg_live_rate ? vk_mfg_submitted_rate
+        : private_nvidia_live ? dxgi_nvidia_rate.delivered : (intel ? intel->streamline_submitted_multiplier : 0u));
+    const auto submitted = (private_live && submitted_rate != 0 ? std::optional(submitted_rate) : std::nullopt);
     ui::RowLabel("NVIDIA DLSS MFG model");
-    if (used && (!private_xefg_live || submitted)) {
+    if (used && (!private_live || submitted)) {
       ImGui::TextWrapped("%s · %ux · Streamline", panel::kDlssMfgModels.at(installed.model),
                          submitted.value_or(installed.multiplier));
     }
     const auto requested = dlss_mfg_multiplier.load();
-    const bool private_refused = private_xefg_live && (vk_xefg_live_rate ? vk_xefg_rejected_rate == requested
+    const bool private_refused = private_live && (vk_mfg_live_rate ? vk_mfg_rejected_rate == requested
+        : private_nvidia_live ? dxgi_nvidia_rate.refused == requested
         : (intel && intel->settings.requested.interpolations + 1 == requested
             && intel->settings.interpolation_state == temporal_backend::standalone_xefg::SettingState::SDK_REJECTED));
     if (private_refused) {
       ImGui::TextWrapped("%s %ux: %s", ui::Tr(kMultiplierLabel), requested, ui::Tr("Unsupported"));
-    } else if (!used || (private_xefg_live && submitted != requested)) {
+    } else if (!used || (private_live && submitted != requested)) {
       ImGui::TextUnformatted(ui::Tr("Pending confirmation"));
     }
     restart(installed.model != dlss_mfg_model.load(), "NVIDIA DLSS MFG model");
-    restart(!private_xefg_live && installed.multiplier != dlss_mfg_multiplier.load(), kMultiplierLabel);
+    restart(!private_live && installed.multiplier != dlss_mfg_multiplier.load(), kMultiplierLabel);
     if (installed.model == 1 && intel) {
       restart(intel->tensor_requested != (kSetXeFGTensorCore.Get() != 0.f), "Tensor Core acceleration (experimental)");
     }

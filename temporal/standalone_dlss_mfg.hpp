@@ -8,7 +8,9 @@
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
+#include <string_view>
 #include <utility>
 
 #include "standalone_xefg_present_adapter.hpp"
@@ -20,13 +22,44 @@ namespace sdk = standalone_xefg;
 namespace sl_output = standalone_xefg::streamline;
 namespace guides = standalone_xefg_present;
 
+inline constexpr GUID LIVE_RATE_DXGI{0xd8a26831, 0x1a60, 0x4c25, {0xa2, 0x9f, 0xf7, 0xfc, 0x3a, 0x42, 0xc0, 0x0f}};
+
+struct LiveRateStatus {
+  uint32_t delivered = 0;
+  uint32_t refused = 0;
+  bool operator==(const LiveRateStatus&) const = default;
+};
+
+struct LiveRate {
+  uint32_t requested = 0;
+  LiveRateStatus status{};
+
+  uint32_t Select(uint32_t next, uint32_t startup, uint32_t maximum) noexcept {
+    if (next < 2) return (status.delivered != 0 ? status.delivered : startup);
+    if (next != requested) {
+      requested = next;
+      status.refused = 0;
+      if (next - 1 > maximum) status.refused = next;
+    }
+    if (status.refused != 0) return (status.delivered != 0 ? status.delivered : startup);
+    return requested;
+  }
+
+  void Refuse(uint32_t multiplier) noexcept {
+    if (multiplier == requested) status.refused = multiplier;
+  }
+};
+
 // The DXGI frontend already copies each completed base into the current
 // physical buffer. Unlike the Intel provider, the NVIDIA model does not need
 // a second swap chain, a generated image ring, or a second Present worker.
 class Window {
  public:
-  Window(std::shared_ptr<sl_output::Session> session, guides::ResolveInputs resolve, uint32_t interpolations)
-      : session_(std::move(session)), resolve_(resolve), interpolations_(interpolations) {}
+  Window(std::shared_ptr<sl_output::Session> session, guides::ResolveInputs resolve, uint32_t interpolations,
+         uint32_t (*read_rate)() noexcept,
+         std::shared_ptr<sl_output::Session::OutputEvidence> evidence = {})
+      : session_(std::move(session)), resolve_(resolve), startup_multiplier_(interpolations + 1),
+        read_rate_(read_rate), output_evidence_(std::move(evidence)) {}
 
   Window(const Window&) = delete;
   Window& operator=(const Window&) = delete;
@@ -60,9 +93,10 @@ class Window {
     const auto hr = session_->Create(factory.Get(), queue_.Get(), info.window, info.description, info.fullscreen,
                                      restrict_output, &proxy);
     if (FAILED(hr) || FAILED(proxy.As(&chain_))) return WindowResult::FAILED;
-    if (!session_->provider.NativeInference() || !session_->host.Supports(*info.description, info.color_space, interpolations_)) {
+    if (!session_->provider.NativeInference() || !session_->host.Supports(*info.description, info.color_space, startup_multiplier_ - 1)) {
       return WindowResult::INVALID_INPUT;
     }
+    PublishLiveRate();
     return SUCCEEDED(chain_.CopyTo(output)) ? WindowResult::READY : WindowResult::FAILED;
   }
 
@@ -135,11 +169,15 @@ class Window {
     const auto tag = [](const sdk::Resource& image) {
       return sl_output::Texture{image.texture, image.state, image.offset, sdk::Extent(image)};
     };
+    const auto multiplier = (read_rate_ != nullptr
+        ? live_rate_.Select(read_rate_(), startup_multiplier_, session_->host.MaximumInterpolations())
+        : startup_multiplier_);
+    PublishLiveRate();
     pending_.frame = {.base = tag(frame.base), .motion = tag(adapted_motion), .depth = tag(adapted_depth),
                       .hudless = tag(frame.hudless), .ui = tag(frame.ui), .constants = frame.constants,
                       .source_epoch = frame.source_epoch, .source_sequence = frame.source_sequence,
                       .color_version = frame.color_version, .present_id = frame.present_id,
-                      .interpolations = interpolations_, .color_space = source->color_space,
+                      .interpolations = multiplier - 1, .color_space = source->color_space,
                       .camera_valid = true, .inverted_depth = source->inverted_depth, .motion_dilated = dilate, .enabled = true};
     ++status_.prepared_sources;
     // Establish a read point even if the frontend cancels this source before
@@ -174,7 +212,14 @@ class Window {
       if (status_.enabled) {
         status_.generated_dispatches += actual.presented - 1;
         status_.generated_callbacks += actual.presented - 1;
+        live_rate_.status.delivered = actual.presented;
+        if (output_evidence_ != nullptr) output_evidence_->Confirm(actual.presented);
+      } else if (result == S_OK && std::string_view(actual.stage) == "slDLSSGSetOptions"
+                 && (actual.activation_result == sl::Result::eErrorInvalidParameter
+                     || actual.activation_result == sl::Result::eErrorFeatureNotSupported)) {
+        live_rate_.Refuse(frame.interpolations + 1);
       }
+      PublishLiveRate();
       if (result == S_OK) {
         status_.last_source_epoch = frame.source_epoch;
         status_.last_source_sequence = frame.source_sequence;
@@ -232,9 +277,21 @@ class Window {
     return result;
   }
 
+  void PublishLiveRate() noexcept {
+    if (read_rate_ == nullptr) return;
+    const auto status = live_rate_.status;
+    if (published_rate_ && *published_rate_ == status) return;
+    if (output_evidence_ != nullptr) output_evidence_->SetRejectedMultiplier(status.refused);
+    if (chain_->SetPrivateData(LIVE_RATE_DXGI, sizeof(status), &status) == S_OK) published_rate_ = status;
+  }
+
   std::shared_ptr<sl_output::Session> session_;
   guides::ResolveInputs resolve_;
-  uint32_t interpolations_;
+  uint32_t startup_multiplier_;
+  uint32_t (*read_rate_)() noexcept;
+  std::shared_ptr<sl_output::Session::OutputEvidence> output_evidence_;
+  LiveRate live_rate_;
+  std::optional<LiveRateStatus> published_rate_;
   uint32_t present_id_ = 0;
   ComPtr<IDXGISwapChain4> chain_;
   ComPtr<ID3D12Device> device_;

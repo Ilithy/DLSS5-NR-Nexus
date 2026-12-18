@@ -191,7 +191,6 @@ class VulkanMfg {
     }
     if (!CreateIdentity(info)) return Startup::UNSUPPORTED;
     const auto choice = dlss_mfg_startup.load(std::memory_order_acquire);
-    interpolations_ = choice.multiplier - 1;
     const bool nvidia = choice.model == 0;
     const auto library = nvidia ? module.assets / L"streamline" : module.assets / INDEPENDENT_XEFG_DX12_DLL;
     if (!std::filesystem::exists(module.assets / L"streamline" / L"sl.interposer.dll")
@@ -206,15 +205,15 @@ class VulkanMfg {
             .description = &desc, .library_path = library.c_str(), .color_space = color_space},
         .functions = nvidia ? kDlssMfgFunctions : kStandaloneXeFGWindowFunctions,
         .callbacks = {.prepare = Prepare, .submitted = Submitted, .context = this}};
+    rate_output_ = std::make_shared<standalone_xefg::streamline::Session::OutputEvidence>();
+    create.window.observer_context = &rate_output_;
     if (nvidia) {
-      create.functions.create = &CreateStandaloneDlssMfg<false, Resolve>;
+      create.functions.create = &CreateStandaloneDlssMfg<false, Resolve, true>;
     } else {
-      xefg_output_ = std::make_shared<standalone_xefg::streamline::Session::OutputEvidence>();
-      create.window.observer_context = this;
       create.functions.create = +[](const CreateWindowDx12* window, void** owner, IDXGISwapChain4** chain) noexcept {
-        auto& self = *static_cast<VulkanMfg*>(window->observer_context);
+        const auto& evidence = *static_cast<decltype(rate_output_)*>(window->observer_context);
         return CreateStandaloneXeFG(window, owner, chain, StandaloneXeFGHandoff::DX12, true,
-                                    nullptr, Resolve, false, true, self.xefg_output_);
+                                    nullptr, Resolve, false, true, evidence);
       };
     }
     void* owner = nullptr;
@@ -377,7 +376,6 @@ class VulkanMfg {
     if (hr == S_OK) {
       std::lock_guard lock(counters_);
       ++delivered_.base;
-      if (xefg_output_ == nullptr && frame.generated) delivered_.generated += interpolations_;
     }
     return SUCCEEDED(hr) ? VK_SUCCESS
         : hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET ? VK_ERROR_DEVICE_LOST : VK_ERROR_OUT_OF_DATE_KHR;
@@ -386,15 +384,15 @@ class VulkanMfg {
   void Counts(vulkan_backend::SdkPresentCounts* counts) {
     std::lock_guard lock(counters_);
     *counts = delivered_;
-    if (xefg_output_ != nullptr) counts->generated = xefg_output_->Generated();
+    if (rate_output_ != nullptr) counts->generated = rate_output_->Generated();
   }
 
-  bool XeFGLiveRate() const noexcept { return xefg_output_ != nullptr; }
-  uint32_t XeFGSubmittedRate() const noexcept {
-    return (xefg_output_ != nullptr ? xefg_output_->Multiplier() : 0u);
+  bool LiveRateEnabled() const noexcept { return rate_output_ != nullptr; }
+  uint32_t SubmittedRate() const noexcept {
+    return (rate_output_ != nullptr ? rate_output_->Multiplier() : 0u);
   }
-  uint32_t XeFGRejectedRate() const noexcept {
-    return (xefg_output_ != nullptr ? xefg_output_->RejectedMultiplier() : 0u);
+  uint32_t RejectedRate() const noexcept {
+    return (rate_output_ != nullptr ? rate_output_->RejectedMultiplier() : 0u);
   }
 
   static constexpr DXGI_HDR_METADATA_HDR10 EncodeHdr10(const VkHdrMetadataEXT& metadata) noexcept {
@@ -644,10 +642,9 @@ class VulkanMfg {
   HANDLE event_ = nullptr;
   std::mutex acquire_, counters_;
   vulkan_backend::SdkPresentCounts delivered_;
-  std::shared_ptr<temporal_backend::standalone_xefg::streamline::Session::OutputEvidence> xefg_output_;
+  std::shared_ptr<temporal_backend::standalone_xefg::streamline::Session::OutputEvidence> rate_output_;
   uint64_t sequence_ = 0;
   UINT sync_ = 0;
-  uint32_t interpolations_ = 0;
   Frame* current_ = nullptr;
 };
 

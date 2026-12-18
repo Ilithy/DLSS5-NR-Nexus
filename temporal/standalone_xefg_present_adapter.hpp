@@ -1059,9 +1059,6 @@ inline WindowResult Create(const CreateWindowDx12* info, const Options& options,
         && owner->handoff->setup.retained_output->Proxy() == options.streamline_session.get();
     if (owner->window != nullptr) {
       owner->diagnostics.settings = owner->window->ReadSettings();
-      if (options.live_multiplier && owner->handoff != nullptr && owner->diagnostics.settings.CanUseManagedReceiver()) {
-        owner->handoff->last_live_interpolations = owner->diagnostics.settings.applied_interpolations;
-      }
       owner->diagnostics.low_latency_enabled = owner->diagnostics.settings.xell_low_latency_configured;
       const auto& properties = owner->window->Properties();
       owner->status.gpu_memory_bytes = properties.tempBufferHeapSize + properties.tempTextureHeapSize + properties.constantBufferSize;
@@ -1163,6 +1160,17 @@ inline bool SelectBase(void* context, const sdk::Settings& settings, UINT flags 
   if (handoff.base_active && !handoff.setup.managed_dx11_bridge && handoff.base != nullptr
       && !handoff.base->OutputMode().Windowed()) return true;
   auto requested = SelectSourceSettings(owner, settings);
+  if (owner.options.live_multiplier && owner.options.streamline_session != nullptr) {
+    if (owner.window != nullptr) {
+      const auto reported = owner.window->ReadStreamlineMultiplier();
+      if (reported > 1) handoff.last_live_interpolations = reported - 1;
+    }
+    const auto rejected = owner.options.streamline_session->TakeRejectedInterpolations();
+    if (rejected != 0 && requested.interpolations == rejected) {
+      handoff.refused_cold_request = requested;
+      handoff.cold_refusal = XEFG_SWAPCHAIN_RESULT_ERROR_UNSUPPORTED;
+    }
+  }
   if (handoff.refused_cold_request.has_value()) {
     const auto& refused = *handoff.refused_cold_request;
     if (requested.interpolations == refused.interpolations && requested.pacing_mode == refused.pacing_mode) {
@@ -1229,9 +1237,6 @@ inline bool SelectBase(void* context, const sdk::Settings& settings, UINT flags 
       } else {
         owner.diagnostics.settings = owner.window->ApplySettings(requested);
         const auto& selection = owner.diagnostics.settings;
-        if (owner.options.live_multiplier && selection.CanUseManagedReceiver() && selection.interpolation_state == sdk::SettingState::APPLIED) {
-          handoff.last_live_interpolations = selection.applied_interpolations;
-        }
         if (selection.interpolation_state == sdk::SettingState::SDK_REJECTED && requested.interpolations > 1) {
           // Rebuild at the count the SDK refused to select between frames.
           maximum_interpolations = requested.interpolations;
@@ -1279,7 +1284,6 @@ inline bool SelectBase(void* context, const sdk::Settings& settings, UINT flags 
         owner.reflex_input = {};
         owner.reflex_ids = {};
         owner.diagnostics.settings = selection;
-        if (owner.options.live_multiplier) handoff.last_live_interpolations = selection.applied_interpolations;
         owner.next_present_id = 1;
         handoff.base_active = false;
         handoff.transition_read_fence.Reset();

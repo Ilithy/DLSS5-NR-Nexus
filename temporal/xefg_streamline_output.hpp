@@ -86,6 +86,11 @@ class Session : public standalone_xefg_output::PresentationProxy {
   explicit Session(bool ordered_snapshot_queue = false) noexcept : ordered_snapshot_queue_(ordered_snapshot_queue) {}
   bool UsesOrderedSnapshotQueue() const noexcept { return ordered_snapshot_queue_; }
   bool Unavailable() const noexcept { return unavailable_.load(std::memory_order_acquire); }
+  void EnableLiveMultiplier(bool allowed) noexcept {
+    live_multiplier_.store(allowed, std::memory_order_relaxed);
+    rejected_interpolations_.store(0, std::memory_order_relaxed);
+  }
+  uint32_t TakeRejectedInterpolations() noexcept { return rejected_interpolations_.exchange(0); }
 
   HRESULT BeginFrame(uint64_t epoch, uint64_t sequence, bool before_input = true) noexcept {
     return Unavailable() ? S_FALSE : host.BeginFrame(epoch, sequence, before_input);
@@ -129,7 +134,20 @@ class Session : public standalone_xefg_output::PresentationProxy {
     const auto& recorded = submission->provider;
     // The native model has no staged Intel images to protect from a late
     // callback. A missing phase invalidates this report, not future inference.
-    if (!provider.NativeInference()) CompleteProvider(requested, bound, recorded, receipt);
+    if (!provider.NativeInference()) {
+      const bool refused_count = live_multiplier_.load(std::memory_order_relaxed) && bound && result == S_OK
+          && !receipt.enabled && std::string_view(receipt.stage) == "slDLSSGSetOptions"
+          && (receipt.activation_result == sl::Result::eErrorInvalidParameter
+              || receipt.activation_result == sl::Result::eErrorFeatureNotSupported)
+          && !recorded.incomplete && recorded.rejected == 0 && recorded.evaluations == 0;
+      if (refused_count) {
+        // The rejected rate sent just B and retained no staged callback.
+        // Let the managed writer request its last confirmed rate again.
+        rejected_interpolations_.store(batch.interpolations);
+      } else {
+        CompleteProvider(requested, bound, recorded, receipt);
+      }
+    }
     submission->interpolated = result == S_OK && receipt.enabled && receipt.status == 0
         && receipt.result == sl::Result::eOk && receipt.state_valid && receipt.presented == batch.interpolations + 1
         && recorded.feature_bound && !recorded.incomplete
@@ -183,6 +201,8 @@ class Session : public standalone_xefg_output::PresentationProxy {
  private:
   const bool ordered_snapshot_queue_;
   std::atomic_bool unavailable_{false};
+  std::atomic_bool live_multiplier_{false};
+  std::atomic_uint32_t rejected_interpolations_{0};
 };
 
 }  // namespace renodx::addons::dlss5::temporal_backend::standalone_xefg::streamline

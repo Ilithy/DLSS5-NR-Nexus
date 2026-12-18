@@ -3980,6 +3980,7 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
     if (options.streamline_presentation && managed_handoff && bind_application_latency != nullptr) {
       options.streamline_session = NexusStreamlineSession::Acquire(frame_generation_path.parent_path() / L"streamline",
           window->queue, false, dlss_mfg && !dx11, dlss_mfg);
+      if (options.streamline_session != nullptr) options.streamline_session->EnableLiveMultiplier(live_multiplier);
     }
     // Window vtables live in the companion; these concrete calls are owned
     // by this add-on and must remain valid while the application has a window.

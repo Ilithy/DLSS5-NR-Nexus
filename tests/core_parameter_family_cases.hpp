@@ -30,6 +30,7 @@ struct Calls {
   std::array<uint32_t, 2> released{};
   uint32_t init = 0;
   uint32_t shutdown = 0;
+  uint32_t capability_queries = 0;
   uint32_t wrong_family = 0;
   uint32_t next_model = 0;
   NVSDK_NGX_Result core_result = NVSDK_NGX_Result_FAIL_UnableToInitializeFeature;
@@ -181,6 +182,8 @@ inline int Run() {
     save(&nr::nr_signed_create_route_next);
     save(&nr::parameter_runtime_ready);
     save(&nr::parameter_runtime_via_core);
+    save(&nr::ngx_core_module);
+    save(&nr::shutting_down);
     save(&nr::core_allocate_parameters);
     save(&nr::core_destroy_parameters);
     save(&nr::core_create_feature);
@@ -429,7 +432,56 @@ inline int Run() {
     Check(calls.parameters.empty() && calls.models.empty() && nr::retired_nr_features.empty() && calls.wrong_family == 0,
           "all new positive and negative recordings retire on their exact allocator families");
 
+    symbols.core_capabilities = +[](NVSDK_NGX_Parameter** output) {
+      ++active->capability_queries;
+      *output = nullptr;
+      return NVSDK_NGX_SUCCEED(active->core_result) ? Allocate<0>(output) : active->core_result;
+    };
+    nr::ngx_core_module = symbols.core;
+    with_runtime([&] {
+      const auto model = [&](uint32_t family) {
+        auto* handle = reinterpret_cast<NVSDK_NGX_Handle*>(new uint32_t{++calls.next_model});
+        calls.models.emplace(handle, family);
+        return handle;
+      };
+      const auto releases = calls.released;
+      nr::shutting_down = true;
+      calls.core_result = NVSDK_NGX_Result_FAIL_NotInitialized;
+      // The game has already freed both Core handles. Neither is registered
+      // in the live model set, so any attempt to release them fails the test.
+      uint32_t expired[2]{};
+      nr::FeatureState live;
+      auto& slot = live.slots[0];
+      slot.handle = reinterpret_cast<NVSDK_NGX_Handle*>(&expired[0]);
+      slot.via_core = true;
+      slot.release_feature = Release<0>;
+      slot.destroy_parameters = Destroy<0>;
+      Check(NVSDK_NGX_SUCCEED(Allocate<0>(&slot.parameters)), "application-owned parameter map");
+      nr::retired_nr_features.push_back({.handle = reinterpret_cast<NVSDK_NGX_Handle*>(&expired[1]),
+                                        .release_feature = Release<0>, .via_core = true});
+      nr::retired_nr_features.push_back({.handle = model(1), .release_feature = Release<1>});
+      nr::ReleaseFeatureState(live);
+      nr::FlushRetiredNrFeatures();
+      Check(calls.capability_queries == 1 && calls.released[0] == releases[0] && calls.released[1] == releases[1] + 1
+                && calls.parameters.empty() && calls.models.empty() && nr::retired_nr_features.empty(),
+            "expired Core handles share one probe while signed features and owned maps are released");
+
+      for (auto result : {NVSDK_NGX_Result_Success, NVSDK_NGX_Result_Fail}) {
+        calls.core_result = result;
+        nr::retired_nr_features.push_back({.handle = model(0), .release_feature = Release<0>, .via_core = true});
+        nr::FlushRetiredNrFeatures();
+      }
+      nr::shutting_down = false;
+      calls.core_result = NVSDK_NGX_Result_FAIL_NotInitialized;
+      nr::retired_nr_features.push_back({.handle = model(0), .release_feature = Release<0>, .via_core = true});
+      nr::FlushRetiredNrFeatures();
+      Check(calls.capability_queries == 3 && calls.released[0] == releases[0] + 3 && calls.parameters.empty()
+                && calls.models.empty() && calls.wrong_family == 0,
+            "healthy Core, inconclusive probes and regular provider switches preserve paired release");
+    });
+
     const nlohmann::json receipt{{"evidence", "MOCK+WARP"},
+                                 {"teardown_core_capability_queries", calls.capability_queries},
                                  {"runtime_state", "test-injected mock state, not original NR context evidence"},
                                  {"core_allocations", calls.allocated[0]},
                                  {"core_destroys", calls.destroyed[0]},

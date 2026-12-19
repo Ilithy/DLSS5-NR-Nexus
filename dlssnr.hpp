@@ -5583,6 +5583,7 @@ struct NgxLoaderSymbols {
   runtime_image::PrivateImage native_image;
   // The game's public NGX core, when it has one.
   HMODULE core = nullptr;
+  decltype(&NVSDK_NGX_D3D12_GetCapabilityParameters) core_capabilities = nullptr;
   AllocateParametersFn core_allocate = nullptr;
   DestroyParametersFn core_destroy = nullptr;
   DirectCreateFn core_create = nullptr;
@@ -6275,6 +6276,8 @@ inline void PrimeNgxLoaderSymbols(ID3D12Device* device, bool prepare_native = fa
       if (allocate != nullptr && destroy != nullptr && create != nullptr
           && evaluate != nullptr && release != nullptr) {
         symbols.core = core;
+        symbols.core_capabilities = reinterpret_cast<decltype(symbols.core_capabilities)>(
+            GetProcAddress(core, "NVSDK_NGX_D3D12_GetCapabilityParameters"));
         symbols.core_allocate = allocate;
         symbols.core_destroy = destroy;
         symbols.core_create = create;
@@ -7009,6 +7012,11 @@ inline void ReleaseNrSlot(
     return;
   }
   if (slot.handle != nullptr) {
+    // At teardown, check the game's Core lifetime once for both live and
+    // previously retired handles before calling any of their release entries.
+    if (slot.via_core && shutting_down.load(std::memory_order_acquire)) {
+      retire = true;
+    }
     ++(retire ? nr_features_retired : nr_features_released);
   }
   if (retire) {
@@ -7344,6 +7352,29 @@ inline void DrainRetiredResources(bool nr_release_allowed, CompletedWorksetBatch
 // Requires runtime_mutex and the NGX turn. Release the creating Provider's
 // handles and parameters before adopting another dispatch table.
 inline void FlushRetiredNrFeatures() {
+  // A game can shut down its NGX instance before destroying the swapchain.
+  // Shutdown frees the Core's feature handles even when the DLL stays mapped.
+  const auto& symbols = NgxLoaderView();
+  const auto owned_by_core = [&](const RetiredNrFeature& item) {
+    return item.via_core && item.handle != nullptr && item.release_feature == symbols.core_release;
+  };
+  if (shutting_down.load(std::memory_order_acquire) && ngx_core_module != nullptr && symbols.core == ngx_core_module
+      && symbols.core_capabilities != nullptr && symbols.core_destroy != nullptr && symbols.core_release != nullptr
+      && std::ranges::any_of(retired_nr_features, owned_by_core)) {
+    const DirectCallScope direct;
+    NVSDK_NGX_Parameter* capability = nullptr;
+    const auto result = symbols.core_capabilities(&capability);
+    if (capability != nullptr) {
+      symbols.core_destroy(capability);
+    } else if (result == NVSDK_NGX_Result_FAIL_NotInitialized) {
+      for (auto& retired : retired_nr_features) {
+        if (owned_by_core(retired)) {
+          retired.handle = nullptr;
+        }
+      }
+      Log(reshade::log::level::info, "NGX Core already shut down before swapchain teardown; retired NR handles expired");
+    }
+  }
   for (const RetiredNrFeature& retired : retired_nr_features) {
     ReleaseRetiredNrFeature(retired);
     if (retired.handle != nullptr) ++nr_features_released;
@@ -43730,6 +43761,14 @@ inline bool Shutdown(bool proof_gated) {
     shutting_down.store(false, std::memory_order_release);
     return false;
   }
+  std::optional<ngx_serial::PresentTurn> teardown_turn;
+  if (parameter_runtime_via_core.load(std::memory_order_acquire)) {
+    teardown_turn.emplace(true);
+    if (!teardown_turn->owns()) {
+      shutting_down.store(false, std::memory_order_release);
+      return false;
+    }
+  }
   if (teardown_pending.exchange(false, std::memory_order_acq_rel)
       && proof_gated) {
     const std::string waited_ms = std::to_string(
@@ -43891,6 +43930,7 @@ inline bool Shutdown(bool proof_gated) {
     ReleaseQueueCompletions();
     retiring_output = NexusStreamlineSession::TakeRetiring();
   }
+  teardown_turn.reset();
   // Outside runtime_mutex, still refusing new work: drop the resolved symbols
   // and unmap the runtime if this session owns the reference.
   lastgasp::Phase("shutdown:unmap-runtime", true);

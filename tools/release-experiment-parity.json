@@ -643,7 +643,7 @@
           "scenarios": ["guide-estimation-master-present", "dx12-automatic-view-association"],
           "expect": {
             "guide-estimation-master-present": "^(?<trace>PASS ordinary Present master Off retains native and neutral bindings and records NR; On admits estimation)$",
-            "dx12-automatic-view-association": "^PASS DX12 automatic native guide scene matching with same-queue render, cross-queue copy and overwrite rejection$"
+            "dx12-automatic-view-association": "^PASS DX12 native guide scene association by same-queue render, cross-queue dependency and overwrite rejection$"
           }
         },
         {

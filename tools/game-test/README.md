@@ -124,9 +124,18 @@ python -B tools/game-test/nvidia_pc_latency.py <运行目录> --ocr <本地 OCR.
 
 [reflex_timing.py](reflex_timing.py) 在离线分析时调用 `analyze(frames, events, pcl, periods, hz, multiplier=3)`，省略倍率可按每组实际张数统计。先按采集回执核对同一 ETL、PID、HWND、QPC 频率与无丢事件。传入按目标窗口和提交序号唯一关联的 `frames`（`tid/native/dxgi_start/dxgi_end/swapchain/screen_corrected/screen_basis`），Nexus 和 NVIDIA PCL 完整解码的 `events`、`pcl`（`pid/tid/qpc/name/properties`），以及 `name/start/end` 表示的左闭右开 QPC 窗口。校正依据为 `sync_dpc` 或 `nvidia_flip_request`，不以原始 MMIO 时间代替缺失值。运行 `python -B tools/game-test/test_reflex_timing.py` 验证合成样本。
 
-`periods` 按窗口名给出统计。每个 Marker 22 批次须有同线程同 FrameID 的 11/12 对，各自夹住唯一 DXGI 提交并逐相确认校正显示时间。按 Marker 8 划窗，整段只有一个 PCL 输入发送线程及消息 ID、前次回传至本次之间只有一个 PCLStatsInput 且能关联同帧后续批次时计入 `linked`。按实际倍率查看 `input_to_outputs`，`input_to_base` 以 Streamline 组末为基础帧位置。`groups/samples/rejected` 分别保留帧组、有效样本和排除原因。输入事件是 PCL 软件探针，标记区间反映调用点，是否包含实际游戏模拟需独立验证。帧组时序不能确认像素内容、面板发光或鼠标响应。
+`periods` 按窗口名给出统计。每个 Marker 22 批次须有同线程同 FrameID 的 11/12 对，各自夹住唯一 DXGI 提交并逐相确认校正显示时间。按 Marker 8 划窗。单发送者下，前次回传至本次之间只有一个 PCLStatsInput 且能关联同帧后续批次时计入 `linked`。按实际倍率查看 `input_to_outputs`，`input_to_base` 以 Streamline 组末为基础帧位置。`groups/samples/rejected` 分别保留帧组、有效样本和排除原因。输入事件是 PCL 软件探针，标记区间反映调用点，是否包含实际游戏模拟需独立验证。帧组时序不能确认像素内容、面板发光或鼠标响应。
+
+游戏和 Nexus 同时运行 PCL 时，`inputs` 和 `pings` 包括双方。只有一方按窗口消息 `MsgId` 发送、另一方按线程 `IdThread` 发送，且 DEV 记录能逐次确认私有通知取走、同代同源回送和主机成功交付，才将私有样本计入 `linked`。这类 `samples` 另有目标线程 `ping_thread` 和窗口取走时刻 `removed_qpc`。游戏回送、缺少回执或无法区分来源的探针不计入。两个时钟各有自己的模拟起点，跨来源比较需先核清帧归属。
+
+在这些已核实的双路样本中，`intervening_game_inputs` 统计私有发送之后、私有 Marker 8 之前的游戏 `MsgId` 发送次数。恰有一次时，`game_input_delta_ms` 给出游戏发送比私有发送晚多少毫秒，其余情况为 `null`。这两项只描述发送时序，不能据此确认 FrameView 的配对方式，也不改变 `input_qpc` 或延迟统计。
 
 `base` 和 `display` 分别按 Marker 22 和原生 Present 归窗，以校正显示间隔计算帧率和 1% Low（最慢 1% 间隔均值的倒数）。缺失、重复或倒序时该窗口对应节奏留空。毫秒分布给出样本数、均值、中位数和最近秩 P95/P99，缺测值为 `null`。
+
+DEV 的 `NRNexusXeFGGpu` 提供者还可核对下列输入事件。采集方式与下文 Streamline 阶段计时相同。普通构建不需要开启这些事件。
+
+- `StreamlineWindowInput` 记录窗口线程已取走的消息。`Message=0` 时，非零 `Token` 标识调度唤醒，非零 `PingThread` 标识窗口已取走从私有 PCL 线程转来的通知。`PollBeginQpc` 是这次处理在锁内检查等待条件前的 QPC，事件时间是处理结束时刻，差值包含等待与少量记账开销。`SubmittedOnRemove` 和 `Submitted` 分别是进入和离开这次处理时已开始提交的最大源序号。255 和 256 分别是原始输入通知和按键按下消息，不记录键值或鼠标数据。直接由窗口接收时，`Message` 非零且等于 `PingId` 才是 PCL 探针。`Started / Completed / Submitted` 是生产者的源序号，分别对应提前开始等待、分离线程成功唤醒并标记、开始提交。`Trial` 是最近探测的源，`Lead` 为 0 未定、1 独立完成等待、2 独立提交、3 未见进展或 4 仅观察到下一次等待开始。`MotionVotes` 的 +2／−2 表示两次动作的运动矢量或 VFG 相邻颜色变化分别支持后一帧／首个可用帧，单次或无结论时沿用生产者的进度判断。
+- 以相同 `Epoch` 及 `PingSource` 对应 `StreamlineLatencyPing.Sequence`，确认 `Result=0` 后，再按 `Token` 核对 PCL 的 Marker 8 和呈现批次。不要从窗口通知或运动采样推断哪些像素已经响应输入。
 
 ## 通用大转镜采集
 

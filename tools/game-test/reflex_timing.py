@@ -144,6 +144,54 @@ def _timeline(group, stages, hosts, scale, rejected):
     group["ms"] = spans
 
 
+def _routed_probes(senders, route, pings, hosts, groups):
+    """Join only the private thread stream with explicit DEV delivery receipts."""
+    threads = [target for _, msg, target in senders if target and msg is None]
+    if (len(senders) != 2 or len(threads) != 1
+            or not any(msg and target is None for _, msg, target in senders)):
+        return {}
+
+    echoes = {token: (q, tid) for q, token, tid in pings}
+    calls = Counter(e["properties"].get("Token") for e in route if e["name"] == "StreamlineLatencyPing")
+    sources = Counter((h.get("Epoch"), h.get("Sequence")) for rows in hosts.values() for h in rows)
+    found = {}
+    posts, removals = [], []
+    for e in sorted(route, key=lambda row: row["qpc"]):
+        if e["name"] == "PCLStatsInput":
+            posts.append(e["qpc"])
+            continue
+        if e["name"] == "StreamlineWindowInput":
+            removals.append(e)
+            continue
+
+        # Only a private call closes this interval. A game M8 can occur in
+        # the middle, and two queued messages have no per-message identity.
+        sent = posts[0] if len(posts) == 1 else None
+        taken = removals[0] if len(removals) == 1 else None
+        posts, removals = [], []
+        p = e["properties"]
+        token = p.get("Token")
+        group = groups.get(token)
+        if (sent is None or not taken or not group or calls[token] != 1
+                or token not in echoes or len(hosts[token]) != 1 or p.get("Result") != 0):
+            continue
+        echo, tid = echoes[token]
+        removal = taken["properties"]
+        source = removal.get("Epoch"), removal.get("PingSource")
+        host = hosts[token][0]
+        stamps = group["qpc"]
+        if (removal.get("PingThread") != threads[0] or removal.get("Message") != 0
+                or not all(source) or source != (p.get("Epoch"), p.get("Sequence"))
+                or source != (group["epoch"], group["sequence"]) or sources[source] != 1
+                or not host.get("Confirmed") or host.get("Result") != 0 or host.get("Reported") != len(group["screens"])
+                or tid != e["tid"] or not sent < taken["qpc"] < echo <= e["qpc"] < group["batch_qpc"]
+                or "simulation" not in stamps or "simulation_end" not in stamps
+                or not stamps["simulation"] <= echo <= e["qpc"] <= stamps["simulation_end"]):
+            continue
+        found[token] = dict(input_qpc=sent, ping_thread=threads[0], removed_qpc=taken["qpc"])
+    return found
+
+
 def analyze(frames, events, pcl, periods, hz, *, multiplier=None):
     """Reduce one PID/HWND and one QPC trace after the caller checks identity and ETW loss.
 
@@ -152,12 +200,14 @@ def analyze(frames, events, pcl, periods, hz, *, multiplier=None):
     tid, qpc, properties). Periods use half-open QPC bounds start/end. Select
     latency by marker 8, output batches by marker 22 and display cadence by
     native Present. Last-in-batch is the SL base position, not a pixel test.
+    With two senders, only a verified private thread route can supply latency
+    samples. Game echoes remain in the totals and are not directly comparable.
     """
     if hz <= 0:
         raise ValueError("QPC frequency must be positive")
     scale = 1000 / hz
     frames = sorted(frames, key=lambda row: row["native"])
-    inputs, pings = [], []
+    inputs, pings, route, game_posts = [], [], [], []
     batches, oob, hosts = defaultdict(list), defaultdict(list), defaultdict(list)
     stages = defaultdict(lambda: defaultdict(list))
     pids, senders = set(), set()
@@ -167,9 +217,13 @@ def analyze(frames, events, pcl, periods, hz, *, multiplier=None):
         marker = p.get("Marker")
         if e["name"] == "PCLStatsInput":
             inputs.append(e["qpc"])
-            senders.add((e["tid"], p.get("MsgId")))
+            senders.add((e["tid"], p.get("MsgId"), p.get("IdThread")))
+            if p.get("IdThread"):
+                route.append(e)
+            elif p.get("MsgId"):
+                game_posts.append(e["qpc"])
         elif marker == 8:
-            pings.append((e["qpc"], p["FrameID"]))
+            pings.append((e["qpc"], p["FrameID"], e["tid"]))
         elif marker == 22:
             batches[p["FrameID"]].append(e)
         elif marker in (11, 12):
@@ -180,6 +234,10 @@ def analyze(frames, events, pcl, periods, hz, *, multiplier=None):
         if e["name"] == "StandaloneXeFGStreamline":
             pids.add(e["pid"])
             hosts[e["properties"]["Token"]].append(e["properties"])
+        elif (e["name"] == "StreamlineLatencyPing"
+              or (e["name"] == "StreamlineWindowInput" and e["properties"].get("PingThread"))):
+            pids.add(e["pid"])
+            route.append(e)
     if len(pids) > 1:
         raise ValueError("Mixed PCL or Streamline processes")
 
@@ -188,32 +246,38 @@ def analyze(frames, events, pcl, periods, hz, *, multiplier=None):
     for token, group in groups.items():
         _timeline(group, stages[token], hosts[token], scale, rejected)
 
-    # PCLStatsInput has a message ID, not a FrameID. Never pick the "closest"
-    # sender when multiple messages have arrived since the previous echo.
+    # PCLStatsInput has no FrameID. Never pick the closest sender.
+    private = _routed_probes(senders, route, pings, hosts, groups)
     samples = []
     previous = -1
-    ping_counts = Counter(token for _, token in pings)
-    for ping, token in pings:
+    ping_counts = Counter(token for _, token, _ in pings)
+    for ping, token, _ in pings:
         i = bisect_right(inputs, previous)
         previous = ping
         group = groups.get(token)
-        if len(senders) > 1:
-            # A game and a private SL instance can use the same registered
-            # message and overlapping frame IDs. The echo has no sender ID.
+        routed = private.get(token)
+        if len(senders) > 1 and not routed:
             rejected["multiple_input_senders"] += 1
         elif ping_counts[token] != 1:
             rejected["ambiguous_ping"] += 1
-        elif bisect_left(inputs, ping) != i + 1:
+        elif not routed and bisect_left(inputs, ping) != i + 1:
             rejected["missing_or_ambiguous_input"] += 1
         elif not group or ping >= group["batch_qpc"]:
             rejected["no_subsequent_group"] += 1
         else:
-            sent = inputs[i]
+            sent = routed["input_qpc"] if routed else inputs[i]
             samples.append(dict(token=token, input_qpc=sent, ping_qpc=ping,
                                 input_to_ping=(ping - sent) * scale,
                                 input_to_outputs=[(q - sent) * scale for q in group["screens"]],
                                 input_to_base=(group["screens"][-1] - sent) * scale,
                                 ping_to_base=(group["screens"][-1] - ping) * scale))
+            if routed:
+                samples[-1].update(routed)
+                # Describe competing sends without reassigning the private probe.
+                first = bisect_right(game_posts, sent)
+                count = bisect_left(game_posts, ping) - first
+                samples[-1].update(intervening_game_inputs=count,
+                                   game_input_delta_ms=(game_posts[first] - sent) * scale if count == 1 else None)
 
     windows = {}
     for period in periods:
@@ -228,7 +292,7 @@ def analyze(frames, events, pcl, periods, hz, *, multiplier=None):
         window = dict(batches=len(active), groups=len(matched), linked=len(linked),
                       multipliers=dict(Counter(str(len(g["screens"])) for g in matched)),
                       inputs=bisect_left(inputs, hi) - bisect_left(inputs, lo),
-                      pings=sum(lo <= q < hi for q, _ in pings),
+                      pings=sum(lo <= q < hi for q, _, _ in pings),
                       display=_cadence([_screen(f) for f in frames if lo <= f["native"] < hi], scale),
                       base=_cadence(base, scale))
         for key, _, _ in _SPANS:

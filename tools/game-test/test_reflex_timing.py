@@ -30,6 +30,23 @@ def trace(count=3, token=41, offset=0):
     return frames, [host], pcl
 
 
+def dual_trace():
+    frames, hosts, pcl = trace()
+    host = hosts[0]
+    host["properties"].update(Confirmed=1, Reported=3, Result=0, Stage="present")
+    # A game echo between the routed input and its private marker must not
+    # consume the private input, even if the game reuses its numeric token.
+    pcl.append(dict(pcl[0], qpc=2))
+    pcl.append(dict(pcl[1], tid=9, properties=dict(FrameID=61, Marker=8)))
+    pcl[0].update(tid=8, properties=dict(IdThread=22))
+    pcl[1]["qpc"], pcl[2]["qpc"] = 5, 4
+    removed = dict(pid=123, tid=9, name="StreamlineWindowInput", qpc=3,
+                   properties=dict(Message=0, PingThread=22, Epoch=2, PingSource=50))
+    receipt = dict(pid=123, tid=5, name="StreamlineLatencyPing", qpc=6,
+                   properties=dict(Token=41, Epoch=2, Sequence=50, Result=0))
+    return frames, [host, receipt, removed], pcl
+
+
 PERIODS = [dict(name="turn", start=1, end=100)]
 
 
@@ -119,6 +136,58 @@ class TimingTests(unittest.TestCase):
         result = analyze(frames, hosts, pcl, PERIODS, 1000)
         self.assertEqual(result["rejected"], dict(multiple_input_senders=1))
         self.assertEqual((result["counts"]["groups"], result["counts"]["linked"]), (1, 0))
+
+    def test_only_proven_thread_delivery_links_in_dual_session(self):
+        frames, events, pcl = dual_trace()
+        result = analyze(frames, events, pcl[::-1], PERIODS, 1000)
+        window = result["periods"]["turn"]
+        self.assertEqual((window["inputs"], window["pings"], window["linked"]), (2, 2, 1))
+        self.assertEqual(result["rejected"], {"multiple_input_senders": 1})
+        sample, = result["samples"]
+        self.assertEqual((sample["token"], sample["input_qpc"], sample["removed_qpc"], sample["ping_qpc"]),
+                         (41, 1, 3, 5))
+        self.assertEqual(sample["ping_thread"], 22)
+        self.assertEqual(sample["input_to_outputs"], [23, 33, 43])
+        self.assertEqual(analyze(frames, [], pcl, PERIODS, 1000)["samples"], [])
+
+    def test_intervening_game_send_never_changes_the_private_probe(self):
+        frames, events, pcl = dual_trace()
+        for times, count, delta in [([2], 1, .5), ([1, 5], 0, None), ([2, 4], 2, None)]:
+            evidence = pcl[:-2] + [pcl[-1]] + [dict(pcl[-2], qpc=q) for q in times]
+            result = analyze(frames, events, evidence, PERIODS, 2000)
+            sample, = result["samples"]
+            self.assertEqual((sample["intervening_game_inputs"], sample["game_input_delta_ms"]), (count, delta))
+            self.assertEqual((sample["input_qpc"], sample["input_to_base"], result["counts"]["linked"]), (1, 21.5, 1))
+        single, = analyze(*trace(), PERIODS, 2000)["samples"]
+        self.assertNotIn("intervening_game_inputs", single)
+        self.assertNotIn("game_input_delta_ms", single)
+
+    def test_routed_input_must_match_thread_removal_echo_and_confirmed_source(self):
+        for index, field, bad in ((2, "Message", 42), (2, "PingThread", 23), (2, "Epoch", 1),
+                                  (2, "PingSource", 51), (1, "Result", 1), (1, "Token", 61),
+                                  (1, "Sequence", 51), (1, "Epoch", 1), (0, "Confirmed", 0),
+                                  (0, "Result", -1), (0, "Reported", 2)):
+            with self.subTest(index=index, field=field):
+                frames, events, pcl = dual_trace()
+                events[index]["properties"][field] = bad
+                self.assertEqual(analyze(frames, events, pcl, PERIODS, 1000)["samples"], [])
+        frames, events, pcl = dual_trace()
+        host, echo, removed = events
+        for evidence in ([host, echo], [host, removed], [echo, removed],
+                         [host, echo, dict(removed, qpc=1)], [host, echo, dict(removed, qpc=5)],
+                         [host, removed, dict(echo, tid=9)], [host, removed, dict(echo, qpc=4)],
+                         [host, removed, dict(echo, qpc=7)], events + [removed], events + [echo], events + [host]):
+            with self.subTest(events=evidence):
+                self.assertEqual(analyze(frames, evidence, pcl, PERIODS, 1000)["samples"], [])
+        with self.assertRaises(ValueError):
+            analyze(frames, [host, echo, dict(removed, pid=456)], pcl, PERIODS, 1000)
+
+    def test_routed_input_rejects_crowded_queue_or_duplicate_token(self):
+        frames, events, pcl = dual_trace()
+        for extra in (dict(pcl[0], qpc=2), dict(pcl[0], tid=17), dict(pcl[0], properties={"IdThread": 33}),
+                      dict(pcl[1], tid=9), dict(pcl[2], tid=9)):
+            with self.subTest(extra=extra):
+                self.assertEqual(analyze(frames, events, pcl + [extra], PERIODS, 1000)["samples"], [])
 
     def test_missing_or_mixed_stage_does_not_invalidate_other_evidence(self):
         frames, hosts, pcl = trace()

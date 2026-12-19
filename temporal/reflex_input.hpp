@@ -446,7 +446,7 @@ class WindowInput {
       bool observe = poll || relay || input || msg.message >= 0xc000;
 #if defined(NR_NEXUS_DEV_CONTROL)
       const bool trace = xefg_stage_timing::Enabled();
-      observe |= trace && (msg.message == WM_INPUT || msg.message == WM_MOUSEMOVE);
+      observe |= trace && msg.message == WM_MOUSEMOVE;
 #endif
       if (observe) {
         std::unique_lock lock(mutex_);
@@ -456,6 +456,10 @@ class WindowInput {
           const auto ticket = static_cast<uint64_t>(msg.lParam);
           const bool matched = poll && ticket && s.ticket == ticket;
           const bool reply = relay && ticket && s.reply == ticket;
+#if defined(NR_NEXUS_DEV_CONTROL)
+          const auto poll_begin = trace && matched ? xefg_stage_timing::Qpc() : 0;
+          const auto submitted = s.submitted;
+#endif
           if (matched) {
             const auto due = s.due;
             const bool on_time = s.completed <= s.source && s.submitted <= s.source
@@ -482,14 +486,17 @@ class WindowInput {
             s.ObserveInput();
           }
 #if defined(NR_NEXUS_DEV_CONTROL)
-          if (trace && active_ == owner && (matched || (msg.message && msg.message == owner->ping_)
-                  || msg.message == WM_INPUT || msg.message == WM_MOUSEMOVE)) {
+          if (trace && active_ == owner && (matched || reply || (msg.message && msg.message == owner->ping_)
+                  || input || msg.message == WM_MOUSEMOVE)) {
             TraceLoggingWrite(xefg_stage_timing::Provider(), "StreamlineWindowInput", TraceLoggingLevel(5),
                 TraceLoggingUInt32(msg.message, "Message"), TraceLoggingUInt32(poll ? s.token : 0, "Token"),
+                TraceLoggingUInt32(reply ? owner->ReceiverThread() : 0, "PingThread"),
+                TraceLoggingUInt64(poll_begin, "PollBeginQpc"), TraceLoggingUInt64(submitted, "SubmittedOnRemove"),
                 TraceLoggingUInt32(owner->ping_, "PingId"), TraceLoggingUInt64(s.epoch, "Epoch"),
                 TraceLoggingUInt64(s.started, "Started"), TraceLoggingUInt64(s.completed, "Completed"),
                 TraceLoggingUInt64(s.submitted, "Submitted"), TraceLoggingUInt64(s.ping, "PingSource"),
-                TraceLoggingUInt64(s.trial, "Trial"), TraceLoggingUInt32(static_cast<uint32_t>(s.lead), "Lead"));
+                TraceLoggingUInt64(s.trial, "Trial"), TraceLoggingUInt32(static_cast<uint32_t>(s.lead), "Lead"),
+                TraceLoggingInt32(s.motion.votes, "MotionVotes"));
           }
 #endif
         }

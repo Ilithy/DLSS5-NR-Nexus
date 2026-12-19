@@ -72,15 +72,15 @@ try {
     $config = $project.Project.PropertyGroup | Where-Object { $_.SelectSingleNode("*[local-name()='GladVulkanVersion']") }
     $apis = @($config.GladGLVersion, $config.GladWGLVersion, $config.GladVulkanVersion) -join ','
     $extensions = (@($config.GladGLExtensions, $config.GladWGLExtensions, $config.GladVulkanExtensions) -join ',').Replace(';', ',')
-    $specifications = @(Get-ChildItem -LiteralPath (Join-Path $source 'deps/khronos') -Filter '*.xml' -File)
-    if ($specifications.Count -ne 3) { throw 'Expected the three ReShade-pinned Khronos XML specifications.' }
-    foreach ($xmlFile in $specifications) { Copy-Item -LiteralPath $xmlFile.FullName -Destination $glad }
-    $gladArgs = @('-B', '-m', 'glad', '--out-path', 'target', '--quiet', '--api', $apis, '--extensions', $extensions, 'c', '--mx')
+    # Use GLAD's offline loader for the pinned XML and auxiliary headers.
+    $specifications = foreach ($file in 'gl.xml','wgl.xml','vk.xml') {
+        Get-Item -LiteralPath (Join-Path $glad "glad/files/$file")
+    }
+    $gladArgs = @('-B', '-m', 'glad', '--out-path', 'target', '--quiet', '--reproducible', '--api', $apis, '--extensions', $extensions, 'c', '--mx')
     Push-Location -LiteralPath $glad
     try {
         & $python @gladArgs
         if ($LASTEXITCODE -ne 0) { throw 'GLAD generation failed.' }
-        foreach ($xmlFile in $specifications) { Remove-Item -LiteralPath (Join-Path $glad $xmlFile.Name) }
     } finally {
         Pop-Location
     }

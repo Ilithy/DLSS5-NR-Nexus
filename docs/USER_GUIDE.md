@@ -21,7 +21,7 @@ Images are reviewed offscreen previews with example states and numbers. See each
 <a id="en-install"></a>
 ### Install, upgrade and uninstall
 
-Use Windows x64 and check the [GPU and driver requirements](../README.md#en-gpu). The Windows x64 main ZIP includes source-built ReShade 6.8.0 with full Add-on support for x64, the Nexus add-on, companion files (including the NVIDIA VFG runtime and model), and `nvngx_dlss.dll` for DLSS Super Resolution and Nexus DLAA. The full Add-on build and injection can trigger anti-cheat. Use them only in single-player environments that permit modifications.
+Use Windows x64 and check the [GPU and driver requirements](../README.md#en-gpu). The Windows x64 main ZIP includes source-built ReShade with full Add-on support for x64, the Nexus add-on, companion files (including the NVIDIA VFG runtime and model), and `nvngx_dlss.dll` for DLSS Super Resolution and Nexus DLAA. NR Nexus v1.7.0 bundles ReShade 6.8.0. Packages built from this checkout use 6.9.0. The full Add-on build and injection can trigger anti-cheat. Use them only in single-player environments that permit modifications.
 
 #### Install ReShade and NR Nexus
 
@@ -631,7 +631,7 @@ Final presentation captures the same frame before and after Present NR, without 
 | Size combination unavailable | Use compatible pass count/location or restore base-size inheritance. |
 | No/expired GPU time | Check NR activity and timer controls, then wait. Missing means no current measurement. |
 | Unknown FG multiplier/fallback | Read FG activity and NR route separately; check resources/fallback reasons. |
-| Independent FG in *The Bridge Curse* (DX12) hides the RTSS overlay and the game crashes shortly after launch | Close the game. Add `TBC-Win64-Shipping.exe` to RTSS and leave Global unchanged. In the RTSS installation folder, edit `Profiles\tbc-win64-shipping.exe.cfg`. Set `D3D11on12=0` under `[RendererDirect3D12]` and relaunch the game to use the native D3D12 overlay. Tested with RTSS 7.3.7 and ReShade 6.8.0. |
+| Independent FG in *The Bridge Curse* (DX12) hides the RTSS overlay and the game crashes shortly after launch | Close the game and update the active ReShade installation to [6.9.0 with full Add-on support](https://reshade.me/). Check the version and loaded path in the first line of `ReShade.log`. With RTSS 7.3.7, the overlay worked in DX12 without a game profile. If it is missing in DX11 even with FG off, use DX12. If you must stay on 6.8.0, add `TBC-Win64-Shipping.exe` in RTSS and set `D3D11on12=0` under `[RendererDirect3D12]` in `Profiles\tbc-win64-shipping.exe.cfg`. Leave Global unchanged. |
 | Profile save failure | Resolve permissions/storage and retry; switching waits for saving. Stop concurrent editing and exit/reload for conflicts. |
 | Garbled Chinese/boxes | Use assisted input for garbling; check ReShade language/custom font for boxes. |
 | Capture busy/failed | Wait, then read status, path and log; mixed-stage chains use F6 or buffers. |
@@ -806,7 +806,7 @@ Full reset retains support policies EnableHooks/DX11Source/ForeignNr, exception 
 <a id="zh-install"></a>
 ### 安装、升级与卸载
 
-需要 Windows x64。请核对[显卡与驱动要求](../README.md#zh-gpu)。Windows x64 主包包含从源码构建的 x64 ReShade 6.8.0 完整 Add-on 版、Nexus 插件、配套文件（含 NVIDIA VFG 运行库和模型）及 DLSS 超分和 Nexus DLAA 所需的 `nvngx_dlss.dll`。完整 Add-on 和注入可能触发反作弊，仅用于允许修改的单机环境。
+需要 Windows x64。请核对[显卡与驱动要求](../README.md#zh-gpu)。Windows x64 主包包含从源码构建的 x64 ReShade 完整 Add-on 版、Nexus 插件、配套文件（含 NVIDIA VFG 运行库和模型）及 DLSS 超分和 Nexus DLAA 所需的 `nvngx_dlss.dll`。NR Nexus v1.7.0 随附 ReShade 6.8.0，用当前源码打包时随附 6.9.0。完整 Add-on 和注入可能触发反作弊，仅用于允许修改的单机环境。
 
 #### 安装 ReShade 和 NR Nexus
 
@@ -1416,7 +1416,7 @@ NR 优先使用与当前帧对应的游戏运动，也能复用已为本帧准�
 | 尺寸组合不可用 | 按兼容性表改层数／位置，或恢复基础分辨率继承。 |
 | GPU 时间暂无／过期 | 检查 NR 活动和计时开关，等待新读数；暂无是缺少当前测量。 |
 | FG 倍率未知／回退 | 分开看 FG 活动与 NR 路径，检查资源和回退原因。 |
-| 《女鬼桥》（DX12）开启独立补帧后，RTSS 监控叠层不显示，游戏启动不久就崩溃 | 退出游戏，在 RTSS 中添加 `TBC-Win64-Shipping.exe`，保留 Global 不变。打开 RTSS 安装目录下的 `Profiles\tbc-win64-shipping.exe.cfg`，在 `[RendererDirect3D12]` 段设置 `D3D11on12=0`，重启游戏即可使用原生 D3D12 叠层。已在 RTSS 7.3.7 和 ReShade 6.8.0 下验证。 |
+| 《女鬼桥》（DX12）开启独立补帧后，RTSS 监控叠层不显示，游戏启动不久就崩溃 | 退出游戏，将实际加载的 ReShade 更新到 [6.9.0 完整 Add-on 版](https://reshade.me/)，重启后在 `ReShade.log` 首行核对版本和路径。实测 DX12 配合 RTSS 7.3.7 无需单独配置此游戏。若在 DX11 下关闭补帧仍看不到叠层，请切换到 DX12。必须沿用 6.8.0 时，可在 RTSS 中添加 `TBC-Win64-Shipping.exe`，在 `Profiles\tbc-win64-shipping.exe.cfg` 的 `[RendererDirect3D12]` 段设置 `D3D11on12=0`，保留 Global 不变。 |
 | 方案保存失败 | 解决权限／存储错误后重试，保存成功前不会继续切换；冲突时停止并发编辑，正常退出重载。 |
 | 中文乱码／方框 | 乱码用辅助输入；方框同时检查 ReShade 语言及自定义字体。 |
 | 截图繁忙／失败 | 等完成，检查状态、路径和日志；跨阶段链用 F6 或模型缓冲。 |

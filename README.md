@@ -74,7 +74,7 @@ The interface offers **15 languages and seven themes**, with automatic ReShade l
 
 Choose the Windows x64 installation ZIP under **Assets** on the release page.
 
-**Requirements.** Use Windows x64. The main ZIP includes `dxgi.dll`, a full Add-on build of ReShade 6.8.0 compiled from upstream source, and `nvngx_dlss.dll` for DLSS Super Resolution and Nexus DLAA. The companion folder includes AMD FidelityFX, Intel XeSS-FG/XeLL and the NVIDIA VFG runtime and model. The folder also includes the Tensor Core kernel and Streamline components. Tensor Core acceleration and the optional Streamline pacing mode for standalone XeSS-FG are off by default.
+**Requirements.** Use Windows x64. The main ZIP includes `dxgi.dll`, a full Add-on build of ReShade compiled from upstream source, and `nvngx_dlss.dll` for DLSS Super Resolution and Nexus DLAA. The v1.7.0 ZIP ships ReShade 6.8.0. Packages built from this checkout use 6.9.0 for better RTSS compatibility. The companion folder includes AMD FidelityFX, Intel XeSS-FG/XeLL and the NVIDIA VFG runtime and model. The folder also includes the Tensor Core kernel and Streamline components. Tensor Core acceleration and the optional Streamline pacing mode for standalone XeSS-FG are off by default.
 
 1. Close the game and find its actual EXE, which may be in a subfolder such as `Binaries/Win64`. Back up the existing installation and settings.
 2. For **DX11 or DX12**, put the included **`dxgi.dll`** beside the actual game EXE only on a first installation without ReShade, OptiScaler or an existing `dxgi.dll`. If you already use one, keep the current installation. For **Vulkan**, use the supported ReShade installation for that API. Renaming `dxgi.dll` does not install the Vulkan layer. [ReShade setup and naming](docs/USER_GUIDE.md#en-install)
@@ -212,7 +212,7 @@ if (-not (Test-Path -LiteralPath $nrArchive)) {
 pwsh ./tools/package.ps1 -DlssNrArchivePath $nrArchive
 ```
 
-The setup command writes `.local/reshade-package/stage`. Reuse that stage when packaging again with the same ReShade lock. Keep companion files in their package layout when testing. The package includes the FG provider. DA2 is retained for source research only. `tools/setup-temporal.ps1 -IncludeDa2ResearchInputs` prepares its separately pinned test inputs.
+The setup command writes `.local/reshade-package/stage`. Reuse that stage when packaging again with the same ReShade lock. If the lock changes, run setup with a fresh `-WorkDirectory` and pass its `stage` subfolder to `tools/package.ps1` via `-ReShadePackageDirectory`. Keep companion files in their package layout when testing. The package includes the FG provider. DA2 is retained for source research only. `tools/setup-temporal.ps1 -IncludeDa2ResearchInputs` prepares its separately pinned test inputs.
 
 Run software regressions with `pwsh ./tools/run-tests.ps1 -Suite all -SoftwareOnly`.
 Vulkan tests prepare pinned, SHA-256-checked public headers under `.local/`.
@@ -351,7 +351,7 @@ NR Nexus 通过 [ReShade](https://reshade.me/) 为兼容游戏提供 NVIDIA DLSS
 
 在版本页面的 **Assets** 列表选择 Windows x64 安装 ZIP。
 
-**运行条件。** 需要 Windows x64。主包包含从上游源码构建的 ReShade 6.8.0 完整 Add-on 版 `dxgi.dll`，以及供 DLSS 超分和 Nexus DLAA 使用的 `nvngx_dlss.dll`。配套文件夹内含 AMD FidelityFX、Intel XeSS-FG／XeLL 及 NVIDIA VFG 运行库和模型。配套文件夹还包含 Tensor Core 内核和 Streamline 组件。Tensor Core 加速和独立 XeSS-FG 的可选 Streamline 排帧默认关闭。
+**运行条件。** 需要 Windows x64。主包包含从上游源码构建的 ReShade 完整 Add-on 版 `dxgi.dll`，以及供 DLSS 超分和 Nexus DLAA 使用的 `nvngx_dlss.dll`。v1.7.0 主包随附 ReShade 6.8.0。用当前源码打包时随附 6.9.0，以改善 RTSS 兼容性。配套文件夹内含 AMD FidelityFX、Intel XeSS-FG／XeLL 及 NVIDIA VFG 运行库和模型。配套文件夹还包含 Tensor Core 内核和 Streamline 组件。Tensor Core 加速和独立 XeSS-FG 的可选 Streamline 排帧默认关闭。
 
 1. 关闭游戏，找到实际游戏 EXE，可能在 `Binaries/Win64` 等子目录。备份已有安装及设置。
 2. **DX11 或 DX12** 首次安装、未安装 ReShade 或 OptiScaler，且 EXE 旁没有 `dxgi.dll` 时，将包内 **`dxgi.dll`** 放在实际游戏 EXE 旁，保留原文件名。已使用 ReShade 或 OptiScaler，或该位置已有同名 DLL 时，请保留原文件及原有装法。**Vulkan** 请沿用适用于该 API 的 ReShade 安装方式，改 `dxgi.dll` 文件名无法安装 Vulkan 层。[ReShade 安装及命名](docs/USER_GUIDE.md#zh-install)
@@ -484,7 +484,7 @@ if (-not (Test-Path -LiteralPath $nrArchive)) {
 pwsh ./tools/package.ps1 -DlssNrArchivePath $nrArchive
 ```
 
-准备命令将产物放在 `.local/reshade-package/stage`。ReShade 锁定输入相同时，后续打包可复用该目录。测试时保持包内伴随文件布局。包内含 FG 组件。DA2 仅保留源码供研究，可用 `tools/setup-temporal.ps1 -IncludeDa2ResearchInputs` 准备独立锁定的测试输入。
+准备命令将产物放在 `.local/reshade-package/stage`。ReShade 锁定输入相同时，后续打包可复用该目录。锁定输入变化时，可用 `-WorkDirectory` 指定新目录运行准备命令，再通过 `-ReShadePackageDirectory` 将其 `stage` 子目录传给 `tools/package.ps1`。测试时保持包内伴随文件布局。包内含 FG 组件。DA2 仅保留源码供研究，可用 `tools/setup-temporal.ps1 -IncludeDa2ResearchInputs` 准备独立锁定的测试输入。
 
 软件回归入口为 `pwsh ./tools/run-tests.ps1 -Suite all -SoftwareOnly`。
 Vulkan 测试会在 `.local/` 准备固定且校验 SHA-256 的公开头文件；`SoftwareOnly`

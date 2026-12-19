@@ -113,6 +113,15 @@ def main():
         unpack_tar(path, archive["prefix"], root.joinpath(*components(dependency["path"])))
         selected.append({"name": dependency["name"], "revision": dependency["revision"], "filename": path.name,
                          "sha256": archive["sha256"], "format": "codeload"})
+    # GLAD --reproducible resolves every XML via glad/files, including local file URLs.
+    # The bundled vk.xml predates four extensions requested by ReShade 6.9.
+    for registry in pins["generatorRegistries"]:
+        path = get_archive(registry, archives, args.cache)
+        if path.name not in ("gl.xml", "wgl.xml", "vk.xml"):
+            raise ValueError(f"Unexpected GLAD registry: {path.name}")
+        shutil.copyfile(path, root / "deps" / "glad" / "glad" / "files" / path.name)
+        selected.append({"name": registry["name"], "revision": registry["revision"], "filename": path.name,
+                         "sha256": registry["sha256"], "scope": "generator-only"})
     for wheel in pins["generatorWheels"]:
         path = get_archive(wheel, archives, args.cache)
         unpack_wheel(path, run / "python-tools")

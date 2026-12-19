@@ -19,6 +19,7 @@ $lockPath = Join-Path $PSScriptRoot '../../host/reshade-build.lock.json'
 $noticeLockPath = Join-Path $PSScriptRoot '../../host/reshade-notices.lock.json'
 $lock = Get-Content -Raw -LiteralPath $lockPath | ConvertFrom-Json
 $noticeLock = Get-Content -Raw -LiteralPath $noticeLockPath | ConvertFrom-Json
+if ($noticeLock.sourceRevision -cne $lock.source.revision) { throw 'Notice lock does not match the ReShade source.' }
 $build = Get-Content -Raw -LiteralPath (Join-Path $run 'build-inputs.json') | ConvertFrom-Json
 $inputs = Get-Content -Raw -LiteralPath (Join-Path $run 'source-inputs.json') | ConvertFrom-Json
 $lockHash = (Get-FileHash -LiteralPath $lockPath).Hash
@@ -27,6 +28,15 @@ foreach ($dependency in @(@{name='ReShade';archive=$lock.source.archive}) + @($l
     $used = @($inputs | Where-Object name -CEQ $dependency.name)
     if ($used.Count -ne 1 -or $used[0].sha256 -cne $dependency.archive.sha256) {
         throw "Staging requires the byte-exact official archive for $($dependency.name). Build without the git-archive caches."
+    }
+}
+foreach ($registry in $lock.generatorRegistries) {
+    $inputRecord = @($inputs | Where-Object name -CEQ $registry.name)
+    $generatedFrom = @($build.khronos | Where-Object name -CEQ $registry.filename)
+    if ($inputRecord.Count -ne 1 -or $inputRecord[0].revision -cne $registry.revision -or
+        $inputRecord[0].filename -cne $registry.filename -or $inputRecord[0].sha256 -cne $registry.sha256 -or
+        $generatedFrom.Count -ne 1 -or $generatedFrom[0].sha256 -cne $registry.sha256) {
+        throw "GLAD registry does not match the locked build input: $($registry.name)"
     }
 }
 
@@ -49,7 +59,8 @@ try {
     }
     if ($peText -match 'PresentContinuation') { throw 'Unexpected private host export.' }
     $version = (Get-Item -LiteralPath $dll).VersionInfo
-    if ($version.FileVersion -cne '6.8.0.1' -or $version.ProductVersion -cne '6.8.0 UNOFFICIAL') { throw 'Unexpected PE version.' }
+    $release = $lock.source.tag.TrimStart('v')
+    if ($version.FileVersion -cne "$release.1" -or $version.ProductVersion -cne "$release UNOFFICIAL") { throw 'Unexpected PE version.' }
     $api = [int]([regex]::Match((Get-Content -Raw -LiteralPath (Join-Path $source 'include/reshade.hpp')),
             '(?m)^#define RESHADE_API_VERSION (\d+)').Groups[1].Value)
     $compilerLog = Get-Content -Raw -LiteralPath (Join-Path $source 'intermediate/ReShade/x64/Release/ReShade.tlog/CL.command.1.tlog')

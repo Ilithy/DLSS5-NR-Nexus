@@ -917,7 +917,7 @@ inline BridgeSurfaceSet* EnsureBridgeSet(const NVSDK_NGX_Handle* handle,
 // Bring-up, watchdog, teardown
 // ---------------------------------------------------------------------------
 
-inline void PreloadNrRuntime(ID3D12Device* device);
+inline void PreloadNrRuntime(ID3D12Device* device, bool for_vulkan);
 
 struct BridgeWatchdogParams {
   ID3D12Fence* in = nullptr;
@@ -1249,7 +1249,7 @@ inline NrDeclineReason EnsureBridgeUp(ID3D11DeviceContext* context, bool need_nr
   // Independent FG uses the same device and submission queue without
   // loading or requiring the neural rendering runtime.
   if (need_nr_runtime) {
-    PreloadNrRuntime(nullptr);
+    PreloadNrRuntime(nullptr, /*for_vulkan=*/false);
     RuntimeLock lock(runtime_mutex);
     if (direct_load_state == DirectLoadState::Failed) {
       bridge_state.store(BridgeState::kDown, std::memory_order_release);

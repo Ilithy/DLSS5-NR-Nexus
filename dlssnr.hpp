@@ -6021,7 +6021,7 @@ inline void* StreamlineFeatureLookupSeh(PFun_slGetFeatureFunction* lookup,
 // null leaves that identity "unknown", which every consumer treats as no
 // verdict.
 inline void PrimeNgxLoaderSymbols(ID3D12Device* device, bool prepare_native = false,
-                                  bool wait_for_prime = true) {
+                                  bool wait_for_prime = true, bool for_vulkan = false) {
 #if defined(NR_NEXUS_TEST_NATIVE_NGX) && defined(NR_NEXUS_TEST_COLD_CPU_TRACE)
   const ColdCpuTraceScope cold_trace("PrimeNgxLoaderSymbols");
 #endif
@@ -6093,6 +6093,17 @@ inline void PrimeNgxLoaderSymbols(ID3D12Device* device, bool prepare_native = fa
              && out->release != nullptr && out->shutdown != nullptr;
     };
 
+    // Vulkan can switch between game-observed and next-layer device routes.
+    // Check both Init variants before publishing the process's selected image.
+    const auto supports_vulkan = [](HMODULE module) {
+      for (const auto* name : {"NVSDK_NGX_VULKAN_Init_Ext", "NVSDK_NGX_VULKAN_Init_Ext2",
+                              "NVSDK_NGX_VULKAN_CreateFeature1", "NVSDK_NGX_VULKAN_EvaluateFeature",
+                              "NVSDK_NGX_VULKAN_ReleaseFeature", "NVSDK_NGX_VULKAN_Shutdown1"}) {
+        if (GetProcAddress(module, name) == nullptr) return false;
+      }
+      return true;
+    };
+
     DWORD load_exception = 0;
     HMODULE module = nullptr;
     bool exports_ready = false;
@@ -6101,7 +6112,8 @@ inline void PrimeNgxLoaderSymbols(ID3D12Device* device, bool prepare_native = fa
       std::error_code probe;
       if (std::filesystem::is_regular_file(preferred, probe)) {
         module = load_runtime(preferred, &load_exception);
-        if (module != nullptr && bind_exports(module, &symbols)) {
+        if (module != nullptr && bind_exports(module, &symbols)
+            && (!for_vulkan || supports_vulkan(module))) {
           symbols.nr_path = preferred;
           exports_ready = true;
         } else {
@@ -6119,7 +6131,7 @@ inline void PrimeNgxLoaderSymbols(ID3D12Device* device, bool prepare_native = fa
           symbols.shutdown = nullptr;
           module = nullptr;
           Log(reshade::log::level::warning,
-              "NR-Nexus nvngx_dlssnr.dll could not be loaded or lacks required D3D12 exports;"
+              "NR-Nexus nvngx_dlssnr.dll could not be loaded or lacks required exports for the active API;"
               " checking the legacy locations");
         }
       }
@@ -29547,7 +29559,7 @@ inline void ServeD3D12Device(reshade::api::device* device) {
 // longer takes the load and the IAT patch it could never use; a D3D12 game
 // whose launcher d3d11 device inits first still gets the eager load, on its
 // d3d12 device init, before any evaluate can exist.
-inline void PreloadNrRuntime(ID3D12Device* device) {
+inline void PreloadNrRuntime(ID3D12Device* device, bool for_vulkan) {
   if (!hooks_enabled.load()) return;
   // The load state machine fails fast after the first attempt, so only
   // report the outcome when it actually changed - one line, not one per
@@ -29559,7 +29571,7 @@ inline void PreloadNrRuntime(ID3D12Device* device) {
   // LoadLibraryW under the mutex, which is the inversion this release
   // removes.  The loader half now runs first with NO lock held and
   // publishes atomically; LoadDirectApi keeps the mutex and only adopts it.
-  PrimeNgxLoaderSymbols(device);
+  PrimeNgxLoaderSymbols(device, /*prepare_native=*/false, /*wait_for_prime=*/true, for_vulkan);
   RuntimeTryLock lock(runtime_mutex);
   if (!lock.owns_lock()) return;
   const DirectLoadState load_state_before = direct_load_state;
@@ -29775,7 +29787,7 @@ inline void OnInitSwapchain(reshade::api::swapchain* swapchain, bool /*resize*/)
         " on now");
     ServeD3D12Device(device);
     InstallStreamlineHooks();
-    PreloadNrRuntime(reinterpret_cast<ID3D12Device*>(device->get_native()));
+    PreloadNrRuntime(reinterpret_cast<ID3D12Device*>(device->get_native()), /*for_vulkan=*/false);
   }
 }
 

@@ -722,7 +722,7 @@ inline int32_t VKAPI_CALL HookedLayerCreateDevice(
     }
     // Feature 18's extension request is made while the device can still enable
     // it. No-SR applications never have to reach a DLSS Evaluate to discover it.
-    PreloadNrRuntime(nullptr);
+    PreloadNrRuntime(nullptr, /*for_vulkan=*/true);
     const auto& symbols = NgxLoaderView();
     const auto query = (symbols.nr_ready
         ? reinterpret_cast<decltype(&NVSDK_NGX_VULKAN_GetFeatureDeviceExtensionRequirements)>(
@@ -5062,7 +5062,9 @@ inline NVSDK_NGX_Result EvaluateBody(
   const EvaluateInFlightScope in_flight(true);
   ++intercepted_evaluations;
   NgxLifecycleTick();
-  if (enabled.load(std::memory_order_relaxed)) PrimeNgxLoaderSymbols(nullptr);
+  if (enabled.load(std::memory_order_relaxed)) {
+    PrimeNgxLoaderSymbols(nullptr, /*prepare_native=*/false, /*wait_for_prime=*/true, /*for_vulkan=*/true);
+  }
   // Hold the NGX reservation through NR injection, with the process-wide
   // NGX turn before runtime_mutex just as Present and retirement acquire it.
   const ngx_serial::Call ngx_turn;
@@ -5417,7 +5419,7 @@ inline void OnInitDevice(reshade::api::device* device) {
   }
   // Prime outside the NGX evaluate detour: LoadLibrary can run the runtime's
   // DllMain, whose NGX callback would re-enter the prime and deadlock.
-  PreloadNrRuntime(nullptr);
+  PreloadNrRuntime(nullptr, /*for_vulkan=*/true);
   {
     std::lock_guard lock(context_mutex);
     api_devices[reinterpret_cast<VkDevice>(device->get_native())] = device;

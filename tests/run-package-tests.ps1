@@ -82,7 +82,9 @@ function Assert-DocumentLinks([string]$Name, [string]$Text, [hashtable]$Document
         $exists = Test-Path -LiteralPath (Join-Path $taskRoot $path)
         Assert-Test $exists "Broken relative link in ${Name}: $target"
         if ($parts.Count -ne 2 -or -not $parts[1]) { continue }
-        Assert-Test ($Documents.ContainsKey($path)) "Unverified anchor target in ${Name}: $target"
+        if (-not $Documents.ContainsKey($path)) {
+            $Documents[$path] = [IO.File]::ReadAllText((Join-Path $taskRoot $path), [Text.UTF8Encoding]::new($false, $true))
+        }
         $anchors = [Collections.Generic.List[string]]::new()
         $duplicates = @{}
         foreach ($heading in [regex]::Matches($Documents[$path], '(?m)^#{1,6}\s+(.+?)\s*#*\r?$')) {
@@ -275,7 +277,7 @@ try {
             [IO.File]::ReadAllBytes((Join-Path $taskRoot "docs/images/ui/$taskImage.webp")))) "Image source mismatch: $taskImage"
     }
     $taskSourceDocuments = @{}
-    foreach ($taskSourceDocument in @('README.md', 'docs/USER_GUIDE.md', 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'docs/GAME_COMPARISONS.md')) {
+    foreach ($taskSourceDocument in @('README.md', 'docs/USER_GUIDE.md')) {
         $taskSourceDocuments[$taskSourceDocument] = [IO.File]::ReadAllText(
             (Join-Path $taskRoot $taskSourceDocument), [Text.UTF8Encoding]::new($false, $true))
     }

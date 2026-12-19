@@ -193,7 +193,7 @@ NVIDIA VFG 倍率可用 `Client.set("NRIndependentVFGMultiplier", 3)` 调整。�
 同一局比较多个倍率时，传入 `"multipliers": [2, 3], "cap_fps_by_multiplier": {"2": [116, 70], "3": [130, 110]}`。每档先采 0 上限，再依次采该档指定的上限。`vfg-cap-stages.json` 保留所有有限档的时间窗、实际读回和对应同倍率 0 上限起点。
 若已有同场 ETL 大小可作依据，可用 `trace_limit_mib` 单独设置本次跟踪文件的大小上限（MiB）。回执记录实际申请值。准备磁盘空间时应分别计入游戏原件备份、ETL 和选用的转镜原始图像。按原 ETL 的丢失计数和采集起止核验各次结果。
 
-跟踪启动前，`vfg-trace-intent.json` 记录进程、会话和 ETL 路径。每次停止前都要重新核对游戏身份、唯一会话名、查询返回的根目录及完整 ETL 路径。若 `logman stop` 返回 `0x80071068` 或返回成功后仍查到同一会话，单次收尾最多再试两次。仅查询返回 `0x80300002`（会话已不存在）后写入 `vfg-trace-closed.json`，其中 `stop_codes` 保存各次停止返回码。采集脚本退出时若缺少对应的关闭回执，父级按同一规则复核和收尾。仍无法确认时，`guard-complete.json` 的 `collectors_stopped` 为 `false`，保留备份并核对 `trace_stop_error` 和 `vfg-etw-*.log`。
+跟踪启动前，`vfg-trace-intent.json` 记录进程、会话和 ETL 路径。每次停止前都要重新核对游戏身份、唯一会话名、查询返回的根目录及完整 ETL 路径。若 `logman query` 返回 `0x80071068`，在原有四次查询额度内复查，核实会话前不停止跟踪。若 `logman stop` 返回 `0x80071068` 或返回成功后仍查到同一会话，单次收尾最多再试两次。仅查询返回 `0x80300002`（会话已不存在）后写入 `vfg-trace-closed.json`，其中 `stop_codes` 保存各次停止返回码。采集脚本退出时若缺少对应的关闭回执，父级按同一规则复核和收尾。仍无法确认时，`guard-complete.json` 的 `collectors_stopped` 为 `false`，保留备份并核对 `trace_stop_error` 和 `vfg-etw-*.log`。
 
 启用像素采样时，采集器在既有采样时间内先留转镜前画面。每个方向的第一笔输入与后续同方向输入间隔 450 ms，供首响应归因。`vfg-stages.json` 的 `missing_pre_turn_frame` 表示本段仍保留转镜输入和 ETL，像素样本缺少可用于首响应对照的转镜前画面。
 

@@ -54,6 +54,19 @@ class VfgTraceShutdownTests(unittest.TestCase):
         self.assertTrue(vfg_capture.read(self.closed)["recovered"])
         self.assertEqual(self.commands(), ["query", "stop", "query"])
 
+    def test_transient_query_requires_a_verified_result_before_stop(self):
+        self.run.side_effect = [self.failed, self.active, self.result(), self.failed, self.gone]
+        vfg_capture.ensure_trace_stopped(self.out, self.owner)
+        self.assertEqual(self.commands(), ["query", "query", "stop", "query", "query"])
+        self.assertEqual(vfg_capture.read(self.closed)["stop_codes"], [0])
+
+    def test_transient_query_does_not_extend_the_shutdown_budget(self):
+        self.run.side_effect = [self.failed] * 4
+        with self.assertRaises(subprocess.CalledProcessError):
+            vfg_capture.ensure_trace_stopped(self.out, self.owner)
+        self.assertEqual(self.commands(), ["query"] * 4)
+        self.assertFalse(self.closed.exists())
+
     def test_changed_output_or_owner_never_authorizes_a_stop(self):
         for key, replacement in (("pid", 1), ("created", 1), ("hwnd", 1), ("path", "other.exe")):
             with self.subTest(key=key):

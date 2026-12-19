@@ -96,6 +96,10 @@ def ensure_trace_stopped(out, owner, *, expected_session=None):
         if query.returncode & 0xFFFFFFFF == TRACE_NOT_FOUND:
             runner.dump(closed, dict(**proof, stop_codes=stops, recovered=bool(prefix)))
             return
+        # logman can report the same transient WMI error on query as on stop.
+        # Spend the existing retry budget without acting on an unverified trace.
+        if query.returncode & 0xFFFFFFFF == TRACE_STOP_TRANSIENT and attempt < 3:
+            continue
         query.check_returncode()
         if not trace_query_matches(query.stdout, session, out) or runner.sha(intent_path) != proof["intent_sha256"]:
             raise RuntimeError("VFG trace session, output path or intent changed before stop")

@@ -1907,11 +1907,13 @@ int main(int argc, char** argv) {
       Check(Read("NRDebugBypassSdrRestore") == "0" && Read("NRDebugBypassHdrPedestal") == "0",
             "reset persists false restore bypass flags");
       Check(Read("ConfigVersion") == std::to_string(runtime::kConfigVersion), "reset preserves current schema");
-      Check(std::ranges::all_of(renodx::addons::dlss5::look::kAccumulationKeys,
-                [&](const auto& keys) { return Read(keys.mode) == "0"; })
+      Check(Read("NREditAccumulationMode") == "0" && Read("NRPass2EditAccumulationMode") == "0"
+                && std::ranges::all_of(runtime::kLookResult, [](const auto& pass) {
+                     return pass.accumulation_mode.Get() == static_cast<float>(AccumulationMode::OFF);
+                   })
                 && runtime::LookSettingsSnapshots(true)[0].accumulation == AccumulationMode::OFF
                 && !runtime::temporal_guide_estimation_enabled.load(),
-            "factory reset saves Off for every pass without enabling the estimator");
+            "factory reset saves Off for persisted passes and resets the dormant defaults");
       for (const auto& event : writes) {
         if (event.key == "ConfigVersion") Check(event.pair_present_at_global, "reset verifies restore defaults before stamp");
       }

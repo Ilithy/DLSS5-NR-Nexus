@@ -400,6 +400,12 @@ class Host {
       for (auto& pending : intervals_) {
         if (pending.sequence == 0 || pending.epoch != frame.source_epoch || pending.sequence != frame.source_sequence) continue;
         if (!pending.busy) {
+          // A replacement can reuse an unaccepted source number, but it did
+          // not own the rejected color's Sleep or any of its markers.
+          if (pending.rejected_color && *pending.rejected_color != frame.color_version) {
+            pending = {};
+            break;
+          }
           pending.busy = true;
           interval = &pending;
           receipt->early_reflex = pending.before_input;
@@ -415,13 +421,17 @@ class Host {
       }
     }
     HRESULT hr = E_FAIL;
-    const auto release = [this, &hr](Interval* used) {
+    const auto release = [this, &hr, &frame](Interval* used) {
       std::lock_guard lock(intervals_mutex_);
       // Publish acceptance and retire the reservation together. A repeated
       // BeginFrame must see one or the other, including after a base fallback.
       if (hr == S_OK && used->sequence != 0) {
         presented_epoch_ = used->epoch;
         presented_sequence_ = used->sequence;
+      } else if (hr == DXGI_ERROR_WAS_STILL_DRAWING && used->simulation_start.has_value()) {
+        used->rejected_color = frame.color_version;
+        used->busy = false;
+        return;
       } else if (used->simulation_start.has_value() && used->simulation_start != sl::Result::eOk) {
         used->busy = false;
         return;
@@ -611,7 +621,12 @@ class Host {
         resources_in_use_ = true;
       }
     }
-    if (markers) mark(sl::PCLMarker::eRenderSubmitEnd, "RenderSubmitEnd");
+    if (markers) {
+      if (!interval->submit_end) {
+        interval->submit_end = marker_(sl::PCLMarker::eRenderSubmitEnd, token);
+      }
+      check("RenderSubmitEnd", *interval->submit_end);
+    }
     mark(sl::PCLMarker::ePresentStart, "PresentStart");
     // Warmup and reset can submit only B while the source still owns the
     // next Reflex interval. Stop interpolation without yielding its clock.
@@ -758,6 +773,8 @@ class Host {
     std::optional<sl::Result> simulation_start;
     bool simulation_ended = false;
     sl::Result submit_result = sl::Result::eOk;
+    std::optional<sl::Result> submit_end;
+    std::optional<uint64_t> rejected_color;
 #if defined(NR_NEXUS_DEV_CONTROL)
     int64_t sleep_begin_qpc = 0, sleep_end_qpc = 0, submit_start_qpc = 0;
 #endif

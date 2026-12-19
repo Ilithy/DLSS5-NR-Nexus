@@ -276,7 +276,43 @@ int Run(const std::filesystem::path& directory, bool visible, bool debug_layer, 
       return 6;
     }
 #endif
-    if (i != 1 && !passthrough && i < 90) advance.release();
+    const bool retry = i == 73 || i == 74;
+    const bool replace = i == 74;
+    frame.color_version = retry ? i : 0;
+    host::Receipt busy;
+    if (retry) {
+      // The base-only path uses just these three Windows x64 COM slots. Keep
+      // the real SL session and reject just the nonblocking DXGI call.
+      using Entry = void (*)();
+      struct Output {
+        const Entry* vtable;
+        IDXGISwapChain4* chain;
+      };
+      std::array<Entry, 37> methods{};
+      methods[8] = reinterpret_cast<Entry>(+[](Output*, UINT, UINT) -> HRESULT { return DXGI_ERROR_WAS_STILL_DRAWING; });
+      methods[18] = reinterpret_cast<Entry>(+[](Output* output, DXGI_SWAP_CHAIN_DESC1* desc) {
+        return output->chain->GetDesc1(desc);
+      });
+      methods[36] = reinterpret_cast<Entry>(+[](Output* output) { return output->chain->GetCurrentBackBufferIndex(); });
+      Output output{methods.data(), chain.Get()};
+      constexpr UINT flags = DXGI_PRESENT_ALLOW_TEARING | DXGI_PRESENT_DO_NOT_WAIT;
+      valid &= !frame.enabled
+          && source.Present(reinterpret_cast<IDXGISwapChain4*>(&output), 0, flags, frame, &busy) == DXGI_ERROR_WAS_STILL_DRAWING
+          && busy.token == expected_token && busy.early_reflex && busy.result == sl::Result::eOk
+          && busy.present_begin_qpc > 0 && busy.present_end_qpc >= busy.present_begin_qpc;
+      host::Receipt probe;
+      valid &= SUCCEEDED(source.Present(chain.Get(), 0, DXGI_PRESENT_TEST, frame, &probe))
+          && probe.token == 0 && probe.present_begin_qpc == 0;
+      valid &= source.BeginFrame(frame.source_epoch, frame.source_sequence, false) == S_FALSE;
+      valid &= source.BeginSubmit(frame.source_epoch, frame.source_sequence) == S_FALSE;
+      if (replace) {
+        ++frame.color_version;
+        ++expected_token;
+      }
+    }
+    // The replacement reserves a fresh token in Present, before the next source starts.
+    const bool start_after_present = i == 1 || passthrough || replace;
+    if (!start_after_present && i < 90) advance.release();
     if (i == 64) {
       // A different base-only owner can present directly while the Host is
       // disabled. Its count must not become part of the next Provider batch.
@@ -297,7 +333,7 @@ int Run(const std::filesystem::path& directory, bool visible, bool debug_layer, 
     QueryPerformanceCounter(&after_present);
     valid &= receipt.present_begin_qpc >= before_present.QuadPart && receipt.present_begin_qpc > 0
         && receipt.present_end_qpc >= receipt.present_begin_qpc && receipt.present_end_qpc <= after_present.QuadPart;
-    if (i == 1 || passthrough) advance.release();
+    if (start_after_present) advance.release();
 #if defined(XEFG_STREAMLINE_TEST_PROVIDER)
     const auto start = std::chrono::steady_clock::now();
     const auto dispatch = (frame.enabled ? provider.End(receipt.state_valid ? receipt.presented : 0) : host::ProviderReceipt{});
@@ -338,11 +374,16 @@ int Run(const std::filesystem::path& directory, bool visible, bool debug_layer, 
 #endif
     } else {
       valid &= receipt.state_valid && receipt.token == expected_token && receipt.presented <= receipt.interpolations + 1
-          && receipt.early_reflex == (i != 1 && i != 63 && i != 65);
+          && receipt.early_reflex == (i != 1 && i != 63 && i != 65 && !replace);
 #if defined(NR_NEXUS_DEV_CONTROL)
       valid &= receipt.sleep_begin_qpc > 0 && receipt.sleep_end_qpc >= receipt.sleep_begin_qpc
           && receipt.submit_start_qpc >= receipt.sleep_end_qpc;
-      valid &= (early_submit ? receipt.submit_start_qpc <= before_work_qpc : receipt.submit_start_qpc >= before_work_qpc);
+      valid &= (early_submit && !replace ? receipt.submit_start_qpc <= before_work_qpc
+                                         : receipt.submit_start_qpc >= before_work_qpc);
+      if (retry && !replace) {
+        valid &= receipt.sleep_begin_qpc == busy.sleep_begin_qpc && receipt.sleep_end_qpc == busy.sleep_end_qpc
+            && receipt.submit_start_qpc == busy.submit_start_qpc;
+      }
 #endif
     }
     if (complete) {
@@ -350,7 +391,7 @@ int Run(const std::filesystem::path& directory, bool visible, bool debug_layer, 
       observed_phases |= (triple ? 8u : (i < 30 ? 1u : (i < 60 ? 2u : 4u)));
     }
     if (receipt.presented > 1) generated += receipt.presented - 1;
-    if (i == 10 || i == 60) {
+    if (i == 10 || i == 60 || retry) {
       // An accepted generated group or base remains consumed after the
       // writer releases its token. Neither caller can pace it a second time.
       valid &= source.BeginFrame(frame.source_epoch, frame.source_sequence) == S_FALSE;

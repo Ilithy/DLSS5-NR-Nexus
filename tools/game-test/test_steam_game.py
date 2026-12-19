@@ -5,7 +5,7 @@ import struct
 import sys
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from PIL import Image, ImageDraw
 
@@ -373,6 +373,76 @@ class SteamPreparationTests(unittest.TestCase):
                 self.assertIsNone(steam_game.recover_launch(self.cfg, self.out, None))
         progress.assert_not_called()
         self.assertEqual(self.now, 65)
+
+
+class Bg3StartupTests(unittest.TestCase):
+    def setUp(self):
+        self.now = 0
+        self.enterContext(patch.object(steam_game, "time", SimpleNamespace(
+            monotonic=lambda: self.now, sleep=self.sleep)))
+        self.desktop = Mock(WindowDestroyed=steam_game.desktop.WindowDestroyed)
+        self.desktop.u.IsHungAppWindow.return_value = False
+        self.desktop.u.GetForegroundWindow.return_value = 99
+        self.enterContext(patch.object(steam_game, "desktop", self.desktop))
+        self.ocr = self.enterContext(patch.object(steam_game.subprocess, "run"))
+        self.ocr.return_value.stdout = b'{"lines":[{"text":"Press any key to continue","words":[1]}]}'
+        session = self.session = steam_game.SteamSession.__new__(steam_game.SteamSession)
+        session.out = Path(self.enterContext(project_temporary_directory()))
+        session.cfg = dict(save_path="slot.lsv", bg3_profiles="profiles", bg3_save_name="slot",
+                           ocr_executable="ocr.exe", load_timeout=66)
+        session.window = dict(title="Baldur's Gate 3 (Vulkan)", pid=42, hwnd=7)
+        session.refresh_startup_window = Mock(return_value=True)
+        session.event = Mock()
+        self.activations = []
+        session.activate = Mock(side_effect=lambda **kw: self.activations.append((self.now, session.window["hwnd"])))
+
+    def sleep(self, seconds):
+        self.now += seconds
+        self.assertLessEqual(self.now, 66)
+
+    def test_first_read_waits_through_swapchain_change_and_focus_loss_is_fatal(self):
+        self.desktop.capture.side_effect = RuntimeError("Target identity or foreground changed during capture")
+        with self.assertRaisesRegex(RuntimeError, "foreground changed"):
+            self.session.bg3_continue()
+        self.assertEqual(self.activations, [(6, 7)])
+        self.desktop.capture.assert_called_once_with(self.session.window, self.session.out / "bg3-latest-menu.png",
+                                                     activate=False)
+        self.assertEqual(self.session.event.call_args.args[0], "bg3_startup_capture_failed")
+        self.assertEqual(self.session.event.call_args.kwargs["foreground_hwnd"], 99)
+        self.ocr.assert_not_called()
+        self.desktop.key.assert_not_called()
+        self.desktop.click.assert_not_called()
+
+    def test_hung_or_replaced_window_restarts_observation_only_before_first_input(self):
+        def refresh():
+            if self.now == 4.5:
+                self.session.window["hwnd"] = 8
+            return True
+
+        self.session.refresh_startup_window.side_effect = refresh
+        self.desktop.u.IsHungAppWindow.side_effect = lambda hwnd: self.now == 5
+        self.desktop.capture.side_effect = [None, self.desktop.WindowDestroyed("lost after Enter")]
+        with self.assertRaisesRegex(self.desktop.WindowDestroyed, "lost after Enter"):
+            self.session.bg3_continue()
+        self.assertEqual(self.activations, [(11.25, 8)])
+        self.desktop.key.assert_called_once_with(self.session.window, "ENTER", seconds=.18, activate=False)
+        self.desktop.click.assert_not_called()
+
+    def test_unsettled_window_uses_original_menu_deadline_without_activation(self):
+        self.session.cfg["load_timeout"] = 8.1
+        self.desktop.u.IsHungAppWindow.side_effect = lambda hwnd: self.now == 4.5
+        with self.assertRaises(TimeoutError):
+            self.session.bg3_continue()
+        self.assertEqual(self.now, 8.1)
+        self.session.activate.assert_not_called()
+        self.desktop.capture.assert_not_called()
+
+    def test_rebound_non_vulkan_window_cannot_receive_input(self):
+        self.session.window.update(hwnd=8, title="Baldur's Gate 3 (DirectX 11)")
+        with self.assertRaisesRegex(RuntimeError, "bound Vulkan renderer"):
+            self.session.bg3_continue()
+        self.session.activate.assert_not_called()
+        self.desktop.capture.assert_not_called()
 
 
 class Pal7EntryTests(unittest.TestCase):

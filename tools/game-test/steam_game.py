@@ -517,8 +517,31 @@ class SteamSession(runner.Session):
         needs_focus = True
         previous = None
         image = self.out / "bg3-latest-menu.png"
-        deadline = time.monotonic() + self.cfg["load_timeout"]
+        observing = time.monotonic()
+        deadline = observing + self.cfg["load_timeout"]
+        stable_since = None
         while time.monotonic() < deadline:
+            if needs_focus:
+                # BG3 can rebuild the Vulkan swapchain on the same HWND about
+                # five seconds after binding. Observe without taking focus or
+                # reading pixels, including when ReShade is not installed.
+                hwnd = self.window["hwnd"]
+                if not self.refresh_startup_window():
+                    stable_since = None
+                elif not self.bg3_window_title(self.window):
+                    raise RuntimeError("Recreated BG3 window is not the bound Vulkan renderer")
+                elif desktop.u.IsHungAppWindow(self.window["hwnd"]):
+                    stable_since = None
+                elif stable_since is None or self.window["hwnd"] != hwnd:
+                    stable_since = time.monotonic()
+                now = time.monotonic()
+                if now >= deadline:
+                    continue
+                if stable_since is None or now - stable_since < 6:
+                    time.sleep(min(.25, deadline - now))
+                    continue
+                self.event("bg3_startup_window_stable", hwnd=self.window["hwnd"], pid=self.window["pid"],
+                           elapsed_ms=round((now - observing) * 1000), stable_ms=round((now - stable_since) * 1000))
             try:
                 if needs_focus:
                     self.activate(startup_observation=True)
@@ -527,14 +550,19 @@ class SteamSession(runner.Session):
             except desktop.WindowDestroyed:
                 if started:
                     raise
-                # Some launches replace the first render HWND before any input.
-                if self.refresh_startup_window():
-                    if not self.bg3_window_title(self.window):
-                        raise RuntimeError("Recreated BG3 window is not the bound Vulkan renderer")
-                    needs_focus = True
+                needs_focus = True
+                stable_since = None
                 previous = None
-                time.sleep(.25)
                 continue
+            except RuntimeError as error:
+                if not started and not needs_focus:
+                    foreground = desktop.u.GetForegroundWindow()
+                    pid = ctypes.c_ulong()
+                    if foreground:
+                        desktop.u.GetWindowThreadProcessId(foreground, ctypes.byref(pid))
+                    self.event("bg3_startup_capture_failed", hwnd=self.window["hwnd"], pid=self.window["pid"],
+                               foreground_hwnd=int(foreground or 0), foreground_pid=pid.value, error=str(error))
+                raise
             proc = subprocess.run([self.cfg["ocr_executable"], str(image)], cwd=self.out,
                                   capture_output=True, check=True, timeout=8)
             observation = json.loads(proc.stdout.decode("utf-8-sig"))

@@ -631,6 +631,7 @@ Final presentation captures the same frame before and after Present NR, without 
 | Size combination unavailable | Use compatible pass count/location or restore base-size inheritance. |
 | No/expired GPU time | Check NR activity and timer controls, then wait. Missing means no current measurement. |
 | Unknown FG multiplier/fallback | Read FG activity and NR route separately; check resources/fallback reasons. |
+| Independent FG in *The Bridge Curse* (DX12) hides the RTSS overlay and the game crashes shortly after launch | Close the game. Add `TBC-Win64-Shipping.exe` to RTSS and leave Global unchanged. In the RTSS installation folder, edit `Profiles\tbc-win64-shipping.exe.cfg`. Set `D3D11on12=0` under `[RendererDirect3D12]` and relaunch the game to use the native D3D12 overlay. Tested with RTSS 7.3.7 and ReShade 6.8.0. |
 | Profile save failure | Resolve permissions/storage and retry; switching waits for saving. Stop concurrent editing and exit/reload for conflicts. |
 | Garbled Chinese/boxes | Use assisted input for garbling; check ReShade language/custom font for boxes. |
 | Capture busy/failed | Wait, then read status, path and log; mixed-stage chains use F6 or buffers. |
@@ -1415,6 +1416,7 @@ NR 优先使用与当前帧对应的游戏运动，也能复用已为本帧准�
 | 尺寸组合不可用 | 按兼容性表改层数／位置，或恢复基础分辨率继承。 |
 | GPU 时间暂无／过期 | 检查 NR 活动和计时开关，等待新读数；暂无是缺少当前测量。 |
 | FG 倍率未知／回退 | 分开看 FG 活动与 NR 路径，检查资源和回退原因。 |
+| 《女鬼桥》（DX12）开启独立补帧后，RTSS 监控叠层不显示，游戏启动不久就崩溃 | 退出游戏，在 RTSS 中添加 `TBC-Win64-Shipping.exe`，保留 Global 不变。打开 RTSS 安装目录下的 `Profiles\tbc-win64-shipping.exe.cfg`，在 `[RendererDirect3D12]` 段设置 `D3D11on12=0`，重启游戏即可使用原生 D3D12 叠层。已在 RTSS 7.3.7 和 ReShade 6.8.0 下验证。 |
 | 方案保存失败 | 解决权限／存储错误后重试，保存成功前不会继续切换；冲突时停止并发编辑，正常退出重载。 |
 | 中文乱码／方框 | 乱码用辅助输入；方框同时检查 ReShade 语言及自定义字体。 |
 | 截图繁忙／失败 | 等完成，检查状态、路径和日志；跨阶段链用 F6 或模型缓冲。 |

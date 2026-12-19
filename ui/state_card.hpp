@@ -525,11 +525,9 @@ inline StatusCard ComputeStatusCard(const CardInputs& in) {
       if (in.runtime_fault == RuntimeFault::kMissing) {
         Set(card, CardId::kRuntimeMissing, CardTone::kBad, CardGlyph::kCross,
             "NR runtime not installed",
-            "NVIDIA's signed nvngx_dlssnr.dll is not next to the addon or "
-            "the game's executable.");
+            "No signed nvngx_dlssnr.dll was found in NR-Nexus, beside the addon, or beside the game executable.");
         SetFix(card,
-               "Place nvngx_dlssnr.dll in the game's folder, next to the "
-               "addon.",
+               "Place nvngx_dlssnr.dll in the addon's NR-Nexus folder.",
                "Restart the game.");
       } else if (in.gpu_older) {
         Set(card, CardId::kRuntimeFailed, CardTone::kBad, CardGlyph::kCross,

@@ -6104,6 +6104,9 @@ inline void PrimeNgxLoaderSymbols(ID3D12Device* device, bool prepare_native = fa
       return true;
     };
 
+    std::filesystem::path rejected_preferred;
+    DWORD preferred_error = 0;
+    DWORD load_error = 0;
     DWORD load_exception = 0;
     HMODULE module = nullptr;
     bool exports_ready = false;
@@ -6117,6 +6120,9 @@ inline void PrimeNgxLoaderSymbols(ID3D12Device* device, bool prepare_native = fa
           symbols.nr_path = preferred;
           exports_ready = true;
         } else {
+          preferred_error = (module != nullptr ? ERROR_PROC_NOT_FOUND
+              : (load_exception != 0 ? load_exception : GetLastError()));
+          rejected_preferred = preferred;
           if (module != nullptr && module != owned_original_nr_module) {
             NoteLoaderCall("PrimeNgxLoaderSymbols/FreeLibrary",
                            LoaderCallSafety::kUnsafeUnderLoaderLock);
@@ -6142,6 +6148,8 @@ inline void PrimeNgxLoaderSymbols(ID3D12Device* device, bool prepare_native = fa
       module = load_runtime(symbols.nr_path, &load_exception);
       if (module != nullptr) {
         exports_ready = bind_exports(module, &symbols);
+      } else {
+        load_error = (load_exception != 0 ? load_exception : GetLastError());
       }
     }
     if (module == nullptr && load_exception != 0) {
@@ -6156,10 +6164,6 @@ inline void PrimeNgxLoaderSymbols(ID3D12Device* device, bool prepare_native = fa
                  " native_seh_faults=.";
       Log(reshade::log::level::error, message.str());
     }
-    const DWORD load_error = module == nullptr
-                                 ? (load_exception != 0 ? load_exception
-                                                        : GetLastError())
-                                 : 0;
     if (module != nullptr) {
       SetEnvironmentVariableW(kNrRuntimeLoadedMarker, L"1");
     }
@@ -6169,7 +6173,12 @@ inline void PrimeNgxLoaderSymbols(ID3D12Device* device, bool prepare_native = fa
       // not load: a different fix from placing it, and a different line
       // (until rc10 both said "was not found").
       std::error_code probe;
-      const bool present = std::filesystem::exists(symbols.nr_path, probe);
+      bool present = std::filesystem::exists(symbols.nr_path, probe);
+      if (!present && !rejected_preferred.empty()) {
+        symbols.nr_path = std::move(rejected_preferred);
+        load_error = preferred_error;
+        present = true;
+      }
       nr_runtime_fault.store(
           static_cast<uint8_t>(present ? ui::RuntimeFault::kUnusable
                                        : ui::RuntimeFault::kMissing),
@@ -6178,15 +6187,15 @@ inline void PrimeNgxLoaderSymbols(ID3D12Device* device, bool prepare_native = fa
           reshade::log::level::error,
           present
               ? "nvngx_dlssnr.dll is at " + NarrowPath(symbols.nr_path.c_str())
-                    + " but Windows could not load it (error "
+                    + " but Nexus could not use it (error "
                     + std::to_string(load_error)
                     + (load_error == ERROR_BAD_EXE_FORMAT
                            ? ": not a 64-bit DLL, or a damaged file"
-                           : "")
+                           : (load_error == ERROR_PROC_NOT_FOUND ? ": missing required exports" : ""))
                     + "); replace it with NVIDIA's signed 64-bit"
                       " nvngx_dlssnr.dll and restart the game. NR stays off"
                       " until then."
-              : "No usable nvngx_dlssnr.dll was found in NR-Nexus, beside the addon ("
+              : "nvngx_dlssnr.dll was not found in NR-Nexus, beside the addon ("
                     + NarrowPath(AddonDirectory().c_str())
                     + ") or the game executable; place NVIDIA's signed"
                       " nvngx_dlssnr.dll in one of these locations and restart the"

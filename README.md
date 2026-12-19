@@ -79,7 +79,7 @@ Choose the Windows x64 installation ZIP under **Assets** on the release page.
 1. Close the game and find its actual EXE, which may be in a subfolder such as `Binaries/Win64`. Back up the existing installation and settings.
 2. For **DX11 or DX12**, put the included **`dxgi.dll`** beside the actual game EXE only on a first installation without ReShade, OptiScaler or an existing `dxgi.dll`. If you already use one, keep the current installation. For **Vulkan**, use the supported ReShade installation for that API. Renaming `dxgi.dll` does not install the Vulkan layer. [ReShade setup and naming](docs/USER_GUIDE.md#en-install)
 3. Copy **`renodx-dlss5.addon64`** and the entire **`NR-Nexus/`** folder to the active ReShade Add-on directory. Follow `AddonPath` if configured. The old `nexus-temporal/` folder is no longer used.
-4. **Neural Rendering.** If you do not have a compatible NR runtime, download [the separate DLSS NR runtime ZIP from the same release](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest#release-assets). Look for `RTX-20-50-series-DLSSNR-DLL-*.zip`. Place `nvngx_dlssnr.dll` in `NR-Nexus` beside the add-on, with its original name. If that copy is missing, fails to load, or lacks the required exports for the graphics API, Nexus uses the previous lookup order: beside the add-on, then beside the game EXE. This community build targets GeForce RTX 20–50 series. When updating Nexus, keep your installed DLL if its version matches the release attachment; there is no need to download it again.
+4. **Neural Rendering.** The main ZIP includes the RTX 20–50 series community runtime as `NR-Nexus/nvngx_dlssnr.dll`. Keep it there; no separate download or replacement of game DLLs is needed.
 5. **DLSS SR and Nexus DLAA.** Keep `NR-Nexus/nvngx_dlss.dll` in the bundled folder. Leave the game's own DLLs in place. The NVIDIA driver may prioritize an over-the-air update. [Check the active version](docs/USER_GUIDE.md#en-unified-sr)
 6. Start the game and open ReShade, usually with **Home**. Under **Add-ons → NR Nexus**, enable **Optical flow estimation** only for features that need it; NVIDIA VFG works with it off. Press **F11** to check NR and frame-generation status. [Installation troubleshooting](docs/USER_GUIDE.md#en-status)
 
@@ -199,11 +199,17 @@ pwsh ./tools/stage-xefg-options.ps1 -Tensor -Streamline -VerifyOnly
 
 For just one component, run its setup and pass only its switch to both staging commands. Omitting a switch leaves any previously staged files in place. If setup or staging reports a conflicting file, back it up and move it out of the indicated directory before repeating the steps. This checkout stages `NR-Nexus/xefg_cuda_layers.fatbin` and `NR-Nexus/streamline/`. A Windows ZIP built from this checkout includes both verified components directly from their setup directories. No separate staging step is needed for packaging.
 
-For the first local Windows x64 package, install x64 CPython **3.12.14** and MSVC **14.44.35207** with the SDK above. With that Python on `PATH`, build and stage the pinned full Add-on ReShade, then create the ZIP.
+For the first local Windows x64 package, install x64 CPython **3.12.14** and MSVC **14.44.35207** with the SDK above. With that Python on `PATH`, build and stage the pinned full Add-on ReShade, then create the ZIP. Use `-DlssNrArchivePath` to reuse a matching NR source archive.
 
 ```powershell
 pwsh ./tools/setup-bundled-reshade.ps1 -PythonExe (Get-Command python.exe).Source
-pwsh ./tools/package.ps1
+$nrArchive = 'tmp/release-package/dlssnr-runtime.zip'
+if (-not (Test-Path -LiteralPath $nrArchive)) {
+    New-Item -ItemType Directory -Path (Split-Path -Parent $nrArchive) -Force | Out-Null
+    $nr = (Get-Content -Raw host/dlssnr-runtime-lock.json | ConvertFrom-Json).archive
+    Invoke-WebRequest -Uri $nr.url -OutFile $nrArchive
+}
+pwsh ./tools/package.ps1 -DlssNrArchivePath $nrArchive
 ```
 
 The setup command writes `.local/reshade-package/stage`. Reuse that stage when packaging again with the same ReShade lock. Keep companion files in their package layout when testing. The package includes the FG provider. DA2 is retained for source research only. `tools/setup-temporal.ps1 -IncludeDa2ResearchInputs` prepares its separately pinned test inputs.
@@ -262,7 +268,7 @@ DLLs, models and game assets are obtained separately.
 see [Release Notes](https://github.com/williamstosh/RenoDX-DLSSNR-Nexus/releases) for earlier stable and pre-release feature changes.
 [CI](.github/workflows/ci.yml) checks source version and diff formatting on branches and PRs; full software release preflight runs locally. Version tags trigger the
 [release workflow](.github/workflows/release.yml). It verifies a successful branch check on the identical source tree, builds cleanly from the tag, checks the version, development-diagnostic isolation, package and DLL/ZIP SHA-256, and prepares a release draft.
-Starting with v0.2.1, Windows ZIPs include an automatically generated **NR-Nexus-Guide.html offline player guide**. Extract it and double-click to read the complete Chinese and English README and User Guide in a browser, without a connection or Markdown reader. Images are embedded, with approved static SDR previews for game scenes; online interactive comparisons, downloads and external references require a connection. The original README, User Guide, images and licenses remain included. The published v0.2.0 package is unchanged.
+After extracting the Windows ZIP, open `NR-Nexus-Guide·玩家指南.html` in your browser. It includes this README and the User Guide in English and Chinese, with images embedded. Online comparisons and downloads still need a connection. Find the licenses in `licenses/` and the package version in `NR-Nexus/VERSION.txt`.
 
 <a id="en-sources"></a>
 ### Origins, thanks and license
@@ -350,11 +356,11 @@ NR Nexus 通过 [ReShade](https://reshade.me/) 为兼容游戏提供 NVIDIA DLSS
 1. 关闭游戏，找到实际游戏 EXE，可能在 `Binaries/Win64` 等子目录。备份已有安装及设置。
 2. **DX11 或 DX12** 首次安装、未安装 ReShade 或 OptiScaler，且 EXE 旁没有 `dxgi.dll` 时，将包内 **`dxgi.dll`** 放在实际游戏 EXE 旁，保留原文件名。已使用 ReShade 或 OptiScaler，或该位置已有同名 DLL 时，请保留原文件及原有装法。**Vulkan** 请沿用适用于该 API 的 ReShade 安装方式，改 `dxgi.dll` 文件名无法安装 Vulkan 层。[ReShade 安装及命名](docs/USER_GUIDE.md#zh-install)
 3. 将 **`renodx-dlss5.addon64`** 和整个 **`NR-Nexus/`** 文件夹放到 ReShade 实际加载的 Add-on 目录。已配置 `AddonPath` 时使用该路径。新版不再读取旧的 `nexus-temporal/` 文件夹。
-4. **神经渲染。** 没有兼容 NR runtime 时，另行下载 [同一版本的独立 DLSS NR 运行库 ZIP](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest#release-assets)。在附件里找 `RTX-20-50-series-DLSSNR-DLL-*.zip`。将 `nvngx_dlssnr.dll` 保留原名，放入插件旁的 `NR-Nexus` 文件夹。若该副本缺失、加载失败或缺少当前图形 API 所需的导出，Nexus 沿用原顺序，先查插件同级目录，再查游戏 EXE 同级目录。这个社区版本面向 GeForce RTX 20–50 系列。升级 Nexus 时，已安装的 DLL 与附件版本相同就直接沿用，无需重下。
+4. **神经渲染。** 主包已把面向 RTX 20–50 系列的社区运行库放在 `NR-Nexus/nvngx_dlssnr.dll`。保留其位置和原名，无需单独下载，也不用替换游戏 DLL。
 5. **DLSS 超分和 Nexus 光流 DLAA。** 将主包中的 `NR-Nexus/nvngx_dlss.dll` 留在原目录，无需替换游戏自带的 DLL。NVIDIA 驱动可能优先使用在线更新的版本。[查看实际运行版本](docs/USER_GUIDE.md#zh-unified-sr)
 6. 启动游戏并打开 ReShade（通常按 **Home**），在 **Add-ons → NR Nexus** 只在功能需要估算运动时开启**光流估算**；NVIDIA VFG 可关闭光流使用。按 **F11** 查看 NR 与补帧状态。[安装排查](docs/USER_GUIDE.md#zh-status)
 
-完整 Add-on ReShade 仅用于允许修改的单机环境。同一游戏只保留一套生效的 NR 插件，并保留随包许可文件。
+完整 Add-on ReShade 仅用于允许修改的单机环境。同一游戏只保留一套生效的 NR 插件，并保留随包的 `licenses/` 文件夹。
 
 **升级。** 关闭游戏并备份当前安装，一起替换插件与同版本的整个配套文件夹。保留游戏原有 SR 文件。旧配置没有保存光流估算选项时，升级后默认关。光流 DLAA 或使用估算运动的补帧路径才需要开启。**v0.6.4 及以后版本**提供内置更新检查和下载，见[玩家指南](docs/USER_GUIDE.md#zh-install)。
 **卸载：** 关闭游戏，移除插件或恢复旧版。
@@ -465,11 +471,17 @@ pwsh ./tools/stage-xefg-options.ps1 -Tensor -Streamline -VerifyOnly
 
 只使用一个组件时，运行对应的准备脚本，并在后两条命令里只保留对应的功能开关。省略开关会保留上次已放入的文件。如准备或部署时提示文件冲突，请先备份并移走报错的旧文件，再重新执行。当前源码会将组件放在 `NR-Nexus/xefg_cuda_layers.fatbin` 和 `NR-Nexus/streamline/`。从当前源码制作 Windows ZIP 时，打包脚本直接读取准备脚本核验过的两项组件，无需先手动放入构建目录。
 
-首次本地打包 Windows x64 安装 ZIP 时，除上述 SDK 外还需 x64 CPython **3.12.14** 和 MSVC **14.44.35207**。将该版本的 Python 加入 `PATH`，先从源码构建并暂存锁定的完整 Add-on ReShade，再打包。
+首次本地打包 Windows x64 安装 ZIP 时，除上述 SDK 外还需 x64 CPython **3.12.14** 和 MSVC **14.44.35207**。将该版本的 Python 加入 `PATH`，先从源码构建并暂存锁定的完整 Add-on ReShade，再打包。已有相同的 NR 源归档时，可用 `-DlssNrArchivePath` 指定，无需重下。
 
 ```powershell
 pwsh ./tools/setup-bundled-reshade.ps1 -PythonExe (Get-Command python.exe).Source
-pwsh ./tools/package.ps1
+$nrArchive = 'tmp/release-package/dlssnr-runtime.zip'
+if (-not (Test-Path -LiteralPath $nrArchive)) {
+    New-Item -ItemType Directory -Path (Split-Path -Parent $nrArchive) -Force | Out-Null
+    $nr = (Get-Content -Raw host/dlssnr-runtime-lock.json | ConvertFrom-Json).archive
+    Invoke-WebRequest -Uri $nr.url -OutFile $nrArchive
+}
+pwsh ./tools/package.ps1 -DlssNrArchivePath $nrArchive
 ```
 
 准备命令将产物放在 `.local/reshade-package/stage`。ReShade 锁定输入相同时，后续打包可复用该目录。测试时保持包内伴随文件布局。包内含 FG 组件。DA2 仅保留源码供研究，可用 `tools/setup-temporal.ps1 -IncludeDa2ResearchInputs` 准备独立锁定的测试输入。
@@ -516,7 +528,7 @@ Runtime DLL、模型和游戏资源另行获取。
 [version.h](version.h) 定义插件版本，Git Commit 标识源码。`dev.N` 和可选的 `rc.N` 为预发布版本；
 安装以[最新正式版](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest)为准；较早正式版与预发布的功能变化统一查阅 [Release Notes](https://github.com/williamstosh/RenoDX-DLSSNR-Nexus/releases)。
 [CI](.github/workflows/ci.yml) 在分支和 PR 上检查源码版本与改动格式，完整软件发布预检在本地完成。版本 Tag 触发[发布工作流](.github/workflows/release.yml)，核对同一完整源码树的分支检查后，按 Tag 干净构建，检查版本、开发诊断隔离、安装包及 DLL／ZIP SHA-256，再准备发布草稿。
-从 v0.2.1 起，Windows ZIP 附带 **NR-Nexus-Guide.html 离线玩家手册**：解压后双击，即可在浏览器阅读完整中英文 README 与指南，无需联网或 Markdown 阅读器。手册内嵌配图，游戏画面采用已审核的 SDR 静态预览；在线交互对比、下载和外部参考链接需要网络。原 README、玩家指南、配图和许可文件仍保留。已发布的 v0.2.0 安装包不变。
+解压 Windows 主包后，双击 `NR-Nexus-Guide·玩家指南.html`，即可离线阅读中英文 README 和玩家指南，配图已内嵌。在线对比和下载仍需联网。许可文件在 `licenses/`，版本记录在 `NR-Nexus/VERSION.txt`。
 
 <a id="zh-sources"></a>
 ### 来源、致谢与许可证

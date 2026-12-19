@@ -43,9 +43,10 @@ foreach ($match in [regex]::Matches($taskHtml, '\shref="([^"]+)"')) {
     if ($target.StartsWith('#')) {
         Assert-Guide ($taskIds.Contains([Uri]::UnescapeDataString($target.Substring(1)))) "Broken internal navigation: $target"
     } else {
-        Assert-Guide ($target -cmatch '^https?://') "Non-independent local link: $target"
+        Assert-Guide ($target -cmatch '^https?://' -or $target -cin @('licenses/LICENSE', 'licenses/THIRD_PARTY_NOTICES.md')) "Unresolved local guide link: $target"
     }
 }
+Assert-Guide ($taskHtml.Contains('href="licenses/LICENSE"') -and $taskHtml.Contains('href="licenses/THIRD_PARTY_NOTICES.md"')) 'Offline license links are missing.'
 $taskArticles = @([regex]::Matches($taskHtml, '<article\b[^>]*>.*?</article>', 'Singleline'))
 Assert-Guide ($taskArticles.Count -eq 4) 'Expected four complete language/document sections.'
 $taskExpectedSections = @('readme-en', 'guide-en', 'readme', 'guide')

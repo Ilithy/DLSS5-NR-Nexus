@@ -6,6 +6,7 @@ param(
     [string]$OutputDirectory = (Join-Path $PSScriptRoot ('../tmp/package-tests-' + [guid]::NewGuid().ToString('N'))),
     [string]$XeFgTensorDirectory = '.local/xefg-tensor',
     [string]$XeFgStreamlineDirectory = '.local/xefg-streamline',
+    [string]$DlssNrArchivePath = (Join-Path $PSScriptRoot '../tmp/release-package/dlssnr-runtime.zip'),
     [ValidateNotNullOrEmpty()][string]$NvidiaVfgWheelPath
 )
 
@@ -46,7 +47,7 @@ function Read-ZipText([string]$Name) {
     try { return $reader.ReadToEnd() } finally { $reader.Dispose() }
 }
 
-function Assert-DocumentLinks([string]$Name, [string]$Text, [hashtable]$Documents, [string[]]$Paths, [bool]$Source = $false) {
+function Assert-DocumentLinks([string]$Name, [string]$Text, [hashtable]$Documents) {
     $chineseStart = $Text.IndexOf('## 简体中文', [StringComparison]::Ordinal)
     $englishStart = $Text.IndexOf('## English', [StringComparison]::Ordinal)
     Assert-Test ([regex]::Matches($Text, '(?m)^## 简体中文\r?$').Count -eq 1 -and
@@ -78,7 +79,7 @@ function Assert-DocumentLinks([string]$Name, [string]$Text, [hashtable]$Document
             [IO.Path]::GetRelativePath($taskRoot, [IO.Path]::GetFullPath(
                 (Join-Path (Split-Path (Join-Path $taskRoot $Name) -Parent) $parts[0]))) -replace '\\', '/'
         } else { $Name }
-        $exists = if ($Source) { Test-Path -LiteralPath (Join-Path $taskRoot $path) } else { $Paths -ccontains $path }
+        $exists = Test-Path -LiteralPath (Join-Path $taskRoot $path)
         Assert-Test $exists "Broken relative link in ${Name}: $target"
         if ($parts.Count -ne 2 -or -not $parts[1]) { continue }
         Assert-Test ($Documents.ContainsKey($path)) "Unverified anchor target in ${Name}: $target"
@@ -102,6 +103,7 @@ function Assert-DocumentLinks([string]$Name, [string]$Text, [hashtable]$Document
 }
 
 $taskArguments = @{
+    DlssNrArchivePath = (Resolve-Path -LiteralPath $DlssNrArchivePath).Path
     BinaryPath = $taskBinary
     HostRoot = $taskHost
     ReShadePackageDirectory = $ReShadePackageDirectory
@@ -135,7 +137,7 @@ Assert-Test ([IO.Path]::GetFileName($taskResult.ArchivePath) -ceq ($taskVersion.
 $taskZip = [IO.Compression.ZipFile]::OpenRead($taskResult.ArchivePath)
 try {
     $taskNames = @($taskZip.Entries | ForEach-Object FullName)
-    $taskExpected = @('renodx-dlss5.addon64', 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'README.md', 'USER_GUIDE.md', 'NR-Nexus-Guide.html', 'VERSION.txt',
+    $taskExpected = @('renodx-dlss5.addon64', 'licenses/LICENSE', 'licenses/THIRD_PARTY_NOTICES.md', 'NR-Nexus-Guide·玩家指南.html', 'NR-Nexus/VERSION.txt', 'NR-Nexus/nvngx_dlssnr.dll',
         'licenses/RenoDX/LICENSE', 'licenses/RenoDX/NOTICE.txt', 'licenses/Detours/LICENSE.md',
         'licenses/ReShade/LICENSE.md', 'licenses/DearImGui/LICENSE.txt', 'licenses/nlohmann-json/LICENSE.MIT',
         'licenses/nlohmann-json/NOTICE.txt', 'licenses/Streamline/license.txt', 'licenses/Streamline/NOTICE.txt',
@@ -153,7 +155,7 @@ try {
     Assert-Test ($taskNames.Count -eq $taskExpected.Count -and
         -not (Compare-Object $taskExpected $taskNames -CaseSensitive)) 'Complete ZIP whitelist mismatch.'
     $taskBinaries = @($taskNames | Where-Object { $_ -match '(?i)\.(addon64|dll|exe|pdb|lib|exp|ini|bin|fatbin|onnx|safetensors)$' })
-    $taskExpectedBinaries = @('renodx-dlss5.addon64', 'dxgi.dll', $taskCompanionName) + @($taskTemporalLock.redistributables | ForEach-Object package)
+    $taskExpectedBinaries = @('renodx-dlss5.addon64', 'dxgi.dll', 'NR-Nexus/nvngx_dlssnr.dll', $taskCompanionName) + @($taskTemporalLock.redistributables | ForEach-Object package)
     $taskExpectedBinaries += @($taskXeFgExpected.Keys | Where-Object { $_ -cmatch '\.(dll|fatbin)$' })
     $taskExpectedBinaries += @($taskVfgExpected.Keys | Where-Object { $_ -clike '*.dll' })
     Assert-Test ($taskBinaries.Count -eq $taskExpectedBinaries.Count -and
@@ -167,7 +169,7 @@ try {
         $taskReShadeReceipt.fullAddonLevel -eq 2) 'Archived ReShade differs from the verified full add-on source build.'
     $taskDa2Files = @($taskNames | Where-Object { $_ -match '(?i)\.onnx$|(^|/)(DirectML|onnxruntime(?:_providers_shared)?)\.dll$' })
     Assert-Test ($taskDa2Files.Count -eq 0) 'The ZIP contains a DA2 graph or runtime.'
-    foreach ($taskPrivateDll in @('nvngx_dlss.dll', 'msvcp140.dll', 'msvcp140_1.dll', 'vcruntime140.dll', 'vcruntime140_1.dll', 'WinPixEventRuntime.dll')) {
+    foreach ($taskPrivateDll in @('nvngx_dlss.dll', 'nvngx_dlssnr.dll', 'msvcp140.dll', 'msvcp140_1.dll', 'vcruntime140.dll', 'vcruntime140_1.dll', 'WinPixEventRuntime.dll')) {
         Assert-Test ($taskNames -ccontains "NR-Nexus/$taskPrivateDll" -and $taskNames -notcontains $taskPrivateDll) "Temporal dependency must stay out of the game root: $taskPrivateDll"
     }
     foreach ($taskTemporalInput in @($taskTemporalLock.redistributables) + @($taskTemporalLock.licenses)) {
@@ -178,6 +180,15 @@ try {
         Assert-Test ($taskHash -ieq $taskTemporalInput.sha256) "Temporal input identity changed: $($taskTemporalInput.package)"
     }
     $taskTemporalSummary = Read-ZipText 'NR-Nexus/DEPENDENCIES.json' | ConvertFrom-Json
+    $taskNrLock = Get-Content -LiteralPath (Join-Path $taskRoot 'host/dlssnr-runtime-lock.json') -Raw | ConvertFrom-Json
+    $taskNrEntry = $taskZip.GetEntry('NR-Nexus/nvngx_dlssnr.dll')
+    $taskNrStream = $taskNrEntry.Open()
+    try { $taskNrHash = (Get-FileHash -InputStream $taskNrStream -Algorithm SHA256).Hash }
+    finally { $taskNrStream.Dispose() }
+    Assert-Test ($taskNrHash -ceq $taskNrLock.dll.sha256 -and $taskTemporalSummary.DlssNR.Sha256 -ceq $taskNrHash -and
+        $taskTemporalSummary.DlssNR.Package -ceq $taskNrEntry.FullName -and $taskTemporalSummary.DlssNR.Version -ceq $taskNrLock.version -and
+        $taskTemporalSummary.DlssNR.Archive.url -ceq $taskNrLock.archive.url -and
+        $taskTemporalSummary.DlssNR.Archive.sha256 -ceq $taskNrLock.archive.sha256) 'Archived DLSS NR runtime does not match the release input lock.'
     Assert-Test ($taskTemporalSummary.FidelityFX.Commit -ceq $taskTemporalLock.fidelityfx.commit -and
         $taskTemporalSummary.DlssSR.Commit -ceq $taskTemporalLock.dlss_sr.commit -and
         $taskTemporalSummary.DlssSR.Version -ceq $taskTemporalLock.dlss_sr.version -and
@@ -240,7 +251,7 @@ try {
     try { $taskAddonHash = [Convert]::ToHexString($taskHasher.ComputeHash($taskAddonStream)) }
     finally { $taskHasher.Dispose(); $taskAddonStream.Dispose() }
     Assert-Test ($taskAddonHash -ceq (Get-FileHash -LiteralPath $taskBinary).Hash) 'Archived add-on differs from real build.'
-    $taskGuideStream = $taskZip.GetEntry('NR-Nexus-Guide.html').Open()
+    $taskGuideStream = $taskZip.GetEntry('NR-Nexus-Guide·玩家指南.html').Open()
     $taskGuideMemory = [IO.MemoryStream]::new()
     try { $taskGuideStream.CopyTo($taskGuideMemory); $taskGuideBytes = $taskGuideMemory.ToArray() }
     finally { $taskGuideStream.Dispose(); $taskGuideMemory.Dispose() }
@@ -248,17 +259,14 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Cannot identify guide source commit.' }
     $taskGuideChecks = & (Join-Path $PSScriptRoot 'run-offline-guide-tests.ps1') -GuideBytes $taskGuideBytes -SourceCommit $taskCommit -OutputDirectory (Join-Path $taskOutput 'offline-guide')
     foreach ($taskDocument in @('LICENSE', 'THIRD_PARTY_NOTICES.md')) {
-        $taskReader = [IO.StreamReader]::new($taskZip.GetEntry($taskDocument).Open())
+        $taskReader = [IO.StreamReader]::new($taskZip.GetEntry("licenses/$taskDocument").Open())
         try { $taskText = $taskReader.ReadToEnd() } finally { $taskReader.Dispose() }
         Assert-Test ($taskText -ceq [IO.File]::ReadAllText((Join-Path $taskRoot $taskDocument))) "Document changed: $taskDocument"
     }
     $taskCommit = & git --no-optional-locks -C $taskRoot rev-parse HEAD
-    if ($LASTEXITCODE -ne 0) { throw 'Cannot identify README source commit.' }
-    Assert-Test ((Read-ZipText 'VERSION.txt') -ceq "Version: $($taskVersion.Version)`nTag: $($taskVersion.Tag)`nSource: $taskCommit`n") 'Package source identity mismatch.'
-    $taskMapping = @{'README.md'='README.md'; 'docs/USER_GUIDE.md'='USER_GUIDE.md';
-        'LICENSE'='LICENSE'; 'THIRD_PARTY_NOTICES.md'='THIRD_PARTY_NOTICES.md'}
+    if ($LASTEXITCODE -ne 0) { throw 'Cannot identify package source commit.' }
+    Assert-Test ((Read-ZipText 'NR-Nexus/VERSION.txt') -ceq "Version: $($taskVersion.Version)`nTag: $($taskVersion.Tag)`nSource: $taskCommit`n") 'Package source identity mismatch.'
     foreach ($taskImage in $taskImageNames) {
-        $taskMapping["docs/images/ui/$taskImage.webp"] = "images/ui/$taskImage.webp"
         $taskStream = $taskZip.GetEntry("images/ui/$taskImage.webp").Open()
         $taskMemory = [IO.MemoryStream]::new()
         try { $taskStream.CopyTo($taskMemory); $taskImageBytes = $taskMemory.ToArray() }
@@ -266,61 +274,18 @@ try {
         Assert-Test ([Convert]::ToBase64String($taskImageBytes) -ceq [Convert]::ToBase64String(
             [IO.File]::ReadAllBytes((Join-Path $taskRoot "docs/images/ui/$taskImage.webp")))) "Image source mismatch: $taskImage"
     }
-    foreach ($taskDocument in @('README.md', 'USER_GUIDE.md')) {
-        $taskPackedText = Read-ZipText $taskDocument
-        Assert-Test ($taskPackedText -notmatch 'img\.shields\.io/|github-badges:') "Online badges leaked to packaged document: $taskDocument"
-        foreach ($taskImageLink in [regex]::Matches($taskPackedText, '!\[[^\]]*\]\(([^)]+)\)')) {
-            $taskTarget = $taskImageLink.Groups[1].Value
-            if ($taskTarget -match '^(?:[a-zA-Z][a-zA-Z0-9+.-]*:|//)' -or $taskTarget.StartsWith('#')) { continue }
-            Assert-Test ($taskNames -contains $taskTarget) "Document image is not packaged: $taskTarget"
-        }
-    }
     $taskSourceDocuments = @{}
-    $taskPackedDocuments = @{}
-    foreach ($taskSourceDocument in @('README.md', 'docs/USER_GUIDE.md', 'LICENSE', 'THIRD_PARTY_NOTICES.md')) {
+    foreach ($taskSourceDocument in @('README.md', 'docs/USER_GUIDE.md', 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'docs/GAME_COMPARISONS.md')) {
         $taskSourceDocuments[$taskSourceDocument] = [IO.File]::ReadAllText(
             (Join-Path $taskRoot $taskSourceDocument), [Text.UTF8Encoding]::new($false, $true))
-        $taskPackedDocuments[$taskMapping[$taskSourceDocument]] = Read-ZipText $taskMapping[$taskSourceDocument]
     }
-    # The comparison guide stays online; validate its source anchors before packaging links to it.
-    $taskSourceDocuments['docs/GAME_COMPARISONS.md'] = [IO.File]::ReadAllText(
-        (Join-Path $taskRoot 'docs/GAME_COMPARISONS.md'), [Text.UTF8Encoding]::new($false, $true))
     foreach ($taskSourceDocument in @('README.md', 'docs/USER_GUIDE.md')) {
         $taskSourceText = $taskSourceDocuments[$taskSourceDocument]
-        $taskPackedText = $taskPackedDocuments[$taskMapping[$taskSourceDocument]]
-        Assert-Test (-not [string]::IsNullOrWhiteSpace($taskPackedText)) "Empty document: $taskSourceDocument"
-        Assert-Test ($taskSourceText -match '[\u4e00-\u9fff]' -and $taskPackedText -match '[\u4e00-\u9fff]') "Chinese UTF-8 content missing: $taskSourceDocument"
-        $taskSourceLinks = @([regex]::Matches($taskSourceText, '\]\(([^\s)]+)\)'))
-        $taskPackageLinks = @([regex]::Matches($taskPackedText, '\]\(([^\s)]+)\)'))
-        Assert-Test ($taskSourceLinks.Count -eq $taskPackageLinks.Count) "Link count changed: $taskSourceDocument"
-        for ($taskIndex = 0; $taskIndex -lt $taskSourceLinks.Count; $taskIndex++) {
-            $taskTarget = $taskSourceLinks[$taskIndex].Groups[1].Value
-            $taskExpectedTarget = $taskTarget
-            if (-not ($taskTarget.StartsWith('#') -or $taskTarget -match '^(?:[a-zA-Z][a-zA-Z0-9+.-]*:|//)')) {
-                $taskParts = $taskTarget -split '#', 2
-                $taskPath = [IO.Path]::GetRelativePath($taskRoot, [IO.Path]::GetFullPath(
-                    (Join-Path (Split-Path (Join-Path $taskRoot $taskSourceDocument) -Parent) $taskParts[0]))) -replace '\\', '/'
-                $taskExpectedTarget = if ($taskMapping.ContainsKey($taskPath)) { $taskMapping[$taskPath] }
-                    else { "https://github.com/williamstosh/RenoDX-DLSSNR-Nexus/blob/$taskCommit/$taskPath" }
-                if ($taskParts.Count -eq 2) { $taskExpectedTarget += '#' + $taskParts[1] }
-            }
-            Assert-Test ($taskPackageLinks[$taskIndex].Groups[1].Value -ceq $taskExpectedTarget) "Wrong packaged link: $taskTarget"
-        }
-        if ($taskSourceDocument -ceq 'README.md') {
-            $taskSourceText = [regex]::Replace($taskSourceText, '(?ms)^<!-- github-badges:start -->\r?\n.*?^<!-- github-badges:end -->\r?\n(?:\r?\n)?', '')
-            $taskSourceText = $taskSourceText.Replace('<h1 align="center"><img src="docs/images/logo.svg" alt="NR-Nexus" width="680"></h1>', "# NR Nexus`n`n**DLSS Neural Rendering Add-on for ReShade**")
-            Assert-Test ($taskPackedText.StartsWith('# NR Nexus') -and $taskPackedText.Contains('**DLSS Neural Rendering Add-on for ReShade**') -and -not $taskPackedText.Contains('docs/images/logo.svg')) 'Packaged README logo text fallback missing.'
-        }
-        # 除链接目标和已审查的 Logo 文字替代外，文档正文保持一致。
-        $taskLinkPattern = '(?<=\]\()[^\s)]+(?=\))'
-        Assert-Test ([regex]::Replace($taskPackedText, $taskLinkPattern, '<link>') -ceq
-            [regex]::Replace($taskSourceText, $taskLinkPattern, '<link>')) "Document source mismatch: $taskSourceDocument"
-        Assert-DocumentLinks $taskSourceDocument $taskSourceText $taskSourceDocuments @($taskMapping.Keys) $true
-        Assert-DocumentLinks $taskMapping[$taskSourceDocument] $taskPackedText $taskPackedDocuments $taskNames
+        Assert-DocumentLinks $taskSourceDocument $taskSourceText $taskSourceDocuments
         # 原问题复现：链接仍有效，但中文章节误用了英文图片，必须拒绝。
         $taskWrongLanguage = $taskSourceText -creplace '-zh\.webp', '.webp'
         $taskRejectedLanguage = $false
-        try { Assert-DocumentLinks $taskSourceDocument $taskWrongLanguage $taskSourceDocuments @($taskMapping.Keys) $true }
+        try { Assert-DocumentLinks $taskSourceDocument $taskWrongLanguage $taskSourceDocuments }
         catch {
             if ($_.Exception.Message -notmatch 'Image language mismatch') { throw }
             $taskRejectedLanguage = $true
@@ -423,12 +388,20 @@ $taskWrongRuntime = Join-Path $taskTemporalFixture $taskFirstTemporalInput.packa
 Assert-PackageRejected $taskNegative 'Temporal candidate input differs'
 $taskNegative.BinaryPath = $taskBinary
 
+$taskNegative.DlssNrArchivePath = Join-Path $taskOutput 'missing-nr.zip'
+Assert-PackageRejected $taskNegative 'Missing the pinned DLSS NR source archive'
+$taskNegative.DlssNrArchivePath = Join-Path $taskOutput 'wrong-nr.zip'
+[IO.File]::WriteAllText($taskNegative.DlssNrArchivePath, 'Not the pinned archive.')
+Assert-PackageRejected $taskNegative 'DLSS NR source archive SHA-256 does not match the lock'
+Assert-Test (-not (Test-Path -LiteralPath $taskNegative.OutputDirectory)) 'Rejected NR input left package output.'
+$taskNegative.DlssNrArchivePath = $taskArguments.DlssNrArchivePath
+
 # 复制最小源码夹具以验证文档门禁；不删除或改写生产指南。
 $taskFixture = Join-Path $taskOutput 'missing-guide-source'
 foreach ($taskDirectory in @('tools', 'host', 'docs')) {
     [IO.Directory]::CreateDirectory((Join-Path $taskFixture $taskDirectory)) | Out-Null
 }
-foreach ($taskFile in @('tools/package.ps1', 'tools/offline-readme.ps1', 'tools/check-version.ps1', 'host/lock.json', 'host/temporal-lock.json',
+foreach ($taskFile in @('tools/package.ps1', 'tools/check-version.ps1', 'host/lock.json', 'host/temporal-lock.json',
     'version.h', 'brand.h', 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'README.md')) {
     Copy-Item -LiteralPath (Join-Path $taskRoot $taskFile) -Destination (Join-Path $taskFixture $taskFile)
 }

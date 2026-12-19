@@ -134,6 +134,8 @@ foreach ($document in $taskDocuments.Keys) {
             if ($taskDocuments.Contains($path)) {
                 $resolved = '#' + $taskDocuments[$path]
                 if ($parts.Count -eq 2 -and $parts[1]) { $resolved += '-' + [Uri]::UnescapeDataString($parts[1]) }
+            } elseif ($parts.Count -eq 1 -and $path -cin @('LICENSE', 'THIRD_PARTY_NOTICES.md')) {
+                $resolved = 'licenses/' + $path
             } else {
                 $resolved = $taskRepository + '/blob/' + $SourceCommit + '/' + $path
                 if ($parts.Count -eq 2) { $resolved += '#' + $parts[1] }

@@ -7,6 +7,7 @@ param(
     [string]$ExpectedTag,
     [string]$XeFgTensorDirectory = '.local/xefg-tensor',
     [string]$XeFgStreamlineDirectory = '.local/xefg-streamline',
+    [string]$DlssNrArchivePath = (Join-Path $PSScriptRoot '../tmp/release-package/dlssnr-runtime.zip'),
     [ValidateNotNullOrEmpty()][string]$NvidiaVfgWheelPath
 )
 
@@ -59,7 +60,7 @@ if ($PSBoundParameters.ContainsKey('NvidiaVfgWheelPath')) {
 }
 $package = & (Join-Path $PSScriptRoot 'package.ps1') -BinaryPath $binary -HostRoot $HostRoot `
     -ReShadePackageDirectory $ReShadePackageDirectory -OutputDirectory $OutputDirectory -ExpectedTag $ExpectedTag `
-    -XeFgTensorDirectory $XeFgTensorDirectory -XeFgStreamlineDirectory $XeFgStreamlineDirectory @packageInputs
+    -XeFgTensorDirectory $XeFgTensorDirectory -XeFgStreamlineDirectory $XeFgStreamlineDirectory -DlssNrArchivePath $DlssNrArchivePath @packageInputs
 $hash = (Get-FileHash -LiteralPath $package.ArchivePath).Hash.ToLowerInvariant()
 $expected = "$hash  $([IO.Path]::GetFileName($package.ArchivePath))`n"
 if ([IO.File]::ReadAllText($package.ChecksumPath) -cne $expected) { throw 'Publishing archive checksum mismatch.' }

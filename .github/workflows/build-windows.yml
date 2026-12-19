@@ -90,10 +90,14 @@ jobs:
           EXPECTED_TAG: ${{ inputs.expected_tag }}
         run: |
           $packageInputs = @{}
+          $downloadDir = Join-Path $PWD.Path 'tmp/release-package'
+          [IO.Directory]::CreateDirectory($downloadDir) | Out-Null
+          $nrArchive = (Get-Content -LiteralPath host/dlssnr-runtime-lock.json -Raw | ConvertFrom-Json).archive
+          $nrPath = Join-Path $downloadDir 'dlssnr-runtime.zip'
+          Invoke-WebRequest -Uri $nrArchive.url -OutFile $nrPath -ErrorAction Stop
+          $packageInputs.DlssNrArchivePath = $nrPath
           if ($env:EXPECTED_TAG) {
             $wheel = (Get-Content -LiteralPath host/nvidia-vfg-lock.json -Raw | ConvertFrom-Json).wheel
-            $downloadDir = Join-Path $PWD.Path 'tmp/release-package'
-            [IO.Directory]::CreateDirectory($downloadDir) | Out-Null
             $wheelPath = Join-Path $downloadDir $wheel.filename
             Invoke-WebRequest -Uri $wheel.url -OutFile $wheelPath -ErrorAction Stop
             $packageInputs.NvidiaVfgWheelPath = $wheelPath

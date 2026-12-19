@@ -1,0 +1,11 @@
+{
+  "version": "310.9.16.0",
+  "archive": {
+    "url": "https://github.com/williamstosh/DLSS5-NR-Nexus/releases/download/v1.6.0/RTX-20-50-series-DLSSNR-DLL-310.9.16.0.zip",
+    "sha256": "C6EB415DE054E0D892F0CCE85271D17229473F5D610223B6E43272A9A5FD8C72"
+  },
+  "dll": {
+    "entry": "nvngx_dlssnr.dll",
+    "sha256": "CDFA6C1EC784867182164C7836F324F087B5C9F374D0C9FE46F54999FEABF3ED"
+  }
+}

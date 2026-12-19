@@ -200,8 +200,10 @@ the upstream BSD-3-Clause license. `tools/setup-bundled-reshade.ps1` uses the
 pinned inputs in `host/reshade-build.lock.json`. The archive includes the
 source and build identity in `licenses/ReShade/SOURCE.json` and the exact
 upstream runtime notices under `licenses/ReShade/Runtime/`. The main package
-includes the redistributable NVIDIA DLSS SR DLL. The community-modified NR DLL
-is a planned separate attachment under its own terms.
+includes the redistributable NVIDIA DLSS SR DLL and the community-modified
+NR DLL. The latter is copied unchanged from the release attachment pinned in
+`host/dlssnr-runtime-lock.json`; it remains subject to its applicable terms and
+is not covered by the NR Nexus MIT license.
 `host_gui_dx12.hpp` recognizes the loaded ReShade 6.8.0.2155 GUI pixel shader
 and transforms its output declaration at runtime to capture a separate UI layer
 while preserving SDR blending on the original backbuffer. This adaptation uses
@@ -329,8 +331,8 @@ Copyright NVIDIA Corporation. NVIDIA DLSS and NVIDIA NGX are NVIDIA technologies
 The binary is distributed only as part of NR Nexus, under the
 [NVIDIA RTX SDKs License](https://github.com/NVIDIA/DLSS/blob/9981c6350dc58c0ce21f024fd65e31e851c31689/LICENSE.txt),
 not under the project's MIT license; a copy is included in the package at
-`licenses/temporal/NVIDIA-DLSS-SR/LICENSE.txt`. The separate NVIDIA NR runtime
-(`nvngx_dlssnr.dll`) is not included.
+`licenses/temporal/NVIDIA-DLSS-SR/LICENSE.txt`. The community DLSS NR runtime
+(`NR-Nexus/nvngx_dlssnr.dll`) is a distinct package component, not this SR DLL.
 
 ### Optional NVIDIA Optical Flow
 

@@ -17,7 +17,7 @@ async function main() {
   }
   const output = await fs.mkdtemp(path.join(root, 'tmp/offline-guide-browser-'));
   // Copy just the HTML, with no adjacent images/Markdown, and disable networking.
-  const standalone = path.join(output, 'NR-Nexus-Guide.html');
+  const standalone = path.join(output, 'NR-Nexus-Guide·玩家指南.html');
   await fs.copyFile(path.resolve(input), standalone);
   const browser = await playwright.chromium.launch({channel: 'msedge', headless: true});
   let checks = 0;

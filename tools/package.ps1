@@ -7,11 +7,11 @@ param(
     [string]$ExpectedTag,
     [string]$XeFgTensorDirectory = '.local/xefg-tensor',
     [string]$XeFgStreamlineDirectory = '.local/xefg-streamline',
+    [string]$DlssNrArchivePath = (Join-Path $PSScriptRoot '../tmp/release-package/dlssnr-runtime.zip'),
     [ValidateNotNullOrEmpty()][string]$NvidiaVfgWheelPath
 )
 
 $ErrorActionPreference = 'Stop'
-. (Join-Path $PSScriptRoot 'offline-readme.ps1')
 $taskRoot = Split-Path -Parent $PSScriptRoot
 $taskBinary = (Resolve-Path -LiteralPath $BinaryPath).Path
 $taskBinaryDirectory = Split-Path -Parent $taskBinary
@@ -81,8 +81,8 @@ function Read-PinnedFile {
 $taskFiles = [ordered]@{}
 $taskFiles['renodx-dlss5.addon64'] = $taskBytes
 foreach ($taskFile in @('LICENSE', 'THIRD_PARTY_NOTICES.md')) {
-    $taskFiles[$taskFile] = [IO.File]::ReadAllBytes((Join-Path $taskRoot $taskFile))
-    if ($taskFiles[$taskFile].Length -eq 0) { throw "Empty package input: $taskFile" }
+    $taskFiles["licenses/$taskFile"] = [IO.File]::ReadAllBytes((Join-Path $taskRoot $taskFile))
+    if ($taskFiles["licenses/$taskFile"].Length -eq 0) { throw "Empty package input: $taskFile" }
 }
 # Temporal files come from this exact candidate tree, not a mutable game
 # installation or a different build. The lock checks vendor/model identities;
@@ -168,13 +168,11 @@ if ($PSBoundParameters.ContainsKey('NvidiaVfgWheelPath')) {
 }
 
 
-$taskDocuments = [ordered]@{ 'README.md' = 'README.md'; 'docs/USER_GUIDE.md' = 'USER_GUIDE.md' }
-$taskDocumentInputs = @{}
-foreach ($taskDocument in $taskDocuments.Keys) {
+foreach ($taskDocument in @('README.md', 'docs/USER_GUIDE.md')) {
     $taskDocumentPath = Join-Path $taskRoot $taskDocument
     if (-not (Test-Path -LiteralPath $taskDocumentPath -PathType Leaf)) { throw "Missing package input: $taskDocument" }
-    $taskDocumentInputs[$taskDocument] = [Text.UTF8Encoding]::new($false, $true).GetString([IO.File]::ReadAllBytes($taskDocumentPath))
-    if ([string]::IsNullOrWhiteSpace($taskDocumentInputs[$taskDocument])) { throw "Empty package input: $taskDocument" }
+    $taskDocumentText = [Text.UTF8Encoding]::new($false, $true).GetString([IO.File]::ReadAllBytes($taskDocumentPath))
+    if ([string]::IsNullOrWhiteSpace($taskDocumentText)) { throw "Empty package input: $taskDocument" }
 }
 
 # Read only the pinned production files, not the candidate or game directory.
@@ -205,8 +203,6 @@ $taskTemporalSummary['XeFg'] = [ordered]@{
     StreamlineSdkVersion = $taskXeFgStreamlineLock.sdkVersion
     Inputs = @($taskXeFgInputs | Select-Object package, sha256)
 }
-$taskFiles['NR-Nexus/DEPENDENCIES.json'] = [Text.Encoding]::UTF8.GetBytes(($taskTemporalSummary | ConvertTo-Json -Depth 8) + "`n")
-
 # The app-local DXGI proxy comes from a pinned source build with full add-on support.
 $taskReShadeSource = Join-Path $ReShadePackageDirectory 'SOURCE.json'
 if (-not (Test-Path -LiteralPath $taskReShadeSource -PathType Leaf)) {
@@ -255,44 +251,14 @@ foreach ($taskNotice in $taskReShadeNoticeLock.notices) {
 $taskImageNames = @('quality', 'multipass', 'results', 'diagnostics', 'advanced', 'themes', 'presets',
     'quality-zh', 'multipass-zh', 'results-zh', 'diagnostics-zh', 'advanced-zh', 'themes-zh', 'presets-zh',
     'overview', 'overview-zh', 'dlss-sr', 'dlss-sr-zh')
-$taskLocalPaths = [ordered]@{
-    'LICENSE' = 'LICENSE'; 'THIRD_PARTY_NOTICES.md' = 'THIRD_PARTY_NOTICES.md'
-    'README.md' = 'README.md'; 'docs/USER_GUIDE.md' = 'USER_GUIDE.md'
-}
 foreach ($taskImage in $taskImageNames) {
     $taskSourcePath = "docs/images/ui/$taskImage.webp"
     $taskDestination = "images/ui/$taskImage.webp"
-    $taskLocalPaths[$taskSourcePath] = $taskDestination
     $taskFiles[$taskDestination] = [IO.File]::ReadAllBytes((Join-Path $taskRoot $taskSourcePath))
     if ($taskFiles[$taskDestination].Length -eq 0) { throw "Empty package input: $taskSourcePath" }
 }
-# 文档来自同一源码目录，仅重定位链接；包外源码链接固定到本次完整提交。
-foreach ($taskDocument in $taskDocuments.Keys) {
-    $taskText = $taskDocumentInputs[$taskDocument]
-    # Keep the offline README independent of the GitHub-only logo asset.
-    if ($taskDocument -ceq 'README.md') {
-        $taskText = ConvertTo-NexusOfflineReadme $taskText
-    }
-    $taskPackedText = [regex]::Replace($taskText, '(\]\()([^\s)]+)(\))', {
-        param($match)
-        $target = $match.Groups[2].Value
-        if ($target.StartsWith('#') -or $target -match '^(?:[a-zA-Z][a-zA-Z0-9+.-]*:|//)') {
-            return $match.Value
-        }
-        $parts = $target -split '#', 2
-        $sourcePath = [IO.Path]::GetRelativePath($taskRoot,
-            [IO.Path]::GetFullPath((Join-Path (Split-Path (Join-Path $taskRoot $taskDocument) -Parent) $parts[0]))) -replace '\\', '/'
-        $fragment = if ($parts.Count -eq 2) { '#' + $parts[1] } else { '' }
-        if ($sourcePath -cin @($taskLocalPaths.Keys)) {
-            return $match.Groups[1].Value + $taskLocalPaths[$sourcePath] + $fragment + $match.Groups[3].Value
-        }
-        return $match.Groups[1].Value + "https://github.com/williamstosh/RenoDX-DLSSNR-Nexus/blob/$taskCommit/" +
-            $sourcePath + $fragment + $match.Groups[3].Value
-    })
-    $taskFiles[$taskDocuments[$taskDocument]] = [Text.Encoding]::UTF8.GetBytes($taskPackedText)
-}
 $taskGuide = & (Join-Path $PSScriptRoot 'build-offline-guide.ps1') -SourceRoot $taskRoot -SourceCommit $taskCommit
-$taskFiles['NR-Nexus-Guide.html'] = $taskGuide.Bytes
+$taskFiles['NR-Nexus-Guide·玩家指南.html'] = $taskGuide.Bytes
 Assert-PinnedRepository $taskHost $taskLock.host.commit
 $taskFiles['licenses/RenoDX/LICENSE'] = Read-PinnedFile $taskHost $taskLock.host.commit 'LICENSE'
 $taskHostNotices = foreach ($taskHeader in @(
@@ -347,7 +313,7 @@ $taskStreamlineNotices = foreach ($taskHeader in @(
     if ($taskNotice) { "include/$taskHeader`n$($taskNotice.Value)" }
 }
 $taskFiles['licenses/Streamline/NOTICE.txt'] = [Text.Encoding]::UTF8.GetBytes(($taskStreamlineNotices -join "`n`n") + "`n")
-$taskFiles['VERSION.txt'] = [Text.Encoding]::UTF8.GetBytes("Version: $($taskVersion.Version)`nTag: $($taskVersion.Tag)`nSource: $taskCommit`n")
+$taskFiles['NR-Nexus/VERSION.txt'] = [Text.Encoding]::UTF8.GetBytes("Version: $($taskVersion.Version)`nTag: $($taskVersion.Tag)`nSource: $taskCommit`n")
 
 # 仅从显式白名单创建归档，不递归复制构建目录或游戏运行环境。
 $taskArchive = Join-Path $taskOutput ($taskVersion.ArchiveStem + '-windows-x64.zip')
@@ -355,6 +321,41 @@ $taskChecksum = $taskArchive + '.sha256'
 if ((Test-Path -LiteralPath $taskArchive) -or (Test-Path -LiteralPath $taskChecksum)) {
     throw 'Refusing to overwrite an existing package or checksum.'
 }
+# The NR DLL is taken from the locked release attachment, never from a local
+# game install. Hash the archive and read the entry on the same handle.
+$taskNrLock = Get-Content -LiteralPath (Join-Path $taskRoot 'host/dlssnr-runtime-lock.json') -Raw | ConvertFrom-Json
+if (-not (Test-Path -LiteralPath $DlssNrArchivePath -PathType Leaf)) {
+    throw 'Missing the pinned DLSS NR source archive. Pass -DlssNrArchivePath or prepare tmp/release-package/dlssnr-runtime.zip.'
+}
+$taskNrStream = [IO.File]::OpenRead((Resolve-Path -LiteralPath $DlssNrArchivePath).Path)
+try {
+    if ((Get-FileHash -InputStream $taskNrStream -Algorithm SHA256).Hash -cne $taskNrLock.archive.sha256) {
+        throw 'DLSS NR source archive SHA-256 does not match the lock.'
+    }
+    $taskNrStream.Position = 0
+    $taskNrZip = [IO.Compression.ZipArchive]::new($taskNrStream, [IO.Compression.ZipArchiveMode]::Read, $true)
+    try {
+        $taskNrEntry = $taskNrZip.GetEntry($taskNrLock.dll.entry)
+        if (-not $taskNrEntry -or $taskNrEntry.Length -le 0) { throw 'Missing DLL in the pinned DLSS NR source archive.' }
+        $taskNrReader = [IO.BinaryReader]::new($taskNrEntry.Open())
+        try { $taskNrBytes = $taskNrReader.ReadBytes([int]$taskNrEntry.Length) }
+        finally { $taskNrReader.Dispose() }
+        if ($taskNrBytes.Length -ne $taskNrEntry.Length -or
+            [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($taskNrBytes)) -cne $taskNrLock.dll.sha256) {
+            throw 'DLSS NR DLL SHA-256 does not match the lock.'
+        }
+    } finally { $taskNrZip.Dispose() }
+} finally { $taskNrStream.Dispose() }
+$taskNrPackage = 'NR-Nexus/nvngx_dlssnr.dll'
+$taskFiles[$taskNrPackage] = $taskNrBytes
+$taskTemporalSummary['DlssNR'] = [ordered]@{
+    Version = $taskNrLock.version
+    Archive = $taskNrLock.archive
+    Package = $taskNrPackage
+    Sha256 = $taskNrLock.dll.sha256
+}
+$taskFiles['NR-Nexus/DEPENDENCIES.json'] = [Text.Encoding]::UTF8.GetBytes(($taskTemporalSummary | ConvertTo-Json -Depth 8) + "`n")
+
 [IO.Directory]::CreateDirectory($taskOutput) | Out-Null
 $taskCreatedArchive = $false
 $taskCreatedChecksum = $false

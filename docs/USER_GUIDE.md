@@ -27,10 +27,12 @@ Use Windows x64 and check the [GPU and driver requirements](../README.md#en-gpu)
 
 1. Close the game, back up existing add-ons, ReShade settings and DLLs, and download the [latest stable Windows x64 main ZIP](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest#release-assets). Find the actual game EXE; it may be under `Binaries/Win64`.
 2. For a fresh **DX11 or DX12** setup, put the bundled **`dxgi.dll`** beside that EXE only if ReShade and OptiScaler are not installed and that directory has no `dxgi.dll`. Keep its name. If you already use ReShade or OptiScaler, keep your setup and check full Add-on support compatible with API 18. Avoid loading ReShade twice. For **Vulkan**, keep the compatible setup or select Vulkan in the [official full Add-on installer](https://reshade.me/). Renaming the bundled DLL does not configure the layer.
-3. Copy `renodx-dlss5.addon64` and the entire `NR-Nexus/` folder to the active ReShade Add-on directory. Use `AddonPath` if set, otherwise use the actual EXE directory. Keep the bundled licenses. The old `nexus-temporal/` folder is no longer used.
-4. **Neural Rendering.** If you do not have a compatible NR runtime, download [the separate DLSS NR runtime ZIP from the same release](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest#release-assets). Look for `RTX-20-50-series-DLSSNR-DLL-*.zip`. Place `nvngx_dlssnr.dll` in `NR-Nexus` beside the add-on, with its original name. If that copy is missing, fails to load, or lacks the required exports for the graphics API, Nexus uses the previous lookup order: beside the add-on, then beside the game EXE. Once a DLL is selected, an SDK initialization failure does not switch DLLs mid-session. The main ZIP does not include this community runtime for RTX 20–50 series. If the new Nexus release lists the same DLL version you already installed, keep yours without downloading it again.
+3. Copy `renodx-dlss5.addon64` and the entire `NR-Nexus/` folder to the active ReShade Add-on directory. Use `AddonPath` if set, otherwise use the actual EXE directory. Keep the bundled `licenses/` folder. The old `nexus-temporal/` folder is no longer used.
+4. **Neural Rendering.** The main ZIP includes the RTX 20–50 series community runtime as `NR-Nexus/nvngx_dlssnr.dll`. Keep it there; no separate download or replacement of game DLLs is needed. If the bundled copy is missing, fails to load, or lacks the exports required by the graphics API, Nexus checks beside the add-on and then beside the game EXE. After a DLL is selected, SDK initialization failures do not switch the DLL during the session.
 5. **DLSS Super Resolution and Nexus optical-flow DLAA.** Keep `NR-Nexus/nvngx_dlss.dll` in the bundled folder. Do not replace the game's own DLLs. [Check which version is running](#en-unified-sr).
 6. Open **Home → Add-ons → NR Nexus**. Turn on **Optical flow estimation** for missing motion, Nexus DLAA or frame generation that needs estimates. **Version & about/Diagnostics** lists the loaded version and runtime. **F11** shows active NR and FG status. [Quick start](#en-start)
+
+For an offline copy, open `NR-Nexus-Guide·玩家指南.html` from the extracted ZIP.
 
 If RHI manages the installation, use its controls for backup or restore and check the actual EXE and `AddonPath`. Remove duplicate NR add-ons from the active directory. [RHI guide](https://github.com/RankFTW/RHI/blob/main/docs/DETAILED_GUIDE.md)
 
@@ -809,10 +811,12 @@ Full reset retains support policies EnableHooks/DX11Source/ForeignNr, exception 
 
 1. 关闭游戏，备份已有插件、ReShade 配置和 DLL。下载 [最新正式版 Windows x64 主包](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest#release-assets)，找到游戏实际运行的 EXE，可能在 `Binaries/Win64` 等子目录。
 2. **DX11 或 DX12** 首次安装、未安装 ReShade 或 OptiScaler，且 EXE 旁没有 `dxgi.dll` 时，把包内 **`dxgi.dll`** 原名放到实际 EXE 旁。已安装 ReShade 或 OptiScaler 时沿用原装法，核对兼容 API 18 的完整 Add-on 支持和实际路径，避免重复加载。**Vulkan** 沿用兼容安装，或用[官方完整 Add-on 安装程序](https://reshade.me/)选择 Vulkan；不能改名套用包内 DLL。
-3. 将 `renodx-dlss5.addon64` 和整个 `NR-Nexus/` 文件夹放到 ReShade 实际加载的 Add-on 目录。已配置 `AddonPath` 时用该路径，否则用实际 EXE 目录。保留随包许可文件。新版不再读取旧的 `nexus-temporal/` 文件夹。
-4. **神经渲染。** 没有兼容 NR runtime 时，另行下载 [同一版本的独立 DLSS NR 运行库 ZIP](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest#release-assets)。在附件里找 `RTX-20-50-series-DLSSNR-DLL-*.zip`。将 `nvngx_dlssnr.dll` 保留原名，放入插件旁的 `NR-Nexus` 文件夹。若该副本缺失、加载失败或缺少当前图形 API 所需的导出，Nexus 沿用原顺序，先查插件同级目录，再查游戏 EXE 同级目录。DLL 选定后，若 SDK 初始化失败，当前游戏会话不会改换 DLL。主包不含此面向 RTX 20–50 系列的社区运行库。升级 Nexus 时，如果已安装的 DLL 与附件版号相同，直接沿用，无需重下。
+3. 将 `renodx-dlss5.addon64` 和整个 `NR-Nexus/` 文件夹放到 ReShade 实际加载的 Add-on 目录。已配置 `AddonPath` 时用该路径，否则用实际 EXE 目录。保留随包的 `licenses/` 文件夹。新版不再读取旧的 `nexus-temporal/` 文件夹。
+4. **神经渲染。** 主包已把面向 RTX 20–50 系列的社区运行库放在 `NR-Nexus/nvngx_dlssnr.dll`。保留其位置和原名，无需单独下载，也不用替换游戏 DLL。 若包内副本缺失、加载失败或缺少当前图形 API 需要的导出，Nexus 会依次查找插件同级目录、游戏 EXE 同级目录。选定 DLL 后，SDK 初始化失败不会在本次会话改用其他 DLL。
 5. **DLSS 超分和 Nexus 光流 DLAA。** 将主包中的 `NR-Nexus/nvngx_dlss.dll` 留在原目录，无需替换游戏自带的 DLL。[查看实际运行版本](#zh-unified-sr)。
 6. 按 **Home → Add-ons → NR Nexus** 打开菜单。需要补足运动矢量、使用 Nexus DLAA 或依赖估算的补帧时，开启**光流估算**。到**版本与关于／诊断**核对版本及 Runtime，按 **F11** 查看 NR 和补帧状态。[快速上手](#zh-start)
+
+需要离线查看时，可打开主包中的 `NR-Nexus-Guide·玩家指南.html`。
 
 由 RHI 管理安装时，使用其备份或恢复功能，并核对实际游戏 EXE 与 `AddonPath`。将重复的 NR 插件移出生效目录。[RHI 指南](https://github.com/RankFTW/RHI/blob/main/docs/DETAILED_GUIDE.md)
 

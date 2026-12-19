@@ -129,7 +129,7 @@ void CheckEditAccumulationMigration(const fs::path& root, const Json& current_de
   for (std::size_t index = 0; index < 3; ++index) {
     const auto recipe = profiles::Resolve(index, empty.slots[index], defaults, Validate);
     for (const auto& keys : look::kAccumulationKeys) {
-      Check(recipe.at(keys.mode) == 3u, "Official recipes default to Auto on each pass");
+      Check(recipe.at(keys.mode) == 0u, "Official recipes default to Off on each pass");
     }
   }
 
@@ -169,7 +169,7 @@ void CheckEditAccumulationMigration(const fs::path& root, const Json& current_de
         "Reading and interpreting old intent does not rewrite the source file");
   const auto resolved = profiles::Resolve(0, loaded.slots[0], defaults, Validate);
   Check(resolved["NREditAccumulationMode"] == 0u && resolved["NREditAccumulationPreSR"] == false
-            && loaded.slots[0].overrides["NREditAccumulationMode"] == 0u,
+            && !loaded.slots[0].overrides.contains("NREditAccumulationMode"),
         "Official legacy Off wins over its default and a dormant manual Motion");
   Check(resolved["NRPass2EditAccumulationMode"] == 1u && resolved["NRPass2EditAccumulationMs"] == 144.f
             && resolved["NRPass2EditAccumulationPreSR"] == true && resolved["NRIntensity"] == .55,
@@ -180,13 +180,13 @@ void CheckEditAccumulationMigration(const fs::path& root, const Json& current_de
   Check(resolved["NRPass4EditAccumulationMode"] == 0u && resolved["NRPass4LookFollowPass1"] == true
             && loaded.slots[0].snapshot == resolved,
         "Dormant Pass 4 temporal choice survives inheritance and full template recomputation");
-  Check(loaded.slots[1].snapshot["NREditAccumulationMode"] == 3u
+  Check(loaded.slots[1].snapshot["NREditAccumulationMode"] == 0u
             && !loaded.slots[1].overrides.contains("NREditAccumulationMode")
             && loaded.slots[1].snapshot["NREditAccumulationMs"] == 103.f
             && loaded.slots[1].overrides["NREditAccumulationMs"] == 103.f
             && loaded.slots[1].snapshot["NRPass2EditAccumulationMode"] == 3u
-            && !loaded.slots[1].overrides.contains("NRPass2EditAccumulationMode"),
-        "A sparse official template resolves missing and legacy Auto choices to Auto while preserving the response");
+            && loaded.slots[1].overrides["NRPass2EditAccumulationMode"] == 3u,
+        "A sparse official template defaults to Off and keeps explicit legacy Auto and its response");
   Check(loaded.slots[3].snapshot["NREditAccumulationMode"] == 1u
             && loaded.slots[3].snapshot["NREditAccumulationMs"] == 116.f
             && loaded.slots[3].snapshot["NREditAccumulationPreSR"] == true

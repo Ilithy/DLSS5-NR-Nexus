@@ -131,8 +131,9 @@ int main() {
       using Motion = addon::temporal_backend::MotionSourceDx12;
       namespace guides = addon::temporal_backend;
       using Origin = addon::look::AccumulationMotion;
-      Check(native::look_accumulation_mode == static_cast<uint32_t>(Mode::AUTO),
-            "the untouched setting defaults to Auto");
+      Check(native::look_accumulation_mode == static_cast<uint32_t>(Mode::OFF),
+            "the untouched setting defaults to Off");
+      native::look_accumulation_mode = static_cast<uint32_t>(Mode::AUTO);
       native::pass_look_result[0].follow = true;
       const auto automatic = native::LookSettingsSnapshots(true);
       Check(automatic[0].accumulation == Mode::OPTICAL_FLOW && automatic[1].accumulation == Mode::OPTICAL_FLOW,

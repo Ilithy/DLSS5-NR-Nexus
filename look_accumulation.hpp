@@ -19,7 +19,7 @@ enum class AccumulationMode : uint32_t {
   AUTO = 3,  // Persisted choice; resolved before recording any Look work.
 };
 
-inline constexpr auto kAccumulationDefaultMode = AccumulationMode::AUTO;
+inline constexpr auto kAccumulationDefaultMode = AccumulationMode::OFF;
 
 constexpr AccumulationMode ResolveAccumulationMode(AccumulationMode choice) {
   // Recording still requires usable motion proven for the current source frame.

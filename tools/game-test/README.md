@@ -119,6 +119,14 @@ python -B tools/game-test/nvidia_pc_latency.py <运行目录> --ocr <本地 OCR.
 输出按阶段给出可读样本数、PC 延迟中位数及每份回执；找不到有效标签或单位、显示 N/A、布局不符时留空。
 这是 NVIDIA 叠加层的「PC 延迟」，和 ETW 按输入／扫屏重建的 PCL 分开记录。
 
+### Reflex / PCL 同窗归约
+
+[reflex_timing.py](reflex_timing.py) 在离线分析时调用 `analyze(frames, events, pcl, periods, hz, multiplier=3)`，省略倍率可按每组实际张数统计。先按采集回执核对同一 ETL、PID、HWND、QPC 频率与无丢事件。传入按目标窗口和提交序号唯一关联的 `frames`（`tid/native/dxgi_start/dxgi_end/swapchain/screen_corrected/screen_basis`），Nexus 和 NVIDIA PCL 完整解码的 `events`、`pcl`（`pid/tid/qpc/name/properties`），以及 `name/start/end` 表示的左闭右开 QPC 窗口。校正依据为 `sync_dpc` 或 `nvidia_flip_request`，不以原始 MMIO 时间代替缺失值。运行 `python -B tools/game-test/test_reflex_timing.py` 验证合成样本。
+
+`periods` 按窗口名给出统计。每个 Marker 22 批次须有同线程同 FrameID 的 11/12 对，各自夹住唯一 DXGI 提交并逐相确认校正显示时间。按 Marker 8 划窗，整段只有一个 PCL 输入发送线程及消息 ID、前次回传至本次之间只有一个 PCLStatsInput 且能关联同帧后续批次时计入 `linked`。按实际倍率查看 `input_to_outputs`，`input_to_base` 以 Streamline 组末为基础帧位置。`groups/samples/rejected` 分别保留帧组、有效样本和排除原因。输入事件是 PCL 软件探针，标记区间反映调用点，是否包含实际游戏模拟需独立验证。帧组时序不能确认像素内容、面板发光或鼠标响应。
+
+`base` 和 `display` 分别按 Marker 22 和原生 Present 归窗，以校正显示间隔计算帧率和 1% Low（最慢 1% 间隔均值的倒数）。缺失、重复或倒序时该窗口对应节奏留空。毫秒分布给出样本数、均值、中位数和最近秩 P95/P99，缺测值为 `null`。
+
 ## 通用大转镜采集
 
 《女鬼桥》DX11 和 DX12 的 `continue` 均须在同一窗口确认实际 API 与存档检查点。指定采集脚本时，即使未启用 FSR 2，`scene.json` 也会分别记录本次 Present 日志中的 `api` 和启动参数指定的 `expected_api`。转镜采集要求实测 API 与目标一致。已进入自带验收脚本核准的世界场景时，可直接用 `-CaptureScript tools/game-test/camera_sweep.py`。例如：

@@ -149,7 +149,7 @@ inline constexpr Translation kKo[] = {
     {"Medium", "중간"},
     {"High", "높음"},
     {"NVIDIA VFG uses consecutive color frames. Restart the game after enabling it for the first time.", "NVIDIA VFG는 연속된 컬러 프레임을 사용합니다. 처음 켠 후 게임을 다시 시작하세요."},
-    {"The NVIDIA VFG model requires Nexus FG input and a compatible DirectX window.", "NVIDIA VFG 모델에는 Nexus FG 입력과 호환되는 DirectX 창이 필요합니다."},
+    {"The NVIDIA VFG model requires Nexus FG input and a compatible DirectX or Vulkan window.", "NVIDIA VFG 모델에는 Nexus FG 입력과 호환되는 DirectX 또는 Vulkan 창이 필요합니다."},
     {"NVIDIA VFG supports DirectX 12 with SDR, HDR10 or scRGB.", "NVIDIA VFG는 DirectX 12에서 SDR, HDR10 또는 scRGB를 지원합니다."},
     {"Extract the full package with NVIDIA VFG and restart the game.", "NVIDIA VFG가 포함된 전체 패키지의 압축을 풀고 게임을 다시 시작하세요."},
     {"This device does not support NVIDIA VFG.", "이 장치는 NVIDIA VFG를 지원하지 않습니다."},

@@ -531,18 +531,56 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
                   && runtime::UsesVfgGenerator(runtime::kDlssMfgEngine) && runtime::RequestedIndependentFgEnabled()
                   && runtime::IndependentFgEnabledForEngine(runtime::kDlssMfgEngine)
                   && !runtime::TemporalGuideEstimationEnabled() && !runtime::EffectiveIndependentFgEnabled()
+                  && runtime::vk::VulkanFgRequested() && !runtime::vk::VulkanFgGuidesRequested()
                   && !runtime::ExternalIndependentFgGuideFeedEnabled(),
-              "the DLSS MFG VFG model takes Nexus color without enabling guide estimation");
+              "DLSS MFG VFG takes Nexus color on Vulkan and DirectX with guide estimation off");
         runtime::kSetDlssMfgMultiplier.Commit(6.f);
         runtime::kSetDlssMfgModel.Commit(1.f);
         check(!runtime::RequestedIndependentFgEnabled() && runtime::IndependentFgEnabledForEngine(runtime::kDlssMfgEngine)
+                  && runtime::vk::VulkanFgRequested() && !runtime::vk::VulkanFgGuidesRequested()
                   && runtime::kSetDlssMfgMultiplier.Get() == 6.f && vfg_multiplier.Get() == 7.f && vfg_model.Get() == 2.f
                   && runtime::kSetIndependentVfgDynamic.Get() == 1.f && runtime::kSetVfgPreferDriver.Get() == 1.f,
               "a pending model edit keeps the installed generator active and preserves standalone pacing choices");
         load_theme_case((config + "NRTemporalGuideEstimation=1\n").c_str(), ui::ThemeId::CYBER_NEON);
         check(runtime::TemporalGuideEstimationEnabled() && !runtime::ExternalIndependentFgGuideFeedEnabled()
-                  && !runtime::vk::VulkanFgRequested(),
-              "estimation for another feature cannot enable Vulkan or external guide feed for DLSS MFG VFG");
+                  && runtime::vk::VulkanFgRequested() && !runtime::vk::VulkanFgGuidesRequested(),
+              "estimation for another feature does not make Vulkan VFG consume guides");
+        load_theme_case((config + "NRFrameGenerationInput=1\n").c_str(), ui::ThemeId::CYBER_NEON);
+        check(!runtime::vk::VulkanFgRequested(), "Vulkan MFG VFG cannot use game FG input");
+        load_theme_case((section + "NRIndependentFG=1\nNRIndependentFGBackend=2\nNRTemporalGuideEstimation=1\n").c_str(),
+                        ui::ThemeId::NEXUS_DARK);
+        check(!runtime::vk::VulkanFgRequested(), "standalone VFG retains its DirectX route");
+        load_theme_case(config.c_str(), ui::ThemeId::CYBER_NEON);
+        panel::Runtime actual;
+        temporal::VfgStatusDxgi status{.availability = temporal::VfgAvailability::READY, .model = 2, .multiplier = 5,
+                                       .generation = 7, .generated_presents = 4};
+        temporal::VfgPacingDxgi pacing{.generation = 7, .owner = temporal::PacingOwner::STREAMLINE};
+        using Group = temporal::WindowResult;
+        using Writer = runtime::vk::VulkanMfg;
+        runtime::vk::PresentOutputReceipt writer{.mfg = true, .registered = true, .independent_attached = true,
+            .generated_submitted = true, .mfg_live_rate = true, .mfg_submitted_rate = 5,
+            .vfg_status = status, .vfg_pacing = pacing, .accepted_output_owner = true,
+            .driver = temporal::vulkan::SdkPresentCounts{.base = 2, .generated = 4}};
+        check(runtime::ObserveVulkanFg(writer, actual) == Group::READY
+                  && actual.generated_submitted && actual.vfg_applied_multiplier == 5 && actual.vfg_loaded_model == 2,
+              "VFG reports a delivered group from the current Streamline writer");
+        writer.driver->native_result = Writer::PresentResult(DXGI_ERROR_DEVICE_RESET);
+        check(writer.driver->native_result == VK_ERROR_DEVICE_LOST && runtime::ObserveVulkanFg(writer, actual) == Group::FAILED
+                  && !actual.generated_submitted && !actual.vfg_applied_multiplier,
+              "an asynchronous display failure supersedes previously delivered frames");
+        writer.driver->native_result = Writer::PresentResult(S_OK);
+        writer.vfg_pacing.owner = temporal::PacingOwner::UNCONFIRMED;
+        check(runtime::ObserveVulkanFg(writer, actual) == Group::WARMING
+                  && !actual.generated_submitted && !actual.vfg_applied_multiplier,
+              "a base-only flip clears a previous interpolation receipt");
+        ++writer.vfg_status.generation;
+        writer.vfg_pacing.owner = temporal::PacingOwner::STREAMLINE;
+        check(runtime::ObserveVulkanFg(writer, actual) == Group::WARMING && !actual.generated_submitted,
+              "a stale pacing receipt cannot confirm a new VFG generation");
+        ++writer.vfg_pacing.generation;
+        check(runtime::ObserveVulkanFg(writer, actual) == Group::READY && actual.generated_submitted,
+              "a new complete group restores Vulkan VFG status after a writer failure");
+        std::puts("PASS Vulkan DLSS MFG VFG color-only routing and Streamline receipt selection");
         std::puts("PASS DLSS MFG VFG model preserves standalone settings");
       }
       const auto old_choices = section + "UiTheme=cyber_neon\nNRIndependentFGBackend=0\nNRMotionEstimator=0\n"

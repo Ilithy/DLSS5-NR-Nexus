@@ -2743,8 +2743,6 @@ inline void PublishIndependentWindowFrame(uintptr_t frontend, uint64_t buffer_ge
       actual.vfg_loaded_model.reset();
     }
     if (vfg != nullptr && vfg_window) {
-      using temporal_backend::VfgAvailability;
-      using ui::independent_fg_panel::VfgFailure;
       auto& previous = entry->second.temporal_vfg_status;
       if (!previous.has_value() || previous->generation != vfg->generation) {
         ++entry->second.temporal_fg_pacing_reset;
@@ -2754,17 +2752,8 @@ inline void PublishIndependentWindowFrame(uintptr_t frontend, uint64_t buffer_ge
       entry->second.temporal_vfg_pacing = (vfg_pacing != nullptr && vfg_pacing->generation == vfg->generation
           && source_generation == buffer_generation && entry->second.temporal_fg_owner)
           ? *vfg_pacing : temporal_backend::VfgPacingDxgi{};
-      actual.vfg_failure.reset();
-      switch (vfg->availability) {
-        case VfgAvailability::MISSING_RUNTIME: actual.vfg_failure = VfgFailure::MISSING_RUNTIME; break;
-        case VfgAvailability::UNSUPPORTED_DEVICE: actual.vfg_failure = VfgFailure::UNSUPPORTED_DEVICE; break;
-        case VfgAvailability::UNSUPPORTED_COLOR: actual.vfg_failure = VfgFailure::UNSUPPORTED_COLOR; break;
-        case VfgAvailability::MODEL_LOAD_FAILED: actual.vfg_failure = VfgFailure::MODEL_LOAD_FAILED; break;
-        case VfgAvailability::EVALUATION_FAILED: actual.vfg_failure = VfgFailure::EVALUATION_FAILED; break;
-        default: break;
-      }
-      const bool ready = entry->second.temporal_fg_owner && vfg->availability == VfgAvailability::READY;
-      actual.vfg_loaded_model = (ready ? std::optional(vfg->model) : std::nullopt);
+      const bool ready = actual.ObserveVfg(*vfg, entry->second.temporal_fg_owner,
+                                           vfg_streamline ? &entry->second.temporal_vfg_pacing : nullptr);
       actual.vfg_dynamic.reset();
       const bool dynamic_requested = !vfg_streamline && independent_vfg_dynamic.load(std::memory_order_relaxed) != 0
           && entry->second.temporal_fg_owner;
@@ -2791,13 +2780,8 @@ inline void PublishIndependentWindowFrame(uintptr_t frontend, uint64_t buffer_ge
             .multiplier_variable = true, .split_available = available,
             .split_fps = {measured.split_fps[0], measured.split_fps[1]},
             .rate_multiplier = measured.accepted_multiplier, .rate_comparable = available});
-      } else {
-        if (was_dynamic) output_framerate::PublishIndependentVariable(entry->second.application_output, 0);
-        // A cumulative counter survives a later base-only Present. Streamline
-        // confirms a complete group through the writer's current pacing receipt.
-        actual.generated_submitted = ready && vfg->generated_presents != 0 && vfg->multiplier > 1
-            && (!vfg_streamline || entry->second.temporal_vfg_pacing.owner == temporal_backend::PacingOwner::STREAMLINE);
-        actual.vfg_applied_multiplier = (actual.generated_submitted ? std::optional(vfg->multiplier) : std::nullopt);
+      } else if (was_dynamic) {
+        output_framerate::PublishIndependentVariable(entry->second.application_output, 0);
       }
       if (result == DXGI_ERROR_WAS_STILL_DRAWING && actual.generated_submitted) {
         entry->second.temporal_fg_status_ns = now;
@@ -3476,8 +3460,10 @@ class NexusStreamlineSession final : public temporal_backend::standalone_xefg::s
 
   static std::shared_ptr<NexusStreamlineSession> Acquire(const std::filesystem::path& directory,
       ID3D12CommandQueue* queue, bool native_inference, bool device_scoped, bool allow_game) {
-    if (device_scoped && queue && !HoldingRuntimeLock()) {
-      renodx::utils::directx::NativeFromReShadeProxy(&queue);
+    if (queue && !HoldingRuntimeLock()) {
+      if (device_scoped) {
+        renodx::utils::directx::NativeFromReShadeProxy(&queue);
+      }
       Microsoft::WRL::ComPtr<ID3D12Device> device;
       if (queue && SUCCEEDED(queue->GetDevice(IID_PPV_ARGS(&device)))) {
         // A delayed VFG read may now be complete. Close uses runtime_mutex
@@ -3485,10 +3471,12 @@ class NexusStreamlineSession final : public temporal_backend::standalone_xefg::s
         if (!shutting_down.load(std::memory_order_acquire) && hooks_enabled.load(std::memory_order_acquire)) {
           temporal_backend::standalone_vfg::Window::TryRetireStreamline(device.Get());
         }
-        RuntimeLock lock(runtime_mutex);
-        if (idle_ && idle_->host.UsesNgxDevice(device.Get()) && native_inference == idle_->native_inference_
-            && directory == idle_->directory_ && allow_game == idle_->allow_game_) {
-          return std::static_pointer_cast<NexusStreamlineSession>(std::move(std::exchange(idle_, nullptr)->keep_alive_));
+        if (device_scoped) {
+          RuntimeLock lock(runtime_mutex);
+          if (idle_ && idle_->host.UsesNgxDevice(device.Get()) && native_inference == idle_->native_inference_
+              && directory == idle_->directory_ && allow_game == idle_->allow_game_) {
+            return std::static_pointer_cast<NexusStreamlineSession>(std::move(std::exchange(idle_, nullptr)->keep_alive_));
+          }
         }
       }
     }
@@ -3636,12 +3624,14 @@ class NexusStreamlineSession final : public temporal_backend::standalone_xefg::s
 #endif
     const auto result = Disable();
     if (FAILED(result)) return result;
+    // Retaining NGX for a live game feature must not reserve the retired
+    // window's input hook. A later writer may use a different presenter.
+    host.DetachOutput();
     // On a physical D3D12 game device the host may span many swapchains.
     // Its raw-device lease cannot keep the ReShade device wrapper alive.
     // Wrapped game SL sessions and private D3D11 bridges shut down below.
     const bool reuse = attached_ && device_scoped_ && host.PrivateOnly() && !Unavailable();
     if (reuse) {
-      host.DetachOutput();
       provider.Close();
       attached_ = false;
     }
@@ -4120,6 +4110,30 @@ inline constexpr temporal_backend::WindowFunctionsDx12 kStandaloneXeFGWindowFunc
       return result;
     }};
 
+inline std::filesystem::path VfgSdkDirectory(const std::filesystem::path& assets) {
+  constexpr wchar_t path_variable[] = L"NR_NEXUS_VFG_SDK_DIR";
+  if (const auto size = GetEnvironmentVariableW(path_variable, nullptr, 0); size != 0) {
+    std::wstring directory(size, L'\0');
+    const auto length = GetEnvironmentVariableW(path_variable, directory.data(), size);
+    if (length != 0 && length < size) {
+      directory.resize(length);
+      return directory;
+    }
+  }
+  // Launchers can start a game without the environment of the requesting shell.
+  if (const auto directory = ReadPresentRestoreRaw("NRIndependentVFGSdkDirectory"); directory && !directory->empty()) {
+    return std::filesystem::path(std::u8string(directory->begin(), directory->end()));
+  }
+  return assets / L"nvidia-vfg";
+}
+
+struct VfgStreamlineCreate {
+  std::filesystem::path directory;
+  // The DXGI frontend owns the writer. A Vulkan adapter can query its
+  // confirmed output counters while retaining that frontend.
+  temporal_backend::standalone_vfg::AsyncWindow* writer = nullptr;
+};
+
 inline temporal_backend::WindowResult CreateStandaloneVfg(const temporal_backend::CreateWindowDx12* info, void** owner,
                                                            IDXGISwapChain4** output, bool native_dx12) noexcept {
   using namespace temporal_backend;
@@ -4154,10 +4168,10 @@ inline temporal_backend::WindowResult CreateStandaloneVfg(const temporal_backend
       device->CreateCommandQueue(&desc, IID_PPV_ARGS(&presentation_queue));
     }
     auto* output_queue = presentation_queue != nullptr ? presentation_queue.Get() : info->queue;
-    const auto* streamline = static_cast<const std::filesystem::path*>(info->observer_context);
+    auto* streamline = static_cast<VfgStreamlineCreate*>(info->observer_context);
     if (streamline != nullptr) {
       auto& session = pending.session;
-      session = NexusStreamlineSession::Acquire(*streamline, output_queue, false, native_dx12, true);
+      session = NexusStreamlineSession::Acquire(streamline->directory, output_queue, false, native_dx12, true);
       session->EnableLiveMultiplier(true);
       const auto result = session->Create(factory.Get(), output_queue, info->window, info->description,
                                           info->fullscreen, temporal_dxgi::internal_restrict_output, &native);
@@ -4208,6 +4222,9 @@ inline temporal_backend::WindowResult CreateStandaloneVfg(const temporal_backend
     if (FAILED(window->Initialize(info->queue, output_queue, chain.Get(), info->color_space, info->library_path,
                                   nullptr, meter_queue, graphics_context_device, pending.session))) return WindowResult::FAILED;
     pending.session.reset();
+    if (streamline != nullptr) {
+      streamline->writer = window.get();
+    }
     *output = chain.Detach();
     *owner = window.release();
     return WindowResult::READY;
@@ -4416,10 +4433,10 @@ inline HRESULT CreateIndependentDxgi(
     }
     auto create_frontend12 = module->create_frontend12;
     CreateConfiguredFrontendWithReceiptDx11Fn create_vfg_frontend11 = nullptr;
-    std::filesystem::path streamline_directory;
+    VfgStreamlineCreate streamline;
     if (native_dlss || (dlss_mfg && use_vfg)) {
-      streamline_directory = module->assets / L"streamline";
-      if (!std::filesystem::exists(streamline_directory / L"sl.interposer.dll")) return decline(Startup::MISSING_COMPONENTS);
+      streamline.directory = module->assets / L"streamline";
+      if (!std::filesystem::exists(streamline.directory / L"sl.interposer.dll")) return decline(Startup::MISSING_COMPONENTS);
     }
     if (use_vfg) {
       if (dx12) {
@@ -4436,26 +4453,9 @@ inline HRESULT CreateIndependentDxgi(
         if (create_vfg_frontend11 == nullptr) return decline(Startup::MISSING_COMPONENTS);
       }
       if (fg::xefg::HasExternalReceiver(request->window)) return decline(Startup::EXTERNAL_PENDING);
-      constexpr wchar_t path_variable[] = L"NR_NEXUS_VFG_SDK_DIR";
-      if (const auto size = GetEnvironmentVariableW(path_variable, nullptr, 0); size != 0) {
-        std::wstring directory(size, L'\0');
-        const auto length = GetEnvironmentVariableW(path_variable, directory.data(), size);
-        if (length != 0 && length < size) {
-          directory.resize(length);
-          library = directory;
-        }
-      }
-      if (library.empty()) {
-        // Launchers can start a game without the environment of the requesting shell.
-        if (const auto directory = ReadPresentRestoreRaw("NRIndependentVFGSdkDirectory"); directory && !directory->empty()) {
-          library = std::filesystem::path(std::u8string(directory->begin(), directory->end()));
-        }
-      }
-      if (library.empty()) {
-        library = module->assets / L"nvidia-vfg";
-      }
+      library = VfgSdkDirectory(module->assets);
     } else if (native_dlss) {
-      library = std::move(streamline_directory);
+      library = std::move(streamline.directory);
     } else {
       // The Opti input uses its canonical basename; this owner uses the pinned signed image.
       library = module->assets / (use_xefg ? INDEPENDENT_XEFG_DX12_DLL : INDEPENDENT_FFX_DX12_DLL);
@@ -4473,7 +4473,7 @@ inline HRESULT CreateIndependentDxgi(
     // separately to the synchronous factory without extending the companion ABI.
     CreateWindowDx12 window{.factory = request->factory, .window = request->window, .description = request->description,
                             .fullscreen = request->fullscreen, .library_path = library.c_str(),
-                            .observer_context = (dlss_mfg && use_vfg ? &streamline_directory : nullptr)};
+                            .observer_context = (dlss_mfg && use_vfg ? &streamline : nullptr)};
     void* owner = nullptr;
     WindowResult result = WindowResult::INVALID_INPUT;
     if (dx12) {

@@ -130,6 +130,7 @@ struct PresentWindow {
   bool mfg_live_rate = false;
   uint32_t mfg_submitted_rate = 0;
   uint32_t mfg_rejected_rate = 0;
+  std::mutex fg_sampler_stop_mutex;
   std::mutex fg_sampler_wait_mutex;
   std::condition_variable_any fg_sampler_wait;
   std::jthread fg_sampler;
@@ -179,6 +180,8 @@ struct PresentWindow {
   float min_luminance = 0.f, max_luminance = 1000.f;
 
   void StopAcceptedOutputSampling() {
+    // Device shutdown and swapchain replacement can both retire this reader.
+    std::lock_guard stop(fg_sampler_stop_mutex);
     if (fg_sampler.joinable()) {
       fg_sampler.request_stop();
       fg_sampler.join();
@@ -254,6 +257,8 @@ struct PresentOutputReceipt {
   bool mfg_live_rate = false;
   uint32_t mfg_submitted_rate = 0;
   uint32_t mfg_rejected_rate = 0;
+  temporal_backend::VfgStatusDxgi vfg_status;
+  temporal_backend::VfgPacingDxgi vfg_pacing;
   PresentDlaaReceipt dlaa;
   double submitted_fps = 0.;
   std::optional<double> accepted_output_fps;
@@ -273,6 +278,8 @@ struct PresentOutputReceipt {
   temporal_backend::MotionSourceDx12 motion_source = temporal_backend::MotionSourceDx12::UNAVAILABLE;
   // The optional diagnostic reason is owned by the active companion.
   std::shared_ptr<temporal_backend::client::Module> nvof_module;
+
+  void ReadVfgDelivery(VulkanMfg& output) noexcept;
 };
 
 inline PresentOutputReceipt ReadPresentOutputReceipt(VkDevice device, VkImage image) {
@@ -324,7 +331,8 @@ inline PresentOutputReceipt ReadPresentOutputReceipt(VkDevice device, VkImage im
       if (receipt.output_limit && receipt.output_limit->owner == temporal_backend::PacingOwner::NEXUS) {
         receipt.output_limit->accepted_fps = static_cast<float>(receipt.accepted_output_fps.value_or(0.));
       }
-      if (window->fg_driver_counts.base != 0 || window->fg_driver_counts.generated != 0) {
+      if (window->fg_driver_counts.base != 0 || window->fg_driver_counts.generated != 0
+          || window->fg_driver_counts.native_result < VK_SUCCESS) {
         receipt.driver = window->fg_driver_counts;
       }
       receipt.accepted_multiplier = window->fg_accepted.Read(now);
@@ -340,6 +348,7 @@ inline PresentOutputReceipt ReadPresentOutputReceipt(VkDevice device, VkImage im
         receipt.nvof_module = window->module;
       }
     }
+    if (window->mfg) receipt.ReadVfgDelivery(*window->mfg);
     return receipt;
   }
   return {};
@@ -663,6 +672,20 @@ inline ID3D12Device* UnwrapPresentInteropDevice(ID3D12Device* device) {
 
 #include "vk_dlss_mfg.hpp"
 
+inline void PresentOutputReceipt::ReadVfgDelivery(VulkanMfg& output) noexcept {
+  // Present and the optional FPS sampler both refresh this receipt. The
+  // writer can finish after intake, even on the last frame.
+  if (const auto delivery = output.LastVfgDelivery()) {
+    vfg_status = delivery->writer.model;
+    vfg_pacing = delivery->writer.pacing;
+    mfg_submitted_rate = delivery->writer.rate.delivered;
+    mfg_rejected_rate = delivery->writer.rate.refused;
+    if (delivery->counts.base || delivery->counts.generated || delivery->counts.native_result < VK_SUCCESS) {
+      driver = delivery->counts;
+    }
+  }
+}
+
 inline bool CreateTemporalSwapchain(void*, const vulkan_backend::Device* device,
     const VkSwapchainCreateInfoKHR* info, const VkAllocationCallbacks* allocations,
     VkSwapchainKHR* swapchain, VkResult* result) noexcept {
@@ -682,6 +705,7 @@ inline bool CreateTemporalSwapchain(void*, const vulkan_backend::Device* device,
       const auto old = PresentWindowFor(device->device, info->oldSwapchain);
       if (old && old->mfg) {
         std::unique_lock calls(old->calls);
+        old->StopAcceptedOutputSampling();
         old->mfg->Retire();
         adjusted.oldSwapchain = VK_NULL_HANDLE;
       }
@@ -715,7 +739,7 @@ inline bool CreateTemporalSwapchain(void*, const vulkan_backend::Device* device,
     using Startup = temporal_dxgi::StartupOutcome;
     using Companion = temporal_backend::client::CompanionStatus;
     if (independent_fg_enabled.load(std::memory_order_relaxed) != 0
-        && (UsesVfgGenerator(independent_fg_startup_engine.load(std::memory_order_acquire))
+        && (independent_fg_startup_engine.load(std::memory_order_acquire) == kNvidiaVfgEngine
             || fg::input::route.Selected() != fg::input::Source::NEXUS)) {
       window->fg_startup = Startup::UNSUPPORTED;
     } else if (!VulkanFgRequested()) {
@@ -921,7 +945,8 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
   const bool active = temporal_callbacks_active.load(std::memory_order_acquire);
   const bool allow_estimation = TemporalGuideEstimationEnabled();
   const bool fg = active && window->proxy != nullptr
-      && (window->mfg ? EffectiveIndependentFgEnabled() : allow_estimation && EstimatedIndependentFgEnabled());
+      && (window->mfg ? IndependentFgEnabledForEngine(kDlssMfgEngine) : allow_estimation && EstimatedIndependentFgEnabled());
+  const bool fg_guides = fg && (!window->mfg || !window->mfg->UsesVfg());
   stage_plan::Plan plan;
   {
     std::shared_lock lock(present_restore_configuration.mutex);
@@ -1007,7 +1032,7 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
       const auto& region = pair.current.region;
       const bool full_view = region.x == 0 && region.y == 0
           && region.width == window->extent.width && region.height == window->extent.height;
-      if (full_view && (fg || (nr && (optional_guides || require_native)) || dlaa_estimate_allowed)) {
+      if (full_view && (fg_guides || (nr && (optional_guides || require_native)) || dlaa_estimate_allowed)) {
         std::shared_lock lock(window->native_guides_mutex);
         uint64_t newest = 0;
         const PresentNativeRecording* scene = nullptr;
@@ -1039,7 +1064,7 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
         prepared.dlaa = PresentDlaaWrite{.status = {.result = native_dlaa::ResultVk::UNSUPPORTED,
             .reason = "vulkan_dlaa_media_color_unavailable"}};
       }
-      const bool need_guides = nr_guides || fg || (dlaa_estimate_allowed
+      const bool need_guides = nr_guides || fg_guides || (dlaa_estimate_allowed
           && (dlaa_runtime != nullptr || dlaa_status.result == native_dlaa::ResultVk::BUSY));
       const auto amd_settings = RequestedAmdAnalysisSettings();
       const auto analysis_source = temporal_backend::AnalysisSourceExtent(window->extent.width, window->extent.height,
@@ -1121,9 +1146,9 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
         }
       }
       const bool import_guides = nr_guides || dlaa_ready;
-      const bool want_depth = (nr && optional_guides) || nr_guides || fg || dlaa_ready || dlaa_warming;
+      const bool want_depth = (nr && optional_guides) || nr_guides || fg_guides || dlaa_ready || dlaa_warming;
       const auto depth_policy = (want_depth ? std::optional{RequestedTemporalDepthPolicy()} : std::nullopt);
-      if (!nr_guides && !fg && (!dlaa_ready || native.depth.buffer != VK_NULL_HANDLE
+      if (!nr_guides && !fg_guides && (!dlaa_ready || native.depth.buffer != VK_NULL_HANDLE
           || depth_policy != temporal_backend::DepthPolicy::INTERMITTENT)) {
         // DLAA consumes estimated motion. Use the native field only if the
         // shared intermittent depth needs it for reprojection.
@@ -1133,7 +1158,7 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
           .policy = depth_policy.value_or(temporal_backend::DepthPolicy::INTERMITTENT),
           .unavailable_reason = (want_depth ? "vulkan_depth_estimator_unavailable" : nullptr)}};
       const auto nvof = (allow_estimation ? RequestedTemporalNvof() : temporal_backend::NvofOptionDx12{});
-      if ((nr_guides || fg || dlaa_ready || dlaa_warming) && window->estimator != nullptr) {
+      if ((nr_guides || fg_guides || dlaa_ready || dlaa_warming) && window->estimator != nullptr) {
         const auto confidence_target = [](void* owner, vulkan_backend::Guides* target) noexcept {
           auto* output = static_cast<PresentWindow*>(owner);
           try {
@@ -1162,7 +1187,7 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
           }
         };
         // Transfer completion cannot prove that earlier shared NR/FG reads ended.
-        window->estimator_has_nr_or_fg_reader |= nr || fg;
+        window->estimator_has_nr_or_fg_reader |= nr || fg_guides;
         receipt = window->estimator->Record(source, window->targets, request, import_guides, &native,
             ((nr && optional_guides) || dlaa_ready) ? +confidence_target : nullptr, window, nvof,
             dlaa_ready ? +dlaa_motion_target : nullptr, amd_settings.refinement, depth_policy, want_depth, allow_estimation);
@@ -1412,7 +1437,7 @@ inline VkResult PresentTemporalFrame(PresentWindow* window, VkQueue native_queue
   auto request = original;
   auto& slot = window->images[request.pImageIndices[0]];
   const bool fg = temporal_callbacks_active.load(std::memory_order_acquire) && window->proxy != nullptr
-      && (window->mfg ? EffectiveIndependentFgEnabled() : EstimatedIndependentFgEnabled());
+      && (window->mfg ? IndependentFgEnabledForEngine(kDlssMfgEngine) : EstimatedIndependentFgEnabled());
   const auto submit = reinterpret_cast<PFN_vkQueueSubmit>(window->device.device_proc(window->device.device, "vkQueueSubmit"));
   const PreparedPresent* upstream = nullptr;
   if (const auto* scoped = host_present_scope; scoped != nullptr && scoped->queue == native_queue) {
@@ -1571,7 +1596,7 @@ inline VkResult PresentTemporalFrame(PresentWindow* window, VkQueue native_queue
       const auto now = SteadyNowNs();
       if (pacing.supported_fields != 0) window->ffx_pacing = pacing;
       window->output_limit = (limit_bound ? std::optional{limit} : std::nullopt);
-      if (window->mfg_live_rate) {
+      if (window->mfg_live_rate && !window->mfg->UsesVfg()) {
         window->mfg_submitted_rate = window->mfg->SubmittedRate();
         window->mfg_rejected_rate = window->mfg->RejectedRate();
       }
@@ -1609,7 +1634,8 @@ inline VkResult PresentTemporalFrame(PresentWindow* window, VkQueue native_queue
         window->last_driver_interpolation_ns = 0;
       }
     }
-    return accept_look(result, counts.base != 0);
+    // The asynchronous writer may still be displaying the preceding base.
+    return accept_look(result, window->mfg ? bridge.base_accepted : counts.base != 0);
   }
   const auto present = reinterpret_cast<PFN_vkQueuePresentKHR>(window->device.device_proc(window->device.device, "vkQueuePresentKHR"));
   const auto producer_waits = std::span(request.pWaitSemaphores, request.waitSemaphoreCount);

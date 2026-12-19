@@ -930,7 +930,15 @@ class Window {
   }
   ClosedMode LastClosedMode() const noexcept { return closed_mode_; }
   std::optional<DynamicDelivery> TakeDynamicDelivery() noexcept { return std::exchange(dynamic_delivery_, std::nullopt); }
-  void Query(WindowStatusDx12* status) const noexcept { *status = counters_; }
+  struct StreamlineStatus {
+    VfgStatusDxgi model;
+    VfgPacingDxgi pacing;
+    dlss_mfg::LiveRateStatus rate;
+  };
+  void Query(WindowStatusDx12* status, StreamlineStatus* writer = nullptr) const noexcept {
+    *status = counters_;
+    if (writer) *writer = streamline_ ? streamline_->status : StreamlineStatus{};
+  }
 
  private:
   friend struct WindowPacingFixture;
@@ -1112,6 +1120,7 @@ class Window {
     mutable std::mutex rate_mutex;
     mutable dlss_mfg::LiveRate rate;
     std::optional<dlss_mfg::LiveRateStatus> published_rate;
+    StreamlineStatus status;
     HRESULT WaitForInputs(bool nonblocking) const noexcept {
       auto result = WaitForStreamlineRead(input_fence.Get(), input_value, nonblocking);
       for (const auto& read : direct_reads) {
@@ -1829,9 +1838,12 @@ inline Window::~Window() {
       // Keep the provider's command operands alive. Only a proven queue
       // tail permits another acquisition to finish draining the SL reads.
       auto* output = streamline_.release();
-      if (output->display_drained && output->owns_session && worker_->graphics_context_device) {
+      if (output->display_drained && output->owns_session) {
         chain_.Reset();
-        output->retirement_device = worker_->graphics_context_device;
+        // Native DX12 supplies the unwrapped game device. A private bridge
+        // already owns its output queue's device without a graphics context.
+        output->retirement_device = (worker_->graphics_context_device
+            ? worker_->graphics_context_device : worker_->device);
         StreamlineOutput* empty = nullptr;
         retiring_streamline_.compare_exchange_strong(empty, output);
       }
@@ -2303,6 +2315,7 @@ inline void Window::PublishStatus() noexcept {
       rate = output.rate.status;
     }
     if (rate.delivered != 0) status.multiplier = rate.delivered;
+    output.status.rate = rate;
     if (output.published_rate != rate
         && SUCCEEDED(chain_->SetPrivateData(dlss_mfg::LIVE_RATE_DXGI, sizeof(rate), &rate))) {
       output.published_rate = rate;
@@ -2341,6 +2354,12 @@ inline void Window::PublishStatus() noexcept {
     published_output_limit_ = output_limit_;
   }
   const VfgPacingDxgi pacing{.generation = generation_, .owner = pacing_owner_};
+  // Vulkan reads the completed group through the writer. Updating separate
+  // DXGI private-data entries cannot provide an atomic cross-thread view.
+  if (streamline_) {
+    streamline_->status.model = status;
+    streamline_->status.pacing = pacing;
+  }
   if (published_pacing_ != pacing && SUCCEEDED(chain_->SetPrivateData(NVIDIA_VFG_PACING_DXGI, sizeof(pacing), &pacing))) {
     published_pacing_ = pacing;
   }

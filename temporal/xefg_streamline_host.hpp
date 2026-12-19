@@ -106,6 +106,15 @@ class Host {
   sl::Result LastResult() const noexcept { return result_; }
   uint32_t MaximumInterpolations() const noexcept { return maximum_; }
 
+  InputMotion::Request InputMotionRequest(uint64_t epoch, uint64_t sequence) const noexcept {
+    return ping_message_ && !game_reflex_ ? input_.MotionRequest(epoch, sequence) : InputMotion::Request{};
+  }
+
+  void ObserveInputMotion(uint64_t epoch, uint64_t pair, uint64_t sequence, uint16_t magnitude,
+                          InputMotion::Metric metric = InputMotion::Metric::UV) noexcept {
+    input_.ObserveMotion(epoch, pair, sequence, magnitude, metric);
+  }
+
   // The menu can choose a supported multiplier even when the initial
   // request was too high and the output has already been torn down.
   static std::optional<uint32_t> KnownMaximum(LUID adapter) noexcept {
@@ -244,14 +253,16 @@ class Host {
       minimum_size_ = state.minWidthOrHeight;
       if (!Check("slReflexSetOptions", SetReflex(true))) return fail(DXGI_ERROR_UNSUPPORTED);
 
-      // PCL alone supplies statistics, not a second low-latency wait.
-      // Leave its messages to the game without disabling input scheduling.
       ping_message_ = 0;
-      if (!game_reflex_ && !game->images[sl_game::PCL]) {
-        PFun_slPCLGetState* pcl_state = nullptr;
-        sl::PCLState status{};
-        if (feature(sl::kFeaturePCL, &pcl_state, "slPCLGetState") && pcl_state(status) == sl::Result::eOk) {
+      PFun_slPCLGetState* pcl_state = nullptr;
+      sl::PCLState status{};
+      if (feature(sl::kFeaturePCL, &pcl_state, "slPCLGetState") && pcl_state(status) == sl::Result::eOk) {
+        if (!game_reflex_ && !game->images[sl_game::PCL]) {
           ping_message_ = status.statsWindowMessage;
+        } else if (feature(sl::kFeaturePCL, &pcl_options_, "slPCLSetOptions")) {
+          // A second copy of PCL cannot share a window message with the
+          // game's copy. Keep the original message and marker path intact.
+          if (!input_.StartReceiver(status.statsWindowMessage)) pcl_options_ = nullptr;
         }
       }
 
@@ -692,6 +703,9 @@ class Host {
       }
       initialized_ = false;
     }
+    input_.StopReceiver();
+    pcl_options_ = nullptr;
+    attempted_receiver_ = 0;
     ngx_device_.store(nullptr, std::memory_order_release);
     color_tags_.Reset();
     tag_motion_.Reset();
@@ -726,9 +740,8 @@ class Host {
     stage_ = "CreateSwapChainForHwnd";
     const auto hr = factory_->CreateSwapChainForHwnd(queue, window, description, fullscreen, restrict_output, output);
     if (FAILED(hr) || *output == nullptr) return FAILED(hr) ? hr : E_UNEXPECTED;
-    if (!game_reflex_) {
-      input_.Attach(window, ping_message_);
-    }
+    // The writer owns Sleep even when the game still owns its PCL markers.
+    input_.Attach(window, ping_message_, game_reflex_ ? WindowInput::Schedule::NATIVE_HANDOFF : WindowInput::Schedule::REFLEX);
     stage_ = "ready";
     return S_OK;
   }
@@ -736,7 +749,13 @@ class Host {
   sl::Result SetReflex(bool enabled) noexcept {
     const auto limit = enabled && game_reflex_ ? sl_game::game_limit_us.load(std::memory_order_acquire) : 0u;
     const auto boost = enabled && game_reflex_ && sl_game::game_boost.load(std::memory_order_acquire);
-    if (reflex_enabled_ == enabled && limit == limit_us_ && boost == boost_) return sl::Result::eOk;
+    if (reflex_enabled_ == enabled && limit == limit_us_ && boost == boost_) {
+      if (pcl_options_) {
+        const auto target = input_.AttachedReceiver();
+        if (target != attempted_receiver_) RoutePings(target);
+      }
+      return sl::Result::eOk;
+    }
     sl::ReflexOptions options{};
     options.mode = enabled ? (boost ? sl::ReflexMode::eLowLatencyWithBoost : sl::ReflexMode::eLowLatency) : sl::ReflexMode::eOff;
     options.frameLimitUs = limit;
@@ -746,8 +765,23 @@ class Host {
       boost_ = boost;
       limit_us_ = limit;
       if (game_reflex_) sl_game::output_reflex.store(enabled, std::memory_order_release);
+      // Setting Reflex options also resets the private PCL options.
+      if (pcl_options_) RoutePings(input_.AttachedReceiver());
     }
     return result;
+  }
+
+  void RoutePings(DWORD target) noexcept {
+    sl::PCLOptions options{};
+    options.idThread = target;
+    // Retry a rejected option on a real receiver or Reflex configuration
+    // change. Statistics must not prevent generation or retry every frame.
+    attempted_receiver_ = options.idThread;
+    if (pcl_options_(options) == sl::Result::eOk && options.idThread != 0) {
+      // Queue creation may finish after the first frame. Leave issued
+      // tokens intact and move only future samples above the game counter.
+      index_ = (std::max)(index_, 1u << 30);
+    }
   }
 
   HRESULT DisableInterpolation() noexcept {
@@ -818,9 +852,7 @@ class Host {
 
   sl::Result StartInterval(Interval* interval) noexcept {
     if (interval->simulation_start.has_value()) return *interval->simulation_start;
-    if (!game_reflex_) {
-      input_.Advance(WindowInput::Stage::SLEEP, interval->epoch, interval->sequence, interval->before_input);
-    }
+    input_.Advance(WindowInput::Stage::SLEEP, interval->epoch, interval->sequence, interval->before_input);
     const auto before = WindowInput::Clock::now();
 #if defined(NR_NEXUS_DEV_CONTROL)
     interval->sleep_begin_qpc = static_cast<int64_t>(xefg_stage_timing::Qpc());
@@ -832,10 +864,26 @@ class Host {
     if (result != sl::Result::eOk) return result;
     const auto after = WindowInput::Clock::now();
     interval->simulation_start = marker_(sl::PCLMarker::eSimulationStart, *interval->token);
-    if (interval->before_input && !game_reflex_ && interval->simulation_start == sl::Result::eOk) {
-      input_.OnWake(interval->epoch, interval->sequence, static_cast<uint32_t>(*interval->token), before, after);
+    if (interval->before_input && interval->simulation_start == sl::Result::eOk) {
+      if (input_.OnWake(interval->epoch, interval->sequence, static_cast<uint32_t>(*interval->token), before, after)) {
+        EchoPing(*interval);
+      }
     }
     return *interval->simulation_start;
+  }
+
+  void EchoPing(const Interval& interval) noexcept {
+    // A missing statistic cannot invalidate the submitted color.
+    const auto& token = *interval.token;
+    [[maybe_unused]] const auto result = marker_(sl::PCLMarker::ePCLatencyPing, token);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (xefg_stage_timing::Enabled()) {
+      TraceLoggingWrite(xefg_stage_timing::Provider(), "StreamlineLatencyPing", TraceLoggingLevel(5),
+          TraceLoggingUInt64(interval.epoch, "Epoch"), TraceLoggingUInt64(interval.sequence, "Sequence"),
+          TraceLoggingUInt32(static_cast<uint32_t>(token), "Token"),
+          TraceLoggingUInt32(static_cast<uint32_t>(result), "Result"));
+    }
+#endif
   }
 
   // Cache failures as well as success. A source retry or the late Present
@@ -844,17 +892,8 @@ class Host {
     if (interval->submit_result != sl::Result::eOk) return E_FAIL;
     if (interval->simulation_ended) return S_FALSE;
     const auto& token = *interval->token;
-    if (!game_reflex_ && input_.Advance(WindowInput::Stage::SUBMIT, interval->epoch, interval->sequence, interval->before_input)) {
-      // A missing statistic cannot invalidate the submitted color.
-      [[maybe_unused]] const auto result = marker_(sl::PCLMarker::ePCLatencyPing, token);
-#if defined(NR_NEXUS_DEV_CONTROL)
-      if (xefg_stage_timing::Enabled()) {
-        TraceLoggingWrite(xefg_stage_timing::Provider(), "StreamlineLatencyPing", TraceLoggingLevel(5),
-            TraceLoggingUInt64(interval->epoch, "Epoch"), TraceLoggingUInt64(interval->sequence, "Sequence"),
-            TraceLoggingUInt32(static_cast<uint32_t>(token), "Token"),
-            TraceLoggingUInt32(static_cast<uint32_t>(result), "Result"));
-      }
-#endif
+    if (input_.Advance(WindowInput::Stage::SUBMIT, interval->epoch, interval->sequence, interval->before_input)) {
+      EchoPing(*interval);
     }
     interval->submit_result = marker_(sl::PCLMarker::eSimulationEnd, token);
     if (interval->submit_result != sl::Result::eOk) return E_FAIL;
@@ -883,6 +922,8 @@ class Host {
   bool game_reflex_ = false, boost_ = false;
   WindowInput input_;
   UINT ping_message_ = 0;
+  DWORD attempted_receiver_ = 0;
+  PFun_slPCLSetOptions* pcl_options_ = nullptr;
   uint32_t limit_us_ = 0;
   static inline std::atomic<ID3D12Device*> ngx_device_{nullptr};
   HMODULE module_ = nullptr;

@@ -2,10 +2,13 @@
 #include <iostream>
 #include <array>
 #include <cstdint>
+#include <exception>
 #include <memory>
 #include <string_view>
 
+#include "../temporal/reflex_motion.hpp"
 #include "../temporal/standalone_xefg_present_adapter.hpp"
+#include "d3d12_test_gpu.hpp"
 #include "standalone_xefg_owner_cases.hpp"
 #include "standalone_xefg_pacing_cases.hpp"
 #include "standalone_xefg_handoff_cases.hpp"
@@ -45,36 +48,173 @@ int main(int argc, char** argv) {
   const auto input_begin = failures;
   {
     using Lead = InputProgress::Lead;
+    using Schedule = InputProgress::Schedule;
+    using namespace std::chrono_literals;
     InputProgress serial{.started = 4, .completed = 4, .submitted = 4};
     serial.Measure(4);
     check(serial.lead == Lead::SERIAL, "a stalled producer does not repeat the trial on every poll");
     serial.ObservePing();
     check(serial.Submit(5), "a serialized producer keeps PCL statistics");
-    using namespace std::chrono_literals;
     check(!serial.Restart(5, 53ms, 55ms, 25ms) && !serial.Restart(6, 4ms, 25ms, 55ms)
               && !serial.Restart(7, 5ms, 25ms, 25ms) && serial.lead == Lead::SERIAL,
           "the trial's own delay and a steady serialized interval cannot trigger a new trial");
     check(serial.Restart(8, 130ms, 132ms, 25ms) && serial.lead == Lead::UNKNOWN,
           "a loading stall invalidates a menu's observation before another poll");
+    serial.Measure(9);
+    serial.ObserveInput();
+    check(serial.lead == Lead::UNKNOWN, "an input after a stalled menu trial permits a new measurement");
+    serial.Measure(10);
+    serial.ObserveInput();
+    check(serial.lead == Lead::SERIAL, "a genuinely serialized game cannot be probed again on every input");
     InputProgress split{.started = 5, .completed = 4, .submitted = 4};
     split.Measure(4);
     check(split.lead == Lead::OVERLAP, "a long Sleep proves overlap without repeating a full trial or assuming a queued source");
+    check(split.PollBudget(14ms, 27ms, Schedule::NATIVE_HANDOFF) == 34ms
+              && split.PollBudget(14ms, 27ms, Schedule::REFLEX) == 27ms
+              && split.PollBudget(14ms, 27ms, Schedule::SOURCE_LIMITER) == 27ms
+              && split.PollBudget(14ms, 1ms, Schedule::NATIVE_HANDOFF) == 2ms,
+          "the shorter native trial can use overlap without extending a stalled private poll or a source limiter");
     split.completed = 5;
     split.Measure(4);
     split.ObservePing();
     check(split.lead == Lead::CURRENT && !split.Submit(4) && !split.Submit(5) && split.Submit(6),
           "an old or already started split frame cannot take a newly arrived ping");
+    check(split.PollBudget(2ms, 24ms, Schedule::REFLEX) == 23500us && split.PollBudget(1ms, 7ms, Schedule::REFLEX) == 6ms,
+          "fast producers leave room for dispatch before the following wake");
+    check(split.PollBudget(8ms, 18ms, Schedule::REFLEX) == 22ms
+              && split.PollBudget(8ms, 18ms, Schedule::SOURCE_LIMITER) == 18ms
+              && split.PollBudget(21ms, 1ms, Schedule::REFLEX) == 2ms,
+          "partial overlap only borrows from observed idle time and never consumes the full work interval");
     InputProgress queued{.started = 5, .completed = 5, .submitted = 5};
     queued.Measure(4);
     queued.ObservePing();
     check(queued.lead == Lead::NEXT && !queued.Submit(6) && queued.Submit(7) && !queued.Submit(8),
           "independent submission shifts the target by one even between submit and the next Sleep");
+    check(queued.PollBudget(8ms, 18ms, Schedule::REFLEX) == 22ms
+              && queued.PollBudget(8ms, 18ms, Schedule::SOURCE_LIMITER) == 18ms
+              && queued.PollBudget(1ms, 16ms, Schedule::REFLEX) == 14500us,
+          "an independent submission can overlap work while preserving the poll reserve");
+    InputProgress handoff{.started = 6, .completed = 5, .submitted = 5};
+    handoff.ObservePing();
+    check(!handoff.TakeStartedPing(6, Schedule::NATIVE_HANDOFF), "a pending Sleep cannot claim a handoff ping");
+    handoff.completed = 6;
+    check(!handoff.TakeStartedPing(6, Schedule::REFLEX) && !handoff.TakeStartedPing(5, Schedule::NATIVE_HANDOFF)
+              && handoff.TakeStartedPing(6, Schedule::NATIVE_HANDOFF) && handoff.submitted == 5
+              && !handoff.TakeStartedPing(6, Schedule::NATIVE_HANDOFF) && !handoff.Submit(6),
+          "a confirmed native handoff can echo at the matching start exactly once without publishing submission");
+    handoff.ObservePing();
+    check(!handoff.TakeStartedPing(6, Schedule::NATIVE_HANDOFF) && handoff.Submit(7),
+          "an input after wake can still be consumed on its own submission");
     queued.completed = 9;
     queued.ObservePing();
     check(!queued.Submit(9) && !queued.Submit(10) && queued.Submit(11),
           "a ping between wake and submit skips both the started and queued split frames");
     check(queued.Restart(12, 4ms, 25ms, 80ms) && queued.lead == Lead::UNKNOWN,
           "a faster clock after loading can establish its own queue depth");
+    InputProgress observed{.lead = Lead::CURRENT, .completed = 4};
+    observed.ObserveInput();
+    auto& motion = observed.motion;
+    check(!motion.Pair(5), "raw messages alone do not request motion evidence");
+    observed.ObservePing();
+    observed.ObserveInput();
+    observed.ObserveInput();
+    const auto first = motion.Pair(5);
+    const auto second = motion.Pair(6);
+    check(!motion.Pair(4) && first == 5 && second == 5 && !motion.Pair(7),
+          "a burst samples only the first two eligible guides");
+    observed.completed = 7;
+    observed.ObserveInput();
+    motion.Sample(first, 5, 0);
+    motion.Sample(second, 6, 0x2400);
+    check(motion.Pair(8) == 8 && motion.votes == 1 && observed.Submit(5),
+          "a burst three frames later preserves copies in flight without changing a pending ping");
+    auto early_burst = observed;
+    early_burst.completed = 9;
+    early_burst.ObserveInput();
+    check(early_burst.motion.Pair(9) == 8 && early_burst.motion.Pair(10) == 10,
+          "a second burst before the prior guide is recorded preserves the isolated pair");
+    observed.completed = 10;
+    observed.ObserveInput();
+    const auto adjacent = motion.Pair(11);
+    observed.completed = 11;
+    observed.ObserveInput();
+    motion.Sample(adjacent, 11, 0);
+    check(!motion.Pair(12) && motion.votes == 1, "consecutive raw input invalidates an isolated pair");
+    observed.completed = 15;
+    observed.ObserveInput();
+    motion.Sample(motion.Pair(17), 17, 0x2400);
+    check(motion.votes == 1, "a missing first guide cannot confirm a lag");
+    observed.completed = 20;
+    observed.ObserveInput();
+    motion.Sample(motion.Pair(21), 21, 0x1800);
+    motion.Sample(motion.Pair(22), 22, 0x2000);
+    observed.ObservePing();
+    check(observed.lead == Lead::CURRENT && !observed.Submit(21) && observed.Submit(22),
+          "two delayed motion pairs move only future pings without changing scheduling");
+    observed.completed = 25;
+    observed.ObserveInput();
+    check(!motion.Pair(26), "a resolved split pump stops recording guides");
+    check(observed.Restart(26, 89ms, 92ms, 24ms) && !motion.votes,
+          "a load discards the old sampling phase");
+    motion.Sample(24, 24, 0);
+    motion.Sample(24, 25, 0x2400);
+    check(!motion.votes, "a prior cadence cannot supply delayed evidence after a restart");
+    for (const uint64_t seq : {31, 38}) {
+      observed.completed = seq - 1;
+      observed.ObserveInput();
+      motion.Sample(motion.Pair(seq), seq, 0x2400);
+      motion.Sample(motion.Pair(seq + 1), seq + 1, 0);
+    }
+    observed.ObservePing();
+    check(motion.votes == -2 && observed.Submit(38), "confirmed current motion preserves the original assignment");
+    InputProgress same_thread{.started = 4, .submitted = 3};
+    same_thread.ObservePing();
+    same_thread.ObserveInput();
+    check(same_thread.motion.Pair(4) == 4 && same_thread.Submit(4),
+          "a same-thread pump can supply motion evidence without scheduling another wait");
+    using Motion = renodx::addons::dlss5::temporal_backend::InputMotion;
+    Motion small_pan;
+    small_pan.Sample(4, 4, 0);
+    small_pan.Sample(4, 5, 0x13ff);
+    small_pan.Sample(9, 9, 0x1001);
+    small_pan.Sample(9, 10, 0x1800);
+    check(!small_pan.votes, "weak or continuous movement does not vote");
+    small_pan.Sample(13, 13, 0x0c00);
+    small_pan.Sample(13, 14, 0x1400);
+    small_pan.Sample(18, 18, 0);
+    small_pan.Sample(18, 19, 0x1800);
+    check(small_pan.votes == 2, "distinct small pans from rest can reveal queued simulation");
+    Motion color;
+    const auto sample_pair = [&](uint64_t source, uint16_t first, uint16_t second) {
+      color.OnInput(source);
+      color.Sample(source, source, first, Motion::Metric::COLOR);
+      color.Sample(source, source + 1, second, Motion::Metric::COLOR);
+    };
+    sample_pair(3, 0, 2);
+    sample_pair(6, 83, 86);
+    check(color.votes == 0, "flat and continuously changing colors cannot establish a phase");
+    sample_pair(9, 1, 88);
+    sample_pair(12, 68, 2);
+    check(!color.Resolved(), "contradictory transitions cannot resolve a motion pair");
+    sample_pair(15, 80, 4);
+    check(color.Resolved() && color.votes == -2, "two early color changes keep pings on the current source");
+    color = {};
+    sample_pair(18, 3, 82);
+    sample_pair(21, 2, 91);
+    check(color.Resolved() && color.votes == 2, "two late color changes select the following source");
+    color = {};
+    color.Sample(11, 12, 86, Motion::Metric::COLOR);
+    color.Sample(11, 12, 88, Motion::Metric::COLOR);
+    check(!color.votes, "repeating one half of a color pair cannot produce evidence");
+    color.Sample(11, 11, 3, Motion::Metric::COLOR);
+    color.Sample(15, 16, 90, Motion::Metric::COLOR);
+    color.Sample(15, 15, 2, Motion::Metric::COLOR);
+    check(color.votes == 2, "reverse retirement retains source order in both pairs");
+    same_thread.motion = color;
+    same_thread.started = 17;
+    same_thread.submitted = 16;
+    same_thread.ObservePing();
+    check(!same_thread.Submit(17) && same_thread.Submit(18), "a queued simulation can outlive its window poll");
   }
   {
     using Stage = WindowInput::Stage;
@@ -103,9 +243,61 @@ int main(int argc, char** argv) {
             "an active source can receive a ping before suspension");
       input.Cancel();
       check(!input.Advance(Stage::SUBMIT, 5, 2, false), "suspension discards pending input");
+      input.Advance(Stage::SLEEP, 5, 8, true);
+      input.Advance(Stage::SUBMIT, 5, 7, false);
+      for (uint64_t stale : {3u, 5u}) {
+        input.ObserveMotion(5, stale, stale, 0);
+        input.ObserveMotion(5, stale, stale + 1, 0x2400);
+      }
+      check(PostMessageW(window, ping, 0, 0) && PeekMessageW(&message, window, ping, ping, PM_REMOVE)
+                && input.Advance(Stage::SUBMIT, 5, 8, true),
+            "late guide retirements from before suspension cannot move a resumed ping");
       input.Detach();
       check(PostMessageW(window, ping, 0, 0) && PeekMessageW(&message, window, ping, ping, PM_REMOVE)
                 && !input.Advance(Stage::SUBMIT, 5, 3, false), "a detached writer cannot claim input");
+
+      check(input.StartReceiver(ping), "the second PCL instance has its own inbox");
+      const auto until = [](auto ready) {
+        const auto end = GetTickCount64() + 2000;
+        while (!ready()) {
+          if (GetTickCount64() >= end) return false;
+          Sleep(1);
+        }
+        return true;
+      };
+      const auto started = until([&] { return input.ReceiverThread() != 0; });
+      const auto thread = input.ReceiverThread();
+      HANDLE worker = thread ? OpenThread(SYNCHRONIZE, FALSE, thread) : nullptr;
+      check(started && worker && thread != GetCurrentThreadId(), "the receiver publishes only a live private queue");
+      check(!input.AttachedReceiver(), "a private queue without the game hook is not a route");
+      WindowInput occupied;
+      occupied.Attach(window, ping);
+      input.Attach(window, 0);
+      check(!input.AttachedReceiver(), "an existing window owner prevents private message delivery");
+      occupied.Detach();
+      input.Attach(window, 0);
+      check(input.AttachedReceiver() == thread, "the actual attached receiver can route PCL pings");
+      input.Advance(Stage::SLEEP, 6, 1, true);
+      check(PostMessageW(window, ping, 0, 0) && PeekMessageW(&message, window, ping, ping, PM_REMOVE)
+                && message.message == ping && !input.Advance(Stage::SUBMIT, 6, 1, true),
+          "the game still receives its own ping, with no private echo");
+      const auto thread_messages = reinterpret_cast<HWND>(static_cast<INT_PTR>(-1));
+      const auto notify = [&] {
+        return thread && PostThreadMessageW(thread, ping, 0, 0)
+            && until([&] { return PeekMessageW(&message, thread_messages, 0, 0, PM_NOREMOVE) != FALSE; });
+      };
+      check(notify() && message.message == WM_NULL && !input.Advance(Stage::SUBMIT, 6, 2, true)
+                && PeekMessageW(&message, thread_messages, 0, 0, PM_REMOVE) && message.message == WM_NULL
+                && input.Advance(Stage::SUBMIT, 6, 3, true) && !input.Advance(Stage::SUBMIT, 6, 4, true),
+          "a private ping counts only once and only after the window consumes it");
+      check(notify() && !input.Advance(Stage::SLEEP, 7, 1, true)
+                && PeekMessageW(&message, thread_messages, 0, 0, PM_REMOVE) && !input.Advance(Stage::SUBMIT, 7, 1, true),
+          "a queued private notification cannot cross a source epoch");
+      input.Detach();
+      check(!input.AttachedReceiver(), "a detached window never receives the next PCL notification");
+      input.StopReceiver();
+      check(worker && WaitForSingleObject(worker, 2000) == WAIT_OBJECT_0, "the inbox stops without another message");
+      if (worker) CloseHandle(worker);
     }
     if (window) {
       DestroyWindow(window);
@@ -302,6 +494,79 @@ int main(int argc, char** argv) {
   xefg_staged_seal_cases::Run(check);
   if (failures == seal_begin) {
     std::cout << "PASS XeFG Streamline snapshot and guide fence retirement evidence=WARP+MOCK\n";
+  }
+  const auto motion_begin = failures;
+  try {
+    d3d12_test::Gpu gpu;
+    sdk::GuideInputMotion prior;
+    sdk::streamline::Host inactive;
+    prior.Accept();
+    check(prior.Accepted(), "a source with no active probe can be the next color reference");
+    prior.Retire(inactive);
+    check(!prior.Accepted(), "a recycled ingress image is no longer a color reference");
+    backend::ReflexMotionSample sample;
+    constexpr UINT WIDTH = 76, HEIGHT = 14;
+    auto motion = gpu.Texture(WIDTH, HEIGHT, DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_STATE_COPY_DEST);
+    auto other = gpu.Texture(WIDTH, HEIGHT, DXGI_FORMAT_R16G16_UNORM);
+    check(!sample.Record(gpu.device.Get(), gpu.list.Get(), {.texture = other.Get(), .extent = {WIDTH, HEIGHT}})
+              && !sample.Record(gpu.device.Get(), gpu.list.Get(), {.texture = motion.Get(), .extent = {63, 8}})
+              && !sample.Read(),
+          "motion sampling skips unsupported formats and undersized regions");
+
+    // A 70x11 crop at (4,2) puts the sample at (6,3). NaNs outside it
+    // catch a misplaced copy. Half the vectors have one component at -0.5,
+    // distributed so the median of either component alone would be zero.
+    std::array<std::array<uint16_t, 2>, WIDTH * HEIGHT> vectors;
+    vectors.fill({0x7e00, 0x7e00});
+    for (UINT y = 0; y < 8; ++y) {
+      for (UINT x = 0; x < 64; ++x) {
+        auto& xy = vectors[(y + 3) * WIDTH + x + 6];
+        xy = {};
+        if (y >= 4) {
+          xy[x % 2] = 0xb800;
+        }
+      }
+    }
+    auto transfer = gpu.CreateTextureTransfer(motion.Get());
+    const auto read = [&](D3D12_RESOURCE_STATES state) {
+      gpu.UploadTexture(motion.Get(), transfer, reinterpret_cast<const uint8_t*>(vectors.data()),
+                        sizeof(vectors), WIDTH * sizeof(vectors[0]));
+      gpu.Transition(motion.Get(), D3D12_RESOURCE_STATE_COPY_DEST, state);
+      d3d12_test::Check(sample.Record(gpu.device.Get(), gpu.list.Get(),
+          {.texture = motion.Get(), .state = state, .offset = {4, 2}, .extent = {70, 11}}), "record motion sample");
+      gpu.Transition(motion.Get(), state, D3D12_RESOURCE_STATE_COPY_DEST);
+      gpu.Submit();
+      return sample.Read();
+    };
+    check(read(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) == 0x3800, "motion sample ranks per-vector magnitudes");
+    vectors[3 * WIDTH + 6] = {0, 0xfc00};
+    check(!read(D3D12_RESOURCE_STATE_COPY_SOURCE), "one infinite component invalidates a reused motion sample");
+    vectors[3 * WIDTH + 6] = {0x7e00, 0};
+    check(!read(D3D12_RESOURCE_STATE_COPY_SOURCE), "one NaN invalidates the whole motion sample");
+    for (const auto format : {DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM}) {
+      auto a = gpu.Texture(WIDTH, HEIGHT, format, D3D12_RESOURCE_STATE_COPY_DEST);
+      auto b = gpu.Texture(WIDTH, HEIGHT, format, D3D12_RESOURCE_STATE_COPY_DEST);
+      const auto upload = [&](ID3D12Resource* target, uint32_t value) {
+        std::array<uint32_t, WIDTH * HEIGHT> pixels;
+        pixels.fill(value);
+        auto loading = gpu.CreateTextureTransfer(target);
+        gpu.UploadTexture(target, loading, reinterpret_cast<const uint8_t*>(pixels.data()), sizeof(pixels), WIDTH * 4);
+        gpu.Transition(target, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+      };
+      upload(a.Get(), 0);
+      upload(b.Get(), format == DXGI_FORMAT_R10G10B10A2_UNORM ? (3u << 30) | (68u << 20) : (255u << 24) | (17u << 8));
+      check(!sample.RecordColor(gpu.device.Get(), gpu.list.Get(), a.Get(), a.Get()),
+            "a reused destination cannot supply its own reference");
+      d3d12_test::Check(sample.RecordColor(gpu.device.Get(), gpu.list.Get(), a.Get(), b.Get()), "record color pair");
+      gpu.Submit();
+      check(sample.Read() == 68, "base color change ignores alpha and normalizes the three packed channels");
+    }
+  } catch (const std::exception& error) {
+    check(false, error.what());
+  }
+  if (failures == motion_begin) {
+    std::cout << "PASS Reflex motion guide crop and magnitude evidence=WARP\n";
+    std::cout << "PASS Reflex adjacent base color change evidence=WARP\n";
   }
   standalone_xefg_owner_cases::RunOutputLimit(check);
   standalone_xefg_relay_lifetime_cases::Run(check);

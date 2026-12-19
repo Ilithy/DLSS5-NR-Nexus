@@ -151,7 +151,7 @@ inline constexpr Translation kZhHant[] = {
     {"Medium", "中"},
     {"High", "高"},
     {"NVIDIA VFG uses consecutive color frames. Restart the game after enabling it for the first time.", "NVIDIA VFG 使用相鄰的色彩影格。首次啟用後請重新啟動遊戲。"},
-    {"The NVIDIA VFG model requires Nexus FG input and a compatible DirectX window.", "NVIDIA VFG 模型需要 Nexus FG 輸入和相容的 DirectX 視窗。"},
+    {"The NVIDIA VFG model requires Nexus FG input and a compatible DirectX or Vulkan window.", "NVIDIA VFG 模型需要 Nexus FG 輸入和相容的 DirectX 或 Vulkan 視窗。"},
     {"NVIDIA VFG supports DirectX 12 with SDR, HDR10 or scRGB.", "NVIDIA VFG 支援 DirectX 12 的 SDR、HDR10 或 scRGB。"},
     {"Extract the full package with NVIDIA VFG and restart the game.", "請解壓縮包含 NVIDIA VFG 的完整套件，再重新啟動遊戲。"},
     {"This device does not support NVIDIA VFG.", "此裝置不支援 NVIDIA VFG。"},

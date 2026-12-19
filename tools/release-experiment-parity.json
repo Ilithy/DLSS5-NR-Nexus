@@ -772,7 +772,8 @@
         ["dlssnr.hpp", "return UsesVfgGenerator(engine) ? independent_fg_enabled.load(std::memory_order_relaxed) != 0"],
         ["temporal_window.hpp", "inline constexpr temporal_backend::WindowFunctionsDx12 kStandaloneVfgWindowFunctions"],
         ["temporal_window.hpp", ": use_vfg ? kStandaloneVfgWindowFunctions : module->window);"],
-        ["temporal_window.hpp", "library = module->assets / L\"nvidia-vfg\";"],
+        ["temporal_window.hpp", "library = VfgSdkDirectory(module->assets);"],
+        ["temporal_window.hpp", "return assets / L\"nvidia-vfg\";"],
         ["temporal_window.hpp", ".output_fps = ConfiguredIndependentFgOutputFps()"],
         ["temporal_window.hpp", "return source.Matches(reinterpret_cast<uintptr_t>(candidate.application)"],
         ["temporal_window.hpp", "matches_closed_color(*bridge_frame, bridge_frame->shared_color)"],
@@ -950,7 +951,7 @@
       "producer": "NVIDIA and XeFG use the edited base and corresponding camera, depth and motion from Nexus or the game. VFG uses consecutive Nexus colors without motion or depth estimation. The host supplies 1x1 placeholder motion and depth tags to Streamline.",
       "consumer": "One Streamline owner consumes each base with NVIDIA inference or matching XeFG or VFG phases. VFG uses the private session at a fixed multiplier. The provider copies packed VFG buffers by footprint when formats match and no GUI composition is needed. Otherwise it receives staged textures. When the DX12 game owns Streamline, only its verified FG input can use the Nexus XeSS recorder on the game's own lists.",
       "success": "The bound provider records every requested phase. For the game-owned recorder, only the matching source and an ordered producer recording may supply the pair. Compatible live rates use the installed writer and are confirmed by actual groups, including the game-owned NVIDIA model and the private NVIDIA model with Nexus FG or a supported DX12 game input. Physical cadence is checked separately.",
-      "refusal": "No supported proxy, input pair or complete group means no inferred success. Only Nexus FG is admitted on the DX11 and Vulkan bridges. VFG requires DXGI and Nexus FG. An unbound evaluation with VFG placeholder tags is rejected. A failed provider read retirement prevents group confirmation.",
+      "refusal": "No supported proxy, input pair or complete group means no inferred success. Only Nexus FG is admitted on the DX11 and Vulkan bridges. VFG requires Nexus FG and a DXGI output, including the bridged Vulkan output. An unbound evaluation with VFG placeholder tags is rejected. A failed provider read retirement prevents group confirmation.",
       "fallback": "The game retains its original output on startup failure. A missing frame input leaves the base in place. An incomplete VFG group submits only the base. A busy proxy retries the base without resubmitting generated phases and protects packed buffers until the provider finishes reading them.",
       "sources": [
         ["dlssnr.hpp", "inline constexpr Setting kSetDlssMfgModel{"],
@@ -958,8 +959,11 @@
         ["dlssnr.hpp", "dlss_mfg_startup.load(std::memory_order_acquire).model == ui::independent_fg_panel::kDlssMfgVfgModel"],
         ["dlssnr.hpp", "dlss_mfg_startup.store("],
         ["temporal_window.hpp", "const bool use_vfg = UsesVfgGenerator(engine);"],
-        ["temporal_window.hpp", "session = NexusStreamlineSession::Acquire(*streamline, output_queue,"],
-        ["temporal/vk_window.hpp", "UsesVfgGenerator(independent_fg_startup_engine.load("],
+        ["temporal_window.hpp", "session = NexusStreamlineSession::Acquire(streamline->directory, output_queue,"],
+        ["temporal/vk_dlss_mfg.hpp", "create.functions = kStandaloneVfgWindowFunctions;"],
+        ["temporal/vk_dlss_mfg.hpp", "delivered_.base = status.base_callbacks;"],
+        ["temporal/vk_window.hpp", "const bool fg_guides = fg && (!window->mfg || !window->mfg->UsesVfg());"],
+        ["temporal/vk_window.hpp", "mfg_submitted_rate = delivery->writer.rate.delivered;"],
         ["temporal/standalone_vfg_async_window.hpp", "session->BeginFrame(source.epoch, source.sequence + 1);"],
         ["temporal/standalone_vfg_window.hpp", ".color_only = true"],
         ["temporal/standalone_vfg_window.hpp", "if (!WaitForStreamlinePhase(*batch, phase, start, deadline, nonblocking,"],
@@ -986,16 +990,17 @@
         ["temporal/game_xefg_recording_dx12.hpp", "class Recorder {"],
         ["temporal/vk_window.hpp", "VulkanMfg::Supported(adjusted, *owner)"],
         ["temporal/vk_dlss_mfg.hpp", "create.functions.create = &CreateStandaloneDlssMfg<false, Resolve, true>;"],
-        ["temporal/vk_dlss_mfg.hpp", "if (rate_output_ != nullptr) counts->generated = rate_output_->Generated();"]
+        ["temporal/vk_dlss_mfg.hpp", "counts->generated = rate_output_->Generated();"]
       ],
       "cases": [
         {
           "suite": "ui", "name": "monitor-session", "log": "monitor-session", "existingTrace": true,
           "receipt": "^PASS DLSS MFG engine, model and multiplier load independently$",
-          "scenarios": ["separate-engine-model-and-multiplier", "vfg-model-preserves-standalone-settings"],
+          "scenarios": ["separate-engine-model-and-multiplier", "vfg-model-preserves-standalone-settings", "vulkan-vfg-color-only"],
           "expect": {
             "separate-engine-model-and-multiplier": "^PASS DLSS MFG engine, model and multiplier load independently$",
-            "vfg-model-preserves-standalone-settings": "^PASS DLSS MFG VFG model preserves standalone settings$"
+            "vfg-model-preserves-standalone-settings": "^PASS DLSS MFG VFG model preserves standalone settings$",
+            "vulkan-vfg-color-only": "^PASS Vulkan DLSS MFG VFG color-only routing and Streamline receipt selection$"
           }
         },
         {
@@ -1014,26 +1019,40 @@
       "intent": ["NRIndependentFGBackend", "NRDLSSMFGModel", "NRIndependentXeFGStreamline", "NRIndependentVFGPreferDriverPacing", "NRIndependentFGOutputFps"],
       "commands": [],
       "producer": "Nexus observes completed Streamline Sleep intervals or the independent VFG producer's active frame budget, source submission and removed messages on the game window thread.",
-      "consumer": "The game can poll input during an overlapping producer wait. Only the Streamline route consumes a registered PCL ping, once on the source timeline, using the same token as the tags and proxy Present.",
+      "consumer": "The game can poll input during an overlapping producer wait. Only the Streamline route consumes a registered PCL ping, once on the source timeline, using the same token as the tags and proxy Present. If a game renders a queued simulation, source attribution can use completed DLSS-G motion guides or changes between adjacent XeSS-FG and VFG base snapshots.",
       "success": "The registered ping requires removal from the thread queue. Real input phase, display timing and latency gains are measured separately in game.",
-      "refusal": "Game Reflex keeps input scheduling. Game PCL keeps its pings. Peeking a message, a stale source epoch and a detached window do not supply a ping.",
+      "refusal": "When the game owns output, it keeps Reflex scheduling. A private writer can own Sleep while the game keeps its PCL messages. In a shared process, the private ping travels through a separate message queue. Peeking, a stale source epoch and a detached window do not supply a ping.",
       "fallback": "Window observation is optional. A missing message or an unavailable window hook leaves the existing producer Sleep and frame-generation path intact.",
       "sources": [
-        ["temporal/xefg_streamline_host.hpp", "input_.Attach(window, ping_message_);"],
+        ["temporal/xefg_streamline_host.hpp", "input_.Attach(window, ping_message_, game_reflex_ ? WindowInput::Schedule::NATIVE_HANDOFF"],
+        ["temporal/standalone_vfg_async_window.hpp", "input_.emplace().Attach(input_window_, 0, WindowInput::Schedule::SOURCE_LIMITER);"],
+        ["temporal/xefg_streamline_host.hpp", "pcl_options_(options)"],
+        ["temporal/reflex_input.hpp", "PostThreadMessageW(owner->thread_, WM_NULL, PING,"],
         ["temporal/xefg_streamline_host.hpp", "marker_(sl::PCLMarker::ePCLatencyPing, token)"],
         ["temporal/xefg_streamline_host.hpp", "input_.OnWake(interval->epoch, interval->sequence,"],
         ["temporal/standalone_vfg_async_window.hpp", "input_->OnWake(source.epoch, source.sequence + 1, 0, source_wait_began,"],
         ["temporal/xefg_streamline_host.hpp", "used->rejected_color = frame.color_version;"],
         ["temporal/reflex_input.hpp", "SetWindowsHookExW(WH_GETMESSAGE, OnMessage,"],
         ["temporal/reflex_input.hpp", "code == HC_ACTION && action == PM_REMOVE"],
-        ["temporal/reflex_input.hpp", "wake_.wait_until(lock, due,"]
+        ["temporal/reflex_input.hpp", "wake_.wait_until(lock, due,"],
+        ["temporal/reflex_input.hpp", "s.ObserveInput();"],
+        ["temporal/standalone_dlss_mfg.hpp", "slot.input_motion.Record(session_->host,"],
+        ["temporal/standalone_xefg_dx12.hpp", "slot.input_motion.RecordColor(output_timing_->streamline->host,"],
+        ["temporal/standalone_xefg_dx12.hpp", "host.ObserveInputMotion("],
+        ["temporal/standalone_vfg_async_window.hpp", "slot.input_motion.RecordColor("],
+        ["temporal/standalone_vfg_async_window.hpp", "host.ObserveInputMotion("],
+        ["temporal/reflex_motion.hpp", "commands->CopyTextureRegion("]
       ],
       "cases": [
         {
           "suite": "standalone-xefg", "name": "test", "log": "test", "existingTrace": true,
           "receipt": "^PASS Reflex window ping consumption and retirement evidence=CPU$",
-          "scenarios": ["ping-consumption-and-retirement"],
-          "expect": { "ping-consumption-and-retirement": "^PASS Reflex window ping consumption and retirement evidence=CPU$" }
+          "scenarios": ["ping-consumption-and-retirement", "motion-guide-sampling", "adjacent-color-sampling"],
+          "expect": {
+            "ping-consumption-and-retirement": "^PASS Reflex window ping consumption and retirement evidence=CPU$",
+            "motion-guide-sampling": "^PASS Reflex motion guide crop and magnitude evidence=WARP$",
+            "adjacent-color-sampling": "^PASS Reflex adjacent base color change evidence=WARP$"
+          }
         }
       ]
     },

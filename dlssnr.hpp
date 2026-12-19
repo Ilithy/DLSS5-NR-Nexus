@@ -37099,6 +37099,31 @@ inline void DrawPresentControls(const ui::PanelText& text, reshade::api::effect_
   }
 }
 
+inline std::optional<temporal_backend::WindowResult> ObserveVulkanFg(
+    const vk::PresentOutputReceipt& observation, ui::independent_fg_panel::Runtime& actual) {
+  namespace panel = ui::independent_fg_panel;
+  using temporal_backend::WindowResult;
+  actual.current_output = observation.registered;
+  actual.owner = observation.mfg ? panel::Owner::NEXUS_DLSS_MFG
+      : observation.independent_attached ? panel::Owner::NEXUS_FSR : panel::Owner::NONE;
+  if (observation.mfg) actual.dlss = dlss_mfg_startup.load(std::memory_order_acquire);
+  const auto& driver = observation.driver;
+  const bool failed = driver && driver->native_result != VK_SUCCESS && driver->native_result != VK_SUBOPTIMAL_KHR;
+  actual.generated_submitted = observation.generated_submitted;
+  if (actual.UsesVfgStreamline()) {
+    // A successful intake can precede a failed writer or a base-only group.
+    // Use the same writer observation for settings and diagnostics.
+    actual.ObserveVfg(observation.vfg_status, observation.accepted_output_owner, &observation.vfg_pacing);
+    actual.generated_submitted &= !failed && observation.generated_submitted
+        && actual.vfg_applied_multiplier == observation.mfg_submitted_rate;
+    if (!actual.generated_submitted) actual.vfg_applied_multiplier.reset();
+  }
+  if (!driver) return std::nullopt;
+  if (failed) return WindowResult::FAILED;
+  const bool generated = actual.UsesVfgStreamline() ? actual.generated_submitted : driver->generated != 0;
+  return generated ? WindowResult::READY : WindowResult::WARMING;
+}
+
 inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, const ui::PanelText& text) {
   namespace panel = ui::independent_fg_panel;
   const auto now = SteadyNowNs();
@@ -37129,20 +37154,17 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     const auto observation = vk::ReadPresentOutputReceipt(
         reinterpret_cast<VkDevice>(runtime->get_device()->get_native()),
         reinterpret_cast<VkImage>(runtime->get_current_back_buffer().handle));
-    actual.current_output = observation.registered;
-    actual.owner = observation.mfg ? panel::Owner::NEXUS_DLSS_MFG
-        : observation.independent_attached ? panel::Owner::NEXUS_FSR : panel::Owner::NONE;
+    ObserveVulkanFg(observation, actual);
     using Startup = temporal_dxgi::StartupOutcome;
     if (observation.independent_attached) {
       actual.availability = panel::Availability::ATTACHED;
       actual.installed_engine = observation.mfg ? panel::Engine::NVIDIA_DLSS_MFG : panel::Engine::AMD_FSR;
-      actual.generated_submitted = observation.generated_submitted;
       if (observation.mfg) {
-        actual.dlss = dlss_mfg_startup.load(std::memory_order_acquire);
         vk_mfg_live_rate = observation.mfg_live_rate;
         vk_mfg_submitted_rate = observation.mfg_submitted_rate;
         vk_mfg_rejected_rate = observation.mfg_rejected_rate;
-        if (observation.generated_submitted) {
+        if (actual.UsesVfgStreamline()) vfg_pacing = observation.vfg_pacing;
+        if (actual.generated_submitted) {
           actual.first_color_read_submitted = actual.generation_scheduled = true;
           actual.consumed_input = fg::input::Source::NEXUS;
         }
@@ -37287,13 +37309,13 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   const bool dlss_controls = !external && settings_engine == panel::Engine::NVIDIA_DLSS_MFG;
   const bool fsr_controls = !external && settings_engine == panel::Engine::AMD_FSR;
   const bool vfg_mfg_available = !game_input
-      && (!display_device || dx12_output || display_device->get_api() == reshade::api::device_api::d3d11);
+      && (!display_device || dx12_output || vulkan_output || display_device->get_api() == reshade::api::device_api::d3d11);
   const bool vfg_mfg_requested = dlss_controls && requested_dlss_model == panel::kDlssMfgVfgModel;
   const bool incompatible_vfg = vfg_mfg_requested && !vfg_mfg_available;
   const auto window_engine = actual.installed_engine.value_or(
       actual.vfg_failure ? panel::Engine::NVIDIA_VFG : requested_engine);
-  const bool vfg_for_window = !external && !vulkan_output
-      && (window_engine == panel::Engine::NVIDIA_VFG || actual.UsesVfgStreamline()
+  const bool vfg_for_window = !external
+      && ((!vulkan_output && window_engine == panel::Engine::NVIDIA_VFG) || actual.UsesVfgStreamline()
           || (!actual.installed_engine && vfg_mfg_requested && vfg_mfg_available));
   const bool native_only = !game_input && !estimation
       && (xefg_controls || (dlss_controls && !vfg_mfg_requested) || (fsr_controls && !vulkan_output));
@@ -37309,7 +37331,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
       false, native_only ? panel::kNativeFgRequest : 1u);
   ImGui::EndDisabled();
   if (incompatible_vfg) {
-    ImGui::TextWrapped("%s", text.Tr("The NVIDIA VFG model requires Nexus FG input and a compatible DirectX window."));
+    ImGui::TextWrapped("%s", text.Tr("The NVIDIA VFG model requires Nexus FG input and a compatible DirectX or Vulkan window."));
   } else if (!fg_toggle_available && !game_input) {
     ImGui::TextWrapped("%s", text.Tr("Enable optical flow estimation to use independent frame generation."));
   } else if (native_only) {
@@ -40407,15 +40429,8 @@ inline void DrawDiagnostics(const NrVerdict& verdict, reshade::api::effect_runti
     if (vulkan_fg && runtime->get_back_buffer_count() != 0) {
       const auto receipt = vk::ReadPresentOutputReceipt(reinterpret_cast<VkDevice>(fg_device->get_native()),
           reinterpret_cast<VkImage>(runtime->get_current_back_buffer().handle));
-      if (receipt.driver) {
-        const auto result = receipt.driver->native_result;
-        if (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR) {
-          status = (receipt.driver->generated != 0 ? temporal_backend::WindowResult::READY
-                                                   : temporal_backend::WindowResult::WARMING);
-        } else {
-          status = temporal_backend::WindowResult::FAILED;
-        }
-      }
+      ui::independent_fg_panel::Runtime actual;
+      status = ObserveVulkanFg(receipt, actual);
     } else if (const auto output = MatchRuntimeOutput(runtime); output) {
       RuntimeTryLock lock(runtime_mutex);
       if (lock.owns_lock()) {

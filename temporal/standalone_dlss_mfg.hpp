@@ -39,7 +39,11 @@ class Window {
 
   ~Window() {
     if (chain_ != nullptr) {
-      Drain();
+      if (FAILED(Drain()) && SUCCEEDED(device_->GetDeviceRemovedReason())) {
+        // No proof of completion even after resealing the queue. Retain all
+        // GPU operands, including the descriptors and command allocators.
+        buffers_.release();
+      }
       chain_.Reset();
     }
     session_->Close();
@@ -54,8 +58,8 @@ class Window {
     ComPtr<IDXGIFactory2> factory;
     if (FAILED(queue_->GetDevice(IID_PPV_ARGS(&device_))) || FAILED(info.factory->QueryInterface(IID_PPV_ARGS(&factory)))
         || FAILED(device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_)))
-        || !processor_.Initialize(device_.Get(), shader)) return WindowResult::FAILED;
-    for (auto& slot : slots_) {
+        || !buffers_->processor.Initialize(device_.Get(), shader)) return WindowResult::FAILED;
+    for (auto& slot : buffers_->slots) {
       slot.inputs.reserve(6);
       if (FAILED(device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&slot.allocator)))
           || FAILED(device_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, slot.allocator.Get(), nullptr,
@@ -106,7 +110,7 @@ class Window {
     }
     if (++present_id_ == 0) ++present_id_;
     const auto frame = guides::BuildGuidedFrame(source, resolved, {}, present_id_, status_, true);
-    auto& slot = slots_[next_slot_];
+    auto& slot = buffers_->slots[next_slot_];
     const auto base = sdk::Extent(frame.base);
     const auto motion = sdk::Extent(frame.motion);
     const auto depth = sdk::Extent(frame.depth);
@@ -115,6 +119,7 @@ class Window {
     }
     if (FAILED(Wait(slot.fence_value)) || FAILED(slot.allocator->Reset())
         || FAILED(slot.commands->Reset(slot.allocator.Get(), nullptr))) return receipt->result = WindowResult::FAILED;
+    slot.input_motion.Retire(session_->host);
     slot.inputs.clear();
     slot.inputs.emplace_back(frame.motion.texture);
     slot.inputs.emplace_back(frame.depth.texture);
@@ -126,14 +131,15 @@ class Window {
     const bool dilate = motion.x == base.x && motion.y == base.y;
     bool valid = true;
     if (frame.shared_depth_policy || frame.device_depth.Needed()) {
-      valid = sdk::RecordGuideDepth(device_.Get(), &processor_, &slot, frame, source->inverted_depth,
+      valid = sdk::RecordGuideDepth(device_.Get(), &buffers_->processor, &slot, frame, source->inverted_depth,
                                     &depth_state, &adapted_depth);
     }
     if (valid && dilate) {
-      adapted_motion.texture = sdk::RecordGuideMotion(&processor_, &slot, frame, adapted_depth, source->inverted_depth);
+      adapted_motion.texture = sdk::RecordGuideMotion(&buffers_->processor, &slot, frame, adapted_depth, source->inverted_depth);
       adapted_motion.state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
       valid = adapted_motion.texture != nullptr;
     }
+    if (valid) slot.input_motion.Record(session_->host, device_.Get(), slot.commands.Get(), frame, motion);
     if (FAILED(slot.commands->Close()) || !valid) return receipt->result = WindowResult::INVALID_INPUT;
     const auto depend = [this](ID3D12Fence* ready, uint64_t value) {
       return ready ? value != 0 && SUCCEEDED(queue_->Wait(ready, value)) : value == 0;
@@ -179,10 +185,14 @@ class Window {
       // rewrites of these slots. D3D12 DLSS-G orders that client queue; the
       // input-consumption fence is required for a different writer queue.
       // Seal the same queue tail before releasing or reusing inputs on CPU.
-      const auto sealed = Seal(&slots_[next_slot_], receipt);
+      auto& slot = buffers_->slots[next_slot_];
+      const auto sealed = Seal(&slot, receipt);
       if (result == DXGI_ERROR_WAS_STILL_DRAWING) return result;
-      next_slot_ = (next_slot_ + 1) % slots_.size();
       receipt->first_color_read_submitted = result == S_OK && actual.tagged && actual.enabled;
+      if (receipt->first_color_read_submitted && SUCCEEDED(sealed)) {
+        slot.input_motion.Accept();
+      }
+      next_slot_ = (next_slot_ + 1) % buffers_->slots.size();
       receipt->generation_scheduled = submission.interpolated && SUCCEEDED(sealed);
       receipt->result = (receipt->generation_scheduled ? WindowResult::READY : WindowResult::WARMING);
       status_.enabled = receipt->generation_scheduled;
@@ -218,18 +228,22 @@ class Window {
 
   void Disable() noexcept {
     pending_ = {};
+    for (auto& slot : buffers_->slots) slot.input_motion.Discard();
     status_.enabled = false;
     status_.last_source_epoch = status_.last_source_sequence = 0;
   }
 
-  void Drain() noexcept {
+  HRESULT Drain() noexcept {
     Disable();
     const auto stopped = session_->Disable();
-    const auto drained = Wait(fence_value_);
+    // A failed signal never extended fence_value_ through the last submit.
+    const auto sealed = unfenced_ ? Seal(unfenced_, nullptr) : S_OK;
+    const auto drained = FAILED(sealed) ? sealed : Wait(fence_value_);
     status_.sdk_return_code = FAILED(stopped) ? stopped : drained;
     if (SUCCEEDED(drained)) {
-      for (auto& slot : slots_) slot.inputs.clear();
+      for (auto& slot : buffers_->slots) slot.inputs.clear();
     }
+    return drained;
   }
 
   const WindowStatusDx12& Status() const noexcept { return status_; }
@@ -244,10 +258,13 @@ class Window {
 
   HRESULT Seal(sdk::GuideSlot* slot, WindowReceiptDx12* receipt) noexcept {
     const auto result = queue_->Signal(fence_.Get(), fence_value_ + 1);
+    unfenced_ = FAILED(result) ? slot : nullptr;
     if (SUCCEEDED(result)) {
       slot->fence_value = ++fence_value_;
-      receipt->first_read_fence = fence_.Get();
-      receipt->first_read_value = fence_value_;
+      if (receipt) {
+        receipt->first_read_fence = fence_.Get();
+        receipt->first_read_value = fence_value_;
+      }
     } else {
       status_.sdk_return_code = result;
     }
@@ -276,8 +293,12 @@ class Window {
   ComPtr<ID3D12Fence> fence_;
   uint64_t fence_value_ = 0;
   size_t next_slot_ = 0;
-  std::array<sdk::GuideSlot, 3> slots_;
-  standalone_xefg_camera::D3D12DeviceDepth processor_;
+  struct GuideBuffers {
+    std::array<sdk::GuideSlot, 3> slots;
+    standalone_xefg_camera::D3D12DeviceDepth processor;
+  };
+  std::unique_ptr<GuideBuffers> buffers_ = std::make_unique<GuideBuffers>();
+  sdk::GuideSlot* unfenced_ = nullptr;
   sl_output::Inputs pending_;
   WindowStatusDx12 status_;
 };

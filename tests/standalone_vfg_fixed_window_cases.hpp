@@ -114,6 +114,13 @@ struct WindowPacingFixture {
               && SUCCEEDED(gpu->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&window.displayed_reads_))),
           "VFG snapshot test fences");
     auto& slot = window.slots_[0];
+    slot.base.image = gpu->Texture();
+    window.prior_color_.image = slot.base.image;
+    Check(window.FreeSlot() == &window.slots_[1], "color comparison keeps the previous source when another slot is free");
+    window.slots_[1].state = window.slots_[2].state = AsyncWindow::State::RETIRING;
+    Check(window.FreeSlot() == &slot, "the previous color never blocks admission to the only free slot");
+    window.slots_[1].state = window.slots_[2].state = AsyncWindow::State::FREE;
+    window.prior_color_ = {};
     const auto close = [&]() {
       slot.base.image = gpu->Texture();
       slot.gui.image = gpu->Texture();

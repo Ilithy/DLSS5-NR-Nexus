@@ -149,7 +149,7 @@ inline constexpr Translation kSl[] = {
     {"Medium", "Srednji"},
     {"High", "Visok"},
     {"NVIDIA VFG uses consecutive color frames. Restart the game after enabling it for the first time.", "NVIDIA VFG uporablja zaporedne barvne sličice. Po prvem vklopu znova zaženite igro."},
-    {"The NVIDIA VFG model requires Nexus FG input and a compatible DirectX window.", "Model NVIDIA VFG zahteva vhod Nexus FG in združljivo okno DirectX."},
+    {"The NVIDIA VFG model requires Nexus FG input and a compatible DirectX or Vulkan window.", "Model NVIDIA VFG zahteva vhod Nexus FG in združljivo okno DirectX ali Vulkan."},
     {"NVIDIA VFG supports DirectX 12 with SDR, HDR10 or scRGB.", "NVIDIA VFG podpira DirectX 12 s SDR, HDR10 ali scRGB."},
     {"Extract the full package with NVIDIA VFG and restart the game.", "Razširite celoten paket z NVIDIA VFG in znova zaženite igro."},
     {"This device does not support NVIDIA VFG.", "Ta naprava ne podpira NVIDIA VFG."},

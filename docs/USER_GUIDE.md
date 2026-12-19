@@ -152,15 +152,15 @@ New profiles select **NVIDIA DLSS MFG** with the **XeSS-FG** model. Existing sav
 
 **NVIDIA DLSS MFG.** Select it under **FG engine**, then choose **DLSS-G** or **XeSS-FG** as the model. Both models support 2×–6× where the GPU, driver and DLSS-G runtime allow it; the default is 3× (two extra frames per rendered frame). Restart after selecting the engine or model. Once the output is active, compatible DX11 Bridge, DX12 and Vulkan paths can change **FG multiplier** during play. DX11 Bridge and Vulkan use **Nexus FG**; DX12 also supports the game inputs below. **This window** shows the last confirmed model and rate. It may show a pending change or briefly display only base frames during the switch.
 
-**NVIDIA VFG with Streamline.** On a compatible DX11 Bridge or DX12 window, turn off the game’s frame generation. Choose **Nexus FG** for **FG input**, **NVIDIA DLSS MFG** for **FG engine** and **NVIDIA VFG** for **NVIDIA DLSS MFG model**. Enable frame generation and restart. Once active, you can manually change **FG multiplier** during play within the supported range (2×–6×).
+**NVIDIA VFG with Streamline.** This model supports DX11 Bridge and DX12. The development build also supports Vulkan with **Nexus FG**. Turn off the game’s frame generation. Choose **Nexus FG** for **FG input**, **NVIDIA DLSS MFG** for **FG engine** and **NVIDIA VFG** for **NVIDIA DLSS MFG model**. Enable frame generation and restart. Once active, you can manually change **FG multiplier** during play within the supported range (2×–6×).
 
 VFG uses only two consecutive color frames. You can leave optical flow and depth estimation off. For Streamline pacing, Nexus tags two fixed 1×1 placeholder textures for motion and depth. **NVIDIA VFG model** sets the quality for both this mode and the [standalone NVIDIA VFG engine](#en-nvidia-vfg). Choose the standalone engine for dynamic multipliers, scRGB HDR, Nexus pacing or NVIDIA driver pacing.
 
 If the driver caps total output at 116 FPS and you reach that cap at a full 3×, the game renders about 39 FPS (116 ÷ 3). If controls feel sluggish, try 2× in the same scene and compare responsiveness.
 
-**Input latency (experimental, development builds).** With **Nexus FG** and the bundled Streamline output, Nexus can use Reflex even in games without a built-in Reflex option. When a game polls Windows input on a separate thread, Nexus can automatically move that poll later while rendering is already waiting. Standalone NVIDIA VFG can also use its existing frame pacing wait for this adjustment. Games with their own active Streamline Reflex integration keep their existing input path. Avoid enabling a second Reflex injector or stacking FPS limits.
+**Input latency (experimental, development builds).** With **Nexus FG** and the bundled Streamline output, Nexus can use Reflex even in games without a built-in Reflex option. When a game polls Windows input on a separate thread, Nexus can automatically move that poll later while rendering is already waiting. Standalone NVIDIA VFG can also use its existing frame pacing wait for this adjustment. When the game controls Streamline output, it keeps its own Reflex timing. When Nexus takes over output, it handles the wait and keeps the game's latency probes separate from its own. Avoid enabling a second Reflex injector or stacking FPS limits.
 
-In compatible games, the NVIDIA **Alt+R** overlay and FrameView can show PC latency. This is a software estimate. Different games can sample input at different times, and generated frames can reach the screen before the corresponding game frame. A missing reading or 0 ms means the tool has no usable sample. Compare camera response in the same scene at the same base and output frame rates.
+In compatible games, the NVIDIA **Alt+R** overlay and FrameView can show an estimate of PC latency. Nexus can use a few separate camera movements to refine which frame picked up the input. Depending on the model and the data available, Nexus checks motion vectors or compares a small area in consecutive game frames. The reading can rise by one base frame as the estimate settles, even when the camera responds faster. Generated frames can appear before the corresponding game frame. When both the game and Nexus report latency, the tools can mix their samples. A missing reading or 0 ms means the tool has no usable sample. Compare camera response in the same scene at the same base and output frame rates.
 
 **Use a game's built-in frame generation with another engine (DX12).** **FG input** tells Nexus where to get motion and depth. **FG engine** chooses which engine creates the extra frames. Existing profiles use **Nexus FG**: leave the game's own frame generation off for this mode.
 
@@ -941,15 +941,15 @@ Nexus 适配了 DX11 下特定的 FSR 3.1.2 和 3.1.4 SDK 接口。Vulkan 下的
 
 **NVIDIA DLSS MFG。** 在**补帧引擎**选 NVIDIA DLSS MFG，再选 **DLSS-G** 或 **XeSS-FG** 模型。显卡、驱动和 DLSS-G 运行库支持时，两者均可选 2×–6×，默认 3×（每帧插两张）。改选引擎或模型后重启游戏；输出生效后，可在兼容的 DX11 Bridge、DX12 和 Vulkan 路径中直接调整**补帧倍率**。DX11 Bridge 和 Vulkan 使用 **Nexus FG**，DX12 也支持下文的游戏原生输入。**本局**显示已确认的模型和倍率；切换中可能显示待确认，或短暂只显示基础帧。
 
-**用 Streamline 为 NVIDIA VFG 排帧。** 在兼容的 DX11 Bridge 或 DX12 窗口中，关闭游戏内补帧。将**补帧输入**设为 **Nexus FG**，**补帧引擎**选 **NVIDIA DLSS MFG**，再将 **NVIDIA DLSS MFG 模型**设为 **NVIDIA VFG**。开启补帧并重启游戏。生效后，可在游戏中手动调整**补帧倍率**，可选范围由设备决定（2×–6×）。
+**用 Streamline 为 NVIDIA VFG 排帧。** 此模型支持 DX11 Bridge 和 DX12，开发版还支持在 Vulkan 下使用 **Nexus FG** 输入。先关闭游戏内补帧。将**补帧输入**设为 **Nexus FG**，**补帧引擎**选 **NVIDIA DLSS MFG**，再将 **NVIDIA DLSS MFG 模型**设为 **NVIDIA VFG**。开启补帧并重启游戏。生效后，可在游戏中手动调整**补帧倍率**，可选范围由设备决定（2×–6×）。
 
 VFG 只用相邻两张颜色帧生成插帧，无需开启光流或深度估算。Nexus 使用自带的 Streamline 排帧，并为运动矢量和深度分别标记一张固定的 1×1 占位纹理。**NVIDIA VFG 模型**控制画质，此设置与[独立 NVIDIA VFG 引擎](#zh-nvidia-vfg)共用。需要动态倍率、scRGB HDR、Nexus 排帧或 NVIDIA 驱动排帧时，选择独立引擎。
 
 例如，驱动将总输出限制在 116 FPS，完整 3× 补帧达到这个上限时，游戏基础帧率约为 39 FPS（116 ÷ 3）。如果操作感觉迟缓，可在同一场景降到 2×，对比操作响应。
 
-**输入延迟（实验性，开发版本）。** 选择 **Nexus FG** 并使用内置 Streamline 输出时，即使游戏没有自带的 Reflex 选项，Nexus 也可以使用 Reflex。若游戏在独立线程上读取 Windows 输入，Nexus 可利用渲染本来就要等待的时间，自动让游戏稍晚采样。独立 NVIDIA VFG 也可利用排帧时已有的等待进行这项调整。游戏自行使用 Streamline Reflex 时沿用原有输入链路。请避免同时开启其他 Reflex 注入工具或叠加多处限帧。
+**输入延迟（实验性，开发版本）。** 选择 **Nexus FG** 并使用内置 Streamline 输出时，即使游戏没有自带的 Reflex 选项，Nexus 也可以使用 Reflex。若游戏在独立线程上读取 Windows 输入，Nexus 可利用渲染本来就要等待的时间，自动让游戏稍晚采样。独立 NVIDIA VFG 也可利用排帧时已有的等待进行这项调整。由游戏控制 Streamline 输出时，保留游戏的 Reflex 调度。由 Nexus 接管输出时，等待也交给 Nexus，游戏和 Nexus 各自处理延迟探针。请避免同时开启其他 Reflex 注入工具或叠加多处限帧。
 
-在兼容游戏中，可通过 NVIDIA **Alt+R** 叠层或 FrameView 查看 PC 延迟。这是软件估计值。不同游戏的输入采样时机各异，插帧也可能早于对应的游戏帧显示。读数缺失或显示 0 毫秒时，工具没有可用样本。比较转镜响应时，请保持场景、基础帧率和输出帧率相同。
+在兼容游戏中，可通过 NVIDIA **Alt+R** 叠层或 FrameView 查看 PC 延迟估计值。Nexus 可以根据几次间隔开的镜头移动校准输入对应的帧。根据模型和可用数据，Nexus 会参考运动矢量，或对比相邻游戏帧中一小块画面的变化。即使转镜响应更快，校准后的读数也可能增加一个基础帧的时间。插帧可能早于对应的游戏帧显示。游戏和 Nexus 同时报告延迟时，统计工具可能混用两边的样本。读数缺失或显示 0 毫秒时，工具没有可用样本。比较转镜响应时，请保持场景、基础帧率和输出帧率相同。
 
 **给游戏自带的补帧换引擎（DX12）。** **补帧输入**决定从哪里取运动矢量和深度，**补帧引擎**决定由谁生成插帧。旧配置默认使用 **Nexus FG**，这种模式请关闭游戏内补帧。
 

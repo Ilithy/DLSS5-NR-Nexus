@@ -34,6 +34,7 @@
 #if defined(NR_NEXUS_DEV_CONTROL)
 #include "dev_xefg_stage_timing.hpp"
 #endif
+#include "reflex_motion.hpp"
 #include "standalone_xefg_camera.hpp"
 #include "standalone_xefg_compatibility.hpp"
 #include "standalone_xefg_direct.hpp"
@@ -675,6 +676,59 @@ class SettingsControl {
   }
 };
 
+// A producer can fill new slots before the writer displays an earlier B.
+// Keep each sample with its producer slot. Only use accepted game sources
+// after their copy fence, independent of the writer's display receipts.
+class GuideInputMotion {
+ public:
+  void Record(streamline::Host& host, ID3D12Device* device, ID3D12GraphicsCommandList* commands,
+              const Frame& frame, xefg_swapchain_2d_t extent) noexcept {
+    const auto requested = host.InputMotionRequest(frame.source_epoch, frame.source_sequence).pair;
+    const auto& motion = frame.motion;
+    if (requested && sample_.Record(device, commands, {motion.texture, motion.state, motion.offset, extent})) {
+      Remember(frame, requested, InputMotion::Metric::UV);
+    }
+  }
+
+  bool RecordColor(streamline::Host& host, ID3D12Device* device, ID3D12GraphicsCommandList* commands,
+                   const Frame& frame, ID3D12Resource* previous) noexcept {
+    const auto requested = host.InputMotionRequest(frame.source_epoch, frame.source_sequence).pair;
+    if (!requested || !sample_.RecordColor(device, commands, previous, frame.base.texture)) return false;
+    Remember(frame, requested, InputMotion::Metric::COLOR);
+    return true;
+  }
+
+  void Accept() noexcept { accepted_ = true; }
+  bool Accepted() const noexcept { return accepted_; }
+
+  void Discard() noexcept {
+    pair_ = 0;
+    accepted_ = false;
+  }
+
+  void Retire(streamline::Host& host) noexcept {
+    if (accepted_ && pair_) {
+      if (const auto magnitude = sample_.Read()) {
+        host.ObserveInputMotion(epoch_, pair_, sequence_, *magnitude, metric_);
+      }
+    }
+    Discard();
+  }
+
+ private:
+  void Remember(const Frame& frame, uint64_t pair, InputMotion::Metric metric) noexcept {
+    pair_ = pair;
+    epoch_ = frame.source_epoch;
+    sequence_ = frame.source_sequence;
+    metric_ = metric;
+  }
+
+  ReflexMotionSample sample_;
+  uint64_t pair_ = 0, epoch_ = 0, sequence_ = 0;
+  InputMotion::Metric metric_ = InputMotion::Metric::UV;
+  bool accepted_ = false;
+};
+
 struct GuideSlot {
   ComPtr<ID3D12CommandAllocator> allocator;
   ComPtr<ID3D12GraphicsCommandList> commands;
@@ -682,6 +736,7 @@ struct GuideSlot {
   ComPtr<ID3D12Resource> calibrated_depth;
   camera::D3D12DeviceDepth::Slot depth_descriptors;
   camera::D3D12DeviceDepth::Slot motion_descriptors;
+  GuideInputMotion input_motion;
   D3D12_RESOURCE_STATES depth_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
   uint64_t fence_value = 0;
 };
@@ -1529,6 +1584,7 @@ class Window {
         if (FAILED(result)) return finish(result, XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE);
       }
     }
+    if (UsesStreamlineOutput()) slot.input_motion.Retire(output_timing_->streamline->host);
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (trace_ingress) {
       ingress_ready_qpc = xefg_stage_timing::Qpc();
@@ -2383,6 +2439,10 @@ class Window {
           }
         }
         if (confirmed) {
+          if (can_pace && full_staged_group && UsesStreamlineOutput() && SUCCEEDED(current_.completion_result)
+              && slots_[current_slot_].streamline_inputs->frame.enabled) {
+            slots_[current_slot_].input_motion.Accept();
+          }
           expected_staged_outputs_ = final_sequence;
           if (known_final_base) {
             base.delivery = BaseDelivery::SDK;
@@ -2830,6 +2890,17 @@ class Window {
       input.state = D3D12_RESOURCE_STATE_COMMON;
       input.producer_fence = nullptr;
       input.producer_value = 0;
+    }
+    // Early guides can already describe a different turn. Compare the B
+    // snapshots on their writer queue, ordered before any slot reuse.
+    if (interpolation_eligible && UsesStreamlineOutput() && current_slot_ < slots_.size()
+        && current_.source_epoch == frame->source_epoch && current_.source_sequence + 1 == frame->source_sequence) {
+      const auto& prior = slots_[current_slot_];
+      const auto& color = prior.ingress_images.front();
+      if (prior.input_motion.Accepted()
+          && slot.input_motion.RecordColor(output_timing_->streamline->host, device_.Get(), commands, *frame, color.Get())) {
+        slot.inputs.emplace_back(color);
+      }
     }
     if (const auto result = commands->Close(); FAILED(result)) {
       slot.ingress_commands.Reset();

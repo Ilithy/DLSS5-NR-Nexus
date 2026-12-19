@@ -36,6 +36,7 @@ class VulkanMfg {
     const vulkan_backend::EstimateReceipt& guides;
     float frame_ms;
     bool edited;
+    bool base_accepted = false;
     bool generated = false;
   };
 
@@ -70,6 +71,16 @@ class VulkanMfg {
 
   VkSwapchainKHR Identity() const noexcept { return identity_; }
   bool UsesSharedColor() const noexcept { return shared_retired_ != nullptr; }
+  bool UsesVfg() const noexcept { return vfg_ != nullptr; }
+
+  struct VfgDelivery {
+    temporal_backend::standalone_vfg::Window::StreamlineStatus writer;
+    vulkan_backend::SdkPresentCounts counts;
+  };
+  std::optional<VfgDelivery> LastVfgDelivery() noexcept {
+    std::lock_guard lock(counters_);
+    return vfg_delivery_;
+  }
 
   // Optional operations such as waiting for a Vulkan presentation ID
   // require an ICD display queue, not a Streamline DXGI output.
@@ -92,7 +103,15 @@ class VulkanMfg {
   Startup Create(const VkSwapchainCreateInfoKHR& info, const temporal_backend::client::Module& module, HWND window) {
     using namespace temporal_backend;
     if (!window || !IsWindow(window) || !GetClientRect(window, &client_)) return Startup::UNSUPPORTED;
-    if (!module.create_frontend12) return Startup::MISSING_COMPONENTS;
+    const auto choice = dlss_mfg_startup.load(std::memory_order_acquire);
+    const bool vfg = choice.model == ui::independent_fg_panel::kDlssMfgVfgModel;
+    auto create_frontend = module.create_frontend12;
+    if (vfg) {
+      if (fg::xefg::HasExternalReceiver(window)) return Startup::EXTERNAL_PENDING;
+      create_frontend = reinterpret_cast<temporal_dxgi::CreateFrontendDx12Fn>(
+          GetProcAddress(module.image, temporal_dxgi::CREATE_NVIDIA_VFG_FRONTEND_DX12));
+    }
+    if (!create_frontend) return Startup::MISSING_COMPONENTS;
     window_ = window;
     extent_ = info.imageExtent;
     format_ = info.imageFormat;
@@ -190,52 +209,79 @@ class VulkanMfg {
               nullptr, IID_PPV_ARGS(&slot.commands))) || FAILED(slot.commands->Close())) return Startup::FAILED;
     }
     if (!CreateIdentity(info)) return Startup::UNSUPPORTED;
-    const auto choice = dlss_mfg_startup.load(std::memory_order_acquire);
-    const bool nvidia = choice.model == 0;
-    const auto library = nvidia ? module.assets / L"streamline" : module.assets / INDEPENDENT_XEFG_DX12_DLL;
-    if (!std::filesystem::exists(module.assets / L"streamline" / L"sl.interposer.dll")
-        || (!nvidia && (!std::filesystem::exists(library) || !std::filesystem::exists(module.assets / INDEPENDENT_XELL_DX12_DLL)))) {
-      return Startup::MISSING_COMPONENTS;
-    }
+    VfgStreamlineCreate streamline{.directory = module.assets / L"streamline"};
+    if (!std::filesystem::exists(streamline.directory / L"sl.interposer.dll")) return Startup::MISSING_COMPONENTS;
     temporal_dxgi::InternalCreationScope creation;
     ComPtr<IDXGIFactory4> factory;
     if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return Startup::FAILED;
     temporal_dxgi::CreateFrontendDx12 create{
         .window = {.queue = queue_.Get(), .factory = factory.Get(), .window = window_,
-            .description = &desc, .library_path = library.c_str(), .color_space = color_space},
-        .functions = nvidia ? kDlssMfgFunctions : kStandaloneXeFGWindowFunctions,
-        .callbacks = {.prepare = Prepare, .submitted = Submitted, .context = this}};
-    rate_output_ = std::make_shared<standalone_xefg::streamline::Session::OutputEvidence>();
-    create.window.observer_context = &rate_output_;
-    if (nvidia) {
-      create.functions.create = &CreateStandaloneDlssMfg<false, Resolve, true>;
-    } else {
-      create.functions.create = +[](const CreateWindowDx12* window, void** owner, IDXGISwapChain4** chain) noexcept {
-        const auto& evidence = *static_cast<decltype(rate_output_)*>(window->observer_context);
-        return CreateStandaloneXeFG(window, owner, chain, StandaloneXeFGHandoff::DX12, true,
-                                    nullptr, Resolve, false, true, evidence);
-      };
+            .description = &desc, .color_space = color_space},
+        .callbacks = {.prepare = Prepare, .context = this}};
+    if (!vfg) {
+      rate_output_ = std::make_shared<standalone_xefg::streamline::Session::OutputEvidence>();
+      create.window.observer_context = &rate_output_;
     }
+    std::filesystem::path library;
+    switch (choice.model) {
+      case 0:
+        library = std::move(streamline.directory);
+        create.functions = kDlssMfgFunctions;
+        create.functions.create = &CreateStandaloneDlssMfg<false, Resolve, true>;
+        // The DLSS-G reader seals its list on the export queue itself.
+        create.callbacks.submitted = Submitted<false>;
+        break;
+      case 1:
+        library = module.assets / INDEPENDENT_XEFG_DX12_DLL;
+        if (!std::filesystem::exists(library) || !std::filesystem::exists(module.assets / INDEPENDENT_XELL_DX12_DLL)) {
+          return Startup::MISSING_COMPONENTS;
+        }
+        create.functions = kStandaloneXeFGWindowFunctions;
+        create.callbacks.submitted = Submitted<true>;
+        create.functions.create = +[](const CreateWindowDx12* window, void** owner, IDXGISwapChain4** chain) noexcept {
+          const auto& evidence = *static_cast<decltype(rate_output_)*>(window->observer_context);
+          return CreateStandaloneXeFG(window, owner, chain, StandaloneXeFGHandoff::DX12, true,
+                                      nullptr, Resolve, false, true, evidence);
+        };
+        break;
+      case ui::independent_fg_panel::kDlssMfgVfgModel:
+        library = VfgSdkDirectory(module.assets);
+        create.functions = kStandaloneVfgWindowFunctions;
+        create.window.observer_context = &streamline;
+        break;
+      default: return Startup::UNSUPPORTED;
+    }
+    create.window.library_path = library.c_str();
     void* owner = nullptr;
-    const auto result = module.create_frontend12(&create, &owner, &frontend_);
+    const auto result = create_frontend(&create, &owner, &frontend_);
     if (result != WindowResult::READY || !frontend_) {
       if (result == WindowResult::EXTERNAL_PENDING) return Startup::EXTERNAL_PENDING;
       return result == WindowResult::INVALID_INPUT ? Startup::UNSUPPORTED : Startup::FAILED;
     }
+    vfg_ = streamline.writer;
     if (hdr && FAILED(frontend_->SetColorSpace1(color_space))) return Startup::UNSUPPORTED;
     return Startup::UNKNOWN;
   }
 
   bool Drain() noexcept {
     if (!queue_ || !retired_) return true;
+    // The transfer queue cannot retire the last asynchronous display group.
+    // Keep the final counters after replacement releases the borrowed writer.
+    const bool drained = !vfg_ || SUCCEEDED(vfg_->Drain());
+    if (vfg_ && drained) {
+      std::lock_guard lock(counters_);
+      ReadWriterCounts();
+    }
+    // A writer error does not retire the independent Vulkan export list.
     const auto final = ++sequence_;
     if (FAILED(queue_->Signal(retired_.Get(), final))) return false;
-    return SUCCEEDED(retired_->SetEventOnCompletion(final, nullptr));
+    return SUCCEEDED(retired_->SetEventOnCompletion(final, nullptr)) && drained;
   }
 
   void Retire() noexcept {
     if (!frontend_) return;
     Drain();
+    vfg_ = nullptr;
     frontend_.Reset();
     NexusStreamlineSession::EndDevice(interop_.dx12.Get());
   }
@@ -368,26 +414,34 @@ class VulkanMfg {
       slot.consumed = value;
       slot.acquired = false;
     }
-    // This synchronous frontend owns the sole model submission. Even a
-    // missing guide pair must deliver the actual post-effects base once.
+    // The frontend always takes the post-effects base. VFG queues it for
+    // a separate writer, so its intake return cannot count a physical flip.
     current_ = enable ? &frame : nullptr;
     const auto hr = frontend_->Present(sync_, 0);
     current_ = nullptr;
-    if (hr == S_OK) {
+    frame.base_accepted = hr == S_OK;
+    if (frame.base_accepted && !vfg_) {
       std::lock_guard lock(counters_);
       ++delivered_.base;
     }
+    return PresentResult(hr);
+  }
+
+  static VkResult PresentResult(HRESULT hr) noexcept {
     return SUCCEEDED(hr) ? VK_SUCCESS
         : hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET ? VK_ERROR_DEVICE_LOST : VK_ERROR_OUT_OF_DATE_KHR;
   }
 
   void Counts(vulkan_backend::SdkPresentCounts* counts) {
     std::lock_guard lock(counters_);
+    if (vfg_) ReadWriterCounts();
     *counts = delivered_;
-    if (rate_output_ != nullptr) counts->generated = rate_output_->Generated();
+    if (rate_output_ != nullptr) {
+      counts->generated = rate_output_->Generated();
+    }
   }
 
-  bool LiveRateEnabled() const noexcept { return rate_output_ != nullptr; }
+  bool LiveRateEnabled() const noexcept { return rate_output_ != nullptr || vfg_ != nullptr; }
   uint32_t SubmittedRate() const noexcept {
     return (rate_output_ != nullptr ? rate_output_->Multiplier() : 0u);
   }
@@ -562,20 +616,22 @@ class VulkanMfg {
     if (!self->current_) return false;
     const auto& input = *self->current_;
     const auto& source = input.source;
-    const auto& data = input.guides.dx12;
-    if (!input.guides.completion_value || !data.motion_ready || !data.depth_ready || !data.motion || !data.depth
-        || data.source_generation != source.source_epoch || data.source_sequence != source.source_sequence
-        || data.width != source.extent.width || data.height != source.extent.height
-        || source.media_identified || input.frame_ms <= 0.f) return false;
-    output->motion = data.motion;
-    output->depth = data.depth;
+    if (source.media_identified || !source.source_epoch || !source.source_sequence) return false;
+    if (!self->vfg_) {
+      const auto& data = input.guides.dx12;
+      if (!input.guides.completion_value || !data.motion_ready || !data.depth_ready || !data.motion || !data.depth
+          || data.source_generation != source.source_epoch || data.source_sequence != source.source_sequence
+          || data.width != source.extent.width || data.height != source.extent.height || input.frame_ms <= 0.f) return false;
+      output->motion = data.motion;
+      output->depth = data.depth;
+      output->motion_scale_x = static_cast<float>(data.width);
+      output->motion_scale_y = static_cast<float>(data.height);
+      output->inverted_depth = true;
+    }
     output->source_epoch = source.source_epoch;
     output->source_sequence = output->color_version = source.source_sequence;
     output->source_time_ns = source.observed_ns;
     output->frame_time_ms = input.frame_ms;
-    output->motion_scale_x = static_cast<float>(data.width);
-    output->motion_scale_y = static_cast<float>(data.height);
-    output->inverted_depth = true;
     output->minimum_luminance = source.minimum_luminance;
     output->maximum_luminance = source.maximum_luminance;
     output->nr_edited = input.edited;
@@ -601,15 +657,28 @@ class VulkanMfg {
     inputs->shared_depth_policy = RequestedTemporalDepthPolicy();
   }
 
+  template <bool SeparateReader>
   static void Submitted(const temporal_dxgi::Dx12SourceFrame*, const temporal_backend::WindowReceiptDx12* receipt,
       HRESULT result, void* instance) noexcept {
     auto& self = *static_cast<VulkanMfg*>(instance);
     if (!self.current_ || !receipt) return;
-    if (receipt->first_read_fence && receipt->first_read_value
-        && FAILED(self.queue_->Wait(receipt->first_read_fence, receipt->first_read_value))) return;
+    if constexpr (SeparateReader) {
+      if (receipt->first_read_fence && receipt->first_read_value
+          && FAILED(self.queue_->Wait(receipt->first_read_fence, receipt->first_read_value))) return;
+    }
     self.current_->generated = result == S_OK && receipt->generation_scheduled
         && receipt->source_epoch == self.current_->source.source_epoch
         && receipt->source_sequence == self.current_->source.source_sequence;
+  }
+
+  void ReadWriterCounts() noexcept {
+    temporal_backend::WindowStatusDx12 status;
+    auto& delivery = vfg_delivery_.emplace();
+    vfg_->Query(&status, &delivery.writer);
+    delivered_.base = status.base_callbacks;
+    delivered_.generated = status.generated_callbacks;
+    delivered_.native_result = PresentResult(status.last_present_result);
+    delivery.counts = delivered_;
   }
 
   Interop interop_;
@@ -617,6 +686,7 @@ class VulkanMfg {
   ComPtr<ID3D12CommandQueue> queue_;
   ComPtr<ID3D12Fence> retired_;
   ComPtr<IDXGISwapChain4> frontend_;
+  temporal_backend::standalone_vfg::AsyncWindow* vfg_ = nullptr;  // Borrowed from frontend_.
   std::unique_ptr<vulkan_backend::SharedFence> ready_;
   std::unique_ptr<vulkan_backend::SharedFence> shared_retired_;
   VkCommandPool pool_ = VK_NULL_HANDLE;
@@ -642,6 +712,7 @@ class VulkanMfg {
   HANDLE event_ = nullptr;
   std::mutex acquire_, counters_;
   vulkan_backend::SdkPresentCounts delivered_;
+  std::optional<VfgDelivery> vfg_delivery_;
   std::shared_ptr<temporal_backend::standalone_xefg::streamline::Session::OutputEvidence> rate_output_;
   uint64_t sequence_ = 0;
   UINT sync_ = 0;

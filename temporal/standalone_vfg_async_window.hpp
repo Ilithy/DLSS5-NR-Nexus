@@ -11,6 +11,7 @@
 
 #include "dynamic_fg_feedback.hpp"
 #include "reflex_input.hpp"
+#include "reflex_motion.hpp"
 #include "standalone_vfg_window.hpp"
 #include "streamline_game.hpp"
 
@@ -29,10 +30,11 @@ class AsyncWindow {
                      std::shared_ptr<standalone_xefg::streamline::Session> session = {});
   WindowResult Prepare(const WindowFrameDx12& frame, WindowReceiptDx12* receipt);
   HRESULT Present(UINT sync, UINT flags, WindowReceiptDx12* receipt) noexcept;
+  HRESULT Drain() noexcept;
   void Disable() noexcept;
   void BeginResize() noexcept;
   WindowResult EndResize(DXGI_COLOR_SPACE_TYPE space) noexcept;
-  void Query(WindowStatusDx12* status) const noexcept;
+  void Query(WindowStatusDx12* status, Window::StreamlineStatus* writer = nullptr) const noexcept;
 
  private:
   friend struct WindowPacingFixture;
@@ -48,6 +50,10 @@ class AsyncWindow {
     std::weak_ptr<const SourceTextures> readers;
     ComPtr<ID3D12Resource> base, gui;
   };
+  struct ColorReference {
+    ComPtr<ID3D12Resource> image;
+    uint64_t epoch = 0, sequence = 0;
+  };
   struct Slot {
     State state = State::FREE;
     WindowFrameDx12 frame;
@@ -60,6 +66,10 @@ class AsyncWindow {
     Clock::duration intake_wait{}, prior_source_wait{};
     uint64_t arrival_qpc = 0;
     Snapshot base, scene, gui, media;
+    ComPtr<ID3D12Resource> prior_color;
+    ReflexMotionSample input_motion;
+    uint64_t motion_pair = 0;
+    bool motion_accepted = false;
     ComPtr<IUnknown> clean_borrow;
     ComPtr<ID3D12Fence> clean_producer;
     uint64_t clean_producer_value = 0;
@@ -159,6 +169,7 @@ class AsyncWindow {
   HRESULT WaitForFence(ID3D12Fence* fence, uint64_t value) const noexcept;
   HRESULT Copy(Snapshot& destination, ID3D12Resource* source, D3D12_RESOURCE_STATES state, Slot& slot) noexcept;
   HRESULT Execute(Slot& slot) noexcept;
+  Slot* FreeSlot() noexcept;
   size_t Reclaim() noexcept;
   void DiscardStaged() noexcept;
   void UpdateSourceSurface(DXGI_COLOR_SPACE_TYPE space) noexcept;
@@ -182,12 +193,12 @@ class AsyncWindow {
   void PrepareQueuedModels() noexcept;
   void CancelModelPreparation() noexcept;
   void Consume() noexcept;
-  HRESULT Drain() noexcept;
 
   Window output_;
   sl_output::Session* session_ = nullptr;
   HWND input_window_ = nullptr;
   std::optional<WindowInput> input_;
+  ColorReference prior_color_;
 
   ComPtr<ID3D12Device> device_;
   ComPtr<ID3D12CommandQueue> producer_, physical_;
@@ -226,6 +237,7 @@ class AsyncWindow {
   std::unique_ptr<void, decltype(&CloseHandle)> source_changed_{nullptr, &CloseHandle};
   bool source_waiting_ = false;
   WindowStatusDx12 status_;
+  Window::StreamlineStatus writer_status_;
   std::thread model_thread_, thread_;
 };
 
@@ -357,6 +369,18 @@ inline HRESULT AsyncWindow::Execute(Slot& slot) noexcept {
   return result;
 }
 
+inline AsyncWindow::Slot* AsyncWindow::FreeSlot() noexcept {
+  // Prefer keeping the previous B for a color comparison. If it is the
+  // only free slot, take it immediately and skip that comparison.
+  Slot* fallback = nullptr;
+  for (auto& slot : slots_) {
+    if (slot.state != State::FREE) continue;
+    if (!prior_color_.image || slot.base.image.Get() != prior_color_.image.Get()) return &slot;
+    fallback = &slot;
+  }
+  return fallback;
+}
+
 inline size_t AsyncWindow::Reclaim() noexcept {
   const auto copied = copied_->GetCompletedValue();
   const auto read = displayed_reads_->GetCompletedValue();
@@ -402,6 +426,15 @@ inline size_t AsyncWindow::Reclaim() noexcept {
       slot.media.image.Reset();
       if (slot.clean_producer == nullptr) slot.scene.image.Reset();
     }
+    if (slot.motion_accepted && copied != UINT64_MAX && read != UINT64_MAX) {
+      if (const auto delta = slot.input_motion.Read()) {
+        session_->host.ObserveInputMotion(slot.frame.source_epoch, slot.motion_pair, slot.frame.source_sequence,
+                                          *delta, InputMotion::Metric::COLOR);
+      }
+    }
+    slot.motion_accepted = false;
+    slot.motion_pair = 0;
+    slot.prior_color.Reset();
     slot.textures.reset();
     slot.base.source.Reset();
     slot.scene.source.Reset();
@@ -508,8 +541,8 @@ inline WindowResult AsyncWindow::Prepare(const WindowFrameDx12& frame, WindowRec
     reuse_source_storage_ = frame.enabled;
     Reclaim();
     if (FAILED(transfer_error_) || FAILED(device_->GetDeviceRemovedReason())) return receipt->result;
-    const auto slot = std::ranges::find(slots_, State::FREE, &Slot::state);
-    if (slot == slots_.end()) {
+    auto* slot = FreeSlot();
+    if (!slot) {
       // The frontend retains the closed B across retries. An early GUI
       // capture can retire before a slot opens, so keep the full-color route.
       unstaged_.emplace(UnstagedBase{.frame = frame, .image = frame.complete_base,
@@ -522,7 +555,7 @@ inline WindowResult AsyncWindow::Prepare(const WindowFrameDx12& frame, WindowRec
       receipt->result = WindowResult::WARMING;
       return receipt->result;
     }
-    staged_ = &*slot;
+    staged_ = slot;
     staged_->state = State::STAGING;
   }
   auto& slot = *staged_;
@@ -611,8 +644,7 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
   if (staged_ == nullptr && unstaged_) SelectSourceRun(unstaged_->frame, output_.OutputSettings());
   while (staged_ == nullptr && unstaged_) {
     Reclaim();
-    const auto available = std::ranges::find(slots_, State::FREE, &Slot::state);
-    if (available != slots_.end()) {
+    if (auto* available = FreeSlot()) {
       available->state = State::STAGING;
       available->frame = unstaged_->frame;
       available->base.source = unstaged_->image;
@@ -622,7 +654,7 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
       available->intake_wait = {};
       available->arrival_qpc = unstaged_->arrival_qpc;
       available->base_closed = false;
-      staged_ = &*available;
+      staged_ = available;
       unstaged_.reset();
       break;
     }
@@ -641,6 +673,12 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
                    && slot.frame.source_epoch != 0 && slot.frame.source_sequence != 0
                        ? session_ : nullptr);
   if (!slot.base_closed) {
+    const auto motion = session ? session->host.InputMotionRequest(slot.frame.source_epoch, slot.frame.source_sequence)
+                                : InputMotion::Request{};
+    if (motion.pair && !slot.frame.discontinuity && prior_color_.epoch == slot.frame.source_epoch
+        && prior_color_.sequence + 1 == slot.frame.source_sequence) {
+      slot.prior_color = std::move(prior_color_.image);
+    }
     lock.unlock();
     if (session != nullptr) {
       session->BeginFrame(slot.frame.source_epoch, slot.frame.source_sequence, false);
@@ -653,6 +691,12 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
     if (SUCCEEDED(result)) result = slot.commands->Reset(slot.allocator.Get(), nullptr);
     if (SUCCEEDED(result)) {
       result = Copy(slot.base, slot.base.source.Get(), D3D12_RESOURCE_STATE_COMMON, slot);
+      // The previous snapshot was closed on this same queue. Take both
+      // samples before handing off B, with no additional submit or wait.
+      if (SUCCEEDED(result) && slot.prior_color
+          && slot.input_motion.RecordColor(device_.Get(), slot.commands.Get(), slot.prior_color.Get(), slot.base.image.Get())) {
+        slot.motion_pair = motion.pair;
+      }
       if (SUCCEEDED(result)) result = Execute(slot);
       else slot.commands->Close();
     }
@@ -662,6 +706,8 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
       return result;
     }
     slot.base_closed = true;
+    prior_color_ = motion.tracking ? ColorReference{slot.base.image, slot.frame.source_epoch, slot.frame.source_sequence}
+                                   : ColorReference{};
   }
   receipt->first_read_fence = copied_.Get();
   receipt->first_read_value = slot.copy_value;
@@ -823,7 +869,7 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
         source_wait_began = now;
         if (pace_input) {
           if (!input_) {
-            input_.emplace().Attach(input_window_, 0);
+            input_.emplace().Attach(input_window_, 0, WindowInput::Schedule::SOURCE_LIMITER);
           }
           input_->Advance(Stage::SLEEP, source.epoch, source.sequence + 1, true);
         }
@@ -1256,6 +1302,7 @@ inline void AsyncWindow::Consume() noexcept {
       // Discard the source attempt while the same window still owns the
       // physical chain. BeginResize and destruction release the output.
       output_.Disable(Window::ResetScope::SOURCE);
+      if (session_) output_.Query(&status_, &writer_status_);
       if (dynamic_status_.intent != 0) PublishDynamicStatus(output_.OutputSettings());
     }
     if (queued_ == nullptr) continue;
@@ -1314,8 +1361,11 @@ inline void AsyncWindow::Consume() noexcept {
     slot.state = State::RETIRING;
     presenting_ = nullptr;
     if (FAILED(sealed)) transfer_error_ = sealed;
-    output_.Query(&status_);
+    output_.Query(&status_, session_ ? &writer_status_ : nullptr);
     status_.last_present_result = result;
+    slot.motion_accepted = slot.motion_pair && result == S_OK && SUCCEEDED(sealed)
+        && status_.last_source_epoch == frame.source_epoch && status_.last_source_sequence == frame.source_sequence
+        && status_.generated_callbacks > generated_before;
     const auto settings = output_.OutputSettings();
 #if defined(NR_NEXUS_DEV_CONTROL)
     const auto prior_intent = dynamic_.intent;
@@ -1453,6 +1503,7 @@ inline void AsyncWindow::Consume() noexcept {
 inline void AsyncWindow::Disable() noexcept {
   std::scoped_lock lock(mutex_);
   DiscardStaged();
+  prior_color_ = {};
   reuse_source_storage_ = false;
   retained_storage_ = {};
   confirmed_mode_ = {};
@@ -1464,6 +1515,7 @@ inline HRESULT AsyncWindow::Drain() noexcept {
   std::unique_lock lock(mutex_);
   draining_.store(true, std::memory_order_release);
   DiscardStaged();
+  prior_color_ = {};
   CancelModelPreparation();
   wake_.wait(lock, [&] { return presenting_ == nullptr && queued_ == nullptr && !model_reset_requested_; });
   if (FAILED(transfer_error_) && SUCCEEDED(device_->GetDeviceRemovedReason())) {
@@ -1492,7 +1544,7 @@ inline void AsyncWindow::BeginResize() noexcept {
     reuse_source_storage_ = false;
     retained_storage_ = {};
     output_.BeginResize();
-    output_.Query(&status_);
+    output_.Query(&status_, session_ ? &writer_status_ : nullptr);
   } else {
     status_.sdk_return_code = static_cast<uint32_t>(result);
   }
@@ -1510,13 +1562,14 @@ inline WindowResult AsyncWindow::EndResize(DXGI_COLOR_SPACE_TYPE space) noexcept
     UpdateSourceSurface(space);
   }
   NotifySourceCadenceChange();
-  output_.Query(&status_);
+  output_.Query(&status_, session_ ? &writer_status_ : nullptr);
   return result;
 }
 
-inline void AsyncWindow::Query(WindowStatusDx12* status) const noexcept {
+inline void AsyncWindow::Query(WindowStatusDx12* status, Window::StreamlineStatus* writer) const noexcept {
   std::scoped_lock lock(mutex_);
   *status = status_;
+  if (writer) *writer = writer_status_;
   status->accepted_app_presents = intake_count_;
 }
 
@@ -1537,6 +1590,8 @@ inline AsyncWindow::~AsyncWindow() {
     for (auto& slot : slots_) {
       slot.allocator.Detach();
       slot.commands.Detach();
+      slot.prior_color.Detach();
+      if (slot.motion_pair) slot.input_motion.Abandon();
       for (auto* texture : {&slot.base, &slot.scene, &slot.gui, &slot.media}) {
         texture->source.Detach();
         texture->image.Detach();

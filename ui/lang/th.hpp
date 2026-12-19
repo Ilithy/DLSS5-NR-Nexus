@@ -149,7 +149,7 @@ inline constexpr Translation kTh[] = {
     {"Medium", "ปานกลาง"},
     {"High", "สูง"},
     {"NVIDIA VFG uses consecutive color frames. Restart the game after enabling it for the first time.", "NVIDIA VFG ใช้เฟรมสีที่ต่อเนื่องกัน โปรดเริ่มเกมใหม่หลังจากเปิดใช้งานครั้งแรก"},
-    {"The NVIDIA VFG model requires Nexus FG input and a compatible DirectX window.", "โมเดล NVIDIA VFG ต้องใช้ Nexus FG เป็นอินพุตและใช้หน้าต่าง DirectX ที่รองรับ"},
+    {"The NVIDIA VFG model requires Nexus FG input and a compatible DirectX or Vulkan window.", "โมเดล NVIDIA VFG ต้องใช้ Nexus FG เป็นอินพุตและใช้หน้าต่าง DirectX หรือ Vulkan ที่รองรับ"},
     {"NVIDIA VFG supports DirectX 12 with SDR, HDR10 or scRGB.", "NVIDIA VFG รองรับ DirectX 12 ในโหมด SDR, HDR10 หรือ scRGB"},
     {"Extract the full package with NVIDIA VFG and restart the game.", "แตกไฟล์แพ็กเกจฉบับเต็มที่มี NVIDIA VFG แล้วเริ่มเกมใหม่"},
     {"This device does not support NVIDIA VFG.", "อุปกรณ์นี้ไม่รองรับ NVIDIA VFG"},

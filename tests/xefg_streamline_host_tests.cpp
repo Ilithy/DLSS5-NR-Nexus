@@ -411,6 +411,18 @@ int Run(const std::filesystem::path& directory, bool visible, bool debug_layer, 
   receipt = {};
   check(source.Disable(), "Disable");
   chain.Reset();
+  source.DetachOutput();
+  {
+    // The device can retain NGX after the next presenter takes the HWND.
+    WindowInput next;
+    const auto ping = RegisterWindowMessageW(L"NRNexusTest.RetainedHost.Ping");
+    next.Attach(window.get(), ping);
+    next.Advance(WindowInput::Stage::SLEEP, 1, 1, true);
+    MSG message{};
+    valid &= host::Host::Owned() && ping && PostMessageW(window.get(), ping, 0, 0)
+          && PeekMessageW(&message, window.get(), ping, ping, PM_REMOVE)
+          && next.Advance(WindowInput::Stage::SUBMIT, 1, 1, true);
+  }
   check(source.Close(), "Host shutdown");
   valid &= source.BeginSubmit(1, 90) == S_FALSE;
 #if defined(XEFG_STREAMLINE_TEST_PROVIDER)

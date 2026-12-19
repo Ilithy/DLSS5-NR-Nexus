@@ -666,10 +666,14 @@ inline void* InstallNativeWsiEntry(const char* name, void* entry, bool* observed
 
 inline bool VulkanFgRequested() noexcept {
   const auto engine = independent_fg_startup_engine.load(std::memory_order_acquire);
-  if (UsesVfgGenerator(engine)) return false;
+  if (engine == kNvidiaVfgEngine) return false;
   return engine == kDlssMfgEngine
-      ? fg::input::route.Selected() == fg::input::Source::NEXUS && EffectiveIndependentFgEnabled()
+      ? fg::input::route.Selected() == fg::input::Source::NEXUS && IndependentFgEnabledForEngine(engine)
       : EstimatedIndependentFgEnabled();
+}
+
+inline bool VulkanFgGuidesRequested() noexcept {
+  return VulkanFgRequested() && !UsesVfgGenerator(independent_fg_startup_engine.load(std::memory_order_acquire));
 }
 
 inline int32_t VKAPI_CALL HookedLayerCreateDevice(
@@ -5080,7 +5084,7 @@ inline NVSDK_NGX_Result EvaluateBody(
     return result;
   }
   const bool nr_requested = enabled.load(std::memory_order_relaxed);
-  if (!nr_requested && !VulkanFgRequested()) {
+  if (!nr_requested && !VulkanFgGuidesRequested()) {
     nr_off_seen_ns.store(SteadyNowNs(), std::memory_order_relaxed);
     CountNrDecline(NrDeclineReason::kNrDisabledEvaluation);
     return result;

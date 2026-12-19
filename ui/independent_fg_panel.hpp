@@ -198,6 +198,29 @@ struct Runtime {
   bool UsesVfgStreamline() const {
     return owner == Owner::NEXUS_DLSS_MFG && !dlss_game_streamline && dlss && dlss->model == kDlssMfgVfgModel;
   }
+
+  bool ObserveVfg(const temporal_backend::VfgStatusDxgi& status, bool owns_output,
+                  const temporal_backend::VfgPacingDxgi* streamline) {
+    using temporal_backend::VfgAvailability;
+    vfg_failure.reset();
+    switch (status.availability) {
+      case VfgAvailability::MISSING_RUNTIME: vfg_failure = VfgFailure::MISSING_RUNTIME; break;
+      case VfgAvailability::UNSUPPORTED_DEVICE: vfg_failure = VfgFailure::UNSUPPORTED_DEVICE; break;
+      case VfgAvailability::UNSUPPORTED_COLOR: vfg_failure = VfgFailure::UNSUPPORTED_COLOR; break;
+      case VfgAvailability::MODEL_LOAD_FAILED: vfg_failure = VfgFailure::MODEL_LOAD_FAILED; break;
+      case VfgAvailability::EVALUATION_FAILED: vfg_failure = VfgFailure::EVALUATION_FAILED; break;
+      default: break;
+    }
+    const bool ready = owns_output && status.availability == VfgAvailability::READY;
+    vfg_loaded_model = (ready ? std::optional(status.model) : std::nullopt);
+    // Generated counts survive a later base-only flip. Check the writer's
+    // current group and generation before attributing the multiplier to SL.
+    generated_submitted = ready && status.generated_presents != 0 && status.multiplier > 1
+        && (!streamline || (streamline->generation == status.generation
+            && streamline->owner == temporal_backend::PacingOwner::STREAMLINE));
+    vfg_applied_multiplier = (generated_submitted ? std::optional(status.multiplier) : std::nullopt);
+    return ready;
+  }
 };
 
 struct Rate {

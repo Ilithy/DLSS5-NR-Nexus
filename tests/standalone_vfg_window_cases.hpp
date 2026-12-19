@@ -1776,7 +1776,8 @@ inline void Upload(d3d12_test::Gpu* gpu, ID3D12Resource* resource, const std::ve
 enum class FixtureCase { ORDINARY, MEDIA_CAPTION, MEDIA_EMPTY, MEDIA_FULL_COLOR, LATE_FIRST_PHASE, GENERATED_RETRY,
                          NONBLOCKING, DBL_BUSY, ORDERED_INPUT, QUEUED_INPUT, FINISHED_INPUT_PENDING,
                          LATE_FIRST_PHASE_PROJECTED_CLOCK, STREAMLINE_2X, STREAMLINE_3X, STREAMLINE_PARTIAL, STREAMLINE_RATE,
-                         STREAMLINE_PARTIAL_BUSY, STREAMLINE_DIRECT_2X, STREAMLINE_DIRECT_3X, STREAMLINE_RETIRE };
+                         STREAMLINE_PARTIAL_BUSY, STREAMLINE_DIRECT_2X, STREAMLINE_DIRECT_3X,
+                         STREAMLINE_RETIRE, STREAMLINE_RETIRE_PRIVATE };
 
 inline void SubmitBase(Case* test, IDXGISwapChain4* frontend, const std::vector<uint8_t>& pixels, UINT flags = 0,
                        HRESULT expected = S_OK) {
@@ -2191,7 +2192,7 @@ inline void RunPhaseLifecycle(d3d12_test::Gpu* gpu, HWND window, DXGI_FORMAT for
     worker_script.store(nullptr);
   };
   const std::unique_ptr<Case, decltype(cleanup)> scope(&test, cleanup);
-  if (scenario == FixtureCase::STREAMLINE_RETIRE) {
+  if (scenario == FixtureCase::STREAMLINE_RETIRE || scenario == FixtureCase::STREAMLINE_RETIRE_PRIVATE) {
     // Exercise the physical owner's final drain directly. A frontend also
     // begins a resize during teardown and would inject an earlier timeout.
     test.settings.multiplier = 2;
@@ -2206,6 +2207,7 @@ inline void RunPhaseLifecycle(d3d12_test::Gpu* gpu, HWND window, DXGI_FORMAT for
       vfg::Window::TryRetireStreamline(gpu->device.Get());
     };
     const std::unique_ptr<ID3D12Fence, decltype(unblock)> release_gate(gate.Get(), unblock);
+    auto* const graphics_context = (scenario == FixtureCase::STREAMLINE_RETIRE ? gpu->device.Get() : nullptr);
     const auto present_pair = [&](const std::shared_ptr<WorkerScript>& model, ID3D12Fence* held) {
       worker_script.store(model);
       model->continuous = true;
@@ -2217,7 +2219,7 @@ inline void RunPhaseLifecycle(d3d12_test::Gpu* gpu, HWND window, DXGI_FORMAT for
       {
         vfg::Window owner(+[]() noexcept { return active->settings; });
         Check(owner.Initialize(gpu->queue.Get(), test.physical.Get(), color_space, nullptr, &RunWorker,
-                               nullptr, nullptr, nullptr, gpu->device.Get(), session) == S_OK
+                               nullptr, nullptr, nullptr, graphics_context, session) == S_OK
                   && owner.AdoptStreamline() == session.get() && ready.wait_for(5s) == std::future_status::ready,
               "VFG Streamline adopts the new session on the exact graphics device");
         for (uint64_t sequence = 1; sequence <= 2; ++sequence) {
@@ -2257,7 +2259,8 @@ inline void RunPhaseLifecycle(d3d12_test::Gpu* gpu, HWND window, DXGI_FORMAT for
     Check(old->closes == 0, "VFG Streamline requires an identified device to retire a completed read");
     vfg::Window::TryRetireStreamline(gpu->device.Get());
     vfg::Window::TryRetireStreamline(gpu->device.Get());
-    Check(old->closes == 1, "VFG Streamline reclaims the completed session exactly once");
+    Check(old->closes == 1, graphics_context ? "VFG Streamline reclaims the completed session exactly once"
+                                            : "VFG Streamline retires a private queue device without a graphics context");
     const std::weak_ptr<StreamlineSession> retired = old;
     old.reset();
     Check(retired.expired(), "VFG Streamline releases the retired session before same-device recreation");
@@ -2520,9 +2523,23 @@ inline void RunPhaseLifecycle(d3d12_test::Gpu* gpu, HWND window, DXGI_FORMAT for
         test.settings.multiplier = requested;
         submit(BASE_2, GUI_2, S_OK);
         Check(session.phases.empty(), "VFG Streamline seeds a fresh history after a rate change");
+        backend::WindowStatusDx12 seeded;
+        test.window_owner->Query(&seeded);
         submit(BASE_0, GUI_0, S_OK);
         backend::dlss_mfg::LiveRateStatus actual;
         UINT bytes = sizeof(actual);
+        backend::WindowStatusDx12 counts;
+        vfg::Window::StreamlineStatus group;
+        test.window_owner->Query(&counts, &group);
+        // DXGI status starts a new generation at each seed. The driver's
+        // callback counts span the entire window, including older rates.
+        const auto generated = session.refuse_rate ? 0u : submitted - 1;
+        Check(group.rate == expected && group.model == Status(frontend.Get())
+                  && counts.generated_callbacks == seeded.generated_callbacks + generated
+                  && group.model.generated_presents == generated
+                  && group.pacing.generation == group.model.generation
+                  && group.pacing.owner == (session.refuse_rate ? backend::PacingOwner::UNCONFIRMED : backend::PacingOwner::STREAMLINE),
+              "VFG exposes one completed Streamline group to the Vulkan observer");
         Check(session.phases.size() == submitted - 1 && session.phases[0] == frame_pixels(WIDTH, GENERATED_COLORS[0], &GUI_2)
                   && frontend->GetPrivateData(backend::dlss_mfg::LIVE_RATE_DXGI, &bytes, &actual) == S_OK
                   && bytes == sizeof(actual) && actual == expected && Status(frontend.Get()).multiplier == expected.delivered,
@@ -3095,6 +3112,7 @@ inline void Run(d3d12_test::Gpu* gpu, HWND window) {
   RunPhaseLifecycle(gpu, window, FORMAT, SDR_SPACE, FixtureCase::STREAMLINE_DIRECT_2X);
   RunPhaseLifecycle(gpu, window, HDR10_FORMAT, HDR10_SPACE, FixtureCase::STREAMLINE_DIRECT_3X);
   RunPhaseLifecycle(gpu, window, FORMAT, SDR_SPACE, FixtureCase::STREAMLINE_RETIRE);
+  RunPhaseLifecycle(gpu, window, FORMAT, SDR_SPACE, FixtureCase::STREAMLINE_RETIRE_PRIVATE);
   RunPhaseLifecycle(gpu, window, FORMAT, SDR_SPACE, FixtureCase::STREAMLINE_PARTIAL);
   RunPhaseLifecycle(gpu, window, FORMAT, SDR_SPACE, FixtureCase::STREAMLINE_PARTIAL_BUSY);
   RunPhaseLifecycle(gpu, window, FORMAT, SDR_SPACE, FixtureCase::STREAMLINE_RATE);

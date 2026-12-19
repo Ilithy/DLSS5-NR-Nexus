@@ -183,9 +183,12 @@ function Resume-CoreParityFinalization {
     $caseDirs = @{}
     $seen = @{}
     foreach ($case in $independentCases.Keys) {
-        $completed = @($prior.independent | Where-Object name -CEQ $case)
+        # The DEV decision has the same name as the ordinary checkpoint.
+        $completed = @($prior.independent | Where-Object {
+            $_.name -ceq $case -and $_.executableSha256 -ceq $builds['fg-native'].Off.executableSha256
+        })
         $fresh = $ReusableIndependentCases[$case]
-        if ($completed.Count -ne 1 -or $completed[0].executableSha256 -cne $builds['fg-native'].Off.executableSha256) {
+        if ($completed.Count -ne 1) {
             throw "Finalization needs the verified independent checkpoint: $case."
         }
         if ($fresh -and $fresh.executableSha256 -cne $completed[0].executableSha256) { throw "Independent EXE differs: $case." }
@@ -334,7 +337,9 @@ try {
         $summary['adaptiveInlineReceipt'] = Get-CoreCaseReceipt 'adaptive-inline' (Join-Path $fg 'adaptive-inline.stdout.log') '^PASS case=adaptive-inline evidence=WARP\+MOCK dev=0$'
         $summary['adaptiveFgServiceReceipt'] = Get-CoreCaseReceipt 'adaptive-fg-service' (Join-Path $fg 'adaptive-fg-service.stdout.log') '^PASS adaptive single/dual-color two-Pass Service evidence=WARP\+MOCK frames=[0-9]+ source_successes=[0-9]+ model_calls=[0-9]+ preparation_calls=[0-9]+ preparation_failures=[0-9]+$'
         $summary.independent = @(foreach ($case in $independentCases.Keys) {
-            $priorCase = @($finalization.prior.independent | Where-Object name -CEQ $case)
+            $priorCase = @($finalization.prior.independent | Where-Object {
+                $_.name -ceq $case -and $_.executableSha256 -ceq $finalization.builds['fg-native'].Off.executableSha256
+            })
             if ($priorCase.Count -ne 1 -or $priorCase[0].receipt -cne $finalization.independent[$case]) { throw "Core case checkpoint differs: $case." }
             $priorCase[0].logs = $finalization.caseDirectories[$case]
             $priorCase[0].reused = $true

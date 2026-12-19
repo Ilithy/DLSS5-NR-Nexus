@@ -1009,6 +1009,35 @@
       ]
     },
     {
+      "id": "temporal-reflex-window-input",
+      "state": "ready",
+      "intent": ["NRIndependentFGBackend", "NRDLSSMFGModel", "NRIndependentXeFGStreamline", "NRIndependentVFGPreferDriverPacing", "NRIndependentFGOutputFps"],
+      "commands": [],
+      "producer": "Nexus observes completed Streamline Sleep intervals or the independent VFG producer's active frame budget, source submission and removed messages on the game window thread.",
+      "consumer": "The game can poll input during an overlapping producer wait. Only the Streamline route consumes a registered PCL ping, once on the source timeline, using the same token as the tags and proxy Present.",
+      "success": "The registered ping requires removal from the thread queue. Real input phase, display timing and latency gains are measured separately in game.",
+      "refusal": "Game Reflex keeps input scheduling. Game PCL keeps its pings. Peeking a message, a stale source epoch and a detached window do not supply a ping.",
+      "fallback": "Window observation is optional. A missing message or an unavailable window hook leaves the existing producer Sleep and frame-generation path intact.",
+      "sources": [
+        ["temporal/xefg_streamline_host.hpp", "input_.Attach(window, ping_message_);"],
+        ["temporal/xefg_streamline_host.hpp", "marker_(sl::PCLMarker::ePCLatencyPing, token)"],
+        ["temporal/xefg_streamline_host.hpp", "input_.OnWake(interval->epoch, interval->sequence,"],
+        ["temporal/standalone_vfg_async_window.hpp", "input_->OnWake(source.epoch, source.sequence + 1, 0, source_wait_began,"],
+        ["temporal/xefg_streamline_host.hpp", "used->rejected_color = frame.color_version;"],
+        ["temporal/reflex_input.hpp", "SetWindowsHookExW(WH_GETMESSAGE, OnMessage,"],
+        ["temporal/reflex_input.hpp", "code == HC_ACTION && action == PM_REMOVE"],
+        ["temporal/reflex_input.hpp", "wake_.wait_until(lock, due,"]
+      ],
+      "cases": [
+        {
+          "suite": "standalone-xefg", "name": "test", "log": "test", "existingTrace": true,
+          "receipt": "^PASS Reflex window ping consumption and retirement evidence=CPU$",
+          "scenarios": ["ping-consumption-and-retirement"],
+          "expect": { "ping-consumption-and-retirement": "^PASS Reflex window ping consumption and retirement evidence=CPU$" }
+        }
+      ]
+    },
+    {
       "id": "temporal-xefg-streamline",
       "state": "ready",
       "intent": ["NRIndependentXeFGStreamline"],

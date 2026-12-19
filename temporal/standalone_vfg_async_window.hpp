@@ -10,7 +10,9 @@
 #include <ratio>
 
 #include "dynamic_fg_feedback.hpp"
+#include "reflex_input.hpp"
 #include "standalone_vfg_window.hpp"
+#include "streamline_game.hpp"
 
 namespace renodx::addons::dlss5::temporal_backend::standalone_vfg {
 
@@ -184,6 +186,8 @@ class AsyncWindow {
 
   Window output_;
   sl_output::Session* session_ = nullptr;
+  HWND input_window_ = nullptr;
+  std::optional<WindowInput> input_;
 
   ComPtr<ID3D12Device> device_;
   ComPtr<ID3D12CommandQueue> producer_, physical_;
@@ -276,6 +280,14 @@ inline HRESULT AsyncWindow::Initialize(ID3D12CommandQueue* producer, ID3D12Comma
     return E_FAIL;
   }
   session_ = output_.AdoptStreamline();
+  // A Streamline session owns its own input clock. Leave the game's native
+  // Reflex route alone even when Nexus supplies the VFG color.
+  if (session_ == nullptr && !sl_game::Lookup(sl_game::REFLEX)) {
+    HWND window = nullptr;
+    if (SUCCEEDED(chain_->GetHwnd(&window))) {
+      input_window_ = window;
+    }
+  }
   if (output_.HasCopyPackQueue()) {
     // Missing optional private data leaves the frontend on its snapshot path.
     chain_->SetPrivateData(NVIDIA_VFG_DX11_CLEAN_BORROW, sizeof(NVIDIA_VFG_DX11_CLEAN_BORROW_VERSION),
@@ -785,6 +797,17 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
     if (source.sequence != UINT64_MAX) session->BeginFrame(source.epoch, source.sequence + 1);
     return S_OK;
   }
+  // B is already accepted. Observe only the producer's existing source
+  // budget, never the physical worker or a nonblocking admission retry.
+  using Stage = WindowInput::Stage;
+  const bool pace_input = input_window_ && source_budgeted && limit_source && !nonblocking && source.sequence != UINT64_MAX;
+  if (input_) {
+    if (pace_input) {
+      input_->Advance(Stage::SUBMIT, source.epoch, source.sequence, false);
+    } else {
+      input_->Cancel();
+    }
+  }
   Clock::time_point source_wait_began;
   if (!nonblocking && limit_source && deadline != Clock::time_point{}) {
     // The B is already owned by the backend. Time since the previous return
@@ -796,7 +819,15 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
            && SameSourceBudget(settings, output_.OutputSettings(), run.multiplier != 0)) {
       const auto now = Clock::now();
       if (now >= deadline) break;
-      if (source_wait_began == Clock::time_point{}) source_wait_began = now;
+      if (source_wait_began == Clock::time_point{}) {
+        source_wait_began = now;
+        if (pace_input) {
+          if (!input_) {
+            input_.emplace().Attach(input_window_, 0);
+          }
+          input_->Advance(Stage::SLEEP, source.epoch, source.sequence + 1, true);
+        }
+      }
       // Settings are read from atomics and have no event of their own.
       const auto recheck = std::min(deadline, now + std::chrono::milliseconds(16));
       const auto ticks = std::chrono::ceil<std::chrono::duration<int64_t, std::ratio<1, 10000000>>>(recheck - now);
@@ -828,6 +859,14 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
     // outstanding GPU work may still overlap it.
     prior_source_wait_ = slot.intake_wait;
     if (source_wait_began != Clock::time_point{}) prior_source_wait_ += Clock::now() - source_wait_began;
+  }
+  if (pace_input && input_) {
+    if (source_wait_began != Clock::time_point{} && slot.source_budget.Active(admission)) {
+      // A source budget has no SL token and produces no PCL markers.
+      input_->OnWake(source.epoch, source.sequence + 1, 0, source_wait_began, Clock::now());
+    } else {
+      input_->Cancel();
+    }
   }
   return S_OK;
 }
@@ -1187,6 +1226,9 @@ inline void AsyncWindow::PublishDynamicStatus(const Settings& settings) noexcept
 }
 
 inline void AsyncWindow::CancelModelPreparation() noexcept {
+  if (input_) {
+    input_->Cancel();
+  }
   model_reset_requested_ = true;
   source_attempt_.reset();
   previous_run_ = {};
@@ -1479,6 +1521,9 @@ inline void AsyncWindow::Query(WindowStatusDx12* status) const noexcept {
 }
 
 inline AsyncWindow::~AsyncWindow() {
+  if (input_) {
+    input_->Detach();
+  }
   if (!thread_.joinable()) return;
   const auto result = Drain();
   {

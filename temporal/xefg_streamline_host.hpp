@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "../version.h"
+#include "reflex_input.hpp"
 #include "standalone_camera_geometry.hpp"
 #include "standalone_xefg_virtual_camera.hpp"
 #include "streamline_game.hpp"
@@ -243,6 +244,17 @@ class Host {
       minimum_size_ = state.minWidthOrHeight;
       if (!Check("slReflexSetOptions", SetReflex(true))) return fail(DXGI_ERROR_UNSUPPORTED);
 
+      // PCL alone supplies statistics, not a second low-latency wait.
+      // Leave its messages to the game without disabling input scheduling.
+      ping_message_ = 0;
+      if (!game_reflex_ && !game->images[sl_game::PCL]) {
+        PFun_slPCLGetState* pcl_state = nullptr;
+        sl::PCLState status{};
+        if (feature(sl::kFeaturePCL, &pcl_state, "slPCLGetState") && pcl_state(status) == sl::Result::eOk) {
+          ping_message_ = status.statsWindowMessage;
+        }
+      }
+
       const auto hr = CreateOutput(factory, queue, window, description, fullscreen, restrict_output, output);
       return FAILED(hr) ? fail(hr) : hr;
     } catch (...) {
@@ -283,6 +295,7 @@ class Host {
   // An SL instance belongs to a device, not to a resolution. Drop the old
   // output references while keeping its token counter and loaded plugins.
   void DetachOutput() noexcept {
+    input_.Detach();
     factory_.Reset();
     presented_epoch_ = presented_sequence_ = previous_sequence_ = 0;
   }
@@ -295,8 +308,8 @@ class Host {
     return CreateOutput(factory, queue, window, description, fullscreen, restrict_output, output);
   }
 
-  // Called at the end of the previous source Present, before the game can
-  // sample the next input. Never hold the writer's queue lock across Sleep.
+  // Pre-open at the previous source Present. On a split engine this only
+  // bounds the render thread. Never hold the writer's queue lock across Sleep.
   HRESULT BeginFrame(uint64_t epoch, uint64_t sequence, bool before_input = true) noexcept {
     if (epoch == 0 || sequence == 0) return E_INVALIDARG;
     std::shared_lock lifetime(lifetime_, std::try_to_lock);
@@ -667,6 +680,7 @@ class Host {
   HRESULT Close() noexcept {
     std::unique_lock lifetime(lifetime_);
     if (!reserved_) return S_OK;
+    input_.Detach();
     auto hr = ReleasePacing();
     if (game_reflex_) sl_game::output_reflex.store(false, std::memory_order_release);
     factory_.Reset();
@@ -712,6 +726,9 @@ class Host {
     stage_ = "CreateSwapChainForHwnd";
     const auto hr = factory_->CreateSwapChainForHwnd(queue, window, description, fullscreen, restrict_output, output);
     if (FAILED(hr) || *output == nullptr) return FAILED(hr) ? hr : E_UNEXPECTED;
+    if (!game_reflex_) {
+      input_.Attach(window, ping_message_);
+    }
     stage_ = "ready";
     return S_OK;
   }
@@ -747,6 +764,7 @@ class Host {
 
   // Called with exclusive lifetime ownership, including during shutdown.
   HRESULT ReleasePacing() noexcept {
+    input_.Cancel();
     if (FAILED(DisableInterpolation())) return E_FAIL;
     // An explicit writer handoff (or shutdown) ends the suspension. The
     // last Present has submitted its work and no new interval can start.
@@ -798,8 +816,12 @@ class Host {
     return sl::Result::eOk;
   }
 
-  sl::Result StartInterval(Interval* interval) const noexcept {
+  sl::Result StartInterval(Interval* interval) noexcept {
     if (interval->simulation_start.has_value()) return *interval->simulation_start;
+    if (!game_reflex_) {
+      input_.Advance(WindowInput::Stage::SLEEP, interval->epoch, interval->sequence, interval->before_input);
+    }
+    const auto before = WindowInput::Clock::now();
 #if defined(NR_NEXUS_DEV_CONTROL)
     interval->sleep_begin_qpc = static_cast<int64_t>(xefg_stage_timing::Qpc());
 #endif
@@ -808,16 +830,32 @@ class Host {
     interval->sleep_end_qpc = static_cast<int64_t>(xefg_stage_timing::Qpc());
 #endif
     if (result != sl::Result::eOk) return result;
+    const auto after = WindowInput::Clock::now();
     interval->simulation_start = marker_(sl::PCLMarker::eSimulationStart, *interval->token);
+    if (interval->before_input && !game_reflex_ && interval->simulation_start == sl::Result::eOk) {
+      input_.OnWake(interval->epoch, interval->sequence, static_cast<uint32_t>(*interval->token), before, after);
+    }
     return *interval->simulation_start;
   }
 
   // Cache failures as well as success. A source retry or the late Present
   // fallback must not send SimulationEnd twice if RenderSubmitStart failed.
-  HRESULT StartSubmit(Interval* interval) const noexcept {
+  HRESULT StartSubmit(Interval* interval) noexcept {
     if (interval->submit_result != sl::Result::eOk) return E_FAIL;
     if (interval->simulation_ended) return S_FALSE;
     const auto& token = *interval->token;
+    if (!game_reflex_ && input_.Advance(WindowInput::Stage::SUBMIT, interval->epoch, interval->sequence, interval->before_input)) {
+      // A missing statistic cannot invalidate the submitted color.
+      [[maybe_unused]] const auto result = marker_(sl::PCLMarker::ePCLatencyPing, token);
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (xefg_stage_timing::Enabled()) {
+        TraceLoggingWrite(xefg_stage_timing::Provider(), "StreamlineLatencyPing", TraceLoggingLevel(5),
+            TraceLoggingUInt64(interval->epoch, "Epoch"), TraceLoggingUInt64(interval->sequence, "Sequence"),
+            TraceLoggingUInt32(static_cast<uint32_t>(token), "Token"),
+            TraceLoggingUInt32(static_cast<uint32_t>(result), "Result"));
+      }
+#endif
+    }
     interval->submit_result = marker_(sl::PCLMarker::eSimulationEnd, token);
     if (interval->submit_result != sl::Result::eOk) return E_FAIL;
     interval->simulation_ended = true;
@@ -843,6 +881,8 @@ class Host {
   static inline std::atomic_bool owned_{false};
   static inline std::atomic_bool game_interposer_{false};
   bool game_reflex_ = false, boost_ = false;
+  WindowInput input_;
+  UINT ping_message_ = 0;
   uint32_t limit_us_ = 0;
   static inline std::atomic<ID3D12Device*> ngx_device_{nullptr};
   HMODULE module_ = nullptr;

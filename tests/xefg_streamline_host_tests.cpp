@@ -312,7 +312,9 @@ int Run(const std::filesystem::path& directory, bool visible, bool debug_layer, 
     }
     // The replacement reserves a fresh token in Present, before the next source starts.
     const bool start_after_present = i == 1 || passthrough || replace;
-    if (!start_after_present && i < 90) advance.release();
+    if (!start_after_present && i < 90) {
+      advance.release();
+    }
     if (i == 64) {
       // A different base-only owner can present directly while the Host is
       // disabled. Its count must not become part of the next Provider batch.
@@ -333,7 +335,9 @@ int Run(const std::filesystem::path& directory, bool visible, bool debug_layer, 
     QueryPerformanceCounter(&after_present);
     valid &= receipt.present_begin_qpc >= before_present.QuadPart && receipt.present_begin_qpc > 0
         && receipt.present_end_qpc >= receipt.present_begin_qpc && receipt.present_end_qpc <= after_present.QuadPart;
-    if (start_after_present) advance.release();
+    if (start_after_present) {
+      advance.release();
+    }
 #if defined(XEFG_STREAMLINE_TEST_PROVIDER)
     const auto start = std::chrono::steady_clock::now();
     const auto dispatch = (frame.enabled ? provider.End(receipt.state_valid ? receipt.presented : 0) : host::ProviderReceipt{});

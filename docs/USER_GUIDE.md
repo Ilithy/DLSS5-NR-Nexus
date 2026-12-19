@@ -158,6 +158,10 @@ VFG uses only two consecutive color frames. You can leave optical flow and depth
 
 If the driver caps total output at 116 FPS and you reach that cap at a full 3×, the game renders about 39 FPS (116 ÷ 3). If controls feel sluggish, try 2× in the same scene and compare responsiveness.
 
+**Input latency (experimental, development builds).** With **Nexus FG** and the bundled Streamline output, Nexus can use Reflex even in games without a built-in Reflex option. When a game polls Windows input on a separate thread, Nexus can automatically move that poll later while rendering is already waiting. Standalone NVIDIA VFG can also use its existing frame pacing wait for this adjustment. Games with their own active Streamline Reflex integration keep their existing input path. Avoid enabling a second Reflex injector or stacking FPS limits.
+
+In compatible games, the NVIDIA **Alt+R** overlay and FrameView can show PC latency. This is a software estimate. Different games can sample input at different times, and generated frames can reach the screen before the corresponding game frame. A missing reading or 0 ms means the tool has no usable sample. Compare camera response in the same scene at the same base and output frame rates.
+
 **Use a game's built-in frame generation with another engine (DX12).** **FG input** tells Nexus where to get motion and depth. **FG engine** chooses which engine creates the extra frames. Existing profiles use **Nexus FG**: leave the game's own frame generation off for this mode.
 
 1. For native input, turn on the game's frame generation. In Nexus, choose **Intel XeSS-FG** or **NVIDIA DLSS MFG** (DLSS-G or XeSS-FG model) as the engine and select the matching input: **DLSS-G** (Streamline 2), **FSR FG** (FidelityFX API), **FSR 3.0 FG** (older SDK) or **XeSS-FG**. The list depends on the detected interface and selected engine.
@@ -942,6 +946,10 @@ Nexus 适配了 DX11 下特定的 FSR 3.1.2 和 3.1.4 SDK 接口。Vulkan 下的
 VFG 只用相邻两张颜色帧生成插帧，无需开启光流或深度估算。Nexus 使用自带的 Streamline 排帧，并为运动矢量和深度分别标记一张固定的 1×1 占位纹理。**NVIDIA VFG 模型**控制画质，此设置与[独立 NVIDIA VFG 引擎](#zh-nvidia-vfg)共用。需要动态倍率、scRGB HDR、Nexus 排帧或 NVIDIA 驱动排帧时，选择独立引擎。
 
 例如，驱动将总输出限制在 116 FPS，完整 3× 补帧达到这个上限时，游戏基础帧率约为 39 FPS（116 ÷ 3）。如果操作感觉迟缓，可在同一场景降到 2×，对比操作响应。
+
+**输入延迟（实验性，开发版本）。** 选择 **Nexus FG** 并使用内置 Streamline 输出时，即使游戏没有自带的 Reflex 选项，Nexus 也可以使用 Reflex。若游戏在独立线程上读取 Windows 输入，Nexus 可利用渲染本来就要等待的时间，自动让游戏稍晚采样。独立 NVIDIA VFG 也可利用排帧时已有的等待进行这项调整。游戏自行使用 Streamline Reflex 时沿用原有输入链路。请避免同时开启其他 Reflex 注入工具或叠加多处限帧。
+
+在兼容游戏中，可通过 NVIDIA **Alt+R** 叠层或 FrameView 查看 PC 延迟。这是软件估计值。不同游戏的输入采样时机各异，插帧也可能早于对应的游戏帧显示。读数缺失或显示 0 毫秒时，工具没有可用样本。比较转镜响应时，请保持场景、基础帧率和输出帧率相同。
 
 **给游戏自带的补帧换引擎（DX12）。** **补帧输入**决定从哪里取运动矢量和深度，**补帧引擎**决定由谁生成插帧。旧配置默认使用 **Nexus FG**，这种模式请关闭游戏内补帧。
 

@@ -40,6 +40,80 @@ int main(int argc, char** argv) {
   if (failures == compatibility_begin) {
     std::cout << "PASS standalone XeFG locked image fingerprints evidence=CPU\n";
   }
+  using renodx::addons::dlss5::temporal_backend::InputProgress;
+  using renodx::addons::dlss5::temporal_backend::WindowInput;
+  const auto input_begin = failures;
+  {
+    using Lead = InputProgress::Lead;
+    InputProgress serial{.started = 4, .completed = 4, .submitted = 4};
+    serial.Measure(4);
+    check(serial.lead == Lead::SERIAL, "a stalled producer does not repeat the trial on every poll");
+    serial.ObservePing();
+    check(serial.Submit(5), "a serialized producer keeps PCL statistics");
+    using namespace std::chrono_literals;
+    check(!serial.Restart(5, 53ms, 55ms, 25ms) && !serial.Restart(6, 4ms, 25ms, 55ms)
+              && !serial.Restart(7, 5ms, 25ms, 25ms) && serial.lead == Lead::SERIAL,
+          "the trial's own delay and a steady serialized interval cannot trigger a new trial");
+    check(serial.Restart(8, 130ms, 132ms, 25ms) && serial.lead == Lead::UNKNOWN,
+          "a loading stall invalidates a menu's observation before another poll");
+    InputProgress split{.started = 5, .completed = 4, .submitted = 4};
+    split.Measure(4);
+    check(split.lead == Lead::OVERLAP, "a long Sleep proves overlap without repeating a full trial or assuming a queued source");
+    split.completed = 5;
+    split.Measure(4);
+    split.ObservePing();
+    check(split.lead == Lead::CURRENT && !split.Submit(4) && !split.Submit(5) && split.Submit(6),
+          "an old or already started split frame cannot take a newly arrived ping");
+    InputProgress queued{.started = 5, .completed = 5, .submitted = 5};
+    queued.Measure(4);
+    queued.ObservePing();
+    check(queued.lead == Lead::NEXT && !queued.Submit(6) && queued.Submit(7) && !queued.Submit(8),
+          "independent submission shifts the target by one even between submit and the next Sleep");
+    queued.completed = 9;
+    queued.ObservePing();
+    check(!queued.Submit(9) && !queued.Submit(10) && queued.Submit(11),
+          "a ping between wake and submit skips both the started and queued split frames");
+    check(queued.Restart(12, 4ms, 25ms, 80ms) && queued.lead == Lead::UNKNOWN,
+          "a faster clock after loading can establish its own queue depth");
+  }
+  {
+    using Stage = WindowInput::Stage;
+    const auto window = CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 1, 1, HWND_MESSAGE, nullptr, nullptr, nullptr);
+    const auto ping = RegisterWindowMessageW(L"NRNexusTest.WindowInput.Ping");
+    check(window && ping, "a private thread queue and registered test message are available");
+    if (window && ping) {
+      WindowInput input;
+      input.Attach(window, ping);
+      check(!input.Advance(Stage::SLEEP, 4, 1, true), "starting a frame cannot synthesize an input");
+      MSG message{};
+      check(PostMessageW(window, ping, 0, 0) && PeekMessageW(&message, window, ping, ping, PM_NOREMOVE)
+                && !input.Advance(Stage::SUBMIT, 4, 1, true), "peeking a ping does not consume it");
+      check(PeekMessageW(&message, window, ping, ping, PM_REMOVE)
+                && !input.Advance(Stage::SLEEP, 4, 2, true)
+                && input.Advance(Stage::SUBMIT, 4, 2, true)
+                && !input.Advance(Stage::SUBMIT, 4, 2, true), "the first consuming source takes the ping once");
+      check(PostMessageW(window, ping, 0, 0) && PeekMessageW(&message, window, ping, ping, PM_REMOVE)
+                && !input.Advance(Stage::SLEEP, 5, 1, true)
+                && !input.Advance(Stage::SUBMIT, 5, 1, true), "an old ping cannot cross a source epoch");
+      check(PostMessageW(window, ping, 0, 0) && PeekMessageW(&message, window, ping, ping, PM_REMOVE),
+            "a second active epoch can see the registered message");
+      check(!input.Advance(Stage::SUBMIT, 4, 3, true) && input.Advance(Stage::SUBMIT, 5, 2, true),
+            "a previous epoch's late submission cannot replace the live producer or clear its ping");
+      check(PostMessageW(window, ping, 0, 0) && PeekMessageW(&message, window, ping, ping, PM_REMOVE),
+            "an active source can receive a ping before suspension");
+      input.Cancel();
+      check(!input.Advance(Stage::SUBMIT, 5, 2, false), "suspension discards pending input");
+      input.Detach();
+      check(PostMessageW(window, ping, 0, 0) && PeekMessageW(&message, window, ping, ping, PM_REMOVE)
+                && !input.Advance(Stage::SUBMIT, 5, 3, false), "a detached writer cannot claim input");
+    }
+    if (window) {
+      DestroyWindow(window);
+    }
+  }
+  if (failures == input_begin) {
+    std::cout << "PASS Reflex window ping consumption and retirement evidence=CPU\n";
+  }
   using OutputEvidence = renodx::addons::dlss5::temporal_backend::standalone_xefg::streamline::Session::OutputEvidence;
   const auto evidence_begin = failures;
   OutputEvidence window, replacement;

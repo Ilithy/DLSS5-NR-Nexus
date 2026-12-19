@@ -14,13 +14,7 @@ $releaseTestArchive = Join-Path $releaseTestDirectory ($releaseTestVersion.Archi
 $releaseTestHash = (Get-FileHash -LiteralPath $releaseTestArchive).Hash.ToLowerInvariant()
 $releaseTestChecksum = $releaseTestArchive + '.sha256'
 $releaseTestNrZip = Join-Path $releaseTestDirectory 'RTX-20-50-series-DLSSNR-DLL-310.9.16.0.zip'
-$releaseTestOtherNrZip = Join-Path $releaseTestDirectory 'RTX-20-50-series-DLSSNR-DLL-311.2.0.5.zip'
-$releaseTestLegacyNrZip = Join-Path $releaseTestDirectory 'DLSSNR-DLL-310.9.16.0-20xx-50xx.zip'
-$releaseTestBadVersionNrZip = Join-Path $releaseTestDirectory 'RTX-20-50-series-DLSSNR-DLL-310.9.16.zip'
-foreach ($zip in $releaseTestNrZip, $releaseTestOtherNrZip, $releaseTestLegacyNrZip, $releaseTestBadVersionNrZip) {
-    [IO.File]::WriteAllBytes($zip, [byte[]]@(4,5,6))
-}
-$releaseTestNrHash = (Get-FileHash -LiteralPath $releaseTestNrZip).Hash
+[IO.File]::WriteAllBytes($releaseTestNrZip, [byte[]]@(4,5,6))
 $releaseTestSourceRoot = Join-Path $releaseTestDirectory 'tag-source'
 New-Item -ItemType Directory -Path (Join-Path $releaseTestSourceRoot 'tools') | Out-Null
 Copy-Item -LiteralPath (Join-Path $releaseTestRoot 'tools/check-version.ps1') -Destination (Join-Path $releaseTestSourceRoot 'tools/check-version.ps1')
@@ -96,15 +90,15 @@ $releaseTestOldToken = $env:GH_TOKEN
 $env:GH_TOKEN = 'synthetic-test-token'
 $releaseTestResults = @()
 try {
-    foreach ($releaseTestScenario in @('new','draft-only','draft-only-with-nr','draft-only-with-next-nr','draft-only-incomplete','empty-array-response','unrelated-array-response','separate-source-root','annotated-tag','existing-exact','existing-different','existing-wrong-source','draft-wrong-source','draft-resume','draft-empty','draft-array-response','multiple-release-array','draft-page-two','duplicate-draft','draft-starter','upload-failure','wrong-remote-tag','forbidden','incomplete-assets','unexpected-draft-asset','checksum-mismatch','tag-version-mismatch','notes-missing','notes-pr-only','nr-digest-mismatch','nr-legacy-name','nr-incomplete-version')) {
+    foreach ($releaseTestScenario in @('new','draft-only','draft-only-incomplete','empty-array-response','unrelated-array-response','separate-source-root','annotated-tag','existing-exact','existing-different','existing-wrong-source','draft-wrong-source','draft-resume','draft-empty','draft-array-response','multiple-release-array','draft-page-two','duplicate-draft','draft-starter','upload-failure','wrong-remote-tag','forbidden','incomplete-assets','unexpected-draft-asset','draft-with-sidecar','draft-with-separate-nr','checksum-missing','checksum-mismatch','tag-version-mismatch','notes-missing','notes-pr-only')) {
         Reset-TestChecksum
         & {
             $releaseTestState = @{calls=[Collections.Generic.List[object]]::new();release=$null}
-            if ($releaseTestScenario -in @('existing-exact','existing-different','existing-wrong-source','draft-wrong-source','draft-resume','draft-empty','draft-array-response','multiple-release-array','draft-page-two','duplicate-draft','draft-starter','unexpected-draft-asset')) {
+            if ($releaseTestScenario -in @('existing-exact','existing-different','existing-wrong-source','draft-wrong-source','draft-resume','draft-empty','draft-array-response','multiple-release-array','draft-page-two','duplicate-draft','draft-starter','unexpected-draft-asset','draft-with-sidecar','draft-with-separate-nr')) {
                 $releaseTestState.release = [pscustomobject]@{
                     id=1;tag_name=$releaseTestVersion.Tag;target_commitish=$releaseTestSource;name='Previous draft title'
-                    draft=($releaseTestScenario -in @('draft-wrong-source','draft-resume','draft-empty','draft-array-response','multiple-release-array','draft-page-two','duplicate-draft','draft-starter','unexpected-draft-asset'))
-                    assets=@((New-TestAsset $releaseTestArchive),(New-TestAsset $releaseTestChecksum))
+                    draft=($releaseTestScenario -in @('draft-wrong-source','draft-resume','draft-empty','draft-array-response','multiple-release-array','draft-page-two','duplicate-draft','draft-starter','unexpected-draft-asset','draft-with-sidecar','draft-with-separate-nr'))
+                    assets=@((New-TestAsset $releaseTestArchive))
                     html_url='https://github.com/fixture/repository/releases/example'
                     body="Source: https://github.com/fixture/repository/commit/$releaseTestSource"
                 }
@@ -119,6 +113,9 @@ try {
                     $releaseTestState.release.assets += [pscustomobject]@{name='unreviewed.dll';state='uploaded';size=1;digest='sha256:wrong'}
                 }
             }
+            if ($releaseTestScenario -eq 'draft-with-sidecar') { $releaseTestState.release.assets += New-TestAsset $releaseTestChecksum }
+            if ($releaseTestScenario -eq 'draft-with-separate-nr') { $releaseTestState.release.assets += New-TestAsset $releaseTestNrZip }
+            if ($releaseTestScenario -eq 'checksum-missing') { [IO.File]::Delete($releaseTestChecksum) }
             if ($releaseTestScenario -eq 'checksum-mismatch') { [IO.File]::WriteAllText($releaseTestChecksum,'invalid') }
             function git {
                 $global:LASTEXITCODE = 0
@@ -179,6 +176,7 @@ try {
                 if ($Uri -like 'https://uploads.github.com/repos/fixture/repository/releases/1/assets?name=*') {
                     if ($releaseTestScenario -eq 'upload-failure') { throw 'Synthetic upload failure' }
                     Assert-Test (($Uri -split '\?name=', 2)[1] -ceq [Uri]::EscapeDataString([IO.Path]::GetFileName($InFile))) 'Upload basename must match the verified file'
+                    Assert-Test ($InFile -ceq $releaseTestArchive -and $ContentType -ceq 'application/zip') 'Only the main ZIP may be uploaded'
                     $asset = New-TestAsset $InFile
                     $releaseTestState.release.assets += $asset
                     return $asset
@@ -200,7 +198,7 @@ try {
                         return $releaseTestState.release
                     }
                     Assert-Test (-not $payload.draft) 'Final transition must publish the verified draft'
-                    Assert-Test ($releaseTestState.release.assets.Count -eq $(if ($releaseTestScenario -in @('draft-only-with-nr','draft-only-with-next-nr')) { 3 } else { 2 })) 'Missing assets at publish boundary'
+                    Assert-Test ($releaseTestState.release.assets.Count -eq 1 -and $releaseTestState.release.assets[0].name -ceq [IO.Path]::GetFileName($releaseTestArchive)) 'Missing assets at publish boundary'
                     $releaseTestState.release.draft=$false
                     return $releaseTestState.release
                 }
@@ -212,17 +210,6 @@ try {
                 $publishArguments = @{Tag=$tag;ArchivePath=$releaseTestArchive;Repository='fixture/repository'}
                 if ($releaseTestScenario -eq 'separate-source-root') { $publishArguments.SourceRoot=$releaseTestSourceRoot }
                 $publishArguments.NotesPath=$releaseTestNotesPath
-                $independentNrZip = switch ($releaseTestScenario) {
-                    'draft-only-with-nr' { $releaseTestNrZip }
-                    'draft-only-with-next-nr' { $releaseTestOtherNrZip }
-                    'nr-digest-mismatch' { $releaseTestNrZip }
-                    'nr-legacy-name' { $releaseTestLegacyNrZip }
-                    'nr-incomplete-version' { $releaseTestBadVersionNrZip }
-                }
-                if ($independentNrZip) {
-                    $publishArguments.IndependentNrZip=$independentNrZip
-                    $publishArguments.IndependentNrSha256=if ($releaseTestScenario -eq 'nr-digest-mismatch') { '0' * 64 } else { $releaseTestNrHash }
-                }
                 if ($releaseTestScenario.StartsWith('draft-only')) { $publishArguments.DraftOnly=$true }
                 if ($releaseTestScenario -eq 'notes-missing') { $publishArguments.NotesPath=Join-Path $releaseTestDirectory 'absent.md' }
                 if ($releaseTestScenario -eq 'notes-pr-only') {
@@ -230,27 +217,24 @@ try {
                     [IO.File]::WriteAllText($publishArguments.NotesPath, $releaseTestNotes.Replace('Select independent models per pass.', '- [#3](https://github.com/fixture/repository/pull/3)'))
                 }
                 & (Join-Path $releaseTestRoot 'tools/publish-release.ps1') @publishArguments
-                if ($releaseTestScenario -in @('draft-only','draft-only-with-nr','draft-only-with-next-nr')) {
+                if ($releaseTestScenario -eq 'draft-only') {
                     Assert-Test $releaseTestState.release.draft 'Candidate acceptance must happen before publication'
-                    Assert-Test ($releaseTestState.release.assets.Count -eq $(if ($releaseTestScenario -in @('draft-only-with-nr','draft-only-with-next-nr')) { 3 } else { 2 })) 'Draft must contain all verified assets'
+                    Assert-Test ($releaseTestState.release.assets.Count -eq 1 -and $releaseTestState.release.assets[0].name -ceq [IO.Path]::GetFileName($releaseTestArchive)) 'Draft must contain all verified assets'
                     Assert-Test (@($releaseTestState.calls | Where-Object { $_.method -eq 'PATCH' -and $_.payload.PSObject.Properties.Name -contains 'draft' }).Count -eq 0) 'Draft-only crossed the publication boundary'
-                    if ($independentNrZip) {
-                        Assert-Test ($releaseTestState.release.assets[-1].name -ceq [IO.Path]::GetFileName($independentNrZip)) 'Canonical NR filename was not retained on the draft'
-                    }
                     $stagedCalls = $releaseTestState.calls.Count
                     $publishArguments.Remove('DraftOnly')
                     & (Join-Path $releaseTestRoot 'tools/publish-release.ps1') @publishArguments
                     Assert-Test (@($releaseTestState.calls | Select-Object -Skip $stagedCalls | Where-Object method -EQ 'POST').Count -eq 0) 'Acceptance must publish the same assets without recreating or uploading'
                 }
             } catch { $failed=$true }
-            $success = $releaseTestScenario -in @('new','draft-only','draft-only-with-nr','draft-only-with-next-nr','empty-array-response','unrelated-array-response','separate-source-root','annotated-tag','existing-exact','draft-resume','draft-empty','draft-array-response','multiple-release-array','draft-page-two','draft-starter')
+            $success = $releaseTestScenario -in @('new','draft-only','empty-array-response','unrelated-array-response','separate-source-root','annotated-tag','existing-exact','draft-resume','draft-empty','draft-array-response','multiple-release-array','draft-page-two','draft-starter')
             Assert-Test ($failed -ne $success) "Unexpected outcome: $releaseTestScenario"
             $published=@($releaseTestState.calls | Where-Object { $_.method -eq 'PATCH' -and $_.payload.PSObject.Properties.Name -contains 'draft' })
             Assert-Test ($published.Count -eq $(if ($success -and $releaseTestScenario -ne 'existing-exact') { 1 } else { 0 })) "Publication boundary failed: $releaseTestScenario"
             if ($releaseTestScenario -in @('draft-empty','draft-array-response','multiple-release-array')) {
                 Assert-Test (@($releaseTestState.calls | Where-Object { $_.method -eq 'POST' -and $_.uri -eq 'https://api.github.com/repos/fixture/repository/releases' }).Count -eq 0) 'Existing drafts must be resumed, not recreated'
             }
-            if ($releaseTestScenario -in @('existing-exact','existing-different','existing-wrong-source','draft-wrong-source','duplicate-draft','wrong-remote-tag','forbidden','checksum-mismatch','tag-version-mismatch','notes-missing','notes-pr-only','nr-digest-mismatch','nr-legacy-name','nr-incomplete-version')) {
+            if ($releaseTestScenario -in @('existing-exact','existing-different','existing-wrong-source','draft-wrong-source','duplicate-draft','wrong-remote-tag','forbidden','checksum-missing','checksum-mismatch','tag-version-mismatch','notes-missing','notes-pr-only')) {
                 Assert-Test (@($releaseTestState.calls | Where-Object method -NE 'GET').Count -eq 0) "Unexpected mutation: $releaseTestScenario"
             }
             if ($releaseTestScenario -in @('notes-missing','notes-pr-only')) {

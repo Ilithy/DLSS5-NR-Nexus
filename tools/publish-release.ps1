@@ -5,8 +5,6 @@ param(
     [string]$Repository = $env:GITHUB_REPOSITORY,
     [string]$SourceRoot = (Split-Path $PSScriptRoot -Parent),
     [string]$NotesPath,
-    [string]$IndependentNrZip,
-    [string]$IndependentNrSha256,
     [switch]$DraftOnly
 )
 
@@ -30,21 +28,8 @@ $taskChecksum = $taskArchive + '.sha256'
 $taskHash = (Get-FileHash -LiteralPath $taskArchive -Algorithm SHA256).Hash.ToLowerInvariant()
 $taskExpectedLine = "$taskHash  $taskName"
 if ([IO.File]::ReadAllText($taskChecksum).Trim() -cne $taskExpectedLine) { throw 'Archive SHA-256 sidecar mismatch.' }
-$taskFiles = @($taskArchive, $taskChecksum)
-if ($IndependentNrZip -or $IndependentNrSha256) {
-    if (-not $IndependentNrZip -or $IndependentNrSha256 -notmatch '^[0-9a-fA-F]{64}$') {
-        throw 'Supply the independent NR ZIP together with its verified SHA-256.'
-    }
-    $taskNrZip = (Resolve-Path -LiteralPath $IndependentNrZip).Path
-    if ([IO.Path]::GetFileName($taskNrZip) -cnotmatch '^RTX-20-50-series-DLSSNR-DLL-[0-9]+(?:\.[0-9]+){3}\.zip$') {
-        throw 'Name the independent NR ZIP RTX-20-50-series-DLSSNR-DLL-<four-part DLL version>.zip.'
-    }
-    if (-not (Test-Path -LiteralPath $taskNrZip -PathType Leaf) -or
-        (Get-FileHash -LiteralPath $taskNrZip -Algorithm SHA256).Hash -ine $IndependentNrSha256) {
-        throw 'The independent NR ZIP does not match the verified SHA-256.'
-    }
-    $taskFiles += $taskNrZip
-}
+# Keep the verified sidecar inside the build artifacts, not on the public release.
+$taskFiles = @($taskArchive)
 $taskHeaders = @{
     Authorization = "Bearer $env:GH_TOKEN"
     Accept = 'application/vnd.github+json'
@@ -156,7 +141,7 @@ foreach ($taskFile in $taskFiles) {
     }
 }
 if (-not $taskRelease.draft) {
-    Write-Host "Release already contains the exact validated assets: $Tag"
+    Write-Host "Release already contains the verified main ZIP: $Tag"
     return
 }
 $taskRelease = Invoke-ReleaseApi "releases/$($taskRelease.id)"

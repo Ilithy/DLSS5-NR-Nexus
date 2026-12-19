@@ -19,6 +19,7 @@
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
+#include <span>
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
@@ -1393,7 +1394,16 @@ inline OptionsImage FindCreateProvider(uint64_t generation) {
 }
 }  // namespace internal
 
-inline bool GameHasMfgProvider() noexcept {
+inline bool GameHasMfgProvider(const void* origin, std::span<const void* const> stack) noexcept {
+  // A driver update can load several Streamline plugins under the same
+  // opaque filename. Authenticate the actual DXGI caller by its own gateway.
+  const auto is_provider = [](const void* address) {
+    const auto image = internal::ReadOptionsImage(internal::ImageReference(ReferenceOptionsImage(address), FreeLibrary));
+    return image.options != nullptr && image.HasPresentPair();
+  };
+  if (is_provider(origin) || std::ranges::any_of(stack, is_provider)) return true;
+
+  // Some games enter DXGI through the interposer alone.
   HMODULE module = nullptr;
   if (!temporal_backend::sl_game::Reference(temporal_backend::sl_game::GENERATION, 0, &module)) return false;
   const auto game = internal::ReadOptionsImage(internal::ImageReference(module, FreeLibrary));

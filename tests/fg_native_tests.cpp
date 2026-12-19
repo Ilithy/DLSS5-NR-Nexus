@@ -8363,6 +8363,16 @@ int RunNativePresentDecisionTest() {
           "the fixture's two ABI signatures cannot share an ICF-folded entry");
     const void* const sdk_present = slGetPluginFunction("slHookPresent");
     const auto sdk_present1 = slGetPluginFunction("slHookPresent1");
+    // The test executable is a real plugin gateway without the conventional DLL name.
+    const void* factory_stack[]{wrapped_options, feature, sdk_present};
+    Check(options::GameHasMfgProvider(feature, {}) && options::GameHasMfgProvider(wrapped_options, factory_stack),
+          "a renamed DLSS-G provider is recognized through direct and nested DXGI callers");
+    Check(!options::GameHasMfgProvider(wrapped_options, {factory_stack, 1}),
+          "a loaded but unrelated gateway does not identify a DXGI caller");
+    wrap_native_sdk_controls_fixture = true;
+    Check(!options::GameHasMfgProvider(feature, factory_stack),
+          "a forwarded SetOptions cannot authenticate the calling image as the game's MFG provider");
+    wrap_native_sdk_controls_fixture = false;
     const auto direct = options::internal::ResolveOptionsImage({.function = sdk_options});
     Check(direct.module.get() == GetModuleHandleW(nullptr) && direct.options == sdk_options,
           "direct options still discover the active SDK image");

@@ -4395,7 +4395,7 @@ inline HRESULT CreateIndependentDxgi(
       };
       if ((from_streamline(request->call_origin)
               || std::any_of(stack.begin(), stack.begin() + depth, from_streamline))
-          && fg::native_options::GameHasMfgProvider()) {
+          && fg::native_options::GameHasMfgProvider(request->call_origin, {stack.data(), depth})) {
         if (!native_dlss) {
           const auto request = dlss_mfg_startup.load(std::memory_order_acquire).multiplier;
           RuntimeLock runtime_lock(runtime_mutex);
@@ -4410,6 +4410,9 @@ inline HRESULT CreateIndependentDxgi(
         // The physical output, Reflex and frame tokens remain the game's.
         return decline(Startup::GAME_DLSS_MFG);
       }
+      // DLSS-G input and generation share the game's Streamline session.
+      // A late provider can still be confirmed by its first accepted Present.
+      if (native_dlss) return decline(Startup::EXTERNAL_PENDING, L"sl.interposer.dll", "await_game_dlssg");
     }
     auto create_frontend12 = module->create_frontend12;
     CreateConfiguredFrontendWithReceiptDx11Fn create_vfg_frontend11 = nullptr;

@@ -17,6 +17,37 @@ from project_temp import project_temporary_directory
 
 
 class SteamLaunchTests(unittest.TestCase):
+    def test_cyberpunk_window_uses_steam_and_protects_settings_and_saves(self):
+        with project_temporary_directory() as temporary:
+            root = Path(temporary)
+            steam = root / "Steam"
+            binary = steam / "steamapps/common/Cyberpunk 2077/bin/x64"
+            settings = root / "Local/CD Projekt Red/Cyberpunk 2077/UserSettings.json"
+            slot = root / "Saved Games/CD Projekt Red/Cyberpunk 2077/ManualSave-1"
+            protected = [settings, slot / "sav.dat", slot / "metadata.9.json",
+                         binary / "ReShade.ini", binary / "renodx-dlss5.addon64"]
+            exe = binary / "Cyberpunk2077.exe"
+            for path in [*protected, exe, steam / "steam.exe"]:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.touch()
+            (steam / "steamapps/appmanifest_1091500.acf").write_text(
+                '"appid" "1091500" "installdir" "Cyberpunk 2077"', encoding="utf-8")
+            args = SimpleNamespace(game="cyberpunk2077", scene="window", launch_arg=[],
+                                   candidate_dir=None, capture_seconds=0, capture_script=None)
+            with (
+                patch.dict(steam_game.os.environ, USERPROFILE=str(root), LOCALAPPDATA=str(root / "Local")),
+                patch.object(steam_game.winreg, "OpenKey"),
+                patch.object(steam_game.winreg, "QueryValueEx", return_value=(str(steam), 1)),
+            ):
+                cfg = steam_game.resolve_target(args)
+                self.assertEqual(cfg["executable"], str(exe))
+                self.assertEqual(cfg["steam_args"], [])
+                self.assertFalse(cfg.get("direct_steam_environment"))
+                self.assertCountEqual(cfg["lock_files"], list(map(str, protected)))
+                settings.unlink()
+                with self.assertRaisesRegex(ValueError, "settings"):
+                    steam_game.resolve_target(args)
+
     def test_resolves_second_library_for_stray(self):
         profile = steam_game.PROFILES["stray"]
         with project_temporary_directory() as temporary:

@@ -100,6 +100,8 @@ class MonitorTests(unittest.TestCase):
             Popen=self.popen, run=mock.Mock(side_effect=AssertionError("unexpected subprocess.run")),
             TimeoutExpired=subprocess.TimeoutExpired)
         self.runner.process_inventory = mock.Mock(return_value=[])
+        self.real_crash_reports = self.runner.crash_reports
+        self.real_collect_crashes = self.runner.collect_crashes
         self.runner.crash_reports = mock.Mock(return_value={})
         self.runner.collect_crashes = mock.Mock(return_value=[])
         self.runner.freeze_logs = mock.Mock(side_effect=self.freeze_logs)
@@ -434,6 +436,36 @@ class MonitorTests(unittest.TestCase):
         final = self.run_and_read()
         self.assertEqual(final["result"], "failed")
         self.assertEqual(final["crashes"], ["Witcher3_mock_crash"])
+
+    def test_cyberpunk_exit_report_overrides_normal_exit_only_for_new_owned_pid(self):
+        self.runner.crash_reports = self.real_crash_reports
+        self.runner.collect_crashes = self.real_collect_crashes
+        self.cfg.update(game="cyberpunk2077", steam_scene="window", lock_files=[])
+        self.worker_result["safe_exit"] = "normal_exit_confirmed"
+        queue = self.root / "REDEngine/ReportQueue"
+        old = queue / "Cyberpunk2077-20261219-164930-424242-123"
+        old.mkdir(parents=True)
+        current = queue / "Cyberpunk2077-20261219-164936-424242-22112"
+
+        def exited_worker(*args, **kwargs):
+            self.runner.dump(self.out / "owned-process.json", self.owner)
+            (queue / "Cyberpunk2077-20261219-164936-11111-424242").mkdir()
+            (queue / "Witcher3_unrelated").mkdir()
+            current.mkdir()
+            (current / "report.dmp").write_bytes(b"private dump")
+            return self.launch_worker(*args, **kwargs)
+
+        self.popen.side_effect = exited_worker
+        with mock.patch.dict(os.environ, LOCALAPPDATA=str(self.root)):
+            final = self.run_and_read()
+            self.assertEqual(final["result"], "failed")
+            self.assertEqual(final["parent_problem"], "crash_report_created")
+            self.assertEqual(final["safe_exit"], "failed_crash_report_created")
+            self.assertEqual(final["crashes"], [current.name])
+            self.assertFalse((self.out / "crashes").exists())
+            self.assertEqual(self.runner.collect_crashes({}, self.out, self.cfg, None), [])
+            later = dict(self.owner, created=2**60)
+            self.assertEqual(self.runner.collect_crashes({}, self.out, self.cfg, later), [])
 
     def test_guard_verification_failure_overrides_passed_result(self):
         self.guard_exit_error = RuntimeError("Protected file changed: manual.sav")

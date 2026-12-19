@@ -496,12 +496,28 @@ def query_processes(filter_expression):
         raise ValueError('Invalid process inventory')
     return data
 
-def crash_reports():
+def crash_reports(cfg):
     root = Path(os.environ['LOCALAPPDATA']) / 'REDEngine/ReportQueue'
-    return {p.name: p for p in root.glob('Witcher3_*') if p.is_dir()}
+    pattern = 'Cyberpunk2077-*' if cfg.get('game') == 'cyberpunk2077' else 'Witcher3_*'
+    return {p.name: p for p in root.glob(pattern) if p.is_dir()}
 
-def collect_crashes(before, out):
-    fresh = {name: path for name, path in crash_reports().items() if name not in before}
+def collect_crashes(before, out, cfg, owned):
+    fresh = {name: path for name, path in crash_reports(cfg).items() if name not in before}
+    if cfg.get('game') == 'cyberpunk2077':
+        if not owned:
+            return []
+        # REDengine names reports with the game PID followed by the thread ID.
+        # Compare directory creation with the owned process FILETIME, independent of local time.
+        pattern = re.compile(rf"Cyberpunk2077-\d{{8}}-\d{{6}}-{owned['pid']}-\d+")
+        started_ns = (owned['created'] - 116444736000000000) * 100
+        reports = []
+        for name, path in fresh.items():
+            if pattern.fullmatch(name):
+                info = path.stat()
+                if getattr(info, 'st_birthtime_ns', info.st_ctime_ns) >= started_ns:
+                    reports.append(name)
+        # Keep the report identity only. The queue may contain large private dumps.
+        return reports
     records, budget = [], crash_evidence.Budget()
     if len(fresh) > crash_evidence.MAX_FILES:
         records.append(dict(status='skipped', reason='report_enumeration_limit'))
@@ -611,7 +627,7 @@ class Session:
         self.last_script_bridge_request = None
         self.script_log_path = None
         self.script_log_baseline = None
-        self.crashes_before = crash_reports()
+        self.crashes_before = crash_reports(cfg)
         self.exit_requested = False
         self.automation_input_blocked = False
         self.ui_state = 'starting'
@@ -1635,7 +1651,7 @@ def worker(out):
             session.status.update(result='failed', script_log_diagnostic_error=repr(error))
         try:
             freeze_logs(cfg, out / 'logs')
-            crashes = collect_crashes(session.crashes_before, out)
+            crashes = collect_crashes(session.crashes_before, out, cfg, session.window)
         except Exception as error:
             crashes = []
             session.status.update(result='failed', diagnostic_error=str(error))
@@ -1879,7 +1895,7 @@ def run_attempt(cfg, out):
     game_exited = False
     mod_restored = True
     hang_capture_reason = None
-    crashes_before = crash_reports()
+    crashes_before = crash_reports(cfg)
     final = dict(result='failed', started=stamp())
     try:
         mod_lease, mod_files = stage_script_mod(
@@ -2066,7 +2082,7 @@ def run_attempt(cfg, out):
                     for action in (
                         lambda: dump(out / 'recovery-modules.json', crash_evidence.modules(owned, lambda p: desktop.modules(p), cfg.get('required_module'))),
                         lambda: freeze_logs(cfg, out / 'pre-restore-logs'),
-                        lambda: collect_crashes(crashes_before, out),
+                        lambda: collect_crashes(crashes_before, out, cfg, owned),
                         lambda: crash_evidence.collect(cfg, out, final['started'], 'pre-restore'),
                     ):
                         try:
@@ -2111,9 +2127,9 @@ def run_attempt(cfg, out):
         elif not problem:
             problem = 'worker_failed_without_result'
         try:
-            crashes = collect_crashes(crashes_before, out)
             freeze_logs(cfg, out / 'final-logs')
             diagnostics = crash_evidence.collect(cfg, out, final['started'], 'post-exit')
+            crashes = collect_crashes(crashes_before, out, cfg, owned)
             process_dumps = crash_evidence.owned_process_dumps(diagnostics, owned)
             if process_dumps:
                 problem = problem or 'owned_process_crash_dump'
@@ -2121,6 +2137,7 @@ def run_attempt(cfg, out):
             if crashes:
                 problem = problem or 'crash_report_created'
                 final['crashes'] = crashes
+                final['safe_exit'] = 'failed_crash_report_created'
         except Exception as error:
             problem = problem or 'diagnostic_collection_failed'
             final['diagnostic_error'] = str(error)

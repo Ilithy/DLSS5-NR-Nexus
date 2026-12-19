@@ -24,6 +24,10 @@ import bridge_curse_scene
 
 
 PROFILES = {
+    "cyberpunk2077": {
+        "app_id": "1091500", "install_dir": "Cyberpunk 2077", "exe": "bin/x64/Cyberpunk2077.exe",
+        "scenes": ("window",),
+    },
     "luto": {
         "app_id": "1729740", "install_dir": "Luto", "exe": "Luto/Binaries/Win64/Luto-Win64-Shipping.exe",
         "save_dir": "Luto/Saved/SaveGames", "save_glob": "*.sav", "scenes": ("main-title",),
@@ -949,6 +953,16 @@ def resolve_target(args):
                    direct_window_titles=profile.get("direct_window_titles", ()))
     if args.game == "ffxv":
         configure_ffxv(cfg, args)
+    if args.game == "cyberpunk2077":
+        if args.launch_arg:
+            raise ValueError("Cyberpunk 2077 uses the installed Steam launch options")
+        game_dir = Path("CD Projekt Red/Cyberpunk 2077")
+        settings = Path(os.environ["LOCALAPPDATA"]) / game_dir / "UserSettings.json"
+        save_tree = Path(os.environ["USERPROFILE"]) / "Saved Games" / game_dir
+        if not settings.is_file() or not save_tree.is_dir():
+            raise ValueError("Cyberpunk 2077 settings or save directory missing")
+        cfg["lock_files"].append(str(settings))
+        cfg["lock_files"].extend(str(path) for path in sorted(save_tree.rglob("*")) if path.is_file())
     if args.game == "luto":
         if args.launch_arg:
             raise ValueError("Luto main-title uses the installed Steam launch options")

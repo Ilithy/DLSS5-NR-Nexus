@@ -6,6 +6,10 @@
 
 采用 `-applaunch` 和本次随机标识启动时，须能读取 Steam 的 `console_log.txt`。启动到期时若 Steam 仍在处理同一请求，worker 和 watchdog 单独计算准备时间，最多自动等待 300 秒。查看 `startup-pending.json` 的 `steam_preparation`。超限或已识别请求的归属不明时，父进程保持文件保护、继续复核并提示 `HUMAN_INTERVENTION_REQUIRED`，见 `steam-intervention-required.json`。若日志持续不可读且无法核实子进程，保护会持续到人工介入，请勿终止 runner。日志中的操作进度不能作为游戏进程归属凭据。直接创建子进程的入口沿用原时限。
 
+- **赛博朋克 2077 Steam**：`./tools/game-test/run-steam-game.ps1 -Game cyberpunk2077 -Scene window -Preflight`。
+  沿用 Steam 中已有的 `--launcher-skip`，不改启动项。保护现有 UserSettings.json、存档目录内文件和游戏程序目录下的 INI 及插件。
+  去掉 `-Preflight` 后核验窗口及插件加载，不操作菜单或读档。需要继续观察启动时，配合 `-CaptureScript` 和 `-CaptureSeconds`。
+  已实测预检、窗口及插件加载、启动采集、正常退出与文件恢复核验。若 REDEngine 报告队列新出现本次进程的崩溃目录，结果记为失败，`crashes` 仅记录目录名。
 - **巫师3 Steam／DX12**：继续使用下文的 `tools/run-game-test.ps1` 或 `tools/run-fg-acceptance.ps1`。
   支持精确存档、脚本桥进场、指定时段自动采集和受保护退出。
 - **Stray Steam／DX11**：使用 [run-steam-game.ps1](run-steam-game.ps1)。它将原先成功的

@@ -6052,7 +6052,6 @@ inline void PrimeNgxLoaderSymbols(ID3D12Device* device, bool prepare_native = fa
     // stored pointers reference them.  The runtime's internal log cannot be
     // enabled; behavioral probing and our own captures are the only ground
     // truth available.
-    symbols.nr_path = FindNrRuntimePath();
     // The process-wide marker names this addon's own earlier load: ReShade
     // unloads and reloads add-ons with the devices that hold them (a game's
     // start-up probe device is enough), and DetachLite leaves the runtime
@@ -6064,17 +6063,74 @@ inline void PrimeNgxLoaderSymbols(ID3D12Device* device, bool prepare_native = fa
       NoteForeignNr(false, "nvngx_dlssnr.dll was already loaded before this"
                            " addon first loaded it");
     }
-    NoteLoaderCall("PrimeNgxLoaderSymbols/LoadLibraryW",
-                   LoaderCallSafety::kUnsafeUnderLoaderLock);
+    const auto load_runtime = [&](const std::filesystem::path& path, DWORD* exception) -> HMODULE {
+      NoteLoaderCall("PrimeNgxLoaderSymbols/LoadLibraryW",
+                     LoaderCallSafety::kUnsafeUnderLoaderLock);
+      if (owned_original_nr_module != nullptr && path == owned_original_nr_path) {
+        return owned_original_nr_module;
+      }
+      HMODULE loaded = nullptr;
+      if (path.is_absolute() && GetModuleHandleExW(0, path.c_str(), &loaded)) return loaded;
+      return LoadLibraryWSeh(path.c_str(), exception);
+    };
+    const auto bind_exports = [](HMODULE module, NgxLoaderSymbols* out) {
+      NoteLoaderCall("PrimeNgxLoaderSymbols/GetProcAddress");
+      out->init = reinterpret_cast<DirectInitFn>(
+          GetProcAddress(module, "NVSDK_NGX_D3D12_Init_Ext"));
+      out->allocate = reinterpret_cast<AllocateParametersFn>(
+          GetProcAddress(module, "NVSDK_NGX_D3D12_AllocateParameters"));
+      out->destroy = reinterpret_cast<DestroyParametersFn>(
+          GetProcAddress(module, "NVSDK_NGX_D3D12_DestroyParameters"));
+      out->create = reinterpret_cast<DirectCreateFn>(
+          GetProcAddress(module, "NVSDK_NGX_D3D12_CreateFeature"));
+      out->evaluate = reinterpret_cast<DirectEvaluateFn>(
+          GetProcAddress(module, "NVSDK_NGX_D3D12_EvaluateFeature"));
+      out->release = reinterpret_cast<DirectReleaseFn>(
+          GetProcAddress(module, "NVSDK_NGX_D3D12_ReleaseFeature"));
+      out->shutdown = reinterpret_cast<DirectShutdownFn>(
+          GetProcAddress(module, "NVSDK_NGX_D3D12_Shutdown1"));
+      return out->init != nullptr && out->create != nullptr && out->evaluate != nullptr
+             && out->release != nullptr && out->shutdown != nullptr;
+    };
+
     DWORD load_exception = 0;
     HMODULE module = nullptr;
-    if (owned_original_nr_module != nullptr && symbols.nr_path == owned_original_nr_path) {
-      module = owned_original_nr_module;
-    } else if (symbols.nr_path.is_absolute()) {
-      GetModuleHandleExW(0, symbols.nr_path.c_str(), &module);
+    bool exports_ready = false;
+    if (const auto& addon_dir = AddonDirectory(); !addon_dir.empty()) {
+      const auto preferred = addon_dir / L"NR-Nexus" / L"nvngx_dlssnr.dll";
+      std::error_code probe;
+      if (std::filesystem::is_regular_file(preferred, probe)) {
+        module = load_runtime(preferred, &load_exception);
+        if (module != nullptr && bind_exports(module, &symbols)) {
+          symbols.nr_path = preferred;
+          exports_ready = true;
+        } else {
+          if (module != nullptr && module != owned_original_nr_module) {
+            NoteLoaderCall("PrimeNgxLoaderSymbols/FreeLibrary",
+                           LoaderCallSafety::kUnsafeUnderLoaderLock);
+            FreeLibrary(module);
+          }
+          symbols.init = nullptr;
+          symbols.allocate = nullptr;
+          symbols.destroy = nullptr;
+          symbols.create = nullptr;
+          symbols.evaluate = nullptr;
+          symbols.release = nullptr;
+          symbols.shutdown = nullptr;
+          module = nullptr;
+          Log(reshade::log::level::warning,
+              "NR-Nexus nvngx_dlssnr.dll could not be loaded or lacks required D3D12 exports;"
+              " checking the legacy locations");
+        }
+      }
     }
     if (module == nullptr) {
-      module = LoadLibraryWSeh(symbols.nr_path.c_str(), &load_exception);
+      symbols.nr_path = FindNrRuntimePath();
+      load_exception = 0;
+      module = load_runtime(symbols.nr_path, &load_exception);
+      if (module != nullptr) {
+        exports_ready = bind_exports(module, &symbols);
+      }
     }
     if (module == nullptr && load_exception != 0) {
       // The fault the SEH wrap exists for (see the boundary block above).
@@ -6118,32 +6174,15 @@ inline void PrimeNgxLoaderSymbols(ID3D12Device* device, bool prepare_native = fa
                     + "); replace it with NVIDIA's signed 64-bit"
                       " nvngx_dlssnr.dll and restart the game. NR stays off"
                       " until then."
-              : "nvngx_dlssnr.dll was not found beside the addon ("
+              : "No usable nvngx_dlssnr.dll was found in NR-Nexus, beside the addon ("
                     + NarrowPath(AddonDirectory().c_str())
                     + ") or the game executable; place NVIDIA's signed"
-                      " nvngx_dlssnr.dll in either folder and restart the"
+                      " nvngx_dlssnr.dll in one of these locations and restart the"
                       " game. NR stays off until then.");
       symbols.nr_failed = true;
       PublishNgxLoaderSymbols();
     } else {
-      NoteLoaderCall("PrimeNgxLoaderSymbols/GetProcAddress");
-      symbols.init = reinterpret_cast<DirectInitFn>(
-          GetProcAddress(module, "NVSDK_NGX_D3D12_Init_Ext"));
-      symbols.allocate = reinterpret_cast<AllocateParametersFn>(
-          GetProcAddress(module, "NVSDK_NGX_D3D12_AllocateParameters"));
-      symbols.destroy = reinterpret_cast<DestroyParametersFn>(
-          GetProcAddress(module, "NVSDK_NGX_D3D12_DestroyParameters"));
-      symbols.create = reinterpret_cast<DirectCreateFn>(
-          GetProcAddress(module, "NVSDK_NGX_D3D12_CreateFeature"));
-      symbols.evaluate = reinterpret_cast<DirectEvaluateFn>(
-          GetProcAddress(module, "NVSDK_NGX_D3D12_EvaluateFeature"));
-      symbols.release = reinterpret_cast<DirectReleaseFn>(
-          GetProcAddress(module, "NVSDK_NGX_D3D12_ReleaseFeature"));
-      symbols.shutdown = reinterpret_cast<DirectShutdownFn>(
-          GetProcAddress(module, "NVSDK_NGX_D3D12_Shutdown1"));
-      if (symbols.init == nullptr || symbols.create == nullptr
-          || symbols.evaluate == nullptr || symbols.release == nullptr
-          || symbols.shutdown == nullptr) {
+      if (!exports_ready) {
         Log(
             reshade::log::level::error,
             "signed feature is missing a required D3D12 export; "

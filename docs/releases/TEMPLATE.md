@@ -34,9 +34,9 @@ TODO: State remaining compatibility, quality or stability limits, or explicitly 
 
 ### Installation
 
-<!-- If this release includes the separate NR ZIP, use RTX-20-50-series-DLSSNR-DLL-<DLL version>.zip in the download link, with the actual four-part runtime version rather than the Nexus version. Do not rename nvngx_dlssnr.dll inside it. -->
+<!-- Link the Windows x64 main ZIP; it includes the DLSS NR runtime. The checksum is internal. -->
 
-TODO: State the release asset/checksum, upgrade steps and separately supplied ReShade/NVIDIA dependencies.
+TODO: State the main ZIP, upgrade steps and separately supplied ReShade/NVIDIA dependencies.
 
 ## 简体中文
 
@@ -64,6 +64,6 @@ TODO：说明剩余兼容性、画质或稳定性限制，或明确哪个范围�
 
 ### 安装说明
 
-<!-- 若该版附带独立 NR ZIP，下载链接用 RTX-20-50-series-DLSSNR-DLL-<DLL 版本>.zip，其中填 DLL 自身的四段版本号，不是 Nexus 版本。包内 nvngx_dlssnr.dll 保留原名。 -->
+<!-- 指向 Windows x64 主 ZIP，其中已包含 DLSS NR 运行库；校验文件只做内部核验。 -->
 
-TODO：说明发布资产／校验文件、升级步骤及另行提供的 ReShade／NVIDIA 依赖。
+TODO：说明主 ZIP、升级步骤及另行提供的 ReShade／NVIDIA 依赖。

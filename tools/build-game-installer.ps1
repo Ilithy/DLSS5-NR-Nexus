@@ -15,9 +15,23 @@ $sources = @(Get-ChildItem -LiteralPath $source -File -Filter '*.cs' | Sort-Obje
 if (-not $sources.Count) { throw 'No game installer C# sources found.' }
 $compatibility = Join-Path $source 'data/Compatibility.ini'
 if (-not (Test-Path -LiteralPath $compatibility -PathType Leaf)) { throw 'Missing installer compatibility facts.' }
+$compatibilityHash = (Get-FileHash -LiteralPath $compatibility -Algorithm SHA256).Hash
+$compatibilitySource = [IO.File]::ReadAllText((Join-Path $source 'Discovery.cs'))
+if ([regex]::Match($compatibilitySource, 'CompatibilityHash\s*=\s*"([A-F0-9]{64})"').Groups[1].Value -cne $compatibilityHash) {
+    throw 'The compatibility facts differ from the pin compiled into the installer.'
+}
+$officialSource = [IO.File]::ReadAllText((Join-Path $source 'OfficialSetup.cs'))
+$officialVersion = [regex]::Match($officialSource, 'const string Version = "([^"]+)"').Groups[1].Value
+$officialSha = [regex]::Match($officialSource, 'const string ExpectedSha256 = "([A-F0-9]{64})"').Groups[1].Value
+$officialUrl = [regex]::Match($officialSource, 'const string DownloadUrl = "([^"]+)"').Groups[1].Value
+$hostTag = (Get-Content -LiteralPath (Join-Path $root 'host/reshade-build.lock.json') -Raw | ConvertFrom-Json).source.tag
+if (-not $officialVersion -or "v$officialVersion" -cne $hostTag -or -not $officialSha -or
+    $officialUrl -cne "https://reshade.me/downloads/ReShade_Setup_$($officialVersion)_Addon.exe") {
+    throw 'Update the official Full Add-on Setup pin alongside the ReShade source lock.'
+}
 if ($SourceCommit) {
     if ($revision -cne $SourceCommit) { throw 'Installer source commit differs from package source.' }
-    $changes = @(& git --no-optional-locks -C $root status --porcelain --untracked-files=all -- 'distribution/installer' 'version.h' 'brand.h')
+    $changes = @(& git --no-optional-locks -C $root status --porcelain --untracked-files=all -- 'distribution/installer' 'version.h' 'brand.h' 'host/reshade-build.lock.json')
     if ($LASTEXITCODE -ne 0 -or $changes.Count) { throw 'Freeze installer source and compatibility facts before packaging.' }
 }
 $compiler = Join-Path $env:WINDIR 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
@@ -68,7 +82,10 @@ try {
         Source = $revision
         Sha256 = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
         CompatibilityPath = $compatibility
-        CompatibilitySha256 = (Get-FileHash -LiteralPath $compatibility -Algorithm SHA256).Hash
+        CompatibilitySha256 = $compatibilityHash
+        OfficialSetupVersion = $officialVersion
+        OfficialSetupSha256 = $officialSha
+        OfficialSetupUrl = $officialUrl
     }
 } catch {
     if ([IO.File]::Exists($exe)) { [IO.File]::Delete($exe) }

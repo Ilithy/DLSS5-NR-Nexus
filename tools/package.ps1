@@ -395,6 +395,11 @@ try {
         source = $taskSetup.Source
         executableSha256 = $taskSetup.Sha256
         compatibilitySha256 = $taskSetup.CompatibilitySha256
+        officialSetup = [ordered]@{
+            version = $taskSetup.OfficialSetupVersion
+            sha256 = $taskSetup.OfficialSetupSha256
+            url = $taskSetup.OfficialSetupUrl
+        }
     }
     $taskFiles['Installer/SOURCE.json'] = [Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $taskSetupReceipt) + [Environment]::NewLine)
 } finally {

@@ -21,16 +21,14 @@ Images are reviewed offscreen previews with example states and numbers. See each
 <a id="en-install"></a>
 ### Install, upgrade and uninstall
 
-Use Windows x64 and check the [GPU and driver requirements](../README.md#en-gpu). The Windows x64 main ZIP includes source-built ReShade with full Add-on support for x64, the Nexus add-on, companion files (including the NVIDIA VFG runtime and model), and `nvngx_dlss.dll` for DLSS Super Resolution and Nexus DLAA. The v1.8.0 main ZIP bundles source-built ReShade 6.9.1, with `dxgi.dll` in the ZIP root as before. The source-built host may display `UNOFFICIAL`; this is normal and does not indicate file corruption. The full Add-on build and injection can trigger anti-cheat. Use them only in single-player environments that permit modifications.
+Use Windows x64 and check the [GPU and driver requirements](../README.md#en-gpu). The main ZIP includes NR Nexus and a full Add-on build of ReShade 6.9.1 compiled from upstream source. The startup banner may show `UNOFFICIAL` for that build. Use full Add-on ReShade only in single-player environments that permit modifications.
 
 #### Install ReShade and NR Nexus
 
 1. Close the game, back up existing add-ons, ReShade settings and DLLs, and download the [latest stable Windows x64 main ZIP](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest#release-assets). Find the actual game EXE; it may be under `Binaries/Win64`.
-2. For a fresh **DX11 or DX12** setup, put the bundled **`dxgi.dll`** beside that EXE only if ReShade and OptiScaler are not installed and that directory has no `dxgi.dll`. Keep its name. If you already use ReShade or OptiScaler, keep your setup and check full Add-on support compatible with API 18. Do not overwrite the existing official ReShade host when extracting the ZIP. For a fresh installation you can also use the [official full Add-on installer](https://reshade.me/). Avoid loading ReShade twice. For **Vulkan (x64, new installation entry in development builds)**, extract the entire ZIP to a working directory and double-click `Vulkan/Install.cmd`. Select the actual Vulkan game EXE (for Baldur's Gate 3, `bg3.exe` rather than the launcher or DX11 EXE), review the proposed paths and confirm. The installer reuses a verified compatible ReShade layer and preserves existing settings. If a compatible layer is absent or needs repair, first run the [official ReShade full Add-on installer](https://reshade.me/), select the actual game EXE and Vulkan, and complete its setup. The official installer uses its own ReShade binary, not the source-built DLL supplied in this ZIP. Re-run the Nexus installation afterward. Nexus does not register, overwrite or unregister shared Vulkan layers. For files matching the published NR Nexus v0.9.0, v1.7.0 or v1.8.0 archives by relative path and SHA-256, review the listed replacements and type UPGRADE to confirm the upgrade. The installer keeps the original files for restoration on uninstall. Resolve any reported conflicts with other or unrecognized components yourself; the installer does not overwrite them automatically. Start the game as usual. Use `Vulkan/Uninstall.cmd` for the selected game's installation; borrowed ReShade hosts and user edits are preserved. Vulkan installation does not require copying or renaming the root `dxgi.dll`.
-3. For **DX11/DX12**, or if configuring Vulkan manually, copy `renodx-dlss5.addon64` and the entire `NR-Nexus/` folder to the active ReShade Add-on directory. Use `AddonPath` if set, otherwise use the actual EXE directory. Keep the bundled `licenses/` folder. The old `nexus-temporal/` folder is no longer used.
-4. **Neural Rendering.** The main ZIP includes the RTX 20–50 series community runtime as `NR-Nexus/nvngx_dlssnr.dll`. Keep it there; no separate download or replacement of game DLLs is needed. If the bundled copy is missing, fails to load, or lacks the exports required by the graphics API, Nexus checks beside the add-on and then beside the game EXE. After a DLL is selected, SDK initialization failures do not switch the DLL during the session.
-5. **Upscaling and DLAA.** Keep `NR-Nexus/nvngx_dlss.dll` for DLSS Super Resolution and Nexus optical-flow DLAA. Do not replace the game's own DLLs. [Check which version is running](#en-unified-sr). For [RTX VSR](#en-video-sr) keep the bundled `NR-Nexus/nvngx_vsr.dll` beside it.
-6. Open **Home → Add-ons → NR Nexus**. Turn on **Optical flow estimation** for missing motion, Nexus DLAA or frame generation that needs estimates. **Version & about/Diagnostics** lists the loaded version and runtime. **F11** shows active NR and FG status. [Quick start](#en-start)
+2. **DX11 or DX12.** If you have no ReShade or other DXGI loader, place the bundled ReShade 6.9.1 full Add-on DLL (`dxgi.dll`) beside the game EXE. If you already use a ReShade version older than 6.9.1, back up and replace the ReShade DLL the game actually loads with the DLL from this ZIP, keeping the installed filename. Do not overwrite OptiScaler or another loader; update only the ReShade DLL in that chain. If your full Add-on ReShade is already 6.9.1 or newer, keep it. For **Vulkan (x64, new installation entry in development builds)**, extract the entire ZIP to a working directory and double-click `Vulkan/Install.cmd`. Select the actual Vulkan game EXE (for Baldur's Gate 3, `bg3.exe` rather than the launcher or DX11 EXE), review the proposed paths and confirm. The installer reuses a verified compatible ReShade layer and preserves existing settings. If a compatible layer is absent or needs repair, first run the [official ReShade full Add-on installer](https://reshade.me/), select the actual game EXE and Vulkan, and complete its setup. The official installer uses its own ReShade binary, not the source-built DLL supplied in this ZIP. Re-run the Nexus installation afterward. Nexus does not register, overwrite or unregister shared Vulkan layers. For files matching the published NR Nexus v0.9.0, v1.7.0 or v1.8.0 archives by relative path and SHA-256, review the listed replacements and type UPGRADE to confirm the upgrade. The installer keeps the original files for restoration on uninstall. Resolve any reported conflicts with other or unrecognized components yourself; the installer does not overwrite them automatically. Start the game as usual. Use `Vulkan/Uninstall.cmd` for the selected game's installation; borrowed ReShade hosts and user edits are preserved. Vulkan installation does not require copying or renaming the root `dxgi.dll`.
+3. Copy the complete Nexus add-on together: `renodx-dlss5.addon64` and the whole `NR-Nexus/` folder go in ReShade’s active Add-on directory. It usually sits next to the game EXE; use `AddonPath` if configured. Keep the folder layout and bundled licenses, and leave the game’s own DLLs in place.
+4. Open **Home → Add-ons → NR Nexus**. Turn on **Optical flow estimation** for missing motion, Nexus DLAA or frame generation that needs estimates. **Version & about/Diagnostics** lists the loaded version and runtime. **F11** shows active NR and FG status. [Quick start](#en-start)
 
 For an offline copy, open `NR-Nexus-Guide·玩家指南.html` from the extracted ZIP.
 
@@ -121,7 +119,7 @@ At startup, with unsupported variants or when required inputs such as depth are 
 
 **Off by default.** The official main ZIP includes NVIDIA RTX Video Super Resolution (VSR). On a compatible RTX GPU, you can use it with NR, DLSS SR, frame generation and optical flow estimation all off. It processes the finished frame, including text, menus and the game's HUD.
 
-1. Check the [bundled VSR component](#en-install). Open **Quality → Processing & compatibility → NVIDIA RTX VSR**.
+1. Open **Quality → Processing & compatibility → NVIDIA RTX VSR**.
 2. Select **Fit window or screen** to enlarge the game image while preserving its aspect ratio. Both the width and height of the window or screen must exceed the game's output size. Otherwise VSR reduces blur at the original resolution. **Deblur only** always keeps that resolution.
 3. For **1920×1080 → 3840×2160**, choose 1080p in the game and use a 4K window or screen. Restart the game after enabling VSR or changing output modes. Check **VSR output** for the actual dimensions. Some games still send 4K after you lower the internal render scale. In that case VSR processes **4K → 4K**.
 
@@ -196,15 +194,13 @@ In compatible games, the NVIDIA **Alt+R** overlay and FrameView can show an esti
 
 **Recommended starting settings**
 
-On a G-SYNC display, enable G-SYNC and V-Sync in the NVIDIA driver and set a frame cap just below the display refresh rate (for example, 116 FPS at 120 Hz). Use one frame limiter. The Nexus **Frame generation** page can override these driver settings for the current game.
+On a G-SYNC display, turn on G-SYNC and V-Sync in the NVIDIA driver. Set a frame cap slightly below the display refresh rate: try 116 FPS at 120 Hz. Use one frame limiter. The Nexus **Frame generation** tab can override these driver settings for the current game.
 
-| What the game has | Suggested Nexus setup |
-| --- | --- |
-| No built-in upscaling | Turn on **NVIDIA optical flow estimation** for **Present NR**. Enable **NVIDIA RTX VSR** to enlarge a lower-resolution game image, or choose **Deblur only** to keep its size. For frame generation, choose **Nexus FG → NVIDIA DLSS MFG → NVIDIA VFG**. VFG itself does not need optical flow. |
-| Built-in upscaling, no built-in frame generation | For supported FSR or XeSS, enable **DLSS Super Resolution** in Nexus while leaving that upscaler selected in the game. Enable **Present NR**, then choose **Nexus FG → NVIDIA DLSS MFG → XeSS-FG** to use the game's motion and depth. With native DLSS, use its existing input. |
-| Compatible built-in frame generation (DX12) | Enable the game's frame generation. Enable **Present NR** and choose the matching native input, such as **DLSS-G → NVIDIA DLSS MFG → XeSS-FG**. Use the game's motion and depth without optical flow estimation. |
+1. **No built-in upscaling.** For a DX11 game, first check the [official Luma game list](https://github.com/Filoppi/Luma-Framework/wiki/Mods-List). If a compatible Luma mod gives that game DLSS, enable it and try the next setup. Otherwise, in **Quality**, enable **NVIDIA optical flow estimation** and turn on NR with **Hook point** set to **Present**. Use **NVIDIA RTX VSR** to upscale a lower-resolution game image, or choose **Deblur only** to keep its size. In **Frame generation**, set **FG input** to **Nexus FG**, set **FG engine** to **NVIDIA DLSS MFG**, and choose **NVIDIA VFG** as the model. Optical flow is for NR here, not for VFG.
+2. **Upscaling, but no built-in frame generation.** If the game uses a supported FSR or XeSS mode, leave it selected in the game and enable **DLSS Super Resolution** in Nexus. If the game already runs DLSS, keep it. In **Quality**, turn on NR and set **Hook point** to **Present**. In **Frame generation**, select **Nexus FG** for **FG input**, **NVIDIA DLSS MFG** for **FG engine**, and **XeSS-FG** for the model.
+3. **Compatible built-in frame generation (DX12).** Enable frame generation in the game. In Nexus, turn on NR and set **Hook point** to **Present**. In **Frame generation**, pick the matching game option under **FG input** (for example, **DLSS-G**), set **FG engine** to **NVIDIA DLSS MFG**, and choose **XeSS-FG** as the model. Leave optical flow estimation off if the game provides the inputs.
 
-Restart after changing the FG engine, model or VSR output mode. Check **This window** and **F11** for the result.
+Turn on **Frame generation** in Nexus, then restart after changing its input, engine, model or the VSR output mode. Check **This window** and **F11** to see what is active.
 
 **Use a game's built-in frame generation with another engine (DX12).** **FG input** tells Nexus where to get motion and depth. **FG engine** chooses which engine creates the extra frames. Existing profiles use **Nexus FG**: leave the game's own frame generation off for this mode.
 
@@ -679,7 +675,7 @@ Final presentation captures the same frame before and after Present NR, without 
 | Size combination unavailable | Use compatible pass count/location or restore base-size inheritance. |
 | No/expired GPU time | Check NR activity and timer controls, then wait. Missing means no current measurement. |
 | Unknown FG multiplier/fallback | Read FG activity and NR route separately; check resources/fallback reasons. |
-| Independent FG in *The Bridge Curse* (DX12) hides the RTSS overlay and the game crashes shortly after launch | Close the game and update the active ReShade installation to [6.9.0 with full Add-on support](https://reshade.me/). Check the version and loaded path in the first line of `ReShade.log`. In the ReShade 6.9.0 test with RTSS 7.3.7, the overlay worked in DX12 without a game profile. If it is missing in DX11 even with FG off, use DX12. If you must stay on 6.8.0, add `TBC-Win64-Shipping.exe` in RTSS and set `D3D11on12=0` under `[RendererDirect3D12]` in `Profiles\tbc-win64-shipping.exe.cfg`. Leave Global unchanged. |
+| Independent FG in *The Bridge Curse* (DX12) hides the RTSS overlay and the game crashes shortly after launch | Close the game and update the active ReShade DLL to the full Add-on ReShade 6.9.1 included in the main ZIP. The [ReShade 6.9.0 fix](https://reshade.me/releases/10394-6-9) is included. Check the version and loaded path in the first line of `ReShade.log`. In the ReShade 6.9.0 test with RTSS 7.3.7, the overlay worked in DX12 without a game profile. If it is missing in DX11 even with FG off, use DX12. If you must stay on 6.8.0, add `TBC-Win64-Shipping.exe` in RTSS and set `D3D11on12=0` under `[RendererDirect3D12]` in `Profiles\tbc-win64-shipping.exe.cfg`. Leave Global unchanged. |
 | Profile save failure | Resolve permissions/storage and retry; switching waits for saving. Stop concurrent editing and exit/reload for conflicts. |
 | Garbled Chinese/boxes | Use assisted input for garbling; check ReShade language/custom font for boxes. |
 | Capture busy/failed | Wait, then read status, path and log; mixed-stage chains use F6 or buffers. |
@@ -854,16 +850,14 @@ Full reset retains support policies EnableHooks/DX11Source/ForeignNr, exception 
 <a id="zh-install"></a>
 ### 安装、升级与卸载
 
-需要 Windows x64。请核对[显卡与驱动要求](../README.md#zh-gpu)。Windows x64 主包包含从源码构建的 x64 ReShade 完整 Add-on 版、Nexus 插件、配套文件（含 NVIDIA VFG 运行库和模型）及 DLSS 超分和 Nexus DLAA 所需的 `nvngx_dlss.dll`。v1.8.0 主包随附从上游源码构建的 ReShade 6.9.1，并继续在 ZIP 根目录提供 `dxgi.dll`。自编宿主可能显示 `UNOFFICIAL`，属正常现象，并非文件损坏。完整 Add-on 和注入可能触发反作弊，仅用于允许修改的单机环境。
+需要 Windows x64。请核对[显卡与驱动要求](../README.md#zh-gpu)。主包包含 NR Nexus 和从上游源码构建的 ReShade 6.9.1 完整 Add-on 版，自编版本启动时可能显示 `UNOFFICIAL`。仅用于允许修改的单机环境。
 
 #### 安装 ReShade 和 NR Nexus
 
 1. 关闭游戏，备份已有插件、ReShade 配置和 DLL。下载 [最新正式版 Windows x64 主包](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest#release-assets)，找到游戏实际运行的 EXE，可能在 `Binaries/Win64` 等子目录。
-2. **DX11 或 DX12** 首次安装、未安装 ReShade 或 OptiScaler，且 EXE 旁没有 `dxgi.dll` 时，把包内 **`dxgi.dll`** 原名放到实际 EXE 旁。已安装 ReShade 或 OptiScaler 时沿用原装法，核对兼容 API 18 的完整 Add-on 支持和实际路径，避免重复加载。解压 ZIP 时不要覆盖已有官方 ReShade 宿主。首次安装也可使用 [ReShade 官方完整 Add-on 安装器](https://reshade.me/)。**Vulkan（x64，开发版新增安装入口）** 将完整 ZIP 解压到一个工作目录，双击 `Vulkan/Install.cmd`。选择实际的 Vulkan 游戏 EXE（如《博德之门 3》选择 `bg3.exe`，而非启动器或 DX11 版），核对安装预览后确认。安装器复用已核实兼容的 ReShade 层并保留现有设置。缺少兼容层或需要修复时，请先运行 [ReShade 官方完整 Add-on 安装器](https://reshade.me/)，选择实际游戏 EXE 和 Vulkan，完成安装后再运行 Nexus 安装入口。官方安装器使用自带 ReShade DLL，并非此 ZIP 中的自编 DLL。Nexus 不注册、覆盖或注销共享 Vulkan 层。对于相对路径与 SHA-256 均匹配 NR Nexus v0.9.0、v1.7.0 或 v1.8.0 正式发行包的文件，请核对列出的替换文件，输入 UPGRADE 明确确认升级；安装器保留原文件，卸载时可恢复旧版本。若提示其他或无法识别的组件存在冲突，请自行处理，安装器不会自动覆盖。安装后正常启动游戏；卸载指定游戏时双击 `Vulkan/Uninstall.cmd`，保留借用的 ReShade 宿主及玩家后续改动。Vulkan 无需复制或改名根目录的 `dxgi.dll`。
-3. **DX11／DX12** 或手动配置 Vulkan 时，将 `renodx-dlss5.addon64` 和整个 `NR-Nexus/` 文件夹放到 ReShade 实际加载的 Add-on 目录。已配置 `AddonPath` 时用该路径，否则用实际 EXE 目录。保留随包的 `licenses/` 文件夹。新版不再读取旧的 `nexus-temporal/` 文件夹。
-4. **神经渲染。** 主包已把面向 RTX 20–50 系列的社区运行库放在 `NR-Nexus/nvngx_dlssnr.dll`。保留其位置和原名，无需单独下载，也不用替换游戏 DLL。 若包内副本缺失、加载失败或缺少当前图形 API 需要的导出，Nexus 会依次查找插件同级目录、游戏 EXE 同级目录。选定 DLL 后，SDK 初始化失败不会在本次会话改用其他 DLL。
-5. **超分和 DLAA。** 保留供 DLSS 超分和 Nexus 光流 DLAA 使用的 `NR-Nexus/nvngx_dlss.dll`，无需替换游戏自带的 DLL。[查看实际运行版本](#zh-unified-sr)。使用 [RTX VSR](#zh-video-sr) 时，将主包附带的 `NR-Nexus/nvngx_vsr.dll` 保留在同一目录。
-6. 按 **Home → Add-ons → NR Nexus** 打开菜单。需要补足运动矢量、使用 Nexus DLAA 或依赖估算的补帧时，开启**光流估算**。到**版本与关于／诊断**核对版本及 Runtime，按 **F11** 查看 NR 和补帧状态。[快速上手](#zh-start)
+2. **DX11／DX12。** 首次安装且没有 ReShade 或其他 DXGI 加载器时，把包内的 ReShade 6.9.1 完整 Add-on 版（`dxgi.dll`）放到游戏 EXE 旁。已有 ReShade 但低于 6.9.1 时，先备份实际加载的 ReShade DLL，再用主包里的 DLL 更新，保留原先的文件名。不要覆盖 OptiScaler 或其他加载器，只更新链路中的 ReShade DLL。已使用 6.9.1 或更新的完整 Add-on 版则无需替换。 **Vulkan（x64，开发版新增安装入口）** 将完整 ZIP 解压到一个工作目录，双击 `Vulkan/Install.cmd`。选择实际的 Vulkan 游戏 EXE（如《博德之门 3》选择 `bg3.exe`，而非启动器或 DX11 版），核对安装预览后确认。安装器复用已核实兼容的 ReShade 层并保留现有设置。缺少兼容层或需要修复时，请先运行 [ReShade 官方完整 Add-on 安装器](https://reshade.me/)，选择实际游戏 EXE 和 Vulkan，完成安装后再运行 Nexus 安装入口。官方安装器使用自带 ReShade DLL，并非此 ZIP 中的自编 DLL。Nexus 不注册、覆盖或注销共享 Vulkan 层。对于相对路径与 SHA-256 均匹配 NR Nexus v0.9.0、v1.7.0 或 v1.8.0 正式发行包的文件，请核对列出的替换文件，输入 UPGRADE 明确确认升级；安装器保留原文件，卸载时可恢复旧版本。若提示其他或无法识别的组件存在冲突，请自行处理，安装器不会自动覆盖。安装后正常启动游戏；卸载指定游戏时双击 `Vulkan/Uninstall.cmd`，保留借用的 ReShade 宿主及玩家后续改动。Vulkan 无需复制或改名根目录的 `dxgi.dll`。
+3. 安装或升级 Nexus 时整套一起复制：把 `renodx-dlss5.addon64` 和整个 `NR-Nexus/` 放进 ReShade 实际加载插件的目录，通常在游戏 EXE 旁；设了 `AddonPath` 时以该路径为准。保持包内目录结构和许可文件，不替换游戏自带 DLL。
+4. 按 **Home → Add-ons → NR Nexus** 打开菜单。需要补足运动矢量、使用 Nexus DLAA 或依赖估算的补帧时，开启**光流估算**。到**版本与关于／诊断**核对版本及 Runtime，按 **F11** 查看 NR 和补帧状态。[快速上手](#zh-start)
 
 需要离线查看时，可打开主包中的 `NR-Nexus-Guide·玩家指南.html`。
 
@@ -1029,15 +1023,13 @@ VFG 只用相邻两张颜色帧生成插帧，无需开启光流或深度估算�
 
 **开发者推荐设置**
 
-显示器支持 G-SYNC 时，在 NVIDIA 驱动中开启 G-SYNC 和垂直同步，并将帧率限制在略低于刷新率的位置（例如 120 Hz 屏幕可从 116 FPS 起试）。只用一处限帧。也可以在 Nexus「补帧」页为当前游戏单独调整这三项驱动设置。
+显示器支持 G-SYNC 时，在 NVIDIA 驱动中开启 G-SYNC 和垂直同步，帧率上限设在刷新率稍下方，例如 120 Hz 屏幕可先试 116 FPS。只开启一处限帧。也可在 Nexus 的「补帧」页为当前游戏单独调整这三项驱动设置。
 
-| 游戏自带功能 | 推荐的 Nexus 设置 |
-| --- | --- |
-| 无原生上采样 | 开启 **NVIDIA 光流估算**，开启 NR 并将介入点选为**呈现（Present）**。用 **NVIDIA RTX VSR** 放大较低分辨率的游戏画面，或选择**仅去模糊**保留原尺寸。补帧选择 **Nexus FG → NVIDIA DLSS MFG → NVIDIA VFG**。光流供 NR 使用，VFG 本身不需要。 |
-| 有原生上采样、无原生补帧 | 游戏若用支持的 FSR 或 XeSS，保留游戏里的选择，并在 Nexus 开启 **DLSS 超分**接管。开启**呈现 NR**，再选 **Nexus FG → NVIDIA DLSS MFG → XeSS-FG**，利用游戏的运动矢量和深度。游戏原生支持 DLSS 时可直接沿用其输入。 |
-| 有兼容的原生补帧（DX12） | 在游戏内开启补帧，在 Nexus 开启**呈现 NR**并选择对应的原生输入，例如 **DLSS-G → NVIDIA DLSS MFG → XeSS-FG**。直接用游戏的运动矢量和深度，无需光流估算。 |
+1. **游戏没有原生超分。** DX11 游戏先查 [Luma 官方游戏列表](https://github.com/Filoppi/Luma-Framework/wiki/Mods-List)。如果有能为该游戏提供 DLSS 的兼容插件，先开启 DLSS，再按下一种方案设置。没有的话，在「画质」开启 **NVIDIA 光流估算**和 **NR**，把「介入点」选成**呈现（Present）**。开启 **NVIDIA RTX VSR** 可放大低分辨率画面；只想减轻模糊就选**仅去模糊**。到「补帧」把「补帧输入」选成 **Nexus FG**，「补帧引擎」选成 **NVIDIA DLSS MFG**，「模型」选成 **NVIDIA VFG**。这里的光流供 NR 使用，VFG 本身不需要光流。
+2. **游戏有超分，但没有自带补帧。** 游戏使用支持的 FSR 或 XeSS 时，保留游戏里的选项，在 Nexus 开启 **DLSS 超分**。如果已在使用 DLSS，就继续沿用。在「画质」开启 **NR**，把「介入点」选成**呈现（Present）**。到「补帧」把「补帧输入」选成 **Nexus FG**，「补帧引擎」选成 **NVIDIA DLSS MFG**，「模型」选成 **XeSS-FG**。
+3. **游戏有兼容的原生补帧（DX12）。** 先在游戏内开启补帧。在 Nexus 开启 **NR**，把「介入点」选成**呈现（Present）**。到「补帧」，在「补帧输入」选择与游戏对应的选项（例如 **DLSS-G**），把「补帧引擎」选成 **NVIDIA DLSS MFG**，「模型」选成 **XeSS-FG**。直接使用游戏提供的输入，无需光流估算。
 
-更换补帧引擎、模型或 VSR 输出模式后重启游戏。用「本局」和 **F11** 查看实际生效情况。
+在 Nexus 打开「补帧」开关。更改补帧输入、引擎、模型或 VSR 输出模式后重启游戏，再通过「本局」和 **F11** 查看是否生效。
 
 **给游戏自带的补帧换引擎（DX12）。** **补帧输入**决定从哪里取运动矢量和深度，**补帧引擎**决定由谁生成插帧。旧配置默认使用 **Nexus FG**，这种模式请关闭游戏内补帧。
 
@@ -1512,7 +1504,7 @@ NR 优先使用与当前帧对应的游戏运动，也能复用已为本帧准�
 | 尺寸组合不可用 | 按兼容性表改层数／位置，或恢复基础分辨率继承。 |
 | GPU 时间暂无／过期 | 检查 NR 活动和计时开关，等待新读数；暂无是缺少当前测量。 |
 | FG 倍率未知／回退 | 分开看 FG 活动与 NR 路径，检查资源和回退原因。 |
-| 《女鬼桥》（DX12）开启独立补帧后，RTSS 监控叠层不显示，游戏启动不久就崩溃 | 退出游戏，将实际加载的 ReShade 更新到 [6.9.0 完整 Add-on 版](https://reshade.me/)，重启后在 `ReShade.log` 首行核对版本和路径。此前实测 ReShade 6.9.0 在 DX12 下配合 RTSS 7.3.7 无需单独配置此游戏。若在 DX11 下关闭补帧仍看不到叠层，请切换到 DX12。必须沿用 6.8.0 时，可在 RTSS 中添加 `TBC-Win64-Shipping.exe`，在 `Profiles\tbc-win64-shipping.exe.cfg` 的 `[RendererDirect3D12]` 段设置 `D3D11on12=0`，保留 Global 不变。 |
+| 《女鬼桥》（DX12）开启独立补帧后，RTSS 监控叠层不显示，游戏启动不久就崩溃 | 退出游戏，用主包的 ReShade 6.9.1 完整 Add-on 版更新实际加载的 DLL；它保留了 [ReShade 6.9.0 的修复](https://reshade.me/releases/10394-6-9)。重启后在 `ReShade.log` 首行核对版本和路径。此前实测 ReShade 6.9.0 在 DX12 下配合 RTSS 7.3.7 无需单独配置此游戏。若在 DX11 下关闭补帧仍看不到叠层，请切换到 DX12。必须沿用 6.8.0 时，可在 RTSS 中添加 `TBC-Win64-Shipping.exe`，在 `Profiles\tbc-win64-shipping.exe.cfg` 的 `[RendererDirect3D12]` 段设置 `D3D11on12=0`，保留 Global 不变。 |
 | 方案保存失败 | 解决权限／存储错误后重试，保存成功前不会继续切换；冲突时停止并发编辑，正常退出重载。 |
 | 中文乱码／方框 | 乱码用辅助输入；方框同时检查 ReShade 语言及自定义字体。 |
 | 截图繁忙／失败 | 等完成，检查状态、路径和日志；跨阶段链用 F6 或模型缓冲。 |

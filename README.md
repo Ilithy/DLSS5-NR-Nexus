@@ -61,15 +61,13 @@ The Witcher 3 — Velen · Crookback Bog
 
 **Recommended starting settings**
 
-On a G-SYNC display, enable G-SYNC and V-Sync in the NVIDIA driver and set a frame cap just below the display refresh rate (for example, 116 FPS at 120 Hz). Use one frame limiter. The Nexus **Frame generation** page can override these driver settings for the current game.
+On a G-SYNC display, turn on G-SYNC and V-Sync in the NVIDIA driver. Set a frame cap slightly below the display refresh rate: try 116 FPS at 120 Hz. Use one frame limiter. The Nexus **Frame generation** tab can override these driver settings for the current game.
 
-| What the game has | Suggested Nexus setup |
-| --- | --- |
-| No built-in upscaling | Turn on **NVIDIA optical flow estimation** for **Present NR**. Enable **NVIDIA RTX VSR** to enlarge a lower-resolution game image, or choose **Deblur only** to keep its size. For frame generation, choose **Nexus FG → NVIDIA DLSS MFG → NVIDIA VFG**. VFG itself does not need optical flow. |
-| Built-in upscaling, no built-in frame generation | For supported FSR or XeSS, enable **DLSS Super Resolution** in Nexus while leaving that upscaler selected in the game. Enable **Present NR**, then choose **Nexus FG → NVIDIA DLSS MFG → XeSS-FG** to use the game's motion and depth. With native DLSS, use its existing input. |
-| Compatible built-in frame generation (DX12) | Enable the game's frame generation. Enable **Present NR** and choose the matching native input, such as **DLSS-G → NVIDIA DLSS MFG → XeSS-FG**. Use the game's motion and depth without optical flow estimation. |
+1. **No built-in upscaling.** For a DX11 game, first check the [official Luma game list](https://github.com/Filoppi/Luma-Framework/wiki/Mods-List). If a compatible Luma mod gives that game DLSS, enable it and try the next setup. Otherwise, in **Quality**, enable **NVIDIA optical flow estimation** and turn on NR with **Hook point** set to **Present**. Use **NVIDIA RTX VSR** to upscale a lower-resolution game image, or choose **Deblur only** to keep its size. In **Frame generation**, set **FG input** to **Nexus FG**, set **FG engine** to **NVIDIA DLSS MFG**, and choose **NVIDIA VFG** as the model. Optical flow is for NR here, not for VFG.
+2. **Upscaling, but no built-in frame generation.** If the game uses a supported FSR or XeSS mode, leave it selected in the game and enable **DLSS Super Resolution** in Nexus. If the game already runs DLSS, keep it. In **Quality**, turn on NR and set **Hook point** to **Present**. In **Frame generation**, select **Nexus FG** for **FG input**, **NVIDIA DLSS MFG** for **FG engine**, and **XeSS-FG** for the model.
+3. **Compatible built-in frame generation (DX12).** Enable frame generation in the game. In Nexus, turn on NR and set **Hook point** to **Present**. In **Frame generation**, pick the matching game option under **FG input** (for example, **DLSS-G**), set **FG engine** to **NVIDIA DLSS MFG**, and choose **XeSS-FG** as the model. Leave optical flow estimation off if the game provides the inputs.
 
-Restart after changing the FG engine, model or VSR output mode. Check **This window** and **F11** for the result.
+Turn on **Frame generation** in Nexus, then restart after changing its input, engine, model or the VSR output mode. Check **This window** and **F11** to see what is active.
 
 <a id="en-interface"></a>
 
@@ -88,14 +86,14 @@ The interface offers **15 languages and seven themes**, with automatic ReShade l
 
 Choose the Windows x64 installation ZIP under **Assets** on the release page.
 
-**Requirements.** Use Windows x64. The main ZIP includes `dxgi.dll`, a full Add-on build of ReShade compiled from upstream source, and `nvngx_dlss.dll` for DLSS Super Resolution and Nexus DLAA. The v1.8.0 main ZIP includes source-built ReShade 6.9.1 in the ZIP root as `dxgi.dll`. The source-built host may display `UNOFFICIAL`; this is normal. The companion folder includes AMD FidelityFX, Intel XeSS-FG/XeLL and the NVIDIA VFG runtime and model. The folder also includes the Tensor Core kernel and Streamline components. Tensor Core acceleration and the optional Streamline pacing mode for standalone XeSS-FG are off by default.
+**Requirements.** Use Windows x64. The main ZIP includes NR Nexus and a full Add-on build of ReShade 6.9.1 compiled from upstream source. The ReShade startup banner may show `UNOFFICIAL` for that build.
 
 1. Close the game and find its actual EXE, which may be in a subfolder such as `Binaries/Win64`. Back up the existing installation and settings.
-2. For **DX11 or DX12**, put the included **`dxgi.dll`** beside the actual game EXE only on a first installation without ReShade, OptiScaler or an existing `dxgi.dll`. If you already use ReShade or OptiScaler, preserve the current installation, including any official ReShade host; do not overwrite it when extracting the ZIP. For a fresh installation you can also use the [official full Add-on installer](https://reshade.me/). For **Vulkan (x64, new installation entry in development builds)**, extract the whole ZIP to a working directory and run `Vulkan/Install.cmd`. Select the actual Vulkan game EXE and review the proposed installation. `Vulkan/Uninstall.cmd` reverses the selected game's installation. A compatible existing ReShade layer is reused. If missing or incompatible, first install or repair it with the [official full Add-on installer](https://reshade.me/) and select Vulkan. Do not copy or rename the root `dxgi.dll` for Vulkan. [ReShade setup and naming](docs/USER_GUIDE.md#en-install)
-3. For **DX11/DX12**, or manual Vulkan configuration, copy **`renodx-dlss5.addon64`** and the entire **`NR-Nexus/`** folder to the active ReShade Add-on directory. Follow `AddonPath` if configured. The old `nexus-temporal/` folder is no longer used.
-4. **Neural Rendering.** The main ZIP includes the RTX 20–50 series community runtime as `NR-Nexus/nvngx_dlssnr.dll`. Keep it there; no separate download or replacement of game DLLs is needed.
-5. **Upscaling and DLAA.** Keep `NR-Nexus/nvngx_dlss.dll` for DLSS SR and Nexus DLAA. Leave the game's own DLLs in place. The NVIDIA driver may prioritize an over-the-air update. [Check the active version](docs/USER_GUIDE.md#en-unified-sr). **RTX VSR** uses a separate optional component, `NR-Nexus/nvngx_vsr.dll`. The official v1.8.0 ZIP includes it.
-6. Start the game and open ReShade, usually with **Home**. Under **Add-ons → NR Nexus**, enable **Optical flow estimation** only for features that need it; NVIDIA VFG works with it off. Press **F11** to check NR and frame-generation status. [Installation troubleshooting](docs/USER_GUIDE.md#en-status)
+2. **DX11 or DX12.** If you have no ReShade or other DXGI loader, place the bundled ReShade 6.9.1 full Add-on DLL (`dxgi.dll`) beside the game EXE. If you already use a ReShade version older than 6.9.1, back up and replace the ReShade DLL the game actually loads with the DLL from this ZIP, keeping the installed filename. Do not overwrite OptiScaler or another loader; update only the ReShade DLL in that chain. If your full Add-on ReShade is already 6.9.1 or newer, keep it. For **Vulkan (x64, new installation entry in development builds)**, extract the whole ZIP to a working directory and run `Vulkan/Install.cmd`. Select the actual Vulkan game EXE and review the proposed installation. `Vulkan/Uninstall.cmd` reverses the selected game's installation. A compatible existing ReShade layer is reused. If missing or incompatible, first install or repair it with the [official full Add-on installer](https://reshade.me/) and select Vulkan. Do not copy or rename the root `dxgi.dll` for Vulkan. [ReShade setup and naming](docs/USER_GUIDE.md#en-install)
+3. Copy the complete Nexus add-on together: `renodx-dlss5.addon64` and the whole `NR-Nexus/` folder go in ReShade’s active Add-on directory. It usually sits next to the game EXE; use `AddonPath` if configured. Keep the folder layout and bundled licenses, and leave the game’s own DLLs in place.
+4. Start the game and open ReShade, usually with **Home**. Under **Add-ons → NR Nexus**, enable **Optical flow estimation** only for features that need it; NVIDIA VFG works with it off. Press **F11** to check NR and frame-generation status. [Installation troubleshooting](docs/USER_GUIDE.md#en-status)
+
+**RTSS overlay:** ReShade 6.9.0 fixed issues in the D3D11-on-D3D12 path; 6.9.1 keeps those fixes. In *The Bridge Curse* on DX12, we verified the RTSS 7.3.7 overlay worked with frame generation after upgrading to 6.9.0, and the previous startup crash did not recur. [ReShade 6.9 changelog](https://reshade.me/releases/10394-6-9)
 
 Use full Add-on ReShade only in single-player environments that permit modifications. Install a single NR add-on for the game and keep the bundled license files.
 
@@ -361,15 +359,13 @@ NR Nexus 通过 [ReShade](https://reshade.me/) 为兼容游戏提供 NVIDIA DLSS
 
 **开发者推荐设置**
 
-显示器支持 G-SYNC 时，在 NVIDIA 驱动中开启 G-SYNC 和垂直同步，并将帧率限制在略低于刷新率的位置（例如 120 Hz 屏幕可从 116 FPS 起试）。只用一处限帧。也可以在 Nexus「补帧」页为当前游戏单独调整这三项驱动设置。
+显示器支持 G-SYNC 时，在 NVIDIA 驱动中开启 G-SYNC 和垂直同步，帧率上限设在刷新率稍下方，例如 120 Hz 屏幕可先试 116 FPS。只开启一处限帧。也可在 Nexus 的「补帧」页为当前游戏单独调整这三项驱动设置。
 
-| 游戏自带功能 | 推荐的 Nexus 设置 |
-| --- | --- |
-| 无原生上采样 | 开启 **NVIDIA 光流估算**，开启 NR 并将介入点选为**呈现（Present）**。用 **NVIDIA RTX VSR** 放大较低分辨率的游戏画面，或选择**仅去模糊**保留原尺寸。补帧选择 **Nexus FG → NVIDIA DLSS MFG → NVIDIA VFG**。光流供 NR 使用，VFG 本身不需要。 |
-| 有原生上采样、无原生补帧 | 游戏若用支持的 FSR 或 XeSS，保留游戏里的选择，并在 Nexus 开启 **DLSS 超分**接管。开启**呈现 NR**，再选 **Nexus FG → NVIDIA DLSS MFG → XeSS-FG**，利用游戏的运动矢量和深度。游戏原生支持 DLSS 时可直接沿用其输入。 |
-| 有兼容的原生补帧（DX12） | 在游戏内开启补帧，在 Nexus 开启**呈现 NR**并选择对应的原生输入，例如 **DLSS-G → NVIDIA DLSS MFG → XeSS-FG**。直接用游戏的运动矢量和深度，无需光流估算。 |
+1. **游戏没有原生超分。** DX11 游戏先查 [Luma 官方游戏列表](https://github.com/Filoppi/Luma-Framework/wiki/Mods-List)。如果有能为该游戏提供 DLSS 的兼容插件，先开启 DLSS，再按下一种方案设置。没有的话，在「画质」开启 **NVIDIA 光流估算**和 **NR**，把「介入点」选成**呈现（Present）**。开启 **NVIDIA RTX VSR** 可放大低分辨率画面；只想减轻模糊就选**仅去模糊**。到「补帧」把「补帧输入」选成 **Nexus FG**，「补帧引擎」选成 **NVIDIA DLSS MFG**，「模型」选成 **NVIDIA VFG**。这里的光流供 NR 使用，VFG 本身不需要光流。
+2. **游戏有超分，但没有自带补帧。** 游戏使用支持的 FSR 或 XeSS 时，保留游戏里的选项，在 Nexus 开启 **DLSS 超分**。如果已在使用 DLSS，就继续沿用。在「画质」开启 **NR**，把「介入点」选成**呈现（Present）**。到「补帧」把「补帧输入」选成 **Nexus FG**，「补帧引擎」选成 **NVIDIA DLSS MFG**，「模型」选成 **XeSS-FG**。
+3. **游戏有兼容的原生补帧（DX12）。** 先在游戏内开启补帧。在 Nexus 开启 **NR**，把「介入点」选成**呈现（Present）**。到「补帧」，在「补帧输入」选择与游戏对应的选项（例如 **DLSS-G**），把「补帧引擎」选成 **NVIDIA DLSS MFG**，「模型」选成 **XeSS-FG**。直接使用游戏提供的输入，无需光流估算。
 
-更换补帧引擎、模型或 VSR 输出模式后重启游戏。用「本局」和 **F11** 查看实际生效情况。
+在 Nexus 打开「补帧」开关。更改补帧输入、引擎、模型或 VSR 输出模式后重启游戏，再通过「本局」和 **F11** 查看是否生效。
 
 <a id="zh-interface"></a>
 
@@ -388,14 +384,14 @@ NR Nexus 通过 [ReShade](https://reshade.me/) 为兼容游戏提供 NVIDIA DLSS
 
 在版本页面的 **Assets** 列表选择 Windows x64 安装 ZIP。
 
-**运行条件。** 需要 Windows x64。主包包含从上游源码构建的 ReShade 完整 Add-on 版 `dxgi.dll`，以及供 DLSS 超分和 Nexus DLAA 使用的 `nvngx_dlss.dll`。v1.8.0 主包随附从上游源码构建的 ReShade 6.9.1，以 `dxgi.dll` 放在 ZIP 根目录。自编版本可能显示 `UNOFFICIAL`，属正常现象。配套文件夹内含 AMD FidelityFX、Intel XeSS-FG／XeLL 及 NVIDIA VFG 运行库和模型。配套文件夹还包含 Tensor Core 内核和 Streamline 组件。Tensor Core 加速和独立 XeSS-FG 的可选 Streamline 排帧默认关闭。
+**运行条件。** 需要 Windows x64。主包包含 NR Nexus 和从上游源码构建的 ReShade 6.9.1 完整 Add-on 版。自编 ReShade 启动时可能显示 `UNOFFICIAL`，属正常现象。
 
 1. 关闭游戏，找到实际游戏 EXE，可能在 `Binaries/Win64` 等子目录。备份已有安装及设置。
-2. **DX11 或 DX12** 首次安装、未安装 ReShade 或 OptiScaler，且 EXE 旁没有 `dxgi.dll` 时，将包内 **`dxgi.dll`** 放在实际游戏 EXE 旁，保留原文件名。已使用 ReShade 或 OptiScaler，或该位置已有同名 DLL 时，请保留原文件及原有装法，解压 ZIP 时不要覆盖已有官方 ReShade 宿主。首次安装也可使用 [ReShade 官方完整 Add-on 安装器](https://reshade.me/)。**Vulkan（x64，开发版新增安装入口）** 将完整 ZIP 解压到一个工作目录，双击 `Vulkan/Install.cmd`，选择实际的 Vulkan 游戏 EXE 并核对安装预览。卸载时使用 `Vulkan/Uninstall.cmd` 选择游戏。兼容的已有 ReShade 层会复用；如缺少或不兼容，先用 [ReShade 官方完整 Add-on 安装器](https://reshade.me/) 选择 Vulkan 安装或修复。Vulkan 无需复制或改名主包根目录的 `dxgi.dll`。[ReShade 安装及命名](docs/USER_GUIDE.md#zh-install)
-3. **DX11／DX12** 或手动配置 Vulkan 时，将 **`renodx-dlss5.addon64`** 和整个 **`NR-Nexus/`** 文件夹放到 ReShade 实际加载的 Add-on 目录。已配置 `AddonPath` 时使用该路径。新版不再读取旧的 `nexus-temporal/` 文件夹。
-4. **神经渲染。** 主包已把面向 RTX 20–50 系列的社区运行库放在 `NR-Nexus/nvngx_dlssnr.dll`。保留其位置和原名，无需单独下载，也不用替换游戏 DLL。
-5. **超分和 DLAA。** 保留供 DLSS 超分和 Nexus 光流 DLAA 使用的 `NR-Nexus/nvngx_dlss.dll`，无需替换游戏自带的 DLL。NVIDIA 驱动可能优先使用在线更新的版本。[查看实际运行版本](docs/USER_GUIDE.md#zh-unified-sr)。**RTX VSR** 使用独立的可选组件 `NR-Nexus/nvngx_vsr.dll`。v1.8.0 官方主包已附带。
-6. 启动游戏并打开 ReShade（通常按 **Home**），在 **Add-ons → NR Nexus** 只在功能需要估算运动时开启**光流估算**；NVIDIA VFG 可关闭光流使用。按 **F11** 查看 NR 与补帧状态。[安装排查](docs/USER_GUIDE.md#zh-status)
+2. **DX11／DX12。** 首次安装且没有 ReShade 或其他 DXGI 加载器时，把包内的 ReShade 6.9.1 完整 Add-on 版（`dxgi.dll`）放到游戏 EXE 旁。已有 ReShade 但低于 6.9.1 时，先备份实际加载的 ReShade DLL，再用主包里的 DLL 更新，保留原先的文件名。不要覆盖 OptiScaler 或其他加载器，只更新链路中的 ReShade DLL。已使用 6.9.1 或更新的完整 Add-on 版则无需替换。 **Vulkan（x64，开发版新增安装入口）** 将完整 ZIP 解压到一个工作目录，双击 `Vulkan/Install.cmd`，选择实际的 Vulkan 游戏 EXE 并核对安装预览。卸载时使用 `Vulkan/Uninstall.cmd` 选择游戏。兼容的已有 ReShade 层会复用；如缺少或不兼容，先用 [ReShade 官方完整 Add-on 安装器](https://reshade.me/) 选择 Vulkan 安装或修复。Vulkan 无需复制或改名主包根目录的 `dxgi.dll`。[ReShade 安装及命名](docs/USER_GUIDE.md#zh-install)
+3. 安装或升级 Nexus 时整套一起复制：把 `renodx-dlss5.addon64` 和整个 `NR-Nexus/` 放进 ReShade 实际加载插件的目录，通常在游戏 EXE 旁；设了 `AddonPath` 时以该路径为准。保持包内目录结构和许可文件，不替换游戏自带 DLL。
+4. 启动游戏并打开 ReShade（通常按 **Home**），在 **Add-ons → NR Nexus** 只在功能需要估算运动时开启**光流估算**；NVIDIA VFG 可关闭光流使用。按 **F11** 查看 NR 与补帧状态。[安装排查](docs/USER_GUIDE.md#zh-status)
+
+**RTSS 监控叠层：** ReShade 6.9.0 修正了 D3D11-on-D3D12 兼容问题，6.9.1 保留了这些修复。《女鬼桥》DX12 实测从旧版升级至 6.9.0 后，开启补帧时 RTSS 7.3.7 叠层可正常显示，原有启动崩溃未再出现。[ReShade 6.9 更新记录](https://reshade.me/releases/10394-6-9)
 
 完整 Add-on ReShade 仅用于允许修改的单机环境。同一游戏只保留一套生效的 NR 插件，并保留随包的 `licenses/` 文件夹。
 

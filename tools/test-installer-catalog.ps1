@@ -47,6 +47,31 @@ class Harness {
             }
         }
     }
+    static void WriteLabels(string steam) {
+        string directory=Path.Combine(steam,@"appcache\appinfo");
+        const uint id=99;
+        uint shard=id; unchecked { shard^=shard>>16;shard*=0x85ebca6bu;shard^=shard>>13;shard*=0xc2b2ae35u;shard^=shard>>16; }
+        shard &= 255;
+        string[] keys={"appinfo","config","launch","0","1","description","executable","oslist"};
+        byte[] table=System.Text.Encoding.UTF8.GetBytes(String.Join("\0",keys)+"\0");
+        byte[] data;
+        using(var m=new MemoryStream()) using(var d=new BinaryWriter(m)){
+            d.Write(new byte[20]);
+            Action<byte,uint> key=(tag,k)=>{d.Write(tag);d.Write(k);};
+            Action<uint,string> text=(k,v)=>{key(1,k);d.Write(System.Text.Encoding.UTF8.GetBytes(v+"\0"));};
+            key(0,0);key(0,1);key(0,2);key(0,3);
+            text(5,"Example Windows mode");text(6,"not-exported.exe");text(7,"windows");
+            d.Write((byte)8);key(0,4);text(5,"Linux only");text(6,"not-exported");text(7,"linux");
+            d.Write((byte)8);d.Write((byte)8);d.Write((byte)8);d.Write((byte)8);d.Write((byte)8);
+            data=m.ToArray();
+        }
+        using(var w=new BinaryWriter(File.Create(Path.Combine(directory,"appinfo_"+shard.ToString("x2")+".vdf")))){
+            w.Write(0x0756442au);w.Write(1u);w.Write(shard);w.Write(256u);
+            w.Write(1u);w.Write(57u);w.Write((uint)keys.Length);w.Write((uint)table.Length);w.Write((uint)data.Length);
+            w.Write(new byte[8]);w.Write(id);w.Write(0u);w.Write((uint)data.Length);w.Write(41u);
+            w.Write(new byte[37]);w.Write(1u);w.Write(table);w.Write(data);
+        }
+    }
     public static void Main(string[] args) {
         var root=args[0]; var steam=Path.Combine(root,"Steam"); var other=Path.Combine(root,"Other Steam");
         var one=Path.Combine(steam,@"steamapps\common\One"); var two=Path.Combine(other,@"steamapps\common\Two");
@@ -65,6 +90,7 @@ class Harness {
             Write(Path.Combine(steam,@"steamapps\appmanifest_"+id+".acf"),App(id,folder,folder,4));
         }
         WriteSteamIndex(steam);
+        WriteLabels(steam);
         var epic=Path.Combine(root,"EpicManifest"); var install=Path.Combine(root,"EpicGame"); Directory.CreateDirectory(install);
         var p=install.Replace("\\","\\\\");
         Write(Path.Combine(install,@"Sub\Game.exe"),"inert filename fixture");
@@ -81,6 +107,9 @@ class Harness {
         Write(Path.Combine(xbox,@"DLC\Content\MicrosoftGame.config"),"<Game><Identity Name=\"Synthetic.DLC\"/><ShellVisuals DefaultDisplayName=\"Xbox DLC\"/></Game>");
         Directory.CreateDirectory(Path.Combine(xbox,@"Unknown\Content"));
         var before=State(root);
+        var labels=CatalogSteamLabels.Read(steam,99);
+        Check(labels.Count==1 && labels[0]=="Example Windows mode","Only selected Windows launch display label, no path");
+        Check(CatalogSteamLabels.Read(steam,98).Count==0,"Unselected/missing application absent");
         var s=Catalog.ReadSteam(steam);
         Check(s.Count==2,"Steam installed records only");
         Check(s.Any(g=>g.Id=="2" && g.Root==two),"Steam second library");
@@ -99,6 +128,8 @@ class Harness {
             var live=Catalog.ListGames();
             Console.WriteLine("Real game entries: "+live.Count+", Steam: "+live.Count(g=>g.Store=="Steam")+", Xbox: "+live.Count(g=>g.Store=="Xbox"));
             Console.WriteLine("BG3 visible: "+live.Any(g=>g.Store=="Steam" && g.Id=="1086940")+", Stray visible: "+live.Any(g=>g.Store=="Steam" && g.Id=="1332010"));
+            foreach (var game in live.Where(g=>g.Store=="Steam" && (g.Id=="1086940" || g.Id=="1332010")))
+                Console.WriteLine("Selected "+game.Id+" display labels: "+Catalog.DescribeSteamLaunchOptions(game).Count);
             Console.WriteLine("Known non-games visible: "+live.Count(g=>g.Id=="228980" || g.Id=="1905180" || (g.Store=="Xbox" && (g.Name.IndexOf("Hot Wheels",StringComparison.OrdinalIgnoreCase)>=0 || g.Name.IndexOf("Rally Adventure",StringComparison.OrdinalIgnoreCase)>=0))));
         }
     }
@@ -106,7 +137,7 @@ class Harness {
 '@
     [IO.File]::WriteAllText($harness, $code, [Text.UTF8Encoding]::new($false))
     $csc = Join-Path $env:WINDIR 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
-    & $csc /nologo /target:exe /platform:x64 "/out:$binary" /r:System.Web.Extensions.dll /r:System.Xml.Linq.dll (Join-Path $repo 'distribution/installer/Catalog.cs') (Join-Path $repo 'distribution/installer/CatalogSteamTypes.cs') $harness
+    & $csc /nologo /target:exe /platform:x64 "/out:$binary" /r:System.Web.Extensions.dll /r:System.Xml.Linq.dll (Join-Path $repo 'distribution/installer/Catalog.cs') (Join-Path $repo 'distribution/installer/CatalogSteamTypes.cs') (Join-Path $repo 'distribution/installer/CatalogSteamLabels.cs') $harness
     if ($LASTEXITCODE -ne 0) { throw 'Catalog compile failed' }
     if ($RealInventory) { & $binary $fixture 'real' } else { & $binary $fixture }
     if ($LASTEXITCODE -ne 0) { throw 'Catalog test failed' }

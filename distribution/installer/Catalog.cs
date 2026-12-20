@@ -58,6 +58,20 @@ namespace NexusSetup
             return Distinct(result);
         }
 
+        // Called only for the selected Steam game. Returns platform labels, never paths.
+        public static List<string> DescribeSteamLaunchOptions(GameEntry game)
+        {
+            uint id;
+            if (game == null || game.Store != "Steam" || !UInt32.TryParse(game.Id, out id))
+                return new List<string>();
+            foreach (string root in RegistryInstallValues(@"Software\Valve\Steam", "SteamPath", "InstallPath"))
+            {
+                var labels = CatalogSteamLabels.Read(root, id);
+                if (labels.Count > 0) return labels;
+            }
+            return new List<string>();
+        }
+
         private static List<GameEntry> Distinct(IEnumerable<GameEntry> entries)
         {
             return entries.GroupBy(e => e.Store + "|" + e.Root, StringComparer.OrdinalIgnoreCase)

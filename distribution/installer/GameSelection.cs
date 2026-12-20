@@ -33,7 +33,7 @@ namespace NexusSetup
                 foreach (string candidate in mode == null ? new [] {"DX", "Vulkan"} : new [] {mode}) {
                     if (result.Any(m => m.Api == candidate && String.Equals(m.Exe,path,StringComparison.OrdinalIgnoreCase))) continue;
                     string name = String.IsNullOrWhiteSpace(label) ? Path.GetFileName(path) : label;
-                    result.Add(new GameMode {Exe=path, Api=candidate, Label=name+" · "+(candidate=="DX"?"DirectX 11/12":"Vulkan")});
+                    result.Add(new GameMode {Exe=path, Api=candidate, Label=name+" · "+(candidate=="DX"?(game.Store=="Steam" && game.Id=="1086940"?"DirectX 11":"DirectX 11/12"):"Vulkan")});
                 }
             };
 

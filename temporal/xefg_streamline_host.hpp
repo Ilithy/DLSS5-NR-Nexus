@@ -111,8 +111,8 @@ class Host {
   }
 
   void ObserveInputMotion(uint64_t epoch, uint64_t pair, uint64_t sequence, uint16_t magnitude,
-                          InputMotion::Metric metric = InputMotion::Metric::UV) noexcept {
-    input_.ObserveMotion(epoch, pair, sequence, magnitude, metric);
+                          InputMotion::Metric metric = InputMotion::Metric::UV, std::optional<uint16_t> guide = {}) noexcept {
+    input_.ObserveMotion(epoch, pair, sequence, magnitude, metric, guide);
   }
 
   // The menu can choose a supported multiplier even when the initial

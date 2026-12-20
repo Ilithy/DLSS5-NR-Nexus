@@ -119,7 +119,7 @@ class Window {
     }
     if (FAILED(Wait(slot.fence_value)) || FAILED(slot.allocator->Reset())
         || FAILED(slot.commands->Reset(slot.allocator.Get(), nullptr))) return receipt->result = WindowResult::FAILED;
-    slot.input_motion.Retire(session_->host);
+    slot.input_motion.Retire(session_->host, &buffers_->previous_motion);
     slot.inputs.clear();
     slot.inputs.emplace_back(frame.motion.texture);
     slot.inputs.emplace_back(frame.depth.texture);
@@ -139,7 +139,9 @@ class Window {
       adapted_motion.state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
       valid = adapted_motion.texture != nullptr;
     }
-    if (valid) slot.input_motion.Record(session_->host, device_.Get(), slot.commands.Get(), frame, motion);
+    if (valid && slot.input_motion.RecordDirect(session_->host, device_.Get(), slot.commands.Get(), frame, motion)) {
+      slot.inputs.emplace_back(frame.base.texture);
+    }
     if (FAILED(slot.commands->Close()) || !valid) return receipt->result = WindowResult::INVALID_INPUT;
     const auto depend = [this](ID3D12Fence* ready, uint64_t value) {
       return ready ? value != 0 && SUCCEEDED(queue_->Wait(ready, value)) : value == 0;
@@ -228,7 +230,10 @@ class Window {
 
   void Disable() noexcept {
     pending_ = {};
-    for (auto& slot : buffers_->slots) slot.input_motion.Discard();
+    buffers_->previous_motion.Discard();
+    for (auto& slot : buffers_->slots) {
+      slot.input_motion.Discard();
+    }
     status_.enabled = false;
     status_.last_source_epoch = status_.last_source_sequence = 0;
   }
@@ -295,6 +300,7 @@ class Window {
   size_t next_slot_ = 0;
   struct GuideBuffers {
     std::array<sdk::GuideSlot, 3> slots;
+    sdk::GuideInputMotion previous_motion;
     standalone_xefg_camera::D3D12DeviceDepth processor;
   };
   std::unique_ptr<GuideBuffers> buffers_ = std::make_unique<GuideBuffers>();

@@ -681,13 +681,25 @@ class SettingsControl {
 // after their copy fence, independent of the writer's display receipts.
 class GuideInputMotion {
  public:
-  void Record(streamline::Host& host, ID3D12Device* device, ID3D12GraphicsCommandList* commands,
-              const Frame& frame, xefg_swapchain_2d_t extent) noexcept {
-    const auto requested = host.InputMotionRequest(frame.source_epoch, frame.source_sequence).pair;
+  // The estimator's motion vectors may trail the submitted B by multiple
+  // sources. Keep a small reference on the presenting queue until resolved.
+  // Return true when the submitted list also needs a lease on B.
+  bool RecordDirect(streamline::Host& host, ID3D12Device* device, ID3D12GraphicsCommandList* commands,
+                    const Frame& frame, xefg_swapchain_2d_t extent) noexcept {
+    const auto request = host.InputMotionRequest(frame.source_epoch, frame.source_sequence);
+    if (!request.tracking) return false;
+    const auto& base = frame.base;
     const auto& motion = frame.motion;
-    if (requested && sample_.Record(device, commands, {motion.texture, motion.state, motion.offset, extent})) {
-      Remember(frame, requested, InputMotion::Metric::UV);
+    const streamline::Texture guide{motion.texture, motion.state, motion.offset, extent};
+    if (sample_.Record(device, commands, {base.texture, base.state, base.offset, Extent(base)},
+                       InputMotion::Metric::COLOR, request.pair ? &guide : nullptr)) {
+      Remember(frame, request.pair, InputMotion::Metric::COLOR);
+      return true;
     }
+    if (request.pair && sample_.Record(device, commands, guide)) {
+      Remember(frame, request.pair, InputMotion::Metric::UV);
+    }
+    return false;
   }
 
   bool RecordColor(streamline::Host& host, ID3D12Device* device, ID3D12GraphicsCommandList* commands,
@@ -702,14 +714,26 @@ class GuideInputMotion {
   bool Accepted() const noexcept { return accepted_; }
 
   void Discard() noexcept {
-    pair_ = 0;
+    pair_ = sequence_ = 0;
     accepted_ = false;
   }
 
-  void Retire(streamline::Host& host) noexcept {
-    if (accepted_ && pair_) {
-      if (const auto magnitude = sample_.Read()) {
-        host.ObserveInputMotion(epoch_, pair_, sequence_, *magnitude, metric_);
+  void Retire(streamline::Host& host, GuideInputMotion* previous = nullptr) noexcept {
+    const bool direct_color = previous && metric_ == InputMotion::Metric::COLOR;
+    if (accepted_ && pair_ && (!direct_color || (previous->accepted_ && previous->epoch_ == epoch_
+                                               && previous->sequence_ + 1 == sequence_))) {
+      std::optional<uint16_t> guide;
+      if (const auto magnitude = sample_.Read(direct_color ? &previous->sample_ : nullptr, &guide)) {
+        host.ObserveInputMotion(epoch_, pair_, sequence_, *magnitude, metric_, guide);
+      }
+    }
+    if (previous) {
+      // Rotate retired readbacks, never swap-chain images. No CPU mapping
+      // is needed between observations.
+      if (direct_color && accepted_ && sequence_) {
+        std::swap(*previous, *this);
+      } else {
+        previous->Discard();
       }
     }
     Discard();

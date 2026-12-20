@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <exception>
 #include <memory>
+#include <optional>
 #include <string_view>
 
 #include "../temporal/reflex_motion.hpp"
@@ -63,6 +64,10 @@ int main(int argc, char** argv) {
     serial.Measure(9);
     serial.ObserveInput();
     check(serial.lead == Lead::UNKNOWN, "an input after a stalled menu trial permits a new measurement");
+    check(serial.PollBudget(5ms, 21ms, Schedule::REFLEX) == 23ms
+              && serial.PollBudget(10ms, 7ms, Schedule::REFLEX) == 14ms
+              && serial.PollBudget(1ms, 7ms, Schedule::REFLEX) == 6ms,
+          "input-triggered measurement always leaves dispatch time in the current interval");
     serial.Measure(10);
     serial.ObserveInput();
     check(serial.lead == Lead::SERIAL, "a genuinely serialized game cannot be probed again on every input");
@@ -70,16 +75,33 @@ int main(int argc, char** argv) {
     split.Measure(4);
     check(split.lead == Lead::OVERLAP, "a long Sleep proves overlap without repeating a full trial or assuming a queued source");
     check(split.PollBudget(14ms, 27ms, Schedule::NATIVE_HANDOFF) == 34ms
-              && split.PollBudget(14ms, 27ms, Schedule::REFLEX) == 27ms
+              && split.PollBudget(14ms, 27ms, Schedule::REFLEX) == 34ms
               && split.PollBudget(14ms, 27ms, Schedule::SOURCE_LIMITER) == 27ms
               && split.PollBudget(14ms, 1ms, Schedule::NATIVE_HANDOFF) == 2ms,
-          "the shorter native trial can use overlap without extending a stalled private poll or a source limiter");
+          "both Reflex schedules can use proven overlap without extending a source limiter");
+    check(split.PollBudget(17ms, 1ms, Schedule::REFLEX, 13ms, 17ms) == 14ms
+              && split.PollBudget(14ms, 3ms, Schedule::REFLEX, 5ms, 18ms) == 12500us
+              && split.PollBudget(14ms, 3ms, Schedule::REFLEX, 5ms, 8ms) == 6ms,
+          "independent post-submit time can replace a short Sleep within both observed periods");
+    check(split.PollBudget(14ms, 1ms, Schedule::NATIVE_HANDOFF, 9ms, 15ms) == 2ms
+              && split.PollBudget(14ms, 1ms, Schedule::SOURCE_LIMITER, 9ms, 15ms) == 1ms
+              && split.PollBudget(14ms, 1ms, Schedule::REFLEX, 14ms, 15ms) == 2ms
+              && split.PollBudget(14ms, 1ms, Schedule::REFLEX, 9ms, 0ms) == 2ms,
+          "only a measured submit boundary inside a split private Reflex interval can extend the poll");
+    InputProgress retry_clock{.completed = 10};
+    const auto start = InputProgress::Clock::time_point{} + 2ms;
+    retry_clock.Submit(10, start);
+    retry_clock.Submit(9);
+    check(retry_clock.submit_start == start, "a late older submission preserves the latest sample");
+    retry_clock.Submit(11);
+    check(retry_clock.submit_start == InputProgress::Clock::time_point{},
+          "submission without a matching early wake cannot lend time from the previous source");
     split.completed = 5;
     split.Measure(4);
     split.ObservePing();
     check(split.lead == Lead::CURRENT && !split.Submit(4) && !split.Submit(5) && split.Submit(6),
           "an old or already started split frame cannot take a newly arrived ping");
-    check(split.PollBudget(2ms, 24ms, Schedule::REFLEX) == 23500us && split.PollBudget(1ms, 7ms, Schedule::REFLEX) == 6ms,
+    check(split.PollBudget(2ms, 24ms, Schedule::REFLEX) == 23ms && split.PollBudget(1ms, 7ms, Schedule::REFLEX) == 6ms,
           "fast producers leave room for dispatch before the following wake");
     check(split.PollBudget(8ms, 18ms, Schedule::REFLEX) == 22ms
               && split.PollBudget(8ms, 18ms, Schedule::SOURCE_LIMITER) == 18ms
@@ -92,7 +114,7 @@ int main(int argc, char** argv) {
           "independent submission shifts the target by one even between submit and the next Sleep");
     check(queued.PollBudget(8ms, 18ms, Schedule::REFLEX) == 22ms
               && queued.PollBudget(8ms, 18ms, Schedule::SOURCE_LIMITER) == 18ms
-              && queued.PollBudget(1ms, 16ms, Schedule::REFLEX) == 14500us,
+              && queued.PollBudget(1ms, 16ms, Schedule::REFLEX) == 14ms,
           "an independent submission can overlap work while preserving the poll reserve");
     InputProgress handoff{.started = 6, .completed = 5, .submitted = 5};
     handoff.ObservePing();
@@ -111,6 +133,7 @@ int main(int argc, char** argv) {
           "a ping between wake and submit skips both the started and queued split frames");
     check(queued.Restart(12, 4ms, 25ms, 80ms) && queued.lead == Lead::UNKNOWN,
           "a faster clock after loading can establish its own queue depth");
+    using Motion = renodx::addons::dlss5::temporal_backend::InputMotion;
     InputProgress observed{.lead = Lead::CURRENT, .completed = 4};
     observed.ObserveInput();
     auto& motion = observed.motion;
@@ -140,6 +163,36 @@ int main(int argc, char** argv) {
     observed.ObserveInput();
     motion.Sample(adjacent, 11, 0);
     check(!motion.Pair(12) && motion.votes == 1, "consecutive raw input invalidates an isolated pair");
+    auto held = motion;
+    held.OnInput(13);
+    held.OnInput(14);
+    check(!held.Pair(13) && !held.Pair(14) && held.Pair(15) == 14 && held.Pair(16) == 14 && !held.Pair(17),
+          "a continuous burst requests the first two sources after release, not a pair per update");
+    auto completed_stop = held;
+    completed_stop.OnInput(17);
+    check(completed_stop.Pair(16) == 14 && completed_stop.Pair(17) == 17,
+          "early wake for new input preserves the last completed quiet source until it is recorded");
+    auto resumed = held;
+    resumed.OnInput(16);
+    check(resumed.Pair(16) == 16 && resumed.Pair(15) == 0, "resuming input interrupts the old release pair");
+    auto background = held;
+    background.Sample(background.Pair(15), 15, 0);
+    background.Sample(background.Pair(16), 16, 0x2400);
+    check(background.votes == 1, "new background motion after rest cannot vote for an input offset");
+    held.Sample(held.Pair(16), 16, 0);
+    held.Sample(held.Pair(15), 15, 0x2400);
+    check(held.votes == 2, "queued motion stops on the second quiet source, including reverse retirement");
+    auto acceleration = motion;
+    acceleration.votes = 0;
+    for (const uint64_t source : {30u, 40u}) {
+      acceleration.OnInput(source);
+      acceleration.Sample(acceleration.Pair(source), source, 12, Motion::Metric::COLOR);
+      acceleration.OnInput(source + 1);
+      acceleration.Sample(acceleration.Pair(source + 1), source + 1, 85, Motion::Metric::COLOR);
+      acceleration.Sample(acceleration.Pair(source + 2), source + 2, 10, Motion::Metric::COLOR);
+      acceleration.Sample(acceleration.Pair(source + 3), source + 3, 8, Motion::Metric::COLOR);
+    }
+    check(!acceleration.votes, "acceleration with adjacent updates followed by rest does not delay future probes");
     observed.completed = 15;
     observed.ObserveInput();
     motion.Sample(motion.Pair(17), 17, 0x2400);
@@ -172,7 +225,6 @@ int main(int argc, char** argv) {
     same_thread.ObserveInput();
     check(same_thread.motion.Pair(4) == 4 && same_thread.Submit(4),
           "a same-thread pump can supply motion evidence without scheduling another wait");
-    using Motion = renodx::addons::dlss5::temporal_backend::InputMotion;
     Motion small_pan;
     small_pan.Sample(4, 4, 0);
     small_pan.Sample(4, 5, 0x13ff);
@@ -184,6 +236,22 @@ int main(int argc, char** argv) {
     small_pan.Sample(18, 18, 0);
     small_pan.Sample(18, 19, 0x1800);
     check(small_pan.votes == 2, "distinct small pans from rest can reveal queued simulation");
+    Motion flat;
+    flat.Sample(3, 3, 1, Motion::Metric::COLOR);
+    flat.Sample(3, 4, 5, Motion::Metric::COLOR, 0x1800);
+    check(!flat.votes, "a missing guide cannot be interpreted as a stationary camera");
+    flat.Sample(6, 6, 1, Motion::Metric::COLOR, 0);
+    flat.Sample(6, 7, 5, Motion::Metric::COLOR, 0x1800);
+    check(flat.votes == 1, "a pan over a flat surface can use the two matching motion guides");
+    flat.Sample(9, 10, 16, Motion::Metric::COLOR, 0x1800);
+    flat.Sample(9, 9, 15, Motion::Metric::COLOR, 0);
+    check(flat.votes == 1, "ongoing color changes cannot be overridden by a delayed guide");
+    flat.Sample(12, 12, 68, Motion::Metric::COLOR, 0);
+    flat.Sample(12, 13, 5, Motion::Metric::COLOR, 0x1800);
+    check(flat.votes == -1, "the actual color transition takes precedence over the guide");
+    flat.Sample(15, 16, 1, Motion::Metric::COLOR, 0);
+    flat.Sample(15, 15, 4, Motion::Metric::COLOR, 0x1800);
+    check(flat.votes == -2, "guide fallback preserves source order during reverse retirement");
     Motion color;
     const auto sample_pair = [&](uint64_t source, uint16_t first, uint16_t second) {
       color.OnInput(source);
@@ -560,6 +628,43 @@ int main(int argc, char** argv) {
       d3d12_test::Check(sample.RecordColor(gpu.device.Get(), gpu.list.Get(), a.Get(), b.Get()), "record color pair");
       gpu.Submit();
       check(sample.Read() == 68, "base color change ignores alpha and normalizes the three packed channels");
+
+      backend::ReflexMotionSample reference, current;
+      const auto color = backend::InputMotion::Metric::COLOR;
+      const auto record = [&](backend::ReflexMotionSample& target, ID3D12Resource* texture) {
+        return target.Record(gpu.device.Get(), gpu.list.Get(),
+                             {.texture = texture, .offset = {4, 2}, .extent = {70, 11}}, color);
+      };
+      check(!record(current, motion.Get())
+                && !current.Record(gpu.device.Get(), gpu.list.Get(),
+                                   {.texture = b.Get(), .offset = {7, 2}, .extent = {70, 11}}, color),
+            "an unavailable direct B crop cannot stand in for a guide");
+      d3d12_test::Check(record(reference, a.Get()) && record(current, b.Get()), "record individual base crops");
+      gpu.Submit();
+      check(!current.Read() && !current.Read(&current) && !current.Read(&sample),
+            "an unpaired direct sample never uses stale pixels or a different kind of readback");
+      check(current.Read(&reference) == 68, "retired direct bases use the same color scale as a staged pair");
+      const sdk::streamline::Texture guide{motion.Get(), D3D12_RESOURCE_STATE_COPY_DEST, {4, 2}, {70, 11}};
+      const auto both = [&] {
+        d3d12_test::Check(current.Record(gpu.device.Get(), gpu.list.Get(),
+            {.texture = b.Get(), .offset = {4, 2}, .extent = {70, 11}}, color, &guide), "record base and guide");
+        gpu.Submit();
+      };
+      std::optional<uint16_t> uv;
+      vectors[3 * WIDTH + 6] = {0x7e00, 0};
+      gpu.UploadTexture(motion.Get(), transfer, reinterpret_cast<const uint8_t*>(vectors.data()),
+                        sizeof(vectors), WIDTH * sizeof(vectors[0]));
+      both();
+      check(current.Read(&reference, &uv) == 68 && !uv, "a non-finite guide does not invalidate the color measurement");
+      vectors[3 * WIDTH + 6] = {0, 0x3800};
+      gpu.UploadTexture(motion.Get(), transfer, reinterpret_cast<const uint8_t*>(vectors.data()),
+                        sizeof(vectors), WIDTH * sizeof(vectors[0]));
+      both();
+      check(current.Read(&reference, &uv) == 68 && uv == 0x3800, "a direct pair can read both halves on one fence");
+      std::swap(reference, current);
+      d3d12_test::Check(record(current, b.Get()), "reuse the older readback");
+      gpu.Submit();
+      check(current.Read(&reference, &uv) == 0 && !uv, "recycled slots use the retired reference without stale guides");
     }
   } catch (const std::exception& error) {
     check(false, error.what());

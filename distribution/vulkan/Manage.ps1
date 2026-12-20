@@ -121,7 +121,7 @@ try {
     if ([IO.File]::Exists($journalPath)) {
         $pending = Get-Content -Raw -LiteralPath $journalPath | ConvertFrom-Json
         $committed = if ([IO.File]::Exists($ledgerPath)) { (Get-Content -Raw -LiteralPath $ledgerPath | ConvertFrom-Json).lastTransaction } else { '' }
-        if ($committed -ne $pending.id) { Undo-NexusFiles $pending }
+        if ($committed -ne $pending.id) { Undo-NexusFiles $pending; Remove-NexusRollbackBackups $stateRoot $pending }
         [IO.File]::Delete($journalPath)
         throw 'Recovered an interrupted transaction. Run this action again to refresh the preview.'
     }
@@ -197,18 +197,29 @@ try {
             }
             $state.dirs = @($state.dirs | Where-Object { [IO.Directory]::Exists($_) })
             Save-NexusJson $ledgerPath $state
+            foreach ($item in $changes) {
+                if (-not $item.PSObject.Properties['originalHash'] -or -not $item.originalHash) { continue }
+                # A fresh hash and the completed restoration receipt must both
+                # match before deleting the retained pre-migration backup.
+                $restored = @($journal.ops | Where-Object { $_.path -ieq $item.path -and $_.before -eq $item.hash -and $_.after -eq $item.originalHash })
+                if ($restored.Count -eq 1 -and (Get-NexusHash $item.path) -eq $item.originalHash -and
+                    -not @($state.files | Where-Object { $_.PSObject.Properties['originalBackup'] -and $_.originalBackup -ieq $item.originalBackup }).Count) {
+                    Remove-NexusVerifiedBackup $stateRoot $item.originalBackup $item.originalHash
+                }
+            }
         }
         foreach ($op in @($journal.ops)) {
             if ($op.backup -and [IO.File]::Exists($op.backup) -and
                 -not @($state.files | Where-Object { $_.PSObject.Properties['originalBackup'] -and $_.originalBackup -ieq $op.backup }).Count) {
-                [IO.File]::Delete($op.backup)
+                Remove-NexusVerifiedBackup $stateRoot $op.backup $op.before
             }
         }
-        if (-not @(Get-ChildItem -LiteralPath $txDir -Force).Count) { [IO.Directory]::Delete($txDir) }
+        if ([IO.Directory]::Exists($txDir) -and -not @(Get-ChildItem -LiteralPath $txDir -Force).Count) { [IO.Directory]::Delete($txDir) }
         Write-Host "$Action completed. Existing Vulkan host and registration were not modified."
     } catch {
         if ([IO.File]::Exists($journalPath)) {
             Undo-NexusFiles $journal
+            Remove-NexusRollbackBackups $stateRoot $journal
             [IO.File]::Delete($journalPath)
         }
         throw

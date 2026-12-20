@@ -228,3 +228,34 @@ function Invoke-NexusFileMutation($State, $Journal, [string]$JournalPath, [strin
         if ([IO.File]::Exists($stage)) { [IO.File]::Delete($stage) }
     }
 }
+
+# Only remove a hash-verified backup actually owned by this installer, and
+# only after the last reference is gone. Never recursively delete a directory.
+function Remove-NexusVerifiedBackup([string]$StateRoot, [string]$Backup, [string]$Hash) {
+    if (-not $Backup -or -not $Hash) { return }
+    $full = Get-NexusFullPath $Backup
+    $directory = [IO.Path]::GetDirectoryName($full)
+    if ([IO.Path]::GetDirectoryName($directory) -ine $StateRoot -or
+        [IO.Path]::GetFileName($directory) -notmatch '^transaction-[a-f0-9]{32}$' -or
+        [IO.Path]::GetFileName($full) -notmatch '^backup-[a-f0-9]{32}$') {
+        Write-Warning "Backup is outside installer ownership, preserved: $Backup"
+        return
+    }
+    if ((Get-NexusHash $full) -ne $Hash) {
+        Write-Warning "Backup missing or changed, preserved: $Backup"
+        return
+    }
+    [IO.File]::Delete($full)
+    if (-not @(Get-ChildItem -LiteralPath $directory -Force).Count) { [IO.Directory]::Delete($directory) }
+}
+
+function Remove-NexusRollbackBackups([string]$StateRoot, $Journal) {
+    foreach ($op in @($Journal.ops)) {
+        if ($op.backup -and $op.before -and (Get-NexusHash $op.path) -eq $op.before) {
+            Remove-NexusVerifiedBackup $StateRoot $op.backup $op.before
+        }
+    }
+    $dir = Join-Path $StateRoot ("transaction-" + $Journal.id)
+    if ($Journal.id -match '^[a-f0-9]{32}$' -and [IO.Directory]::Exists($dir) -and
+        -not @(Get-ChildItem -LiteralPath $dir -Force).Count) { [IO.Directory]::Delete($dir) }
+}

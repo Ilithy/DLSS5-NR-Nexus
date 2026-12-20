@@ -19,6 +19,25 @@ static_assert(!settings::ValidValue(settings::Kind::GSYNC, 2));
 namespace renodx::addons::dlss5::driver_game_settings::internal {
 
 struct TestAccess {
+  static int32_t SeedLegacyGsyncProfile() {
+    Session session;
+    if (session.status != 0) return session.status;
+    auto result = session.Find();
+    if (result != 0) return result;
+    Profile profile{};
+    result = session.ProfileInfo(&profile);
+    if (result != 0) return result;
+    if (profile.predefined != 0 || profile.app_count != 1 || _wcsicmp(profile.name, session.path_) != 0) return -5;
+
+    // Earlier RHI profiles contained only these three fields, without Application Mode.
+    constexpr std::array legacy{GsyncField{0x1094F157, 0}, GsyncField{0x10A879AC, 1}, GsyncField{0x10A879CF, 1}};
+    for (const auto& field : legacy) {
+      result = session.SetRaw(field.id, field.disabled_value);
+      if (result != 0) return result;
+    }
+    return session.Save();
+  }
+
   static int32_t RemoveTestProfile() {
     Session session;
     if (session.status != 0) return session.status;
@@ -87,6 +106,11 @@ bool Exercise(settings::Snapshot baseline) {
   const auto custom = settings::Read();
   Print("137", custom);
   if (!Match(custom.fps, 137, false) || !Match(custom.vsync, settings::kVsyncOn, false)) return false;
+
+  if (settings::internal::TestAccess::SeedLegacyGsyncProfile() != 0) return false;
+  const auto legacy = settings::Read();
+  Print("gsync-legacy-three-fields", legacy);
+  if (!Match(legacy.gsync, settings::kGsyncEnabled, true)) return false;
 
   if (!CheckWrite(settings::Kind::GSYNC, settings::kGsyncDisabled, "gsync-disabled")) return false;
   const auto disabled = settings::Read();

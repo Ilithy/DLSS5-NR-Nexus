@@ -55,9 +55,11 @@ struct GsyncField {
   uint32_t id;
   uint32_t disabled_value;
 };
+inline constexpr GsyncField kGsyncRequestedState{0x10A879AC, 1};
+inline constexpr GsyncField kGsyncApplicationMode{0x1194F158, 0};
 inline constexpr std::array kGsyncFields{
-    GsyncField{0x1094F157, 0}, GsyncField{0x10A879AC, 1},
-    GsyncField{0x10A879CF, 1}, GsyncField{0x1194F158, 0}, GsyncField{0x1094F1F7, 0}};
+    GsyncField{0x1094F157, 0}, kGsyncRequestedState,
+    GsyncField{0x10A879CF, 1}, kGsyncApplicationMode, GsyncField{0x1094F1F7, 0}};
 
 constexpr int32_t kNotFound = -166;  // NVAPI_EXECUTABLE_NOT_FOUND
 constexpr int32_t kSettingNotFound = -160;
@@ -183,12 +185,12 @@ class Session {
 
   Setting Read(Kind kind, bool global = false) {
     if (kind != Kind::GSYNC) return ReadRaw(SettingId(kind), global);
-    const auto app_mode = ReadRaw(kGsyncFields[0].id, global);
-    const auto requested = ReadRaw(kGsyncFields[1].id, global);
+    const auto app_mode = ReadRaw(kGsyncApplicationMode.id, global);
+    const auto requested = ReadRaw(kGsyncRequestedState.id, global);
     if (app_mode.status != 0 && app_mode.status != kSettingNotFound) return app_mode;
     if (requested.status != 0 && requested.status != kSettingNotFound) return requested;
-    const bool disabled = requested.status == 0 && requested.value == 1
-        && app_mode.status == 0 && !app_mode.inherited && app_mode.value == 0;
+    const bool disabled = requested.status == 0 && requested.value == kGsyncRequestedState.disabled_value
+        && app_mode.status == 0 && !app_mode.inherited && app_mode.value == kGsyncApplicationMode.disabled_value;
     return {.value = disabled ? kGsyncDisabled : kGsyncEnabled, .inherited = !disabled, .status = 0};
   }
 

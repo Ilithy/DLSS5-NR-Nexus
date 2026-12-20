@@ -145,7 +145,7 @@ try {
         'licenses/ReShade/LICENSE.md', 'licenses/DearImGui/LICENSE.txt', 'licenses/nlohmann-json/LICENSE.MIT',
         'licenses/nlohmann-json/NOTICE.txt', 'licenses/Streamline/license.txt', 'licenses/Streamline/NOTICE.txt',
         'licenses/NVIDIA-DLSS/LICENSE.txt')
-    $taskExpected += @($taskCompanionName, 'NR-Nexus/DEPENDENCIES.json', 'dxgi.dll', 'licenses/ReShade/SOURCE.json')
+    $taskExpected += @($taskCompanionName, 'NR-Nexus/DEPENDENCIES.json', 'Optional/ReShade/dxgi.dll', 'licenses/ReShade/SOURCE.json')
     $taskExpected += @($taskReShadeNotices.notices | ForEach-Object { "licenses/ReShade/Runtime/$($_.name)" })
     $taskExpected += @($taskTemporalLock.redistributables | ForEach-Object package)
     $taskExpected += @($taskTemporalLock.licenses | ForEach-Object package)
@@ -158,18 +158,19 @@ try {
     Assert-Test ($taskNames.Count -eq $taskExpected.Count -and
         -not (Compare-Object $taskExpected $taskNames -CaseSensitive)) 'Complete ZIP whitelist mismatch.'
     $taskBinaries = @($taskNames | Where-Object { $_ -match '(?i)\.(addon64|dll|exe|pdb|lib|exp|ini|bin|fatbin|onnx|safetensors)$' })
-    $taskExpectedBinaries = @('renodx-dlss5.addon64', 'dxgi.dll', 'NR-Nexus/nvngx_dlssnr.dll', $taskCompanionName) + @($taskTemporalLock.redistributables | ForEach-Object package)
+    $taskExpectedBinaries = @('renodx-dlss5.addon64', 'Optional/ReShade/dxgi.dll', 'NR-Nexus/nvngx_dlssnr.dll', $taskCompanionName) + @($taskTemporalLock.redistributables | ForEach-Object package)
     $taskExpectedBinaries += @($taskXeFgExpected.Keys | Where-Object { $_ -cmatch '\.(dll|fatbin)$' })
     $taskExpectedBinaries += @($taskVfgExpected.Keys | Where-Object { $_ -clike '*.dll' })
     Assert-Test ($taskBinaries.Count -eq $taskExpectedBinaries.Count -and
         -not (Compare-Object $taskBinaries $taskExpectedBinaries -CaseSensitive)) 'Unexpected binary/config/model in ZIP.'
     $taskReShadeReceipt = Read-ZipText 'licenses/ReShade/SOURCE.json' | ConvertFrom-Json
-    $taskReShadeStream = $taskZip.GetEntry('dxgi.dll').Open()
+    Assert-Test ($taskNames -notcontains 'dxgi.dll' -and $taskNames -ccontains 'Optional/ReShade/dxgi.dll') 'Optional ReShade must stay out of the game root.'
+    $taskReShadeStream = $taskZip.GetEntry('Optional/ReShade/dxgi.dll').Open()
     try { $taskReShadeHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($taskReShadeStream)) }
     finally { $taskReShadeStream.Dispose() }
     Assert-Test ($taskReShadeHash -ceq $taskReShadeReceipt.dllSha256 -and
         $taskReShadeHash -ceq (Get-FileHash -LiteralPath (Join-Path $ReShadePackageDirectory 'dxgi.dll')).Hash -and
-        $taskReShadeReceipt.fullAddonLevel -eq 2) 'Archived ReShade differs from the verified full add-on source build.'
+        $taskReShadeReceipt.dll -ceq 'dxgi.dll' -and $taskReShadeReceipt.fullAddonLevel -eq 2) 'Archived ReShade differs from the verified full add-on source build.'
     $taskDa2Files = @($taskNames | Where-Object { $_ -match '(?i)\.onnx$|(^|/)(DirectML|onnxruntime(?:_providers_shared)?)\.dll$' })
     Assert-Test ($taskDa2Files.Count -eq 0) 'The ZIP contains a DA2 graph or runtime.'
     foreach ($taskPrivateDll in @('nvngx_dlss.dll', 'nvngx_dlssnr.dll', 'msvcp140.dll', 'msvcp140_1.dll', 'vcruntime140.dll', 'vcruntime140_1.dll', 'WinPixEventRuntime.dll')) {

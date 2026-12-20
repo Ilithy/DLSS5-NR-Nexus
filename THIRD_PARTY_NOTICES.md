@@ -194,9 +194,9 @@ RenoDX, ReShade, Dear ImGui, nlohmann/json, Streamline and DLSS SDK headers.
 `tools/package.ps1` obtains the applicable license texts from the commits in
 `host/lock.json`, preserves additional header copyright notices and includes
 them under `licenses/` alongside this notice and the original project license.
-The package includes `dxgi.dll`, an x64 full add-on build compiled from
+Packages built from this checkout include `Optional/ReShade/dxgi.dll` (instead of a root `dxgi.dll`), an optional x64 full add-on build compiled from
 [ReShade v6.9.0 source](https://github.com/crosire/reshade/tree/v6.9.0) under
-the upstream BSD-3-Clause license. `tools/setup-bundled-reshade.ps1` uses the
+the upstream BSD-3-Clause license. This is a project-built offline fallback, not a redistributed official prebuilt ReShade installer or binary; its `UNOFFICIAL` label is expected. `tools/setup-bundled-reshade.ps1` uses the
 pinned inputs in `host/reshade-build.lock.json`. The archive includes the
 source and build identity in `licenses/ReShade/SOURCE.json` and the exact
 upstream runtime notices under `licenses/ReShade/Runtime/`. The main package

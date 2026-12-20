@@ -14,6 +14,7 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $repo = Split-Path $PSScriptRoot -Parent
 . (Join-Path $PSScriptRoot 'project-paths.ps1')
+. (Join-Path $repo 'tests/test-support.ps1')
 $package = if ($PackageDirectory) { (Resolve-Path -LiteralPath $PackageDirectory).Path } else { $null }
 $official = (Resolve-Path -LiteralPath $OfficialHostDll).Path
 $legacyAddon = if ($LegacyAddonPath) { (Resolve-Path -LiteralPath $LegacyAddonPath).Path } else { $null }
@@ -33,9 +34,18 @@ foreach ($name in $environmentNames) { $environmentBefore[$name] = [Environment]
 $results = [Collections.Generic.List[object]]::new()
 $script:passed = 0
 $script:cliNumber = 0
+$fixtureRoots = [Collections.Generic.List[string]]::new()
+$outcome = 'Failed'
 function Assert-InstallerTest([bool]$Condition,[string]$Message) {
     if (-not $Condition) { throw $Message }
     $script:passed++
+}
+function Register-FixtureRoot([string]$Path) {
+    $owned = Resolve-NexusProjectPath -Root $repo -Path $Path
+    if (-not $owned.StartsWith($root + '\',[StringComparison]::OrdinalIgnoreCase) -or (Test-Path -LiteralPath $owned)) {
+        throw 'Fixture root must be a fresh path inside this test run.'
+    }
+    $fixtureRoots.Add($owned)
 }
 function New-Directory([string]$Path) {
     [void][IO.Directory]::CreateDirectory($Path)
@@ -64,7 +74,9 @@ function Get-Ledger([string]$Store) {
 }
 function Read-GameCount([string]$Store) { return @( (Get-Ledger $Store).games ).Count }
 function New-Scenario([string]$Name) {
-    $path = New-Directory (Join-Path $root $Name)
+    $path = Join-Path $root $Name
+    Register-FixtureRoot $path
+    [void](New-Directory $path)
     $store = New-Directory (Join-Path $path 'test-store')
     $gameRoot = New-Directory (Join-Path $path 'games')
     $hostRoot = New-Directory (Join-Path $path 'borrowed-host')
@@ -163,7 +175,9 @@ function New-ReducedPackage([string]$Name,[bool]$Upgrade=$false) {
     # Installer accepts a hash-bound payload manifest, so most cases can use a
     # deliberately small package instead of repeatedly copying all model DLLs.
     # Actual ZIP inventory is checked separately by run-package-tests.ps1.
-    $dir = New-Directory (Join-Path $root $Name)
+    $dir = Join-Path $root $Name
+    Register-FixtureRoot $dir
+    [void](New-Directory $dir)
     $vulkan = New-Directory (Join-Path $dir 'Vulkan')
     foreach ($file in @(Get-ChildItem -LiteralPath (Join-Path $package 'Vulkan') -File |
         Where-Object {$_.Name -ne 'PAYLOAD.json'})) {
@@ -218,6 +232,7 @@ function Invoke-FullLegacyPackageTest {
     }
     Assert-InstallerTest ($prior -in @('1.7.0','1.8.0')) 'Prior ZIP provenance'
     $script:package = Join-Path $root 'full-candidate-package'
+    Register-FixtureRoot $script:package
     $newFiles = Expand-InstallerFixture $candidateZip $script:package
     $scriptInputs = @(Get-ChildItem -LiteralPath (Join-Path $script:package 'Vulkan') -File |
         Where-Object Extension -in @('.ps1','.cmd') | ForEach-Object {[pscustomobject]@{path=$_.Name;sha256=(Get-Hash $_.FullName)}})
@@ -338,7 +353,8 @@ function Invoke-FullLegacyPackageTest {
 }
 
 try {
-    [void](New-Directory $root)
+    $root = Initialize-TestOutput $root
+    Register-FixtureRoot (Join-Path $root 'temp')
     $env:TEMP=$env:TMP=$env:TMPDIR=(New-Directory (Join-Path $root 'temp'))
     foreach ($name in $environmentNames) { [Environment]::SetEnvironmentVariable($name,$null,'Process') }
     Write-Host "cwd=$repo output=$root TEMP=$env:TEMP TMP=$env:TMP TMPDIR=$env:TMPDIR"
@@ -347,6 +363,7 @@ try {
     if ($PSCmdlet.ParameterSetName -eq 'FullLegacy') {
         Add-Type -AssemblyName System.IO.Compression.FileSystem
         Invoke-FullLegacyPackageTest
+        $outcome = 'Passed'
         return
     }
     $script:fixturePackage = New-ReducedPackage 'package-fixture'
@@ -519,11 +536,25 @@ try {
     Assert-InstallerTest (-not (Test-Path -LiteralPath (Join-Path $game.dir 'renodx-dlss5.addon64'))) 'Uninstall left untouched owned add-on'
     Assert-InstallerTest ((Read-GameCount $scenario.store) -eq 0) 'Player edits kept a stale game reference'
     Write-Host "PASS Vulkan installer: $script:passed assertions, $($results.Count) WinPS CLI invocations"
+    $outcome = 'Passed'
 } finally {
     if (Test-Path -LiteralPath $root) {
         @{assertions=$script:passed;invocations=$results.ToArray();fullLegacy=$script:fullReceipt;utc=[DateTime]::UtcNow.ToString('o')} |
             ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $root 'results.json') -Encoding utf8
     }
-    foreach ($name in $environmentNames) { [Environment]::SetEnvironmentVariable($name,$environmentBefore[$name],'Process') }
-    $env:TEMP,$env:TMP,$env:TMPDIR=$beforeTemp
+    try {
+        # Register only files from fixture roots we explicitly created in this
+        # run. Top-level receipts/CLI logs remain; unknown paths stay untouched.
+        foreach ($fixture in $fixtureRoots) {
+            if (-not (Test-Path -LiteralPath $fixture -PathType Container)) { continue }
+            Assert-TestArtifactPath $fixture
+            foreach ($file in @(Get-ChildItem -LiteralPath $fixture -Recurse -Force -File)) {
+                Register-TestDisposable -Directory $root -Path $file.FullName -Kind 'synthetic-installer-fixture'
+            }
+        }
+        Complete-TestOutput $root -Outcome $outcome
+    } finally {
+        foreach ($name in $environmentNames) { [Environment]::SetEnvironmentVariable($name,$environmentBefore[$name],'Process') }
+        $env:TEMP,$env:TMP,$env:TMPDIR=$beforeTemp
+    }
 }

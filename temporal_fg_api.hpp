@@ -5,12 +5,108 @@
 #include <d3d12.h>
 #include <dxgi1_6.h>
 #include <wrl/client.h>
+#include <algorithm>
 #include <cstdint>
+#include <cstring>
 
 namespace renodx::addons::dlss5::temporal_backend {
 
 inline constexpr uint32_t WINDOW_ABI_VERSION = 5;
+// Only the two frontend creation records grow. A v5 companion rejects the
+// extended request before it can mistake a low-resolution buffer for output.
+inline constexpr uint32_t VIDEO_FRONTEND_ABI_VERSION = 6;
 inline constexpr wchar_t INDEPENDENT_FFX_DX12_DLL[] = L"nexus-ffx-dx12.dll";
+inline constexpr GUID VIDEO_OUTPUT_DXGI{0x674d7c35, 0x24b7, 0x4238, {0x8b, 0x41, 0x9d, 0x62, 0x7d, 0x2a, 0xb7, 0x78}};
+
+inline HRESULT ReadVideoOutputMarker(UINT* size, void* data) noexcept {
+  if (size == nullptr) return E_INVALIDARG;
+  constexpr UINT active = 1;
+  const auto capacity = *size;
+  *size = sizeof(active);
+  if (data == nullptr) return S_OK;
+  if (capacity < sizeof(active)) return DXGI_ERROR_MORE_DATA;
+  std::memcpy(data, &active, sizeof(active));
+  return S_OK;
+}
+
+inline UINT VideoSourceDimension(UINT area, UINT input, UINT output) noexcept {
+  return (std::max)(1u, static_cast<UINT>((uint64_t{area} * output + input / 2u) / input));
+}
+
+struct VideoExtent {
+  uint32_t width = 0, height = 0;
+  bool operator==(const VideoExtent&) const = default;
+};
+
+struct VideoEdit {
+  bool nr_edited = false;
+  bool reset = false;
+  uint64_t nr_workload = 0;
+};
+
+// A staged optical-flow estimate can run alongside the first part of the
+// colour chain. Reopen the list without resetting its allocator. The frontend
+// retains this entire slot until the final queue signal covers both parts.
+struct VideoPrefixDx12 {
+  ID3D12CommandAllocator* allocator = nullptr;
+  bool submitted = false;
+  HRESULT result = S_FALSE;
+
+  HRESULT Submit(ID3D12CommandQueue* queue, ID3D12GraphicsCommandList* commands) noexcept {
+    result = commands->Close();
+    if (FAILED(result)) return result;
+    ID3D12CommandList* lists[]{commands};
+    queue->ExecuteCommandLists(1, lists);
+    submitted = true;
+    result = commands->Reset(allocator, nullptr);
+    return result;
+  }
+};
+
+struct VideoFrameDx12 {
+  IDXGISwapChain4* application = nullptr;
+  IUnknown* application_color = nullptr;
+  ID3D12CommandQueue* queue = nullptr;
+  ID3D12GraphicsCommandList* commands = nullptr;
+  // The closed application image and a distinct, slot-owned UAV/RT at
+  // presentation resolution. Both enter and leave Record in COMMON.
+  ID3D12Resource* input = nullptr;
+  ID3D12Resource* output = nullptr;
+  DXGI_COLOR_SPACE_TYPE color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+  uint64_t buffer_generation = 0, application_attempt = 0;
+  uint32_t slot = 0;
+  // Borrowed only during Record. Expose to FG after successful submission.
+  VideoEdit* edit = nullptr;
+  VideoPrefixDx12* prefix = nullptr;
+};
+
+// The pinned add-on owns the implementation and deletes it on final Release.
+// The frontend serializes these calls with its Present/Resize path. The filter
+// never presents and the downstream owner receives the resolved base only.
+struct VideoOutputDx12 {
+  virtual ULONG AddRef() noexcept = 0;
+  virtual ULONG Release() noexcept = 0;
+  virtual VideoExtent Destination(HWND window, VideoExtent source, bool windowed) const noexcept = 0;
+  virtual HRESULT Record(const VideoFrameDx12& frame) noexcept = 0;
+  // A successful Record gets exactly one resolution. A null fence with zero
+  // means the list was discarded, a null fence with UINT64_MAX a failed signal.
+  virtual void Submitted(ID3D12Fence* fence, uint64_t value) noexcept = 0;
+  virtual void Presented(HRESULT result) noexcept = 0;
+  // The presentation queue has completed every video recording. A source
+  // region or generation change alone does not imply that completion.
+  virtual void RetireBuffers() noexcept = 0;
+};
+
+inline HRESULT AllocateVideoColor(ID3D12Device* device, VideoExtent size, DXGI_FORMAT format,
+                                  ID3D12Resource** output) noexcept {
+  const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
+  const D3D12_RESOURCE_DESC texture{
+      .Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D, .Width = size.width, .Height = size.height,
+      .DepthOrArraySize = 1, .MipLevels = 1, .Format = format, .SampleDesc = {1, 0},
+      .Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
+  return device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &texture, D3D12_RESOURCE_STATE_COMMON,
+                                          nullptr, IID_PPV_ARGS(output));
+}
 
 inline constexpr GUID APPLICATION_FRAME_IDENTITY_DXGI{0x59355a1d, 0x68d3, 0x438f, {0xb5, 0x49, 0x2c, 0xe8, 0xeb, 0x57, 0x9c, 0x71}};
 inline constexpr GUID FIXED_BUFFER_COUNT_DXGI{0x2a5ab9a3, 0x74df, 0x4570, {0xaf, 0x5b, 0x57, 0xf0, 0x5e, 0xa2, 0x51, 0xb1}};
@@ -367,6 +463,7 @@ struct Dx11SourceFrame {
   ID3D12Fence* pre_effects_fence = nullptr;
   uint64_t pre_effects_value = 0;
   DXGI_COLOR_SPACE_TYPE pre_effects_color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+  VideoEdit video_edit;  // Only supplied by VIDEO_FRONTEND_ABI_VERSION.
 };
 using PrepareDx11Frame = bool (*)(const Dx11SourceFrame*, WindowFrameDx12*, void*) noexcept;
 using SubmittedDx11Frame = void (*)(const Dx11SourceFrame*, const WindowReceiptDx12*, HRESULT, void*) noexcept;
@@ -391,6 +488,7 @@ struct CreateFrontendDx11 {
   ID3D12Device* bridge_device = nullptr;
   CreateWindowDx12 window;
   Dx11Callbacks callbacks;
+  VideoOutputDx12* video = nullptr;
 };
 
 using CreateFrontendDx11Fn = WindowResult (*)(const CreateFrontendDx11*, void**, IDXGISwapChain4**) noexcept;

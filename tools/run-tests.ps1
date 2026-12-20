@@ -14,7 +14,7 @@ param(
     [string]$PythonExecutable,
     [ValidateSet('Auto','Quick','Full','None')][string]$UiPreview = 'Auto',
     [ValidateSet('Auto','Off','On')][string]$DevControlMode = 'Auto',
-    [ValidateSet('inline-restore-roi','control-mask','control-mask-safety','control-mask-safety-hardware','control-mask-capture','control-mask-native-ngx','control-mask-native-ngx-toggle','control-mask-native-ngx-toggle-rgb','control-mask-native-ngx-cost','control-mask-native-ngx-motion','control-mask-native-ngx-resize','nr-edit-reuse-history','nr-edit-reuse-cache','nr-edit-reuse-cost','nr-edit-reuse-jitter','control-mask-native-ngx-fg','temporal-guides-native','sr-runtime-dx12','bridge-xefg-private-provider','bridge-xefg-original-warm','original-proxy-warm','present-original-handoff','gpu-pass-diagnostics','native-required-menu','native-owner-idle','native-options-resume','native-options-delayed','native-guide-contract','present-guide-models','late-bridge-ownership','core-parameter-family','xefg-present-handoff','xefg-ordinary-receipt-first-signal','adaptive-fg-service','adaptive-inline','adaptive-resource-strategy','adaptive-resource-strategy-native','adaptive-status','output-framerate-registration','output-framerate-sdk','vulkan-recorded-use-contract','native-present-decision','native-renderer-source','native-mfg-ordering','private-streamline-retirement','trace-metadata','stage-chain','stage-resolution','foveated-stage-resolution','foveated-stage-hdr-relative','foveated-stage-hdr-scrgb','foveated-stage-hdr10','stage-resolution-hardware','same-stage-resolution','same-stage-resolution-hardware','render-stage-resolution','render-stage-resolution-hardware','present-stage-resolution','present-stage-resolution-hardware','native-prefg-resolution','native-prefg-resolution-hardware','native-frame-identity','same-stage-model-pair','same-stage-mixed-pair','source-lifecycle','feature-switch','feature-switch-hardware','f5-mixed','present-chain','present-chain-hardware','present-chain-scrgb','present-chain-hdr10','native-full','native-full-hardware','nr-edit-reuse-contracts','nr-edit-reuse-contracts-public','nr-edit-reuse-render-contracts','look-chain-exit','look-chain-exit-replay','look-chain-replay-capture','nr-edit-reuse-present-contracts','nr-edit-reuse-present-diagnostic','nr-edit-reuse-present-native','nr-edit-reuse-xefg-contracts','nr-edit-reuse-native-contracts','foveated-native-prefg','foveated-xefg-prefg','foveated-xefg-prefg-hdr10','native-frame-source','nr-fg-output-marker','fg-consumer-capture','xefg-present-probe','foveated-nr-native','foveated-nr-roi-native','foveated-nr-budget-native','foveated-nr-budget-paired-native','foveated-nr-global-coexist-native','foveated-nr-host-cost-native','foveated-nr-host-cost-v6-relative-native')]
+    [ValidateSet('inline-restore-roi','control-mask','control-mask-safety','control-mask-safety-hardware','control-mask-capture','control-mask-native-ngx','control-mask-native-ngx-toggle','control-mask-native-ngx-toggle-rgb','control-mask-native-ngx-cost','control-mask-native-ngx-motion','control-mask-native-ngx-resize','nr-edit-reuse-history','nr-edit-reuse-cache','nr-edit-reuse-cost','nr-edit-reuse-jitter','control-mask-native-ngx-fg','temporal-guides-native','sr-runtime-dx12','video-sr','video-runtime-dx12','bridge-xefg-private-provider','bridge-xefg-original-warm','original-proxy-warm','present-original-handoff','gpu-pass-diagnostics','native-required-menu','native-owner-idle','native-options-resume','native-options-delayed','native-guide-contract','present-guide-models','late-bridge-ownership','core-parameter-family','xefg-present-handoff','xefg-ordinary-receipt-first-signal','adaptive-fg-service','adaptive-inline','adaptive-resource-strategy','adaptive-resource-strategy-native','adaptive-status','output-framerate-registration','output-framerate-sdk','vulkan-recorded-use-contract','native-present-decision','native-renderer-source','native-mfg-ordering','private-streamline-retirement','trace-metadata','stage-chain','stage-resolution','foveated-stage-resolution','foveated-stage-hdr-relative','foveated-stage-hdr-scrgb','foveated-stage-hdr10','stage-resolution-hardware','same-stage-resolution','same-stage-resolution-hardware','render-stage-resolution','render-stage-resolution-hardware','present-stage-resolution','present-stage-resolution-hardware','native-prefg-resolution','native-prefg-resolution-hardware','native-frame-identity','same-stage-model-pair','same-stage-mixed-pair','source-lifecycle','feature-switch','feature-switch-hardware','f5-mixed','present-chain','present-chain-hardware','present-chain-scrgb','present-chain-hdr10','native-full','native-full-hardware','nr-edit-reuse-contracts','nr-edit-reuse-contracts-public','nr-edit-reuse-render-contracts','look-chain-exit','look-chain-exit-replay','look-chain-replay-capture','nr-edit-reuse-present-contracts','nr-edit-reuse-present-diagnostic','nr-edit-reuse-present-native','nr-edit-reuse-xefg-contracts','nr-edit-reuse-native-contracts','foveated-native-prefg','foveated-xefg-prefg','foveated-xefg-prefg-hdr10','native-frame-source','nr-fg-output-marker','fg-consumer-capture','xefg-present-probe','foveated-nr-native','foveated-nr-roi-native','foveated-nr-budget-native','foveated-nr-budget-paired-native','foveated-nr-global-coexist-native','foveated-nr-host-cost-native','foveated-nr-host-cost-v6-relative-native')]
     [string[]]$NativeCase = @(),
     [string]$LookChainReplayInput,
     [string]$LookChainReplayRois,
@@ -30,6 +30,7 @@ param(
     [string]$FidelityFxIncludeDirectory = (Join-Path (Split-Path $PSScriptRoot -Parent) '.local/temporal/fidelityfx-v1.1.4/ffx-api/include'),
     [string]$NativeNgxRuntimePath = $(if ($env:NR_NEXUS_NGX_RUNTIME_DIR) { Join-Path $env:NR_NEXUS_NGX_RUNTIME_DIR 'nvngx_dlssnr.dll' }),
     [string]$NativeNgxSrRuntimePath,
+    [ValidateNotNullOrEmpty()][string]$NativeNgxVideoRuntimePath,
     [ValidateNotNullOrEmpty()][string]$NativeFfxSrRuntimePath,
     [ValidateNotNullOrEmpty()][string]$NativeXessSrRuntimePath,
     [ValidateSet('dlaa','sr','stage-resolution','same-stage-resolution','render-stage-resolution','present-stage-resolution','ordinary-watchdog','ordinary-present-watchdog','ordinary-present-prequeue','edit-reuse-production','foveated-upscaled','foveated-upscaled-sdr-dual','adaptive','adaptive-hardware','adaptive-native-ngx','adaptive-native-snippet','sr-runtime-dx11')][string[]]$BridgeCase = @(),
@@ -128,6 +129,14 @@ $presentEditNative = $NativeCase -contains 'nr-edit-reuse-present-native'
 if ($presentEditNative -and $SoftwareOnly) { throw 'Native NGX Present x2 requires a hardware D3D12 device.' }
 $srRuntimeDx12 = $NativeCase -contains 'sr-runtime-dx12'
 if ($srRuntimeDx12 -and $SoftwareOnly) { throw 'Native DLSS SR requires a hardware D3D12 device.' }
+$videoRuntimeDx12 = $NativeCase -contains 'video-runtime-dx12'
+if ($videoRuntimeDx12 -and $SoftwareOnly) { throw 'Native VSR requires a hardware D3D12 device.' }
+if ($videoRuntimeDx12 -and -not $NativeNgxVideoRuntimePath -and -not $BuildOnly) {
+    throw 'video-runtime-dx12 requires -NativeNgxVideoRuntimePath pointing to nvngx_vsr.dll.'
+}
+if ($NativeNgxVideoRuntimePath -and -not $videoRuntimeDx12) {
+    throw '-NativeNgxVideoRuntimePath requires -NativeCase video-runtime-dx12.'
+}
 $vulkanXess = $VulkanCase -eq 'sr-xess-provider-vk'
 if ($vulkanXess -and -not $NativeXessSrRuntimePath) {
     throw 'sr-xess-provider-vk requires -NativeXessSrRuntimePath pointing to the Intel libxess.dll.'
@@ -138,7 +147,7 @@ if ($NativeFfxSrRuntimePath -and -not $srRuntimeDx12) {
 if ($NativeXessSrRuntimePath -and -not ($srRuntimeDx12 -or $vulkanXess)) {
     throw '-NativeXessSrRuntimePath requires -NativeCase sr-runtime-dx12 or -VulkanCase sr-xess-provider-vk.'
 }
-if ($srRuntimeDx12 -or $vulkanXess) {
+if ($srRuntimeDx12 -or $vulkanXess -or $videoRuntimeDx12) {
     . (Join-Path $PSScriptRoot 'project-paths.ps1')
     function Resolve-SrProviderRuntime([string]$Path, [string]$FileName, [string]$Publisher) {
         $resolved = Resolve-NexusProjectPath -Root $repositoryRoot -Path $Path
@@ -151,6 +160,9 @@ if ($srRuntimeDx12 -or $vulkanXess) {
             throw "Invalid provider signature for $FileName."
         }
         return $resolved
+    }
+    if ($NativeNgxVideoRuntimePath) {
+        $NativeNgxVideoRuntimePath = Resolve-SrProviderRuntime $NativeNgxVideoRuntimePath 'nvngx_vsr.dll' '^CN="?NVIDIA Corporation[ ,"]'
     }
     if ($NativeFfxSrRuntimePath) {
         $NativeFfxSrRuntimePath = Resolve-SrProviderRuntime $NativeFfxSrRuntimePath 'amd_fidelityfx_dx12.dll' '^CN="?Advanced Micro Devices[ ,"]'
@@ -246,7 +258,7 @@ if ($dx11PresentNative) {
     $NativeReShadeHostPath = (Resolve-Path -LiteralPath $NativeReShadeHostPath).Path
 }
 $usesNativeNgx = $dx11PresentNative -or $bridgeNativeNgx -or $VulkanNativeNgx -or (@($NativeCase | Where-Object { $_ -in $nativeNgxCases }).Count -gt 0)
-if (@($Suite | Where-Object { $_ -in @('fg-native','vulkan-control-mask','bridge-motion','dx11-present-native') }).Count -gt 0 -and ($usesNativeNgx -or $NativeNgxSdkLibraryDirectory)) {
+if (@($Suite | Where-Object { $_ -in @('fg-native','vulkan-control-mask','bridge-motion','dx11-present-native') }).Count -gt 0 -and ($usesNativeNgx -or $videoRuntimeDx12 -or $NativeNgxSdkLibraryDirectory)) {
     if (-not $NativeNgxSdkLibraryDirectory -or
         -not (Test-Path -LiteralPath (Join-Path $NativeNgxSdkLibraryDirectory 'nvsdk_ngx_s.lib') -PathType Leaf)) {
         throw 'Native NGX support requires -NativeNgxSdkLibraryDirectory containing nvsdk_ngx_s.lib; omit it for WARP+MOCK cases.'
@@ -695,7 +707,22 @@ foreach ($item in $Suite) {
             }
         } elseif ($item -eq 'fg-native' -and $NativeCase.Count) {
             foreach ($case in $NativeCase) {
-                if ($case -in $nativeNgxCases) {
+                if ($case -eq 'video-runtime-dx12') {
+                    # Run in its own process with only VSR, even if other cases use NR and DLSS.
+                    $videoLink = Join-Path $directory 'NR-Nexus/nvngx_vsr.dll'
+                    Add-TestReadOnlyInputLink -Directory $directory -Source $NativeNgxVideoRuntimePath -Destination $videoLink
+                    try {
+                        @{ path=$NativeNgxVideoRuntimePath; sha256=(Get-FileHash -LiteralPath $videoLink).Hash } |
+                            ConvertTo-Json | Set-Content -LiteralPath (Join-Path $directory 'video-runtime-input.json') -Encoding utf8
+                        Invoke-TestProcess $exe $directory $case @("--$case") -TimeoutMilliseconds 90000
+                        $lines = @(Get-Content -LiteralPath (Join-Path $directory "$case.stdout.log"))
+                        if (@($lines -ceq 'PASS case=video-runtime-dx12 evidence=NATIVE_NGX+NATIVE_GPU').Count -ne 1) {
+                            throw 'Missing or ambiguous native VSR receipt.'
+                        }
+                    } finally {
+                        if (Test-Path -LiteralPath $videoLink) { Remove-TestReadOnlyInputLink -Directory $directory -Path $videoLink }
+                    }
+                } elseif ($case -in $nativeNgxCases) {
                     $temporalLinks = @()
                     if ($case -eq 'temporal-guides-native') {
                         $runtimeInputs = foreach ($entry in (Get-TestTemporalRuntimeInputs -Root $SourceRoot -BuildProject $BuildProject)) {
@@ -946,6 +973,12 @@ foreach ($item in $Suite) {
                 } else {
                     $timeout = if ($case -eq 'output-framerate-sdk') { 180000 } else { 45000 }
                     Invoke-TestProcess $exe $directory $case @("--$case") -TimeoutMilliseconds $timeout
+                    if ($case -eq 'video-sr') {
+                        $lines = @(Get-Content -LiteralPath (Join-Path $directory "$case.stdout.log"))
+                        if (@($lines -ceq 'PASS NVIDIA VSR color and delivery evidence=WARP+MOCK').Count -ne 1) {
+                            throw 'Missing or ambiguous VSR color and delivery receipt.'
+                        }
+                    }
                 }
             }
         } elseif ($item -eq 'temporal-media') {

@@ -50,6 +50,7 @@ The Witcher 3 — Velen · Crookback Bog
 | **Multi-pass NR and A/B models** | Set up to four passes on supported paths. Choose the model, look and result controls for each pass, or inherit settings from Pass 1. For example, use a Natural base and add a Cinematic second pass. A compatible NR runtime lets you mix A and B models. [Two-pass example](docs/USER_GUIDE.md#en-two-pass-example) |
 | **Local picture controls** | Use Foveated NR to preserve more detail in a chosen area. Region masks can soften the NR effect in distant or fast-moving areas. [Working resolution and Foveated NR](docs/USER_GUIDE.md#en-resolution) · [Region masks](docs/USER_GUIDE.md#en-region-mask) |
 | **DLSS Super Resolution** | Keep the original upscaler selected in the game and replace supported FSR or XeSS with DLSS, or adjust native DLSS. Choose a model preset, set a render ratio per game quality mode or use one ratio for all, and check the actual render size and DLSS version. [Supported inputs and settings](docs/USER_GUIDE.md#en-unified-sr) |
+| **NVIDIA RTX Video Super Resolution (VSR)** | **Unreleased.** On a compatible RTX system, upscale the finished game image to a larger window or screen, or reduce blur at the original resolution. Games need no built-in upscaler. Run VSR alone or between two Present NR passes. [Setup and output sizes](docs/USER_GUIDE.md#en-video-sr) |
 | **Optical-flow DLAA** | Smooth edges at the game's output resolution without upscaling. On compatible paths, turn off other temporal upscalers or DLAA and let Nexus estimate motion. [How to enable it](docs/USER_GUIDE.md#en-estimated-guides-and-fg) |
 | **Frame generation: add it or replace the game's engine** | **Add frame generation with Nexus FG.** It can add frames to games without built-in frame generation, even with NR off. New profiles select NVIDIA DLSS MFG with the XeSS-FG model; frame generation still starts off. Choose a compatible engine for your system. Standalone Intel XeSS-FG and NVIDIA DLSS MFG offer up to 6×, with in-game rate switching on supported paths. On compatible RTX systems, DLSS MFG uses Streamline to pace DLSS-G or XeSS-FG on DX11 Bridge, DX12 and Vulkan. For games without native upscaling, **NVIDIA VFG** uses Nexus FG color frames without optical flow or depth estimation. This third DLSS MFG model runs on DX11 Bridge and DX12, with Vulkan support in the development build. **Replace built-in frame generation on DX12.** Keep the game's DLSS-G (Streamline 2), FSR FG, FSR 3.0 FG or XeSS-FG input and let Intel XeSS-FG or NVIDIA DLSS MFG generate the extra frames. The two multipliers do not stack, and you do not need optical flow estimation. [Inputs, engines and setup](docs/USER_GUIDE.md#en-frame-generation) · [v1.7.0 VFG game measurements](docs/releases/v1.7.0.md#validation) |
 | **Reflex with Nexus FG** | In development builds, DLSS MFG can use Reflex even if the game has no Reflex setting. In compatible games, sampling input later can make camera turns respond faster at the same frame rate. [Input latency and measurement](docs/USER_GUIDE.md#en-frame-generation) |
@@ -81,7 +82,7 @@ Choose the Windows x64 installation ZIP under **Assets** on the release page.
 2. For **DX11 or DX12**, put the included **`dxgi.dll`** beside the actual game EXE only on a first installation without ReShade, OptiScaler or an existing `dxgi.dll`. If you already use one, keep the current installation. For **Vulkan**, use the supported ReShade installation for that API. Renaming `dxgi.dll` does not install the Vulkan layer. [ReShade setup and naming](docs/USER_GUIDE.md#en-install)
 3. Copy **`renodx-dlss5.addon64`** and the entire **`NR-Nexus/`** folder to the active ReShade Add-on directory. Follow `AddonPath` if configured. The old `nexus-temporal/` folder is no longer used.
 4. **Neural Rendering.** The main ZIP includes the RTX 20–50 series community runtime as `NR-Nexus/nvngx_dlssnr.dll`. Keep it there; no separate download or replacement of game DLLs is needed.
-5. **DLSS SR and Nexus DLAA.** Keep `NR-Nexus/nvngx_dlss.dll` in the bundled folder. Leave the game's own DLLs in place. The NVIDIA driver may prioritize an over-the-air update. [Check the active version](docs/USER_GUIDE.md#en-unified-sr)
+5. **Upscaling and DLAA.** Keep `NR-Nexus/nvngx_dlss.dll` for DLSS SR and Nexus DLAA. Leave the game's own DLLs in place. The NVIDIA driver may prioritize an over-the-air update. [Check the active version](docs/USER_GUIDE.md#en-unified-sr). **RTX VSR** uses a separate optional component, `NR-Nexus/nvngx_vsr.dll`. Standard builds from this checkout support VSR. The v1.7.0 ZIP does not.
 6. Start the game and open ReShade, usually with **Home**. Under **Add-ons → NR Nexus**, enable **Optical flow estimation** only for features that need it; NVIDIA VFG works with it off. Press **F11** to check NR and frame-generation status. [Installation troubleshooting](docs/USER_GUIDE.md#en-status)
 
 Use full Add-on ReShade only in single-player environments that permit modifications. Install a single NR add-on for the game and keep the bundled license files.
@@ -202,6 +203,8 @@ For just one component, run its setup and pass only its switch to both staging c
 
 For the first local Windows x64 package, install x64 CPython **3.12.14** and MSVC **14.44.35207** with the SDK above. With that Python on `PATH`, build and stage the pinned full Add-on ReShade, then create the ZIP. Use `-DlssNrArchivePath` to reuse a matching NR source archive.
 
+The example includes NVIDIA VFG and VSR using the same optional NVIDIA VFX wheel as the tag build. The packager checks the wheel's SHA-256 against [host/nvidia-vfg-lock.json](host/nvidia-vfg-lock.json). Omit the wheel download and `-NvidiaVfgWheelPath` to package without both components.
+
 ```powershell
 pwsh ./tools/setup-bundled-reshade.ps1 -PythonExe (Get-Command python.exe).Source
 $nrArchive = 'tmp/release-package/dlssnr-runtime.zip'
@@ -210,8 +213,15 @@ if (-not (Test-Path -LiteralPath $nrArchive)) {
     $nr = (Get-Content -Raw host/dlssnr-runtime-lock.json | ConvertFrom-Json).archive
     Invoke-WebRequest -Uri $nr.url -OutFile $nrArchive
 }
-pwsh ./tools/package.ps1 -DlssNrArchivePath $nrArchive
+$wheel = (Get-Content -Raw host/nvidia-vfg-lock.json | ConvertFrom-Json).wheel
+$wheelPath = Join-Path (Split-Path -Parent $nrArchive) $wheel.filename
+if (-not (Test-Path -LiteralPath $wheelPath)) {
+    Invoke-WebRequest -Uri $wheel.url -OutFile $wheelPath
+}
+pwsh ./tools/package.ps1 -DlssNrArchivePath $nrArchive -NvidiaVfgWheelPath $wheelPath
 ```
+
+For a local build without a ZIP, the wheel is optional at compile time. To stage VSR, extract `nvvfx/libs/nvngx_vsr.dll` from that wheel under `.local/temporal/nvidia-vfx-python-<wheel.version>/`, preserving the subfolders. Rerun `tools/build.ps1` as above. It checks the DLL's SHA-256 before copying it to `build/Release/NR-Nexus/`.
 
 The setup command writes `.local/reshade-package/stage`. Reuse that stage when packaging again with the same ReShade lock. If the lock changes, run setup with a fresh `-WorkDirectory` and pass its `stage` subfolder to `tools/package.ps1` via `-ReShadePackageDirectory`. Keep companion files in their package layout when testing. The package includes the FG provider. DA2 is retained for source research only. `tools/setup-temporal.ps1 -IncludeDa2ResearchInputs` prepares its separately pinned test inputs.
 
@@ -328,6 +338,7 @@ NR Nexus 通过 [ReShade](https://reshade.me/) 为兼容游戏提供 NVIDIA DLSS
 | **NR 叠层与 A／B 模型** | 兼容路径最多支持四层。每层可独立选择模型、外观和结果调整，也可沿用第 1 层设置。例如，先用自然风格打底，再叠一层电影风格。兼容的 NR 运行库可混用 A／B 模型。[两层示例](docs/USER_GUIDE.md#zh-two-pass-example) |
 | **局部画质控制** | 用「中心画质优先」在选定区域保留更多细节，也可用区域遮罩减弱远处或快速移动区域的 NR 效果。[工作分辨率与中心画质优先](docs/USER_GUIDE.md#zh-resolution) · [区域遮罩](docs/USER_GUIDE.md#zh-region-mask) |
 | **DLSS 超分** | 游戏内保留原超分选项，可将支持的 FSR 或 XeSS 超分换成 DLSS，也可调整原生 DLSS。可选模型预设，按游戏画质档位分别设置渲染比例，或让各档共用一个比例，并查看实际渲染分辨率与 DLSS 版本。[支持范围与操作](docs/USER_GUIDE.md#zh-unified-sr) |
+| **NVIDIA RTX 视频超分辨率（VSR）** | **尚未发布。** 在兼容的 RTX 显卡上，即使游戏没有自带超分，也能将最终画面放大到更大的窗口或全屏，或在原分辨率下去模糊。VSR 可单独使用，也可插在两层 Present NR 之间。[设置与输出尺寸](docs/USER_GUIDE.md#zh-video-sr) |
 | **光流 DLAA** | 在游戏输出分辨率下平滑边缘，不做超分。在兼容路径上关闭其他时域超分或 DLAA，再由 Nexus 估算运动进行抗锯齿。[开启方法](docs/USER_GUIDE.md#zh-estimated-guides-and-fg) |
 | **补帧：为游戏添加，或替换原有引擎** | **用 Nexus FG 添加补帧。** 游戏没有自带补帧也能用，且可以单独开启，不用开 NR。新配置默认选 NVIDIA DLSS MFG 的 XeSS-FG 模型，补帧仍默认关闭。可按硬件兼容性更换引擎。独立 Intel XeSS-FG 和 NVIDIA DLSS MFG 均可选最高 6×，兼容路径支持游戏内切换倍率。兼容 RTX 电脑上的 DLSS MFG 支持 DX11 Bridge、DX12 和 Vulkan，可选 DLSS-G 或 XeSS-FG 模型，均由 Streamline 排帧。第三种 DLSS MFG 模型 **NVIDIA VFG** 适合没有原生超分的兼容游戏，使用 Nexus FG 提供的颜色帧，无需估算光流或深度。此模型支持 DX11 Bridge 和 DX12，开发版新增 Vulkan 支持。 **替换 DX12 游戏的原生补帧。** 沿用游戏的 DLSS-G（Streamline 2）、FSR FG、FSR 3.0 FG 或 XeSS-FG 输入，改由 Intel XeSS-FG 或 NVIDIA DLSS MFG 插帧。两套补帧不会叠加，无需开启光流估算。[输入、引擎与设置](docs/USER_GUIDE.md#zh-frame-generation) · [v1.7.0 VFG 实测](docs/releases/v1.7.0.md#验证情况) |
 | **Nexus FG 与 Reflex** | 开发版的 DLSS MFG 可以在游戏没有自带 Reflex 选项时使用 Reflex。对兼容的游戏，稍晚采样输入可以让转镜在相同帧率下响应更快。[输入延迟与测量](docs/USER_GUIDE.md#zh-frame-generation) |
@@ -359,7 +370,7 @@ NR Nexus 通过 [ReShade](https://reshade.me/) 为兼容游戏提供 NVIDIA DLSS
 2. **DX11 或 DX12** 首次安装、未安装 ReShade 或 OptiScaler，且 EXE 旁没有 `dxgi.dll` 时，将包内 **`dxgi.dll`** 放在实际游戏 EXE 旁，保留原文件名。已使用 ReShade 或 OptiScaler，或该位置已有同名 DLL 时，请保留原文件及原有装法。**Vulkan** 请沿用适用于该 API 的 ReShade 安装方式，改 `dxgi.dll` 文件名无法安装 Vulkan 层。[ReShade 安装及命名](docs/USER_GUIDE.md#zh-install)
 3. 将 **`renodx-dlss5.addon64`** 和整个 **`NR-Nexus/`** 文件夹放到 ReShade 实际加载的 Add-on 目录。已配置 `AddonPath` 时使用该路径。新版不再读取旧的 `nexus-temporal/` 文件夹。
 4. **神经渲染。** 主包已把面向 RTX 20–50 系列的社区运行库放在 `NR-Nexus/nvngx_dlssnr.dll`。保留其位置和原名，无需单独下载，也不用替换游戏 DLL。
-5. **DLSS 超分和 Nexus 光流 DLAA。** 将主包中的 `NR-Nexus/nvngx_dlss.dll` 留在原目录，无需替换游戏自带的 DLL。NVIDIA 驱动可能优先使用在线更新的版本。[查看实际运行版本](docs/USER_GUIDE.md#zh-unified-sr)
+5. **超分和 DLAA。** 保留供 DLSS 超分和 Nexus 光流 DLAA 使用的 `NR-Nexus/nvngx_dlss.dll`，无需替换游戏自带的 DLL。NVIDIA 驱动可能优先使用在线更新的版本。[查看实际运行版本](docs/USER_GUIDE.md#zh-unified-sr)。**RTX VSR** 使用独立的可选组件 `NR-Nexus/nvngx_vsr.dll`。当前源码的普通构建已包含 VSR 功能，v1.7.0 主包尚未提供。
 6. 启动游戏并打开 ReShade（通常按 **Home**），在 **Add-ons → NR Nexus** 只在功能需要估算运动时开启**光流估算**；NVIDIA VFG 可关闭光流使用。按 **F11** 查看 NR 与补帧状态。[安装排查](docs/USER_GUIDE.md#zh-status)
 
 完整 Add-on ReShade 仅用于允许修改的单机环境。同一游戏只保留一套生效的 NR 插件，并保留随包的 `licenses/` 文件夹。
@@ -475,6 +486,8 @@ pwsh ./tools/stage-xefg-options.ps1 -Tensor -Streamline -VerifyOnly
 
 首次本地打包 Windows x64 安装 ZIP 时，除上述 SDK 外还需 x64 CPython **3.12.14** 和 MSVC **14.44.35207**。将该版本的 Python 加入 `PATH`，先从源码构建并暂存锁定的完整 Add-on ReShade，再打包。已有相同的 NR 源归档时，可用 `-DlssNrArchivePath` 指定，无需重下。
 
+下面的示例与按 Tag 构建时使用同一个可选 NVIDIA VFX wheel，同时打包 NVIDIA VFG 和 VSR。打包脚本按 [host/nvidia-vfg-lock.json](host/nvidia-vfg-lock.json) 核对 wheel 的 SHA-256。若无需这两个组件，可省略 wheel 下载步骤和 `-NvidiaVfgWheelPath` 参数。
+
 ```powershell
 pwsh ./tools/setup-bundled-reshade.ps1 -PythonExe (Get-Command python.exe).Source
 $nrArchive = 'tmp/release-package/dlssnr-runtime.zip'
@@ -483,8 +496,15 @@ if (-not (Test-Path -LiteralPath $nrArchive)) {
     $nr = (Get-Content -Raw host/dlssnr-runtime-lock.json | ConvertFrom-Json).archive
     Invoke-WebRequest -Uri $nr.url -OutFile $nrArchive
 }
-pwsh ./tools/package.ps1 -DlssNrArchivePath $nrArchive
+$wheel = (Get-Content -Raw host/nvidia-vfg-lock.json | ConvertFrom-Json).wheel
+$wheelPath = Join-Path (Split-Path -Parent $nrArchive) $wheel.filename
+if (-not (Test-Path -LiteralPath $wheelPath)) {
+    Invoke-WebRequest -Uri $wheel.url -OutFile $wheelPath
+}
+pwsh ./tools/package.ps1 -DlssNrArchivePath $nrArchive -NvidiaVfgWheelPath $wheelPath
 ```
+
+只在本地编译时无需 wheel。如要直接在构建目录部署 VSR，请从上述 wheel 中将 `nvvfx/libs/nvngx_vsr.dll` 按原有子目录解压到 `.local/temporal/nvidia-vfx-python-<wheel.version>/`，再按前文命令运行 `tools/build.ps1`。脚本核对 DLL 的 SHA-256 后，将它放入 `build/Release/NR-Nexus/`。
 
 准备命令将产物放在 `.local/reshade-package/stage`。ReShade 锁定输入相同时，后续打包可复用该目录。锁定输入变化时，可用 `-WorkDirectory` 指定新目录运行准备命令，再通过 `-ReShadePackageDirectory` 将其 `stage` 子目录传给 `tools/package.ps1`。测试时保持包内伴随文件布局。包内含 FG 组件。DA2 仅保留源码供研究，可用 `tools/setup-temporal.ps1 -IncludeDa2ResearchInputs` 准备独立锁定的测试输入。
 

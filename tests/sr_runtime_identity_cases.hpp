@@ -19,7 +19,8 @@ namespace sr_runtime_identity_cases {
 namespace sr = renodx::addons::dlss5::sr;
 
 // A single-language VS_VERSION_INFO resource with one ProductName string.
-inline std::vector<uint8_t> VersionResource(std::wstring_view product, uint16_t patch) {
+inline std::vector<uint8_t> VersionResource(std::wstring_view product, uint16_t patch,
+                                           DWORD version_ms = MAKELONG(9, 310), uint16_t revision = 2) {
   std::vector<uint8_t> bytes;
   const auto append = [&](const void* data, size_t length) {
     const auto* first = static_cast<const uint8_t*>(data);
@@ -44,8 +45,8 @@ inline std::vector<uint8_t> VersionResource(std::wstring_view product, uint16_t 
   const auto root = begin(L"VS_VERSION_INFO", sizeof(VS_FIXEDFILEINFO), 0);
   VS_FIXEDFILEINFO info{};
   info.dwSignature = VS_FFI_SIGNATURE;
-  info.dwFileVersionMS = MAKELONG(9, 310);
-  info.dwFileVersionLS = MAKELONG(2, patch);
+  info.dwFileVersionMS = version_ms;
+  info.dwFileVersionLS = MAKELONG(revision, patch);
   append(&info, sizeof(info));
   const auto strings = begin(L"StringFileInfo", 0, 1);
   const auto language = begin(L"040904b0", 0, 1);
@@ -64,6 +65,11 @@ inline void Run(void (*check)(bool, std::string_view)) {
   const auto preferred = paths.Info();
   check(preferred.Length == 2 && preferred.Path[0] == root / L"NR-Nexus" && preferred.Path[1] == root,
         "owned Init prefers the private SR folder and retains the original search path");
+  const sr::RuntimePaths video_paths(root, [&](const auto& candidate) {
+    return candidate == root / L"NR-Nexus" / L"nvngx_vsr.dll";
+  });
+  check(video_paths.Info().Length == 2 && video_paths.Info().Path[0] == root / L"NR-Nexus"
+            && video_paths.Info().Path[1] == root, "a VSR-only install retains the same NGX search order");
   const sr::RuntimePaths missing(root.wstring(), [](const auto&) { return false; });
   check(missing.Info().Length == 1 && missing.Info().Path[0] == root,
         "missing package leaves the original directory first");
@@ -76,6 +82,12 @@ inline void Run(void (*check)(bool, std::string_view)) {
   const auto image = sr::internal::ReadRuntimeVersion(resource, FEATURE_IMAGE);
   check(image == sr::RuntimeIdentity{310, 9, 16, 2, FEATURE_IMAGE},
         "the mapped SR product and fixed PE version identify the feature even under an OTA alias");
+  const auto video_resource = VersionResource(L"NVIDIA VSR", 3, MAKELONG(8, 1), 0);
+  const auto video_image = sr::internal::ReadRuntimeVersion(video_resource, FEATURE_IMAGE, sr::internal::VIDEO_PRODUCT);
+  check(video_image == sr::RuntimeIdentity{1, 8, 3, 0, FEATURE_IMAGE}
+            && !sr::internal::ReadRuntimeVersion(video_resource, FEATURE_IMAGE)
+            && !sr::internal::ReadRuntimeVersion(resource, FEATURE_IMAGE, sr::internal::VIDEO_PRODUCT),
+        "SR and VSR cannot authenticate one another's mapped image");
   for (const auto* product : {L"NVIDIA DLSS Ray Reconstruction", L"NVIDIA DLSSNR", L"NVIDIA Deep Learning SuperSampling Beta"}) {
     check(!sr::internal::ReadRuntimeVersion(VersionResource(product, 16), FEATURE_IMAGE),
           "RR, NR and partial product-name matches cannot identify an SR image");
@@ -89,6 +101,8 @@ inline void Run(void (*check)(bool, std::string_view)) {
                        "cache/dlss/versions/20318480/files/number.bin version: 310.9.16\r\n";
   constexpr auto OTHER = "[NGXSecureLoadFeature:1621] app A feature dlss snippet: nvngx_dlss.dll version: 310.9.1";
   constexpr auto RR = "[NGXSecureLoadFeature:1621] app A feature dlssd snippet: cache/number.bin version: 310.9.16";
+  constexpr auto VIDEO = "[NGXSecureLoadFeature:1621] app 876232C feature vsr snippet: libs/nvngx_vsr.dll version: 1.8.3\r\n";
+  constexpr sr::RuntimeIdentity VIDEO_VERSION{1, 8, 3, 0, NGX_LOG};
   constexpr sr::RuntimeIdentity LOG_VERSION{310, 9, 16, 0, NGX_LOG};
   sr::NgxLoadReport load;
   sr::ReceiveNgxLog(OTA, LOG, NVSDK_NGX_Feature_SuperSampling);
@@ -105,7 +119,21 @@ inline void Run(void (*check)(bool, std::string_view)) {
   sr::ReceiveNgxLog("[NGXSecureLoadFeature:1621] app A feature dlss snippet: first.bin "
                     "feature dlssd snippet: second.bin version: 310.9.16", LOG, CORE);
   check(!load.runtime, "non-Core, RR and malformed version messages are ignored");
+  sr::ReceiveNgxLog(VIDEO, LOG, NVSDK_NGX_Feature_Reserved16);
+  sr::ReceiveNgxLog("[NGXSecureLoadFeature:1621] app A feature dlvsr snippet: old.bin version: 1.6.0", LOG, CORE);
+  check(!load.video, "a non-Core message and the legacy DLVSR feature do not identify VSR");
+  sr::ReceiveNgxLog(VIDEO, LOG, CORE);
+  check(!load.runtime && load.video == VIDEO_VERSION && sr::ResolveVideoRuntime(load.video, nullptr) == VIDEO_VERSION,
+        "the VSR secure-load line identifies only VSR without an image handle");
   sr::ReceiveNgxLog(OTA, LOG, CORE);
+  {
+    sr::NgxLoadReport create;
+    sr::ReceiveNgxLog(VIDEO, LOG, CORE);
+    sr::ReceiveNgxLog("[NGXSecureLoadFeature:1621] app A feature vsr snippet: other.bin version: 1.6.0", LOG, CORE);
+    check(create.video.evidence == AMBIGUOUS && !create.runtime,
+          "conflicting VSR reports stay local to the feature creation");
+  }
+  check(load.video == VIDEO_VERSION && load.runtime == LOG_VERSION, "the Core can load both features in one Init");
   {
     sr::internal::NgxCreateReport create(true);
     sr::ReceiveNgxLog(OTA, LOG, CORE);

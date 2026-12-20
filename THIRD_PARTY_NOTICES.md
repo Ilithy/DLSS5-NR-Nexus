@@ -307,16 +307,19 @@ No third-party backend implementation was copied into these adapters.
 No standalone FSR 2 SDK source, shader bytecode, engine plug-in or game
 assets are bundled.
 
-### NVIDIA Maxine Video Frame Generation
+### NVIDIA Maxine Video Frame Generation and Video Super Resolution
 
-The local Nexus candidate with NVIDIA VFG includes the unmodified Windows x64
-NVIDIA Maxine VFX 1.3.0.0 Video Frame Generation runtime from NVIDIA's official
+NR Nexus builds packaged with NVIDIA VFX include unmodified Windows x64
+components of NVIDIA Maxine VFX 1.3.0.0 from NVIDIA's official
 [`nvidia-vfx` 0.2.0.0 package](https://pypi.nvidia.com/nvidia-vfx/).
 The source wheel is `nvidia_vfx-0.2.0.0-cp312-abi3-win_amd64.whl`. The package
 includes `cudart64_12.dll`, `NVCVImage.dll`, `nvngxruntime.dll`,
 `NVVideoEffects.dll`, and `nvVFXVideoFrameGeneration.dll` under
 `NR-Nexus/nvidia-vfg/nvvfx/libs`. The VFG model weights are embedded in
 the `MODEL_WEIGHT` PE resource of `nvVFXVideoFrameGeneration.dll`.
+Video Super Resolution uses `NR-Nexus/nvngx_vsr.dll` version 1.8.3.0 from
+the same wheel. These components are distributed only as part of NR Nexus
+and remain subject to NVIDIA's own terms.
 
 The five original documents from the wheel are retained under
 `licenses/temporal/NVIDIA-VFG/`. They include the NVIDIA Software License

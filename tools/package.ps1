@@ -132,6 +132,9 @@ if ($PSBoundParameters.ContainsKey('NvidiaVfgWheelPath')) {
     foreach ($taskName in $taskVfgLock.runtime) {
         $taskVfgEntries["$taskVfgRuntimeDirectory/$taskName"] = "nvvfx/libs/$taskName"
     }
+    # NGX resolves VSR beside the SR runtime in the add-on's private feature directory.
+    $taskVsrName = $taskVfgLock.videoSuperResolution.dll
+    $taskVfgEntries["NR-Nexus/$taskVsrName"] = "nvvfx/libs/$taskVsrName"
     foreach ($taskName in $taskVfgLock.licenses) {
         $taskVfgEntries["licenses/temporal/NVIDIA-VFG/$taskName"] = "nvidia_vfx-$($taskVfgLock.wheel.version).dist-info/licenses/packaging/$taskName"
     }
@@ -163,6 +166,7 @@ if ($PSBoundParameters.ContainsKey('NvidiaVfgWheelPath')) {
         SdkVersion = $taskVfgLock.sdkVersion
         Wheel = $taskVfgLock.wheel
         EmbeddedModelPackage = "$taskVfgRuntimeDirectory/$($taskVfgLock.embeddedModelDll)"
+        VideoSuperResolution = $taskVfgLock.videoSuperResolution
         Inputs = @($taskVfgInputs)
     }
 }
@@ -250,7 +254,7 @@ foreach ($taskNotice in $taskReShadeNoticeLock.notices) {
 }
 $taskImageNames = @('quality', 'multipass', 'results', 'diagnostics', 'advanced', 'themes', 'presets',
     'quality-zh', 'multipass-zh', 'results-zh', 'diagnostics-zh', 'advanced-zh', 'themes-zh', 'presets-zh',
-    'overview', 'overview-zh', 'dlss-sr', 'dlss-sr-zh')
+    'overview', 'overview-zh', 'dlss-sr', 'dlss-sr-zh', 'video-sr', 'video-sr-zh')
 foreach ($taskImage in $taskImageNames) {
     $taskSourcePath = "docs/images/ui/$taskImage.webp"
     $taskDestination = "images/ui/$taskImage.webp"

@@ -92,6 +92,7 @@
 #include "arg_plausibility.hpp"
 #include "bridge_params.hpp"
 #include "sr/policy.hpp"
+#include "sr/video.hpp"
 #include "cmd_slots.hpp"
 #include "codec_gain.hpp"
 #include "foveated_nr_dx12.hpp"
@@ -159,6 +160,7 @@
 #include "temporal/standalone_camera_events.hpp"
 #include "temporal/standalone_depth_dx11.hpp"
 #include "temporal/native_dlaa_session.hpp"
+#include "sr/video_runtime.hpp"
 #include "temporal/native_dlaa_present_vulkan.hpp"
 #include "temporal_guides.hpp"
 #include "temporal/opti_ffx.hpp"
@@ -1368,9 +1370,10 @@ inline void TransferEdit(Receipt* receipt, ID3D12Device* device, ID3D12GraphicsC
 struct PresentTarget {
   const adaptive_resolution::Frame* adaptive_frame = nullptr;
   output_framerate::OutputIdentity adaptive_output;
-  // Borrowed only during a B1 tail recording; other Present routes use
-  // their existing single-stage plan.
+  // A B1 tail or an independent video owner can freeze the plan for the
+  // recording. Video divides one Present group around its spatial filter.
   const stage_plan::Plan* stage_execution_plan = nullptr;
+  std::optional<stage_plan::Group> video_group;
   D3D12_RESOURCE_STATES output_state = D3D12_RESOURCE_STATE_PRESENT;
   const ID3D12Resource* workset_key = nullptr;
   uint8_t hdr_mode = 0;
@@ -11245,8 +11248,12 @@ inline void LogFrameContract(
     float last_effective_gate = 0.f;
   };
   static std::array<ContractCache, static_cast<size_t>(present_restore_scope::Domain::OTHER) + 1> caches;
+  // A split Present chain alternates two stable resolutions every frame.
+  // Keep its second contract from continually evicting the first.
+  static ContractCache video_continuation;
   const auto domain = (present != nullptr ? present->domain : present_restore_scope::Domain::OTHER);
-  auto& cache = caches.at(static_cast<size_t>(domain));
+  auto& cache = present && present->video_group && present->video_group->begin != 0
+      ? video_continuation : caches.at(static_cast<size_t>(domain));
   // Steady-state fast gate on the exact key components: resource identity
   // covers both formats (D3D12 resource descs are immutable), the scalars
   // cover the rest. The common evaluate then pays two parameter lookups
@@ -16929,8 +16936,8 @@ inline bool RecordInline(
       ? *present->stage_execution_plan : EvaluationStagePlan(handle, present == nullptr));
   if (!StagePlanAdmitted(plan)) return false;
   const auto execution_stage = (present != nullptr ? stage_plan::Stage::PRESENT : stage_plan::Stage::UPSCALED);
-  const auto group = (plan.mixed ? plan.At(execution_stage)
-                                : stage_plan::Group{.stage = execution_stage, .count = plan.pass_count});
+  const auto group = (present != nullptr && present->video_group ? *present->video_group
+      : plan.mixed ? plan.At(execution_stage) : stage_plan::Group{.stage = execution_stage, .count = plan.pass_count});
   if (group.count == 0) return false;
   if (model_preparation != nullptr) {
     model_preparation->required_mask = (1u << group.count) - 1u;
@@ -23817,6 +23824,11 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedCreateFeatureSlot(
   if (nesting.outermost && (feature == kFeatureDlss || feature == kFeatureDlssd)) {
     source_admission.lock();
   }
+  // Keep the VSR owner's synchronous Core report in scope. This create
+  // neither starts a game SR stream nor carries a DLSS preset.
+  if (InsideDirectCall() && feature == NVSDK_NGX_Feature_Reserved16) {
+    return real(command_list, feature, parameters, output_handle);
+  }
   if (!callback_scope || !nesting.outermost) {
     const NVSDK_NGX_Result result = real(command_list, feature, parameters, output_handle);
     // PLAN_SETUP_MATRIX.md F3, observe-only: a create that lands while a
@@ -28195,7 +28207,30 @@ inline std::optional<std::string> ReadPresentRestoreRaw(const char* key);
 #include "native_fg_input_dx12.hpp"
 #include "native_fg_ffx.hpp"
 #include "native_fg_fsr30.hpp"
+
+inline std::atomic_bool temporal_callbacks_active{true};
+
+namespace video {
+
+inline bool Attached(IDXGISwapChain* chain) noexcept {
+  if (chain == nullptr) return false;
+  UINT marker = 0, bytes = sizeof(marker);
+  return SUCCEEDED(chain->GetPrivateData(temporal_backend::VIDEO_OUTPUT_DXGI, &bytes, &marker))
+      && bytes == sizeof(marker) && marker == 1;
+}
+
+inline bool OwnsNr() noexcept {
+  if (!sr::video::Requested() || !enabled.load() || hook_point.load() != kHookPresent) return false;
+  const auto plan = RequestedStagePlan();
+  return plan.valid && !plan.mixed && plan.At(stage_plan::Stage::PRESENT).count == plan.pass_count;
+}
+
+}  // namespace video
+
 #include "present_path.hpp"
+#include "sr/video_nr.hpp"
+#include "sr/video_color.hpp"
+#include "sr/video_output.hpp"
 #include "temporal_window.hpp"
 // The NGX Vulkan detours (second inclusion: the body, v8.1).
 #include "vulkan_path.hpp"
@@ -28302,7 +28337,7 @@ inline void InstallHooks(bool initializing_dx12 = false, bool initializing_dx11 
   // Robust NGX detouring.  We no longer rely on a hard-coded name list alone:
   // we first try the well-known copies, then scan every loaded module whose
   // name contains "nvngx" - a DENYLIST scope, not an allowlist: every such
-  // module is a candidate EXCEPT the signed NR runtime (nvngx_dlssnr*), every
+  // module is a candidate EXCEPT the NR and Video SR runtimes, every
   // frame-generation plugin (nvngx_dlssg*), which NR never processes and
   // which must stay undetoured for the game's DLSSG path, and DeepDVC, which
   // sits on that path too.  This catches game-local plugin copies and any
@@ -28521,6 +28556,7 @@ inline void InstallHooks(bool initializing_dx12 = false, bool initializing_dx11 
         if (candidate && me.hModule != addon_module) upscalers.push_back(me.hModule);
         if (w.find(L"nvngx") == std::wstring::npos) continue;   // only NGX copies
         if (w.find(L"dlssnr") != std::wstring::npos) continue;   // never hook our NR runtime
+        if (w == L"nvngx_vsr.dll") continue;                    // video-only Feature 16, no DLSS calls
         if (w.find(L"dlssg") != std::wstring::npos) continue;    // never detour the frame-generation plugin
         if (w.find(L"deepdvc") != std::wstring::npos) continue;  // frame-generation pipeline plugin
         // A DENYLIST, by executive decision (compatibility first): any
@@ -28611,7 +28647,7 @@ inline void InstallHooks(bool initializing_dx12 = false, bool initializing_dx11 
         Log(reshade::log::level::warning,
             "hooked NGX module by scan: " + NarrowPath(candidate.display.c_str())
                 + " is not a known NGX core or DLSS plugin name; D3D12 NGX exports"
-                  " in nvngx* modules are eligible except the NR runtime, frame"
+                  " in nvngx* modules are eligible except the NR and VSR runtimes, frame"
                   " generation and DeepDVC. Non-DLSS evaluates pass through");
       }
     }
@@ -33231,9 +33267,10 @@ inline void OnPresent(
   if (!observe_dx11_temporal) {
     GuardHook([&] {
       ObserveTemporalApplication(queue, swapchain);
-      if (EffectiveIndependentFgEnabled()) {
+      const bool independent_fg = EffectiveIndependentFgEnabled();
+      if (independent_fg || video::UsesGuides()) {
         RecordStandaloneD3DSource(queue, swapchain, StandaloneSourceTurn::EARLY_GUIDES);
-        if (fg::input::route.Selected() != fg::input::Source::NEXUS) {
+        if (independent_fg && fg::input::route.Selected() != fg::input::Source::NEXUS) {
           RuntimeLock lock(runtime_mutex);
           if (const auto entry = present_streams.find(swapchain); entry != present_streams.end()
               && entry->second.temporal_registered_frontend == native_fg_input::batch.lease.frontend) {
@@ -34285,6 +34322,8 @@ struct Setting {
           && sr::ValidRenderRatio(static_cast<uint32_t>(value));
     }
     if (u == &sr::preset || u == &dlss_sr_edit_mode || b == &sr::enabled || b == &sr::unified_ratio
+        || u == &sr::video::mode || u == &sr::video::quality || u == &sr::video::strength || u == &sr::video::passes_before
+        || u == &sr::video::vulkan_input_percent
         || u == &independent_fg_enabled || u == &independent_dxgi_backend || u == &requested_fg_input
         || u == &independent_vfg_multiplier || u == &independent_vfg_model
         || u == &dlss_mfg_multiplier || u == &dlss_mfg_model
@@ -34388,6 +34427,13 @@ inline constexpr Setting kSetVfgPreferDriver{
 inline constexpr Setting kSetTemporalGuideEstimation{
     "NRTemporalGuideEstimation", &temporal_guide_estimation_enabled, false, SettingEffect::kNone};
 inline constexpr Setting kSetUnifiedDlssSr{"NRUnifiedDLSSSR", &sr::enabled, false, SettingEffect::kNone};
+inline constexpr Setting kSetVideoSrMode{"NRVideoSRMode", &sr::video::mode, 0u, SettingEffect::kNone};
+inline constexpr Setting kSetVideoSrVulkanInput{
+    "NRVideoSRVulkanInput", &sr::video::vulkan_input_percent, 100u, SettingEffect::kNone};
+inline constexpr Setting kSetVideoSrQuality{"NRVideoSRQuality", &sr::video::quality, 2u, SettingEffect::kNone};
+inline constexpr Setting kSetVideoSrStrength{"NRVideoSRStrength", &sr::video::strength, 100u, SettingEffect::kNone};
+inline constexpr Setting kSetVideoSrPassesBefore{
+    "NRVideoSRPassesBefore", &sr::video::passes_before, 0u, SettingEffect::kNone};
 inline constexpr Setting kSetDlssSrPreset{"NRDLSSSRPreset", &sr::preset, 0u, SettingEffect::kNone};
 inline constexpr Setting kSetDlssSrQuality{"NRDLSSSRQuality", &dlss_sr_edit_mode, 0u, SettingEffect::kNone};
 inline constexpr Setting kSetDlssSrUnifiedRatio{"NRDLSSSRUnifiedRatio", &sr::unified_ratio, false, SettingEffect::kNone};
@@ -34403,6 +34449,7 @@ inline constexpr Setting kSetDlssSrRatios[] = {
 };
 static_assert(std::size(kSetDlssSrRatios) == sr::GAME_MODE_COUNT);
 inline constexpr std::array kDlssSrSettings{
+    &kSetVideoSrMode, &kSetVideoSrVulkanInput, &kSetVideoSrQuality, &kSetVideoSrStrength, &kSetVideoSrPassesBefore,
     &kSetDlssSrPreset, &kSetDlssSrQuality, &kSetDlssSrGlobalRatio,
     &kSetDlssSrRatios[0], &kSetDlssSrRatios[1], &kSetDlssSrRatios[2], &kSetDlssSrRatios[3],
     &kSetDlssSrRatios[4], &kSetDlssSrRatios[5], &kSetDlssSrRatios[6], &kSetDlssSrUnifiedRatio, &kSetUnifiedDlssSr};
@@ -36950,6 +36997,72 @@ inline void DrawUnifiedDlssSr(const ui::PanelText& text) {
       append("DLAA", {});
     }
     ImGui::TextWrapped("%s", details.c_str());
+  }
+}
+
+inline constexpr const char* kVideoSrModes[] = {"Off", "Fit window or screen", "Deblur only"};
+
+inline void DrawVideoSr(const ui::PanelText& text, reshade::api::effect_runtime* runtime) {
+  using sr::video::Mode;
+  using sr::video::State;
+  ChoiceSetting(text, kSetVideoSrMode, "NVIDIA RTX VSR", kVideoSrModes,
+      "Fit mode upscales to the window or full screen. At 1:1, VSR reduces blur. The game HUD is included.",
+      {}, {}, true);
+  const auto requested = static_cast<Mode>(sr::video::mode.load());
+  const auto status = sr::video::Snapshot();
+  if (requested == Mode::OFF && status.state == State::NOT_ATTACHED) return;
+  if (requested != Mode::OFF) {
+    const auto* device = runtime ? runtime->get_device() : nullptr;
+    const bool vulkan = device ? device->get_api() == reshade::api::device_api::vulkan : vulkan_present_seen.load();
+    if (requested == Mode::FIT && vulkan) {
+      SliderSetting(text, kSetVideoSrVulkanInput, "Vulkan input scale", 25.f, 100.f, "%.0f%%",
+          "100% keeps the game size. Try 50% for 1080p in a 4K window. Restart the game and check VSR output.");
+    }
+    constexpr const char* levels[] = {"1", "2", "3", "4"};
+    constexpr uint32_t values[] = {1, 2, 3, 4};
+    ChoiceSetting(text, kSetVideoSrQuality, "VSR quality", levels,
+        "Higher levels use more GPU time to restore detail.", {}, values, true);
+    SliderSetting(text, kSetVideoSrStrength, "VSR strength", 0.f, 100.f, "%.0f%%",
+        "Reduce the effect if text or fine detail looks too sharp.");
+    constexpr const char* passes[] = {"0", "1", "2", "3", "4"};
+    ChoiceSetting(text, kSetVideoSrPassesBefore, "NR passes before VSR", passes,
+        "Only Present passes count. Choose 0 for VSR first. Values above the pass count put VSR last.", {}, {}, true);
+    if (status.mode != requested && status.state != State::NOT_ATTACHED) {
+      ImGui::TextWrapped("%s", text.Tr("Restart the game to change the VSR output mode."));
+    }
+  }
+  ui::RowLabel("VSR output", nullptr, true);
+  switch (status.state) {
+    case State::NOT_ATTACHED:
+      ImGui::TextWrapped("%s", text.Tr("VSR is not attached. Restart the game to enable it."));
+      break;
+    case State::PREPARING:
+      ImGui::TextWrapped("%s", text.Tr("Preparing VSR"));
+      break;
+    case State::ACTIVE: {
+      std::string order = "VSR";
+      if (status.before) order = "NR x" + std::to_string(status.before) + " -> " + order;
+      if (status.after) order += " -> NR x" + std::to_string(status.after);
+      ImGui::TextWrapped("%ux%u -> %ux%u · %s", status.input_width, status.input_height,
+                         status.output_width, status.output_height, order.c_str());
+      ui::ItemTooltip(text.Tr("Base frames accepted with VSR: %llu"), static_cast<unsigned long long>(status.accepted));
+      break;
+    }
+    case State::UNAVAILABLE:
+      ImGui::TextWrapped("%s", text.Tr("The NVIDIA VSR component is unavailable."));
+      break;
+    case State::UNSUPPORTED:
+      ImGui::TextWrapped("%s", text.Tr("VSR does not support this output format or size."));
+      break;
+    case State::FAILED:
+      ImGui::TextWrapped("%s", text.Tr("VSR processing failed."));
+      break;
+    case State::BUSY:
+      ImGui::TextWrapped("%s", text.Tr("VSR is temporarily busy."));
+      break;
+    case State::OFF:
+      ImGui::TextWrapped("%s", text.Tr("VSR is off. Standard scaling remains available."));
+      break;
   }
 }
 
@@ -40842,6 +40955,7 @@ inline void DrawClassicLayout(reshade::api::effect_runtime* runtime, const ui::S
   // steer is the first thing this view answers.
   DrawSectionHookPoint(text, runtime);
   DrawUnifiedDlssSr(text);
+  DrawVideoSr(text, runtime);
   // Sections default to open.
   static constexpr ImGuiTreeNodeFlags kSectionFlags = ImGuiTreeNodeFlags_CollapsingHeader | ImGuiTreeNodeFlags_DefaultOpen;
   if (ui::TreeNode("Neural Rendering", "Neural Rendering", kSectionFlags)) {
@@ -40977,6 +41091,7 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime,
       }
       ui::SectionCaption("Processing & compatibility", nullptr, false, true);
       DrawUnifiedDlssSr(text);
+      DrawVideoSr(text, runtime);
       DrawSectionHookPoint(text, runtime);
       if (ui::SectionCaption("Appearance & result", ui::text::kResetLook,
                              AnyModified({kLookSettings, kLookResultSettings}), true)) {
@@ -43441,10 +43556,16 @@ inline void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize) 
       if (!resize && stream->second.standalone_depth11 != nullptr) {
         stream->second.standalone_depth11->Retire(depth_section && depth_section->OwnsSection() ? bridge.context_native : nullptr);
       }
+      stream->second.standalone_submission.CancelStaged();
       if (resize && device != nullptr && device->get_api() == reshade::api::device_api::d3d12) {
         // The host announces Resize before the application-buffer check. Return
         // our completed source colors here, even if no next Present arrives.
         auto& state = stream->second;
+        // A nonblocking Present can leave an optical-flow upload queued
+        // without ever acquiring its guides or reaching the output pass.
+        if (!state.standalone_submission.RetireVideoSourceForResize()) {
+          Log(reshade::log::level::warning, "VSR: optical-flow input still in use at Resize");
+        }
         state.standalone_submission.ReleaseCompletedSourceColors(state.standalone_guides);
         state.temporal_nr_submission.ReleaseCompletedSourceColors(state.temporal_nr_guides);
         state.temporal_body_submission.ReleaseCompletedSourceColors(state.temporal_body_delivery);

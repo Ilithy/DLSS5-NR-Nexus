@@ -388,6 +388,11 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
       namespace presets = renodx::addons::dlss5::presets;
       namespace adapter = runtime::preset_ui;
       check(sr::ReadSettings() == sr::Settings{}, "missing SR keys keep the game in control");
+      const auto video_defaults = [] {
+        return !sr::video::Requested() && sr::video::quality == 2u && sr::video::strength == 100u
+            && sr::video::passes_before == 0u && sr::video::vulkan_input_percent == 100u;
+      };
+      check(video_defaults(), "older configurations leave VSR off at the default quality and strength");
       const auto& preset = runtime::kSetDlssSrPreset;
       const auto& quality = runtime::kSetDlssSrQuality;
       const auto& enabled = runtime::kSetUnifiedDlssSr;
@@ -421,6 +426,26 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
                 && sr::ResolveRatio(sr::GameMode::QUALITY).basis_points == 5000
                 && balanced.Get() == 6667.f && sr::ReadSettings() == active,
             "explicit unified ratio survives reload without overwriting saved individual ratios");
+      runtime::kSetVideoSrVulkanInput.Commit(50.f);
+      runtime::kSetVideoSrVulkanInput.Commit(24.f);
+      check(sr::video::RequestedVulkanInputPercent() == 100u, "VSR off leaves Vulkan window sizes unchanged");
+      runtime::kSetVideoSrMode.Commit(1.f);
+      check(sr::video::RequestedVulkanInputPercent() == 50u, "only VSR fit can request a smaller Vulkan render surface");
+      runtime::kSetVideoSrMode.Commit(2.f);
+      runtime::kSetVideoSrQuality.Commit(4.f);
+      runtime::kSetVideoSrStrength.Commit(65.f);
+      runtime::kSetVideoSrPassesBefore.Commit(1.f);
+      runtime::LoadConfiguration();
+      check(sr::video::mode == 2u && sr::video::quality == 4u && sr::video::strength == 65u
+                && sr::video::passes_before == 1u && sr::video::vulkan_input_percent == 50u
+                && sr::video::RequestedVulkanInputPercent() == 100u && sr::ReadSettings() == active
+                && previous == runtime::profile_ui::Snapshot(),
+            "VSR choices survive reload independently of DLSS SR and profile slots");
+      check(adapter::PreviewValue(presets::FindRule("NRVideoSRMode"), 2u) == ui::Tr("Deblur only")
+                && adapter::PreviewValue(presets::FindRule("NRVideoSRMode"), 3u) == "3"
+                && adapter::PreviewValue(presets::FindRule("NRVideoSRStrength"), 65u) == "65%"
+                && adapter::PreviewValue(presets::FindRule("NRVideoSRVulkanInput"), 50u) == "50%",
+            "VSR preset previews show the mode and percentage while keeping invalid values visible");
       const auto backup = adapter::Capture(presets::Scope::FULL, adapter::Json::object());
       const auto page = adapter::DefaultsDocument(0);
       const auto advanced = adapter::DefaultsDocument(2);
@@ -441,11 +466,15 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
             "invalid choices cannot replace valid DLSS settings");
       load_theme_case((section + "UiTheme=cyber_neon\nNRUnifiedDLSSSR=1x\nNRDLSSSRPreset=6\n"
                          "NRDLSSSRQuality=2.5\nNRDLSSSRUnifiedRatio=1x\nNRDLSSSRGlobalRatio=3332\n"
+                         "NRVideoSRMode=1x\nNRVideoSRQuality=0\nNRVideoSRStrength=101\nNRVideoSRPassesBefore=5\n"
+                         "NRVideoSRVulkanInput=101\n"
                          "NRDLSSSRRatioBalanced=6600.1\nNRIndependentFG=2.5\n").c_str(), ui::ThemeId::CYBER_NEON);
       check(sr::ReadSettings() == sr::Settings{} && runtime::kSetIndependentFg.Get() == 0.f
                 && !sr::unified_ratio && !sr::global_ratio && !balanced.Get() && !quality.Get(),
             "malformed preferences cannot opt in to SR or native-only FG");
       std::puts("PASS unified DLSS SR settings and game-specific preset scope");
+      check(video_defaults(), "malformed VSR keys never opt in and revert each invalid value to its default");
+      std::puts("PASS NVIDIA VSR settings and game-specific preset scope");
     }
     // Off and On build the same production loader and request mapping. These
     // assertions cover what is forwarded, not whether a vendor adopted it.

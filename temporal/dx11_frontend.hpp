@@ -68,6 +68,9 @@ struct ApplicationBuffer {
 struct SharedScene {
   ComPtr<ID3D11Texture2D> image11;
   ComPtr<ID3D12Resource> image12;
+  // Only the two closed application scenes need a filtered presentation image.
+  // Their last-reader fences protect both images across retries and reuse.
+  ComPtr<ID3D12Resource> video_color;
   ComPtr<ID3D11RenderTargetView> target;
   uint64_t read_completed = 0;
   ComPtr<ID3D12Fence> reader;
@@ -476,6 +479,7 @@ class Frontend final : public IDXGISwapChain4 {
   ComPtr<ID3D11DeviceContext4> context11;
   ComPtr<ID3D12Device> device12;
   ComPtr<ID3D12CommandQueue> queue12;
+  ComPtr<VideoOutputDx12> video;
   ComPtr<ID3D11Fence> ready11, completed11;
   ComPtr<ID3D12Fence> ready12, completed12;
   ComPtr<ID3DDeviceContextState> own_context;
@@ -526,13 +530,15 @@ class Frontend final : public IDXGISwapChain4 {
   uint64_t pending_callback_revision = 0;
   CopySlot* unfenced_copy = nullptr;
   SharedScene* unfenced_scene = nullptr;
-  SharedScene* unfenced_vfg_scene = nullptr;
+  SharedScene* unfenced_reader_scene = nullptr;
   ComPtr<ID3D12Resource> unfenced_destination;
   bool unfenced_gui = false, unfenced_pre_effects = false;
   DXGI_SWAP_CHAIN_DESC1 description{};
   DXGI_SWAP_CHAIN_DESC1 physical_description{};
   DXGI_SWAP_CHAIN_FULLSCREEN_DESC fullscreen{};
+  std::optional<bool> changing_to_fullscreen;
   DXGI_COLOR_SPACE_TYPE color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+  bool default_video_color_space = false;
   HWND window_handle = nullptr;
   WindowFunctionsDx12 window_functions;
   void* window_owner = nullptr;
@@ -561,8 +567,10 @@ class Frontend final : public IDXGISwapChain4 {
     registration.Replace(information.callbacks, nullptr, prepare_with_receipt);
     description = *information.window.description;
     fullscreen = (information.window.fullscreen != nullptr ? *information.window.fullscreen : DXGI_SWAP_CHAIN_FULLSCREEN_DESC{.Windowed = TRUE});
+    if (information.abi_version == VIDEO_FRONTEND_ABI_VERSION) video = information.video;
     color_space = information.window.color_space;
-    if (require_nvidia_vfg && description.Format == DXGI_FORMAT_R16G16B16A16_FLOAT
+    default_video_color_space = video != nullptr && color_space == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+    if ((require_nvidia_vfg || video != nullptr) && description.Format == DXGI_FORMAT_R16G16B16A16_FLOAT
         && color_space == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709) {
       color_space = DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
     }
@@ -647,6 +655,10 @@ class Frontend final : public IDXGISwapChain4 {
       return;
     }
     physical_description = description;
+    if (!ResolveOutputExtent(&physical_description)) {
+      initialization = DXGI_ERROR_INVALID_CALL;
+      return;
+    }
     // The application writes its own D3D11 textures; the DX12 chain only presents the finished color.
     physical_description.BufferUsage &= ~DXGI_USAGE_UNORDERED_ACCESS;
     physical_description.SampleDesc = {1, 0};
@@ -790,7 +802,7 @@ class Frontend final : public IDXGISwapChain4 {
 
   HRESULT SealReads() {
     if (!pre_effects_reader_unfenced && !unfenced_pre_effects && unfenced_copy == nullptr
-        && unfenced_vfg_scene == nullptr && !unfenced_gui) return S_OK;
+        && unfenced_reader_scene == nullptr && !unfenced_gui) return S_OK;
     if (completed12->GetCompletedValue() == UINT64_MAX) return device12->GetDeviceRemovedReason();
     const auto next = completed_value + 1;
     const auto result = queue12->Signal(completed12.Get(), next);
@@ -807,9 +819,9 @@ class Frontend final : public IDXGISwapChain4 {
       unfenced_copy = nullptr;
       unfenced_scene = nullptr;
     }
-    if (unfenced_vfg_scene != nullptr) {
-      unfenced_vfg_scene->read_completed = next;
-      unfenced_vfg_scene = nullptr;
+    if (unfenced_reader_scene != nullptr) {
+      unfenced_reader_scene->read_completed = next;
+      unfenced_reader_scene = nullptr;
     }
     if (unfenced_gui) {
       if (unfenced_host_clean != nullptr) {
@@ -903,7 +915,11 @@ class Frontend final : public IDXGISwapChain4 {
     const auto result = WaitForCopies();
     if (FAILED(result)) return result;
     if (const auto removed = device12->GetDeviceRemovedReason(); FAILED(removed)) return removed;
+    if (video != nullptr) video->RetireBuffers();
     unfenced_destination.Reset();
+    // An inline WM_SIZE can resize buffers inside SetFullscreenState.
+    // That outer call already suspended the owner and will resume it once.
+    if (changing_to_fullscreen.has_value()) return S_OK;
     HRESULT backend_begin = S_OK;
     if (begin == nullptr) {
       begin = (preserve_native_output && resize_route.begin != nullptr ? resize_route.begin : begin_window_change_dx11);
@@ -924,6 +940,7 @@ class Frontend final : public IDXGISwapChain4 {
   }
 
   HRESULT RecoverWindow() {
+    if (changing_to_fullscreen.has_value()) return S_OK;
     if (begin_resize_failed) {
       const auto result = BeginWindowChange(preserve_native_output_pending);
       if (FAILED(result)) return result;
@@ -940,9 +957,11 @@ class Frontend final : public IDXGISwapChain4 {
     return S_OK;
   }
 
-  HRESULT InitializeSharedScene(const DXGI_SWAP_CHAIN_DESC1& output, SharedScene* scene) {
+  HRESULT InitializeSharedScene(const DXGI_SWAP_CHAIN_DESC1& source, DXGI_FORMAT format, SharedScene* scene) {
     const D3D11_TEXTURE2D_DESC scene_description{
-        .Width = output.Width, .Height = output.Height, .MipLevels = 1, .ArraySize = 1, .Format = output.Format, .SampleDesc = {1, 0}, .Usage = D3D11_USAGE_DEFAULT, .BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, .MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED};
+        .Width = source.Width, .Height = source.Height, .MipLevels = 1, .ArraySize = 1, .Format = format, .SampleDesc = {1, 0},
+        .Usage = D3D11_USAGE_DEFAULT, .BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE,
+        .MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED};
     SharedScene initialized;
     auto result = device11->CreateTexture2D(&scene_description, nullptr, &initialized.image11);
     if (FAILED(result)) return result;
@@ -1056,6 +1075,16 @@ class Frontend final : public IDXGISwapChain4 {
     return requested->Width != 0 && requested->Height != 0;
   }
 
+  bool ResolveOutputExtent(DXGI_SWAP_CHAIN_DESC1* output) const {
+    if (video == nullptr) return true;
+    const auto size = video->Destination(window_handle, {output->Width, output->Height},
+                                         !changing_to_fullscreen.value_or(!fullscreen.Windowed));
+    if (size.width == 0 || size.height == 0) return false;
+    output->Width = size.width;
+    output->Height = size.height;
+    return true;
+  }
+
   HRESULT AllocateBuffers(const DXGI_SWAP_CHAIN_DESC1& requested, const DXGI_SWAP_CHAIN_DESC1& output,
                           bool retain_shared_scenes, BufferAllocation* next) {
     const bool preserve_sequence = requested.SwapEffect == DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL
@@ -1122,8 +1151,12 @@ class Frontend final : public IDXGISwapChain4 {
     }
     if (!retain_shared_scenes) {
       for (auto& scene : next->scenes) {
-        const auto result = InitializeSharedScene(output, &scene);
+        auto result = InitializeSharedScene(requested, output.Format, &scene);
         if (FAILED(result)) return result;
+        if (video != nullptr) {
+          result = AllocateVideoColor(device12.Get(), {output.Width, output.Height}, output.Format, &scene.video_color);
+          if (FAILED(result)) return result;
+        }
         const float black[]{0.f, 0.f, 0.f, 1.f};
         context11->ClearRenderTargetView(scene.target.Get(), black);
       }
@@ -1148,7 +1181,9 @@ class Frontend final : public IDXGISwapChain4 {
       for (auto* scene : {&scenes[0], &scenes[1], &pre_effects, &host_gui_scene, &host_gui_layer}) {
         scene->image11.Detach();
         scene->image12.Detach();
+        scene->video_color.Detach();
       }
+      video.Detach();
       for (auto& slot : host_clean_pool) {
         slot.scene.image11.Detach();
         slot.scene.image12.Detach();
@@ -1234,7 +1269,7 @@ class Frontend final : public IDXGISwapChain4 {
     const auto attempt = application_attempt;
     if (pre_effects_attempt == attempt) return true;
     if (FAILED(SealReads())) return false;
-    if (pre_effects.image12 == nullptr && FAILED(InitializeSharedScene(physical_description, &pre_effects))) return false;
+    if (pre_effects.image12 == nullptr && FAILED(InitializeSharedScene(description, physical_description.Format, &pre_effects))) return false;
     if (pre_effects.read_completed != 0 && FAILED(context11->Wait(completed11.Get(), pre_effects.read_completed))) return false;
     auto* application_color = application_buffers[0].texture.Get();
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -1302,6 +1337,9 @@ class Frontend final : public IDXGISwapChain4 {
       return false;
     }
     host_gui_draw_attempt = application_attempt;
+    // Draw directly into the application base. The separate scene and layer
+    // would bypass the filter and may be on a different pixel grid.
+    if (video != nullptr) return false;
     if (domain != nullptr) *domain = color_space;
     return true;
   }
@@ -1322,6 +1360,10 @@ class Frontend final : public IDXGISwapChain4 {
              || ((physical_description.Format == DXGI_FORMAT_R8G8B8A8_UNORM
                   || physical_description.Format == DXGI_FORMAT_R10G10B10A2_UNORM)
                  && color_space == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709))) return false;
+    if (video != nullptr) {
+      host_gui_draw_attempt = application_attempt;
+      return false;
+    }
     host_gui_attempt = 0;
     host_gui_ready_value = 0;
     host_clean_capture = nullptr;
@@ -1342,10 +1384,8 @@ class Frontend final : public IDXGISwapChain4 {
     }
     const bool use_fp16_layer = nvidia_vfg_output || window_functions.prepare == &NexusTemporalPrepareWindowDx12;
     if (!use_fp16_layer && physical_description.Format == DXGI_FORMAT_R16G16B16A16_FLOAT) return false;
-    auto layer_description = physical_description;
-    if (use_fp16_layer) {
-      layer_description.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
-    } else if (host_gui_input.Get() != layer) {
+    const auto layer_format = (use_fp16_layer ? DXGI_FORMAT_R16G16B16A16_FLOAT : physical_description.Format);
+    if (!use_fp16_layer && host_gui_input.Get() != layer) {
       ComPtr<ID3D11ShaderResourceView> input_view;
       if (FAILED(device11->CreateShaderResourceView(layer, nullptr, &input_view))) return false;
       host_gui_input = layer;
@@ -1367,7 +1407,7 @@ class Frontend final : public IDXGISwapChain4 {
         if (empty != host_clean_pool.end()) {
           BorrowableCleanScene clean;
           clean.lease.Attach(new (std::nothrow) CleanSceneLease);
-          if (clean.lease == nullptr || FAILED(InitializeSharedScene(physical_description, &clean.scene))
+          if (clean.lease == nullptr || FAILED(InitializeSharedScene(description, physical_description.Format, &clean.scene))
               || FAILED(clean.scene.image12->SetPrivateDataInterface(NVIDIA_VFG_DX11_CLEAN_BORROW, clean.lease.Get()))) {
             host_clean_allocation_failed = true;
           } else {
@@ -1378,8 +1418,8 @@ class Frontend final : public IDXGISwapChain4 {
       }
     }
     if ((host_gui_needs_clean_scene && capture->image12 == nullptr
-         && FAILED(InitializeSharedScene(physical_description, capture)))
-        || (host_gui_layer.image12 == nullptr && FAILED(InitializeSharedScene(layer_description, &host_gui_layer)))) return false;
+         && FAILED(InitializeSharedScene(description, physical_description.Format, capture)))
+        || (host_gui_layer.image12 == nullptr && FAILED(InitializeSharedScene(description, layer_format, &host_gui_layer)))) return false;
     if (FAILED(SealReads()) || FAILED(capture->RetireReader(true))
         || FAILED(host_gui_layer.RetireReader(true))) return false;
     const auto prior_reader = std::max(capture->read_completed, host_gui_layer.read_completed);
@@ -1455,6 +1495,9 @@ class Frontend final : public IDXGISwapChain4 {
     } else {
       frame_lock.lock();
       frame_condition.wait(frame_lock, [&] { return !frame_active && !resizing; });
+    }
+    if (changing_to_fullscreen.has_value()) {
+      return (flags & DXGI_PRESENT_DO_NOT_WAIT) != 0 ? DXGI_ERROR_WAS_STILL_DRAWING : DXGI_STATUS_MODE_CHANGE_IN_PROGRESS;
     }
     frame_active = true;
     const auto current_color_space = color_space;
@@ -1600,10 +1643,11 @@ class Frontend final : public IDXGISwapChain4 {
       }
       const bool copy_to_window = !nvidia_vfg_output && (!managed || host_base);
       const auto buffer_index = (copy_to_window ? physical->GetCurrentBackBufferIndex() : 0u);
-      auto& copy = copy_slots[application_attempt % copy_slots.size()];
+      const auto slot = static_cast<uint32_t>(application_attempt % copy_slots.size());
+      auto& copy = copy_slots[slot];
       // A recovered tail can belong to an earlier attempt's slot.
       const auto previous_copy = (unfenced_destination != nullptr ? completed_value : copy.completed);
-      if ((copy_to_window || unfenced_destination != nullptr) && completed12->GetCompletedValue() < previous_copy) {
+      if ((copy_to_window || video != nullptr || unfenced_destination != nullptr) && completed12->GetCompletedValue() < previous_copy) {
         if ((flags & DXGI_PRESENT_DO_NOT_WAIT) != 0) {
           retain_source = true;
           return DXGI_ERROR_WAS_STILL_DRAWING;
@@ -1756,38 +1800,71 @@ class Frontend final : public IDXGISwapChain4 {
 #endif
         return waited;
       };
-      const bool can_prepare_before_base = vfg_prepare_metadata != nullptr && prepare_with_receipt == vfg_prepare_metadata
+      const bool can_prepare_before_base = video == nullptr && vfg_prepare_metadata != nullptr && prepare_with_receipt == vfg_prepare_metadata
                                            && full_source
                                            && host_gui_attempt == application_attempt && host_gui_ready_value != 0;
       if (!can_prepare_before_base) {
         if (const auto result = wait_for_base_color(); FAILED(result)) return result;
       }
-      if (destination != nullptr) {
+      VideoEdit video_edit;
+      auto* display_color = (video != nullptr ? scene.video_color.Get() : scene.image12.Get());
+      if (destination != nullptr || video != nullptr) {
         if (const auto result = copy.allocator->Reset(); FAILED(result)) return result;
         const auto open = (copy.commands == nullptr
                                ? device12->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, copy.allocator.Get(), nullptr,
                                                              IID_PPV_ARGS(&copy.commands))
                                : copy.commands->Reset(copy.allocator.Get(), nullptr));
         if (FAILED(open)) return open;
-        D3D12_RESOURCE_BARRIER barriers[2]{
-            {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, .Transition = {.pResource = scene.image12.Get(), .Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, .StateBefore = D3D12_RESOURCE_STATE_COMMON, .StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE}},
-            {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, .Transition = {.pResource = destination.Get(), .Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, .StateBefore = D3D12_RESOURCE_STATE_PRESENT, .StateAfter = D3D12_RESOURCE_STATE_COPY_DEST}}};
-        copy.commands->ResourceBarrier(2, barriers);
-        copy.commands->CopyResource(destination.Get(), scene.image12.Get());
-        for (auto& barrier : barriers) std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
-        copy.commands->ResourceBarrier(2, barriers);
+        if (video != nullptr) {
+          VideoPrefixDx12 prefix{.allocator = copy.allocator.Get()};
+          const auto recorded = video->Record({
+              .application = this, .application_color = application_color,
+              .queue = queue12.Get(), .commands = copy.commands.Get(),
+              .input = scene.image12.Get(), .output = display_color, .color_space = current_color_space,
+              .buffer_generation = generation, .application_attempt = application_attempt, .slot = slot,
+              .edit = &video_edit, .prefix = &prefix});
+          if (prefix.submitted) {
+            unfenced_copy = &copy;
+            unfenced_scene = &scene;
+          }
+          if (FAILED(recorded)) {
+            if (FAILED(prefix.result) || FAILED(copy.commands->Close())) copy.commands.Reset();
+            return recorded;
+          }
+        }
+        if (destination != nullptr) {
+          D3D12_RESOURCE_BARRIER barriers[2]{
+              {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, .Transition = {.pResource = display_color, .Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, .StateBefore = D3D12_RESOURCE_STATE_COMMON, .StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE}},
+              {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, .Transition = {.pResource = destination.Get(), .Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, .StateBefore = D3D12_RESOURCE_STATE_PRESENT, .StateAfter = D3D12_RESOURCE_STATE_COPY_DEST}}};
+          copy.commands->ResourceBarrier(2, barriers);
+          copy.commands->CopyResource(destination.Get(), display_color);
+          for (auto& barrier : barriers) std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+          copy.commands->ResourceBarrier(2, barriers);
+        }
         if (const auto result = copy.commands->Close(); FAILED(result)) {
           copy.commands.Reset();
+          if (video != nullptr) video->Submitted(nullptr, 0);
           return result;
         }
         ID3D12CommandList* lists[]{copy.commands.Get()};
         queue12->ExecuteCommandLists(1, lists);
         unfenced_copy = &copy;
         unfenced_scene = &scene;
+        if (video != nullptr) {
+          // Consumers on another queue must wait for the filtered image,
+          // not just the earlier D3D11 signal for its input.
+          if (const auto sealed = SealReads(); FAILED(sealed)) {
+            unfenced_destination = destination;
+            video->Submitted(nullptr, UINT64_MAX);
+            return sealed;
+          }
+          video->Submitted(completed12.Get(), copy.completed);
+        }
       }
       pending_source = {.application = this, .application_color = application_color, .shared_color = scene.image12.Get(), .producer_fence = ready12.Get(), .producer_value = ready_value, .buffer_generation = generation, .application_attempt = application_attempt, .color_space = current_color_space, .presentation_parameters = parameters};
       // A dirty/scrolled Present1 closes B from the last accepted B.
       // The current pre-effects buffer alone cannot prove the unchanged part of S.
+      pending_source.video_edit = video_edit;
       if (pre_effects_attempt == pending_source.application_attempt && full_source) {
         pending_source.pre_effects_color = pre_effects.image12.Get();
         pending_source.pre_effects_fence = ready12.Get();
@@ -1796,10 +1873,11 @@ class Frontend final : public IDXGISwapChain4 {
       }
       // Only the fixed owner or the host B lane receives a prefilled buffer.
       // A managed FG receiver imports the closed B into its own current slot.
-      auto* complete_base = (destination != nullptr ? destination.Get() : scene.image12.Get());
+      auto* complete_base = (destination != nullptr ? destination.Get() : display_color);
       WindowFrameDx12 input{.final_color = complete_base,
           .color_state = (destination != nullptr ? D3D12_RESOURCE_STATE_PRESENT : D3D12_RESOURCE_STATE_COMMON),
-          .producer_fence = ready12.Get(), .producer_value = ready_value,
+          .producer_fence = (video != nullptr ? completed12.Get() : ready12.Get()),
+          .producer_value = (video != nullptr ? copy.completed : ready_value),
           .source_epoch = generation, .source_sequence = application_attempt, .color_version = application_attempt,
           .color_space = current_color_space, .enabled = false, .do_not_wait = do_not_wait, .complete_base = complete_base};
       pending_receipt = {.result = WindowResult::DISABLED};
@@ -1819,6 +1897,21 @@ class Frontend final : public IDXGISwapChain4 {
           prepared = callbacks_for_frame.prepare(&pending_source, &input, callbacks_for_frame.context);
         }
       }
+      if (video != nullptr) {
+        // Source metadata and motion still refer to the application grid.
+        // No unfiltered scene or layer can replace the finished base.
+        if (host_gui_draw_attempt == application_attempt || input.ui != nullptr || input.media.interpolation_ui != nullptr) {
+          prepared = false;
+          input.enabled = false;
+          input.ui = nullptr;
+          input.media = {};
+        }
+        input.complete_base = complete_base;
+        input.final_color = complete_base;
+        input.color_state = (destination != nullptr ? D3D12_RESOURCE_STATE_PRESENT : D3D12_RESOURCE_STATE_COMMON);
+        input.producer_fence = completed12.Get();
+        input.producer_value = copy.completed;
+      }
       const auto prepare_window = [&] {
         if (prepare_with_identity != nullptr) {
           prepare_with_identity(window_owner, &input, &pending_receipt,
@@ -1828,7 +1921,7 @@ class Frontend final : public IDXGISwapChain4 {
         }
       };
       if (nvidia_vfg_output) {
-        input.complete_base = scene.image12.Get();
+        input.complete_base = complete_base;
         input.enabled = prepared && input.enabled;
         if ((flags & DXGI_PRESENT_RESTART) != 0) {
           input.discontinuity = true;
@@ -1944,8 +2037,10 @@ class Frontend final : public IDXGISwapChain4 {
       }
       unfenced_pre_effects = pending_source.pre_effects_color != nullptr
                             && (!prepared || !prepare_receipt.pre_effects_not_read);
-      if (nvidia_vfg_output) {
-        unfenced_vfg_scene = &scene;
+      if (nvidia_vfg_output || (video != nullptr && current_windowed
+                                && (prepare_with_receipt != nullptr || callbacks_for_frame.prepare != nullptr))) {
+        // After the video signal, Prepare may still read the application scene.
+        unfenced_reader_scene = &scene;
       }
       const auto signal_result = (early_color ? wait_for_base_color() : (nvidia_vfg_output ? S_OK : SealReads()));
       if (FAILED(signal_result)) {
@@ -1987,7 +2082,7 @@ class Frontend final : public IDXGISwapChain4 {
       // The VFG owner reads the Bridge textures on queue12 during Prepare
       // and B copy. This tail also covers an executed copy whose own Signal
       // failed. An unsealed read stays recorded for the next write or drain.
-      unfenced_vfg_scene = &scenes[1u - previous_scene];
+      unfenced_reader_scene = &scenes[1u - previous_scene];
       SealReads();
     } else if (managed) {
       RememberManagedReader();
@@ -2012,6 +2107,7 @@ class Frontend final : public IDXGISwapChain4 {
       SealReads();
     }
     window_functions.observe_present(window_owner, result);
+    if (video != nullptr) video->Presented(result);
     if (callbacks_for_frame.submitted != nullptr && callback_revision == pending_callback_revision) {
       callbacks_for_frame.submitted(&pending_source, &pending_receipt, result, callbacks_for_frame.context);
     }
@@ -2141,6 +2237,7 @@ class Frontend final : public IDXGISwapChain4 {
     auto output = physical_description;
     output.Width = requested.Width;
     output.Height = requested.Height;
+    if (!ResolveOutputExtent(&output)) return DXGI_ERROR_INVALID_CALL;
     output.BufferCount = std::max(2u, requested.BufferCount);
     if (resize_route.begin != nullptr && requested.BufferCount == description.BufferCount) {
       // ReShade can forward a zero buffer count as the current application
@@ -2162,7 +2259,8 @@ class Frontend final : public IDXGISwapChain4 {
         || output.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) {
       output.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     }
-    const bool retain_shared_scenes = output.Width == physical_description.Width
+    const bool retain_shared_scenes = requested.Width == description.Width && requested.Height == description.Height
+                                      && output.Width == physical_description.Width
                                       && output.Height == physical_description.Height && output.Format == physical_description.Format;
     resizing = true;
     display_cadence.ClearAccepted();
@@ -2236,6 +2334,10 @@ class Frontend final : public IDXGISwapChain4 {
     lock.lock();
     if (SUCCEEDED(result) || !resize_preserves_retry) ClearApplicationAttempt();
     if (SUCCEEDED(result)) {
+      if (default_video_color_space && requested.Format != description.Format) {
+        color_space = requested.Format == DXGI_FORMAT_R16G16B16A16_FLOAT ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
+                                                                       : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+      }
       description = requested;
       physical_description = output;
       AdoptBuffers(std::move(next), retain_shared_scenes);
@@ -2271,8 +2373,10 @@ class Frontend final : public IDXGISwapChain4 {
     std::unique_lock lock(frame_mutex);
     frame_condition.wait(lock, [&] { return !frame_active && !resizing; });
     const auto apply_color_space = [&] {
-      return output_change.set_color_space != nullptr ? output_change.set_color_space(window_owner, value)
-                                                       : physical->SetColorSpace1(value);
+      const auto result = output_change.set_color_space != nullptr ? output_change.set_color_space(window_owner, value)
+                                                                   : physical->SetColorSpace1(value);
+      if (SUCCEEDED(result)) default_video_color_space = false;
+      return result;
     };
     if (value == color_space) {
       if (const auto recovery = RecoverWindow(); FAILED(recovery)) return recovery;
@@ -2296,8 +2400,10 @@ class Frontend final : public IDXGISwapChain4 {
     return FAILED(result) ? result : FAILED(recovery) ? recovery : result;
   }
   HRESULT STDMETHODCALLTYPE SetFullscreenState(BOOL enabled, IDXGIOutput* output) override {
+    const ComPtr<IDXGISwapChain4> lifetime(this);
     std::unique_lock lock(frame_mutex);
     frame_condition.wait(lock, [&] { return !frame_active && !resizing; });
+    if (changing_to_fullscreen.has_value()) return DXGI_STATUS_MODE_CHANGE_IN_PROGRESS;
     if (resize_route.begin != nullptr && !end_resize_pending && !enabled && output == nullptr) {
       auto* control = OutputControl();
       BOOL current_fullscreen = TRUE;
@@ -2315,12 +2421,22 @@ class Frontend final : public IDXGISwapChain4 {
       return begin;
     }
     ClearApplicationAttempt();
-    const auto result = physical->SetFullscreenState(enabled, output);
+    const auto chain = physical;
+    if (xefg_handoff.select_base == nullptr) {
+      changing_to_fullscreen = enabled != FALSE;
+      lock.unlock();
+    }
+    const auto result = chain->SetFullscreenState(enabled, output);
+    if (!lock.owns_lock()) {
+      lock.lock();
+      frame_condition.wait(lock, [&] { return !frame_active && !resizing; });
+      changing_to_fullscreen.reset();
+    }
     if (SUCCEEDED(result)) {
-      fullscreen.Windowed = !enabled;
-      if (nvidia_vfg_output) {
+      if (result == S_OK) fullscreen.Windowed = !enabled;
+      if (nvidia_vfg_output || video != nullptr) {
         BOOL exclusive = FALSE;
-        if (physical->GetFullscreenState(&exclusive, nullptr) == S_OK) {
+        if (chain->GetFullscreenState(&exclusive, nullptr) == S_OK) {
           fullscreen.Windowed = !exclusive;
         }
       }
@@ -2338,23 +2454,37 @@ class Frontend final : public IDXGISwapChain4 {
 
   HRESULT STDMETHODCALLTYPE ResizeTarget(const DXGI_MODE_DESC* value) override {
     if (value == nullptr) return E_INVALIDARG;
+    const ComPtr<IDXGISwapChain4> lifetime(this);
     std::unique_lock lock(frame_mutex);
     frame_condition.wait(lock, [&] { return !frame_active && !resizing; });
     auto target = *value;
+    if (video != nullptr && changing_to_fullscreen.value_or(!fullscreen.Windowed) && target.Width != 0 && target.Height != 0) {
+      const auto size = video->Destination(window_handle, {target.Width, target.Height}, false);
+      if (size.width == 0 || size.height == 0) return DXGI_ERROR_INVALID_CALL;
+      target.Width = size.width;
+      target.Height = size.height;
+    }
     if (target.Format != DXGI_FORMAT_UNKNOWN) {
       target.Format = physical_description.Format;
     }
-    const auto result = OutputControl()->ResizeTarget(&target);
+    // Direct DXGI can synchronously send WM_SIZE to the application, which
+    // can re-enter GetDesc or ResizeBuffers. A borrowed XeFG control stays locked.
+    const auto chain = physical;
+    const bool direct = xefg_handoff.output_control == nullptr;
+    if (direct) lock.unlock();
+    const auto result = (direct ? chain.Get() : OutputControl())->ResizeTarget(&target);
     if (SUCCEEDED(result)) {
-      fullscreen.RefreshRate = value->RefreshRate;
-      fullscreen.ScanlineOrdering = value->ScanlineOrdering;
-      fullscreen.Scaling = value->Scaling;
+      if (direct) lock.lock();
+      fullscreen.RefreshRate = target.RefreshRate;
+      fullscreen.ScanlineOrdering = target.ScanlineOrdering;
+      fullscreen.Scaling = target.Scaling;
     }
     return result;
   }
   HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID name, UINT size, const void* data) override { return physical->SetPrivateData(name, size, data); }
   HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID name, const IUnknown* value) override { return physical->SetPrivateDataInterface(name, value); }
   HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID name, UINT* size, void* data) override {
+    if (video != nullptr && name == VIDEO_OUTPUT_DXGI) return ReadVideoOutputMarker(size, data);
     const bool retry_identity = nvidia_vfg_output && name == NVIDIA_VFG_RETRY_DXGI;
     if (!retry_identity && name != APPLICATION_FRAME_IDENTITY_DXGI) return physical->GetPrivateData(name, size, data);
     std::shared_lock lock(frame_mutex);
@@ -2395,6 +2525,11 @@ class Frontend final : public IDXGISwapChain4 {
   HRESULT STDMETHODCALLTYPE SetSourceSize(UINT width, UINT height) override {
     std::unique_lock lock(frame_mutex);
     frame_condition.wait(lock, [&] { return !frame_active && !resizing; });
+    if (video != nullptr) {
+      if (width == 0 || height == 0 || width > description.Width || height > description.Height) return DXGI_ERROR_INVALID_CALL;
+      width = VideoSourceDimension(width, description.Width, physical_description.Width);
+      height = VideoSourceDimension(height, description.Height, physical_description.Height);
+    }
     UINT old_width = 0, old_height = 0;
     physical->GetSourceSize(&old_width, &old_height);
     const auto result = OutputControl()->SetSourceSize(width, height);
@@ -2402,10 +2537,23 @@ class Frontend final : public IDXGISwapChain4 {
       window_functions.disable(window_owner);
       if (!pending) ++application_attempt;
       ClearApplicationAttempt();
+      if (video != nullptr) {
+        ++generation;
+        display_cadence.ClearAccepted();
+      }
     }
     return result;
   }
-  HRESULT STDMETHODCALLTYPE GetSourceSize(UINT* width, UINT* height) override { return physical->GetSourceSize(width, height); }
+  HRESULT STDMETHODCALLTYPE GetSourceSize(UINT* width, UINT* height) override {
+    if (video == nullptr) return physical->GetSourceSize(width, height);
+    std::shared_lock lock(frame_mutex);
+    const auto result = physical->GetSourceSize(width, height);
+    if (SUCCEEDED(result)) {
+      if (width != nullptr) *width = VideoSourceDimension(*width, physical_description.Width, description.Width);
+      if (height != nullptr) *height = VideoSourceDimension(*height, physical_description.Height, description.Height);
+    }
+    return result;
+  }
   HRESULT STDMETHODCALLTYPE SetMaximumFrameLatency(UINT value) override {
     std::shared_lock lock(frame_mutex);
     if ((description.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) == 0) return DXGI_ERROR_INVALID_CALL;
@@ -2450,7 +2598,9 @@ inline WindowResult CreateConfiguredFrontend(const CreateFrontendDx11* informati
       || functions->begin_resize == nullptr || functions->end_resize == nullptr
       || functions->destroy == nullptr || functions->present == nullptr
       || (require_nvidia_vfg && functions->query == nullptr)) return WindowResult::INVALID_INPUT;
-  if (information == nullptr || owner == nullptr || output == nullptr || information->abi_version != WINDOW_ABI_VERSION
+  if (information == nullptr || owner == nullptr || output == nullptr
+      || (information->abi_version != WINDOW_ABI_VERSION
+          && (information->abi_version != VIDEO_FRONTEND_ABI_VERSION || information->video == nullptr || functions->query == nullptr))
       || information->application_device == nullptr || information->bridge_device == nullptr
       || information->window.queue == nullptr || information->window.description == nullptr
       || information->window.window == nullptr || information->window.factory == nullptr

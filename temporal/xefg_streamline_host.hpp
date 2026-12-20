@@ -141,7 +141,8 @@ class Host {
                  IDXGIOutput* restrict_output, IDXGISwapChain1** output,
                  sl::PFun_LogMessageCallback* logger = nullptr, bool allow_game = false,
                  ID3D12Device* game_recording_device = nullptr,
-                 bool (*prepare_game_reflex)() = nullptr) noexcept {
+                 bool (*prepare_game_reflex)() = nullptr,
+                 const std::filesystem::path& ngx_directory = {}) noexcept {
     if (output == nullptr) return E_POINTER;
     *output = nullptr;
     if (!directory.is_absolute() || factory == nullptr || queue == nullptr || window == nullptr || description == nullptr
@@ -209,11 +210,13 @@ class Host {
           || !bind(&free_resources_, "slFreeResources")) {
         return fail(HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND));
       }
-      const wchar_t* paths[]{directory.c_str()};
+      // sl.common initializes the shared NGX device with its plugin search
+      // paths. A subsequent borrower cannot add a feature directory to it.
+      const wchar_t* paths[]{directory.c_str(), ngx_directory.c_str()};
       constexpr sl::Feature features[]{sl::kFeatureDLSS_G, sl::kFeatureReflex, sl::kFeaturePCL};
       sl::Preferences preferences{};
       preferences.pathsToPlugins = paths;
-      preferences.numPathsToPlugins = 1;
+      preferences.numPathsToPlugins = ngx_directory.is_absolute() && ngx_directory != directory ? 2u : 1u;
       preferences.featuresToLoad = features;
       preferences.numFeaturesToLoad = static_cast<uint32_t>(std::size(features));
       preferences.engineVersion = NR_NEXUS_VERSION;
@@ -512,8 +515,7 @@ class Host {
                      .SampleDesc = color.SampleDesc}, frame.color_space, frame.interpolations)) {
         return check("output_format", sl::Result::eErrorFeatureNotSupported);
       }
-      const auto extent = [](const Texture& image, ID3D12Resource* texture) -> sl::Extent {
-        const auto size = texture->GetDesc();
+      const auto extent = [](const Texture& image, const D3D12_RESOURCE_DESC& size) -> sl::Extent {
         if (size.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || size.DepthOrArraySize != 1
             || size.SampleDesc.Count != 1 || image.offset.x >= size.Width || image.offset.y >= size.Height) return {};
         const auto width = static_cast<uint32_t>(size.Width - image.offset.x);
@@ -522,9 +524,10 @@ class Host {
         return {.top = image.offset.y, .left = image.offset.x, .width = (image.extent.x ? image.extent.x : width),
                 .height = (image.extent.y ? image.extent.y : height)};
       };
-      auto base = extent(frame.base, buffer.Get());
-      auto motion = extent(motion_input, motion_input.texture);
-      auto depth = extent(depth_input, depth_input.texture);
+      const auto motion_grid = motion_input.texture->GetDesc();
+      auto base = extent(frame.base, color);
+      auto motion = extent(motion_input, motion_grid);
+      auto depth = extent(depth_input, depth_input.texture->GetDesc());
       if (!base || !motion || !depth || !motion.isSameRes(depth)) {
         return check("input_extent", sl::Result::eErrorInvalidParameter);
       }
@@ -560,11 +563,11 @@ class Host {
       constants.cameraAspectRatio = projection[5] / projection[0];
       constants.cameraPinholeOffset = {0.f, 0.f};
       constants.jitterOffset = {frame.constants.jitterOffsetX, frame.constants.jitterOffsetY};
-      // Nexus motion is in normalized UV. Its XeFG scale expresses pixels in
-      // the complete output raster, including when guides are lower resolution.
+      // Convert the XeFG scale back to UV for Streamline. Offsets and the
+      // visible crop do not change the units of the source motion texture.
       constants.mvecScale = frame.color_only ? sl::float2{1.f, 1.f}
-          : sl::float2{frame.constants.motionVectorScaleX / static_cast<float>(color.Width),
-                       frame.constants.motionVectorScaleY / static_cast<float>(color.Height)};
+          : sl::float2{frame.constants.motionVectorScaleX / static_cast<float>(motion_grid.Width),
+                       frame.constants.motionVectorScaleY / static_cast<float>(motion_grid.Height)};
       constants.depthInverted = (frame.inverted_depth ? sl::eTrue : sl::eFalse);
       constants.cameraMotionIncluded = sl::eTrue;
       constants.motionVectors3D = sl::eFalse;
@@ -598,12 +601,12 @@ class Host {
           {nullptr, sl::kBufferTypeUIColorAndAlpha, lifetime}};
       if (frame.hudless.texture != nullptr) {
         tags[3].resource = &hudless;
-        tags[3].extent = extent(frame.hudless, frame.hudless.texture);
+        tags[3].extent = extent(frame.hudless, frame.hudless.texture->GetDesc());
         if (!tags[3].extent.isSameRes(base)) return check("hudless_extent", sl::Result::eErrorInvalidParameter);
       }
       if (frame.ui.texture != nullptr) {
         tags[4].resource = &ui;
-        tags[4].extent = extent(frame.ui, frame.ui.texture);
+        tags[4].extent = extent(frame.ui, frame.ui.texture->GetDesc());
         if (!tags[4].extent.isSameRes(base)) return check("ui_extent", sl::Result::eErrorInvalidParameter);
       }
       return check("slSetConstants", set_constants_(constants, token, viewport_))

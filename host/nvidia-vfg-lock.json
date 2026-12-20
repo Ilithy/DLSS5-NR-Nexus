@@ -14,6 +14,11 @@
     "nvVFXVideoFrameGeneration.dll"
   ],
   "embeddedModelDll": "nvVFXVideoFrameGeneration.dll",
+  "videoSuperResolution": {
+    "dll": "nvngx_vsr.dll",
+    "version": "1.8.3.0",
+    "sha256": "0CC98643A76C05CA6D73EC81A898D545B18E5C080667D72854A1BFAEBD56E1ED"
+  },
   "licenses": [
     "NVIDIA-Open-Model-License-Agreements-24-10-2025.pdf",
     "NVIDIA-Software-License-Agreement-2025.05.05.pdf",

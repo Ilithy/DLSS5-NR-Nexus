@@ -36,6 +36,11 @@ struct DepthUse {
   DepthPolicy policy = DepthPolicy::INTERMITTENT;
   DepthSource source = DepthSource::UNAVAILABLE;
   const char* unavailable_reason = nullptr;
+
+  constexpr std::optional<DepthPolicy> RelativePolicy() const noexcept {
+    if (source == DepthSource::NATIVE || source == DepthSource::UNAVAILABLE) return std::nullopt;
+    return policy;
+  }
 };
 
 struct EstimatedMotionReceipt {
@@ -114,7 +119,7 @@ struct Estimator {
     uint64_t read_complete = 0;
   };
   std::vector<SourceTransfer> source_transfers;
-  uint64_t source_bytes = 0;
+  uint64_t source_bytes = 0, motion_bytes = 0, depth_bytes = 0;
   std::unique_ptr<SharedBuffer> motion_buffer, depth_buffer, confidence_buffer;
   VkImage submitted_confidence = VK_NULL_HANDLE;
   std::unique_ptr<SharedFence> source_ready, guides_ready;
@@ -191,15 +196,11 @@ struct Estimator {
         .Format = dx12_format, .SampleDesc = {1, 0}};
     if (FAILED(device.dx12->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &description,
         D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&color)))) throw std::runtime_error("Vulkan estimator source texture failed");
-    uint64_t bytes = 0;
-    device.dx12->GetCopyableFootprints(&description, 0, 1, 0, &source_footprint, nullptr, nullptr, &bytes);
-    source_bytes = bytes;
+    device.dx12->GetCopyableFootprints(&description, 0, 1, 0, &source_footprint, nullptr, nullptr, &source_bytes);
     description.Format = DXGI_FORMAT_R16G16_FLOAT;
-    device.dx12->GetCopyableFootprints(&description, 0, 1, 0, &motion_footprint, nullptr, nullptr, &bytes);
-    motion_buffer = std::make_unique<SharedBuffer>(&device, bytes);
+    device.dx12->GetCopyableFootprints(&description, 0, 1, 0, &motion_footprint, nullptr, nullptr, &motion_bytes);
     description.Format = DXGI_FORMAT_R16_FLOAT;
-    device.dx12->GetCopyableFootprints(&description, 0, 1, 0, &depth_footprint, nullptr, nullptr, &bytes);
-    depth_buffer = std::make_unique<SharedBuffer>(&device, bytes);
+    device.dx12->GetCopyableFootprints(&description, 0, 1, 0, &depth_footprint, nullptr, nullptr, &depth_bytes);
     source_ready = std::make_unique<SharedFence>(&device);
     guides_ready = std::make_unique<SharedFence>(&device);
     try {
@@ -407,13 +408,24 @@ struct Estimator {
         return receipt;
       }
     }
-    // FG-only omits the guide-import wait on the graphics queue. A source
+    // DXGI-only readers omit the guide-import wait on the graphics queue. A source
     // buffer cannot be overwritten before the corresponding D3D12 read.
     auto* source_buffer = transfer->buffer.get();
     const bool native_motion = native != nullptr && copy_buffer != nullptr
         && (!native->motion_jittered || native->jitter_known) && slot.native_motion.Ensure(&device, native->motion);
     const bool native_depth = native != nullptr && copy_buffer != nullptr && slot.native_depth.Ensure(&device, native->depth);
     if (!allow_estimation && !native_motion && !native_depth) return receipt;
+    if (import_guides && !motion_buffer) {
+      try {
+        auto motion = std::make_unique<SharedBuffer>(&device, motion_bytes);
+        depth_buffer = std::make_unique<SharedBuffer>(&device, depth_bytes);
+        motion_buffer = std::move(motion);
+      } catch (const std::exception&) {
+        // Local readers can still use this frame. No Vulkan import will
+        // be reported, and a later request can retry before recording.
+        import_guides = false;
+      }
+    }
     Guides dlaa_target;
     if (allow_estimation && native_motion && import_guides && ensure_dlaa_motion != nullptr
         && (api.record_amd_flow != nullptr || api.record_motion_source != nullptr)
@@ -423,7 +435,7 @@ struct Estimator {
           && dlaa_target.motion_view != VK_NULL_HANDLE) {
         try {
           if (dlaa_motion_buffer == nullptr) {
-            dlaa_motion_buffer = std::make_unique<SharedBuffer>(&device, motion_buffer->bytes);
+            dlaa_motion_buffer = std::make_unique<SharedBuffer>(&device, motion_bytes);
           }
           if (dlaa_context == nullptr) {
             api.create(&create_info, &dlaa_context);
@@ -730,7 +742,7 @@ struct Estimator {
       if (confidence_target.confidence != VK_NULL_HANDLE && confidence_target.confidence_view != VK_NULL_HANDLE) {
         try {
           if (confidence_buffer == nullptr) {
-            confidence_buffer = std::make_unique<SharedBuffer>(&device, depth_buffer->bytes);
+            confidence_buffer = std::make_unique<SharedBuffer>(&device, depth_bytes);
           }
           copy_guide(slot.commands.Get(), estimate_output.confidence, confidence_buffer.get(), depth_footprint);
         } catch (const std::exception&) {
@@ -781,8 +793,8 @@ struct Estimator {
     }
     receipt.native_motion = native_motion && receipt.dx12.motion_ready && receipt.motion_source == MotionSourceDx12::NATIVE;
     receipt.native_depth = depth_source == DepthSource::NATIVE;
-    // Independent FG consumes these textures on the same D3D12 queue. It must
-    // not insert an estimator read-back/wait into Vulkan's base present lane.
+    // Video and independent FG consume these textures on the same D3D12
+    // queue. No import or extra wait is needed on the game's graphics queue.
     if (!import_guides) return receipt;
     if (reset(slot.guide_commands, 0) != VK_SUCCESS || begin(slot.guide_commands, &begin_info) != VK_SUCCESS) return receipt;
     const auto import_guide = [&](VkImage destination, VkImageLayout layout, SharedBuffer* buffer,

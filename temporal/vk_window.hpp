@@ -100,9 +100,103 @@ struct PresentNvofReceipt {
 
 class VulkanMfg;
 
+// ReShade associates private data with a real ICD object. Keep it off the
+// game's HWND, which belongs to DXGI. Normally only a 1x1 identity is needed.
+struct HiddenSwapchain {
+  VkDevice device = VK_NULL_HANDLE;
+  VkInstance instance = VK_NULL_HANDLE;
+  HWND hwnd = nullptr;
+  VkSurfaceKHR surface = VK_NULL_HANDLE;
+  VkSwapchainKHR chain = VK_NULL_HANDLE;
+  PFN_vkDestroySurfaceKHR destroy_surface = nullptr;
+  PFN_vkDestroySwapchainKHR destroy_swapchain = nullptr;
+
+  HiddenSwapchain() = default;
+  HiddenSwapchain(const HiddenSwapchain&) = delete;
+  HiddenSwapchain& operator=(const HiddenSwapchain&) = delete;
+
+  ~HiddenSwapchain() {
+    if (chain) destroy_swapchain(device, chain, nullptr);
+    if (surface) destroy_surface(instance, surface, nullptr);
+    if (hwnd) {
+      if (GetWindowThreadProcessId(hwnd, nullptr) == GetCurrentThreadId()) {
+        DestroyWindow(hwnd);
+      } else {
+        PostMessageW(hwnd, WM_CLOSE, 0, 0);
+      }
+    }
+  }
+
+  VkResult Create(const vulkan_backend::Device& vk, HWND parent, const VkSwapchainCreateInfoKHR& request, bool recovery) {
+    device = vk.device;
+    instance = vk.instance;
+    const auto create_surface = reinterpret_cast<PFN_vkCreateWin32SurfaceKHR>(vk.instance_proc(instance, "vkCreateWin32SurfaceKHR"));
+    const auto capabilities = reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR>(
+        vk.instance_proc(instance, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR"));
+    destroy_surface = reinterpret_cast<PFN_vkDestroySurfaceKHR>(vk.instance_proc(instance, "vkDestroySurfaceKHR"));
+    const auto create = reinterpret_cast<PFN_vkCreateSwapchainKHR>(vk.device_proc(device, "vkCreateSwapchainKHR"));
+    destroy_swapchain = reinterpret_cast<PFN_vkDestroySwapchainKHR>(vk.device_proc(device, "vkDestroySwapchainKHR"));
+    if (!create_surface || !destroy_surface || !capabilities || !create || !destroy_swapchain) return VK_ERROR_INITIALIZATION_FAILED;
+    RECT bounds{};
+    if (!GetWindowRect(parent, &bounds)) return VK_ERROR_SURFACE_LOST_KHR;
+    const auto module = GetModuleHandleW(nullptr);
+    const auto size = (recovery ? request.imageExtent : VkExtent2D{1, 1});
+    hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"STATIC", L"", WS_POPUP,
+        bounds.left, bounds.top, size.width, size.height, nullptr, nullptr, module, nullptr);
+    if (!hwnd) return VK_ERROR_INITIALIZATION_FAILED;
+    const VkWin32SurfaceCreateInfoKHR win{.sType = VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR,
+        .hinstance = module, .hwnd = hwnd};
+    VkSurfaceKHR candidate = VK_NULL_HANDLE;
+    if (const auto result = create_surface(instance, &win, nullptr, &candidate); result != VK_SUCCESS) return result;
+    surface = candidate;
+    VkSurfaceCapabilitiesKHR caps{};
+    if (const auto result = capabilities(vk.physical, surface, &caps); result != VK_SUCCESS) return result;
+    VkSwapchainCreateInfoKHR info{.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
+        .surface = surface, .minImageCount = caps.minImageCount,
+        .imageFormat = request.imageFormat, .imageColorSpace = request.imageColorSpace,
+        .imageExtent = caps.currentExtent.width == UINT32_MAX ? caps.minImageExtent : caps.currentExtent,
+        .imageArrayLayers = 1, .imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+        .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        .preTransform = caps.currentTransform, .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
+        .presentMode = VK_PRESENT_MODE_FIFO_KHR, .clipped = VK_TRUE};
+    VkImageFormatListCreateInfo formats{};
+    if (recovery) {
+      if (caps.currentExtent.width != size.width || caps.currentExtent.height != size.height
+          || (request.imageUsage & ~caps.supportedUsageFlags) || request.imageArrayLayers > caps.maxImageArrayLayers
+          || (request.flags & ~VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR)
+          || (caps.maxImageCount && request.minImageCount > caps.maxImageCount)) return VK_ERROR_INITIALIZATION_FAILED;
+      // Match the game's images, but never reuse a present mode, full-screen
+      // request, old chain or other state tied to the visible surface.
+      info.flags = request.flags;
+      info.minImageCount = (std::max)(request.minImageCount, caps.minImageCount);
+      info.imageArrayLayers = request.imageArrayLayers;
+      info.imageUsage = request.imageUsage;
+      info.imageSharingMode = request.imageSharingMode;
+      info.queueFamilyIndexCount = request.queueFamilyIndexCount;
+      info.pQueueFamilyIndices = request.pQueueFamilyIndices;
+      for (auto* node = static_cast<const VkBaseInStructure*>(request.pNext); node; node = node->pNext) {
+        if (node->sType != VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO) continue;
+        formats = *reinterpret_cast<const VkImageFormatListCreateInfo*>(node);
+        formats.pNext = nullptr;
+        info.pNext = &formats;
+        break;
+      }
+    }
+    VkSwapchainKHR created = VK_NULL_HANDLE;
+    // This private chain and its surface use matching internal allocation
+    // callbacks on create and retirement, independent of the game's chain.
+    const auto result = create(device, &info, nullptr, &created);
+    if (result == VK_SUCCESS) {
+      chain = created;
+    }
+    return result;
+  }
+};
+
 struct PresentWindow {
   vulkan_backend::Device device;
   vulkan_backend::Window identity;
+  std::unique_ptr<HiddenSwapchain> recovery;
   temporal_dxgi::StartupOutcome fg_startup = temporal_dxgi::StartupOutcome::UNKNOWN;
   VkExtent2D extent{};
   VkFormat format = VK_FORMAT_UNDEFINED;
@@ -178,6 +272,9 @@ struct PresentWindow {
   bool nr_capable = false;
   bool nr_ready = false;
   float min_luminance = 0.f, max_luminance = 1000.f;
+
+  VulkanOutput Output() const noexcept;
+  bool CanPresentNr() const noexcept { return nr_capable || (Output().video && sr::video::Requested()); }
 
   void StopAcceptedOutputSampling() {
     // Device shutdown and swapchain replacement can both retire this reader.
@@ -287,7 +384,8 @@ inline PresentOutputReceipt ReadPresentOutputReceipt(VkDevice device, VkImage im
   for (const auto& [swapchain, window] : present_windows.windows) {
     if (window->device.device != device || !std::ranges::any_of(window->images,
             [image](const PresentSlot& slot) { return slot.image == image; })) continue;
-    PresentOutputReceipt receipt{.mfg = window->mfg != nullptr, .registered = true, .independent_attached = window->proxy != nullptr,
+    const auto output = window->Output();
+    PresentOutputReceipt receipt{.mfg = output.dxgi && output.fg, .registered = true, .independent_attached = output.fg,
         .companion_available = window->module != nullptr, .fg_startup = window->fg_startup};
     if (const auto ns = window->nr_last_submitted_ns.load(std::memory_order_relaxed); ns != 0) {
       receipt.last_nr_submission_ns = ns;
@@ -348,7 +446,9 @@ inline PresentOutputReceipt ReadPresentOutputReceipt(VkDevice device, VkImage im
         receipt.nvof_module = window->module;
       }
     }
-    if (window->mfg) receipt.ReadVfgDelivery(*window->mfg);
+    if (receipt.mfg) {
+      receipt.ReadVfgDelivery(*window->mfg);
+    }
     return receipt;
   }
   return {};
@@ -418,7 +518,7 @@ inline void RetirePresentWindows(VkDevice device, VkSwapchainKHR swapchain = VK_
     temporal_vulkan_present_ready.store(std::ranges::any_of(present_windows.windows,
         [](const auto& entry) {
           const auto& [_, window] = entry;
-          return window->nr_capable;
+          return window->CanPresentNr();
         }), std::memory_order_relaxed);
   }
   for (const auto& window : retired) {
@@ -460,7 +560,9 @@ inline void RetirePresentWindows(VkDevice device, VkSwapchainKHR swapchain = VK_
     if (window->proxy != nullptr) {
       window->sdk.destroy(window->proxy);
       window->proxy = nullptr;
+      window->mfg = nullptr;
     }
+    window->recovery.reset();
   }
 }
 
@@ -672,6 +774,10 @@ inline ID3D12Device* UnwrapPresentInteropDevice(ID3D12Device* device) {
 
 #include "vk_dlss_mfg.hpp"
 
+inline VulkanOutput PresentWindow::Output() const noexcept {
+  return (mfg != nullptr ? mfg->Output() : VulkanOutput{.fg = proxy != nullptr});
+}
+
 inline void PresentOutputReceipt::ReadVfgDelivery(VulkanMfg& output) noexcept {
   // Present and the optional FPS sampler both refresh this receipt. The
   // writer can finish after intake, even on the last frame.
@@ -701,20 +807,35 @@ inline bool CreateTemporalSwapchain(void*, const vulkan_backend::Device* device,
     window->format = info->imageFormat;
     window->color_space = info->imageColorSpace;
     auto adjusted = *info;
+    const auto owner = NativeWsiDeviceFor(device->device);
+    const auto offer = VideoExtentFor(*device, *info, owner);
     if (info->oldSwapchain != VK_NULL_HANDLE) {
       const auto old = PresentWindowFor(device->device, info->oldSwapchain);
-      if (old && old->mfg) {
+      if (old) {
         std::unique_lock calls(old->calls);
-        old->StopAcceptedOutputSampling();
-        old->mfg->Retire();
-        adjusted.oldSwapchain = VK_NULL_HANDLE;
+        if (old->mfg) {
+          old->StopAcceptedOutputSampling();
+          old->mfg->Retire();
+        }
+        if (old->mfg || old->recovery) {
+          adjusted.oldSwapchain = VK_NULL_HANDLE;
+        }
       }
     }
-    const auto capabilities = reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR>(
-        device->instance_proc(device->instance, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR"));
     VkSurfaceCapabilitiesKHR surface{};
-    if (capabilities != nullptr && capabilities(device->physical, info->surface, &surface) == VK_SUCCESS) {
+    const auto queried = NativeSurfaceCapabilities(*device, owner, info->surface, &surface);
+    if (queried == VK_SUCCESS) {
       adjusted.imageUsage |= surface.supportedUsageFlags & (VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+    } else if (offer != VideoExtentOffer::NONE) {
+      *result = queried;
+      return true;
+    }
+    // The HWND can shrink to a previously offered size. A matching native
+    // request must then be usable even if this surface has left video mode.
+    const bool offered = offer != VideoExtentOffer::NONE && NeedsVideoExtent(surface, info->imageExtent);
+    if (offered && (!owner || !owner->wsi_covered)) {
+      *result = VK_ERROR_INITIALIZATION_FAILED;
+      return true;
     }
     window->usage = adjusted.imageUsage;
     temporal_backend::client::CompanionStatus companion;
@@ -723,7 +844,7 @@ inline bool CreateTemporalSwapchain(void*, const vulkan_backend::Device* device,
       window->module = temporal_backend::client::modules.current;
       companion = temporal_backend::client::modules.status;
     }
-    if (const auto owner = NativeWsiDeviceFor(device->device); owner != nullptr) {
+    if (owner != nullptr) {
       constexpr VkImageUsageFlags transfer = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
       window->nr_capable = window->module != nullptr && NgxLoaderView().nr_ready && device->game_queue != VK_NULL_HANDLE
           && owner->dispatch.missing_nr_extensions.empty() && (window->usage & transfer) == transfer
@@ -738,30 +859,35 @@ inline bool CreateTemporalSwapchain(void*, const vulkan_backend::Device* device,
     }
     using Startup = temporal_dxgi::StartupOutcome;
     using Companion = temporal_backend::client::CompanionStatus;
-    if (independent_fg_enabled.load(std::memory_order_relaxed) != 0
-        && (independent_fg_startup_engine.load(std::memory_order_acquire) == kNvidiaVfgEngine
-            || fg::input::route.Selected() != fg::input::Source::NEXUS)) {
-      window->fg_startup = Startup::UNSUPPORTED;
-    } else if (!VulkanFgRequested()) {
-      window->fg_startup = Startup::NOT_REQUESTED;
+    const auto output = RequestedVulkanOutput();
+    auto startup = Startup::UNKNOWN;
+    const auto desired = offered ? VideoInputExtent(surface.currentExtent, sr::video::RequestedVulkanInputPercent()) : info->imageExtent;
+    const bool stale = offered && (offer == VideoExtentOffer::PREVIOUS || !output.video
+        || desired.width != info->imageExtent.width || desired.height != info->imageExtent.height);
+    if (stale) {
+      startup = Startup::UNSUPPORTED;
+    } else if (!output.fg && !output.video) {
+      startup = Startup::NOT_REQUESTED;
     } else if (window->module == nullptr && companion == Companion::MISSING_OR_INCOMPATIBLE) {
-      window->fg_startup = Startup::MISSING_COMPONENTS;
+      startup = Startup::MISSING_COMPONENTS;
     } else if (window->module == nullptr && companion == Companion::LOAD_FAILED) {
-      window->fg_startup = Startup::FAILED;
+      startup = Startup::FAILED;
     } else if (NrYieldsToForeign()) {
-      window->fg_startup = Startup::EXTERNAL_PENDING;
+      startup = Startup::EXTERNAL_PENDING;
     } else if (window->module != nullptr &&
-        (device->present_queue == VK_NULL_HANDLE || device->acquire_queue == VK_NULL_HANDLE)) {
-      window->fg_startup = Startup::UNSUPPORTED;
-    } else if (window->module != nullptr && independent_fg_startup_engine.load(std::memory_order_acquire) == kDlssMfgEngine) {
-      const auto owner = NativeWsiDeviceFor(device->device);
+        (device->acquire_queue == VK_NULL_HANDLE || (!output.dxgi && device->present_queue == VK_NULL_HANDLE))) {
+      startup = Startup::UNSUPPORTED;
+    } else if (window->module != nullptr && output.dxgi) {
       const auto hwnd = SurfaceHwnd(device->instance, info->surface);
-      window->fg_startup = Startup::UNSUPPORTED;
+      startup = Startup::UNSUPPORTED;
       if (owner && hwnd && VulkanMfg::Supported(adjusted, *owner)) {
         try {
-          auto candidate = std::make_unique<VulkanMfg>(*device);
-          window->fg_startup = candidate->Create(adjusted, *window->module, hwnd);
-          if (window->fg_startup == Startup::UNKNOWN) {
+          auto candidate = std::make_unique<VulkanMfg>(*device, owner);
+          startup = candidate->Create(adjusted, *window->module, hwnd, output);
+          if (offered && startup == Startup::UNKNOWN && !candidate->Output().video) {
+            startup = Startup::UNSUPPORTED;
+          }
+          if (startup == Startup::UNKNOWN) {
             window->prepared_interop = candidate->GuideDevice();
             window->mfg_live_rate = candidate->LiveRateEnabled();
             window->sdk = kVulkanMfgApi;
@@ -771,23 +897,24 @@ inline bool CreateTemporalSwapchain(void*, const vulkan_backend::Device* device,
             *result = VK_SUCCESS;
           }
         } catch (const std::exception& error) {
-          window->fg_startup = Startup::FAILED;
+          startup = Startup::FAILED;
           Log(reshade::log::level::warning, error.what());
         }
       }
       Log(window->mfg ? reshade::log::level::info : reshade::log::level::warning,
-          std::format("Vulkan DLSS MFG: surface={} attached={} startup={} format={} flags={} sharing={} shared_texture_transfer={}",
-              hwnd != nullptr, window->mfg != nullptr, static_cast<unsigned>(window->fg_startup), static_cast<int>(info->imageFormat),
-              info->flags, static_cast<int>(info->imageSharingMode), window->mfg && window->mfg->UsesSharedColor()));
+          std::format("Vulkan {}: surface={} attached={} startup={} format={} flags={} sharing={} shared_texture_transfer={} video={}",
+              output.fg ? "DLSS MFG" : "VSR", hwnd != nullptr, window->mfg != nullptr, static_cast<unsigned>(startup),
+              static_cast<int>(info->imageFormat), info->flags, static_cast<int>(info->imageSharingMode),
+              window->mfg && window->mfg->UsesSharedColor(), window->Output().video));
     } else if (window->module != nullptr) {
       const auto query = reinterpret_cast<vulkan_backend::QuerySdkApi>(
           GetProcAddress(window->module->image, "NexusTemporalQueryVulkanSdk"));
       if (query == nullptr || !query(&window->sdk)) {
-        window->fg_startup = Startup::MISSING_COMPONENTS;
+        startup = Startup::MISSING_COMPONENTS;
       } else {
         *result = window->sdk.create(device, &adjusted, allocations, &window->proxy, swapchain);
         if (*result == VK_ERROR_FEATURE_NOT_PRESENT || *result == VK_ERROR_FORMAT_NOT_SUPPORTED) {
-          window->fg_startup = Startup::UNSUPPORTED;
+          startup = Startup::UNSUPPORTED;
         } else if (*result != VK_SUCCESS) {
           // The SDK may already have touched an old swapchain. Preserve the
           // actual Vulkan failure; do not create a second inconsistent chain.
@@ -798,6 +925,54 @@ inline bool CreateTemporalSwapchain(void*, const vulkan_backend::Device* device,
               GetProcAddress(window->module->image, "NexusTemporalSetFfxOutputLimitVk"));
         }
       }
+    }
+    if (output.fg) {
+      window->fg_startup = startup;
+    } else {
+      const bool unsupported = independent_fg_enabled.load(std::memory_order_relaxed) != 0
+          && (independent_fg_startup_engine.load(std::memory_order_acquire) == kNvidiaVfgEngine
+              || fg::input::route.Selected() != fg::input::Source::NEXUS);
+      window->fg_startup = (unsupported ? Startup::UNSUPPORTED : Startup::NOT_REQUESTED);
+    }
+    if (!window->proxy && offered) {
+      // The application already sized its framebuffers to the negotiated
+      // extent. A native Win32 swapchain of that size would be invalid on
+      // this HWND. Give it matching images and request a fresh query at
+      // Acquire, where VK_ERROR_OUT_OF_DATE_KHR is a legal result.
+      HWND parent = nullptr;
+      {
+        std::lock_guard lock(context_mutex);
+        auto* entry = FindSurfaceLocked(device->instance, info->surface);
+        if (!entry || entry->physical != device->physical) {
+          *result = VK_ERROR_INITIALIZATION_FAILED;
+          return true;
+        }
+        if (entry->owner.lock() == owner) {
+          // Reject only a repeated failed offer. A newly queried native size
+          // may itself have become stale while the window was being resized.
+          if (entry->withdrawn && entry->offered.width == info->imageExtent.width
+              && entry->offered.height == info->imageExtent.height) {
+            *result = VK_ERROR_INITIALIZATION_FAILED;
+            return true;
+          }
+          if (!stale) {
+            entry->withdrawn = true;
+            entry->offered = info->imageExtent;
+          }
+        }
+        parent = entry->window;
+      }
+      window->recovery = std::make_unique<HiddenSwapchain>();
+      *result = window->recovery->Create(*device, parent, *info, true);
+      Log(reshade::log::level::warning, std::format("Vulkan VSR withdrew logical extent, recovery={}", static_cast<int>(*result)));
+      if (*result != VK_SUCCESS) return true;
+      window->accepting = false;
+      window->nr_capable = false;
+      std::unique_lock lock(present_windows.mutex);
+      window->identity = {.device = device->device, .native = window->recovery->chain, .generation = ++present_windows.next_generation};
+      present_windows.windows.emplace(window->identity.native, window);
+      *swapchain = window->identity.native;
+      return true;
     }
     if (window->proxy == nullptr) {
       const auto create = reinterpret_cast<PFN_vkCreateSwapchainKHR>(device->device_proc(device->device, "vkCreateSwapchainKHR"));
@@ -846,7 +1021,7 @@ inline bool CreateTemporalSwapchain(void*, const vulkan_backend::Device* device,
     {
       std::unique_lock lock(present_windows.mutex);
       window->identity = {.device = device->device, .native = *swapchain, .generation = ++present_windows.next_generation};
-      if (window->proxy != nullptr && temporal_callbacks_active.load(std::memory_order_acquire)) {
+      if (window->Output().fg && temporal_callbacks_active.load(std::memory_order_acquire)) {
         try {
           window->fg_sampler = std::jthread([owner = window.get()](std::stop_token done) {
             while (!done.stop_requested()) {
@@ -878,7 +1053,7 @@ inline bool CreateTemporalSwapchain(void*, const vulkan_backend::Device* device,
         replacement_images.active.store(true, std::memory_order_relaxed);
       }
       present_windows.windows.emplace(*swapchain, window);
-      if (window->nr_capable) {
+      if (window->CanPresentNr()) {
         temporal_vulkan_present_ready.store(true, std::memory_order_relaxed);
       }
     }
@@ -944,7 +1119,7 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
   bool edited = false;
   const bool active = temporal_callbacks_active.load(std::memory_order_acquire);
   const bool allow_estimation = TemporalGuideEstimationEnabled();
-  const bool fg = active && window->proxy != nullptr
+  const bool fg = active && window->Output().fg
       && (window->mfg ? IndependentFgEnabledForEngine(kDlssMfgEngine) : allow_estimation && EstimatedIndependentFgEnabled());
   const bool fg_guides = fg && (!window->mfg || !window->mfg->UsesVfg());
   stage_plan::Plan plan;
@@ -956,10 +1131,12 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
     }
     plan = stage_plan::Build(config, {.mixed_dx12 = false, .present_available = true});
   }
-  const auto guide_policy = present_guides.load(std::memory_order_relaxed);
+  const bool video_nr = active && window->Output().video && video::OwnsNr();
+  const auto guide_policy = (video_nr ? video::GuideMode() : present_guides.load(std::memory_order_relaxed));
   const bool optional_guides = guide_policy == kPresentGuidesOptional;
   const bool require_native = guide_policy == kPresentGuidesRequired;
-  const bool nr = active && window->nr_capable && enabled.load(std::memory_order_relaxed) && !NrYieldsToForeign() && plan.valid
+  const bool nr = active && (video_nr ? optional_guides || require_native : window->nr_capable)
+      && enabled.load(std::memory_order_relaxed) && !NrYieldsToForeign() && plan.valid
       && plan.group_count == 1 && plan.groups[0].stage == stage_plan::Stage::PRESENT;
   const auto submit = reinterpret_cast<PFN_vkQueueSubmit>(window->device.device_proc(window->device.device, "vkQueueSubmit"));
   const auto api = host_queue != nullptr ? host_queue->get_device() : nullptr;
@@ -1078,13 +1255,6 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
       const bool can_create_guides = allow_estimation || (module.create_native_guides != nullptr && module.record_native_guides != nullptr);
       if (need_guides && can_create_guides && window->estimator == nullptr && !window->estimator_unavailable) {
         try {
-          window->motion = std::make_unique<PresentTexture>(api, window->extent, format::r16g16_float, false);
-          window->depth = std::make_unique<PresentTexture>(api, window->extent, format::r16_float, false);
-          window->targets = {
-              .motion = reinterpret_cast<VkImage>(window->motion->image.handle),
-              .motion_view = reinterpret_cast<VkImageView>(window->motion->view.handle),
-              .depth = reinterpret_cast<VkImage>(window->depth->image.handle),
-              .depth_view = reinterpret_cast<VkImageView>(window->depth->view.handle), .extent = window->extent};
           window->estimator = std::make_unique<vulkan_backend::Estimator>(window->device,
               vulkan_backend::EstimatorApi{.create = module.create, .record = module.record, .commit = module.commit,
                    .destroy = module.destroy, .stage_nvof = module.stage_nvof, .discard_nvof = module.discard_nvof,
@@ -1145,7 +1315,6 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
           host_queue->flush_immediate_command_list();
         }
       }
-      const bool import_guides = nr_guides || dlaa_ready;
       const bool want_depth = (nr && optional_guides) || nr_guides || fg_guides || dlaa_ready || dlaa_warming;
       const auto depth_policy = (want_depth ? std::optional{RequestedTemporalDepthPolicy()} : std::nullopt);
       if (!nr_guides && !fg_guides && (!dlaa_ready || native.depth.buffer != VK_NULL_HANDLE
@@ -1159,6 +1328,24 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
           .unavailable_reason = (want_depth ? "vulkan_depth_estimator_unavailable" : nullptr)}};
       const auto nvof = (allow_estimation ? RequestedTemporalNvof() : temporal_backend::NvofOptionDx12{});
       if ((nr_guides || fg_guides || dlaa_ready || dlaa_warming) && window->estimator != nullptr) {
+        // The video frontend and the estimator share a DIRECT queue. Only
+        // consumers recording Vulkan commands need a round trip back to Vk.
+        bool import_guides = (nr_guides && !video_nr) || dlaa_ready;
+        if (import_guides && !window->motion) {
+          try {
+            auto motion = std::make_unique<PresentTexture>(api, window->extent, format::r16g16_float, false);
+            window->depth = std::make_unique<PresentTexture>(api, window->extent, format::r16_float, false);
+            window->motion = std::move(motion);
+            window->targets = {
+                .motion = reinterpret_cast<VkImage>(window->motion->image.handle),
+                .motion_view = reinterpret_cast<VkImageView>(window->motion->view.handle),
+                .depth = reinterpret_cast<VkImage>(window->depth->image.handle),
+                .depth_view = reinterpret_cast<VkImageView>(window->depth->view.handle), .extent = window->extent};
+          } catch (const std::exception&) {
+            // Keep the DXGI readers and retry the Vulkan targets on demand.
+            import_guides = false;
+          }
+        }
         const auto confidence_target = [](void* owner, vulkan_backend::Guides* target) noexcept {
           auto* output = static_cast<PresentWindow*>(owner);
           try {
@@ -1209,7 +1396,7 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
         window->guide_depth = (want_depth ? std::optional{receipt.depth} : std::nullopt);
       }
       bool waits_consumed = receipt.source_submitted;
-      if (nr && !waits_consumed && request.waitSemaphoreCount != 0) {
+      if (nr && !video_nr && !waits_consumed && request.waitSemaphoreCount != 0) {
         const std::vector<VkPipelineStageFlags> stages(request.waitSemaphoreCount, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
         const VkSubmitInfo sync{.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .waitSemaphoreCount = request.waitSemaphoreCount,
             .pWaitSemaphores = request.pWaitSemaphores, .pWaitDstStageMask = stages.data()};
@@ -1229,7 +1416,7 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
           }
         }
       }
-      if (nr && (!require_native || (receipt.native_motion && receipt.guides.motion_ready))) {
+      if (nr && !video_nr && (!require_native || (receipt.native_motion && receipt.guides.motion_ready))) {
         present_frames_seen.fetch_add(1, std::memory_order_relaxed);
         GuardHook([&] {
           edited = RecordPresentNr(window, host_queue, source, nr_guides ? receipt.guides : vulkan_backend::Guides{},
@@ -1293,7 +1480,10 @@ inline VkResult AroundHostPresent(PFN_vkQueuePresentKHR real, VkQueue queue, con
         && window->dlaa_device == temporal::vulkan::DlaaDeviceAvailability::READY
         && (window->dlaa_queue_flags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT))
             == (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT);
-    if (!((nr && window->nr_capable) || (fg && window->proxy != nullptr) || dlaa)) continue;
+    // A guide-free video pass only needs the post-effects color transfer.
+    const bool prepare_nr = nr && (window->Output().video && video::OwnsNr()
+        ? video::GuideMode() != kPresentGuidesNever : window->nr_capable);
+    if (!(prepare_nr || (fg && window->Output().fg) || dlaa)) continue;
     auto& image = window->images[index];
     if (image.acquire_id == 0 || image.acquire_id == image.presented_acquire || image.delivered == VK_NULL_HANDLE) continue;
     if (gate == VK_NULL_HANDLE) {
@@ -1436,7 +1626,7 @@ inline VkResult PresentTemporalFrame(PresentWindow* window, VkQueue native_queue
   if (!window->accepting) return VK_ERROR_OUT_OF_DATE_KHR;
   auto request = original;
   auto& slot = window->images[request.pImageIndices[0]];
-  const bool fg = temporal_callbacks_active.load(std::memory_order_acquire) && window->proxy != nullptr
+  const bool fg = temporal_callbacks_active.load(std::memory_order_acquire) && window->Output().fg
       && (window->mfg ? IndependentFgEnabledForEngine(kDlssMfgEngine) : EstimatedIndependentFgEnabled());
   const auto submit = reinterpret_cast<PFN_vkQueueSubmit>(window->device.device_proc(window->device.device, "vkQueueSubmit"));
   const PreparedPresent* upstream = nullptr;
@@ -1585,6 +1775,7 @@ inline VkResult PresentTemporalFrame(PresentWindow* window, VkQueue native_queue
     const bool limit_bound = window->set_output_limit != nullptr
         && window->set_output_limit(window->proxy, cap, &limit);
     const auto result = window->sdk.present(window->proxy, native_queue, &request, &config);
+    if (!window->Output().fg) return accept_look(result, bridge.base_accepted);
     if (window->mfg) {
       ready = bridge.generated;
       generated.ready_value = ready ? receipt.completion_value : 0;
@@ -1727,7 +1918,7 @@ inline const vulkan_backend::Services PRESENT_SERVICES{
       bool has_proxy;
       {
         std::shared_lock calls(window->calls);
-        has_proxy = window->proxy != nullptr;
+        has_proxy = window->proxy != nullptr || window->recovery != nullptr;
       }
       RetirePresentWindows(device, swapchain);
       return has_proxy;

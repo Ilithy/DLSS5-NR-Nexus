@@ -40,7 +40,7 @@ class RuntimePaths {
   RuntimePaths(const std::filesystem::path& directory, Exists exists) : directory_(directory) {
     if (directory_.empty()) return;
     const auto candidate = PreferredRuntimePath(directory_);
-    if (exists(candidate)) {
+    if (exists(candidate) || exists(candidate.parent_path() / L"nvngx_vsr.dll")) {
       preferred_ = candidate.parent_path();
       paths_[count_++] = preferred_.c_str();
     }
@@ -92,6 +92,8 @@ inline constexpr RuntimeIdentity MergeRuntime(RuntimeIdentity left, RuntimeIdent
 namespace internal {
 
 using VersionBytes = std::span<const uint8_t>;
+inline constexpr std::wstring_view SR_PRODUCT = L"NVIDIA Deep Learning SuperSampling";
+inline constexpr std::wstring_view VIDEO_PRODUCT = L"NVIDIA VSR";
 
 // Read the already mapped RT_VERSION tree. VerQueryValue expects a buffer
 // prepared by GetFileVersionInfo, which could describe a replacement on disk.
@@ -129,7 +131,8 @@ struct VersionBlock {
   }
 };
 
-inline RuntimeIdentity ReadRuntimeVersion(VersionBytes bytes, RuntimeEvidence evidence) noexcept {
+inline RuntimeIdentity ReadRuntimeVersion(VersionBytes bytes, RuntimeEvidence evidence,
+                                         std::wstring_view product = SR_PRODUCT) noexcept {
   VersionBlock root;
   if (!VersionBlock::Take(bytes, root) || !VersionBlock::Equals(root.key, L"VS_VERSION_INFO")
       || root.value.size() != sizeof(VS_FIXEDFILEINFO)) return {};
@@ -139,7 +142,7 @@ inline RuntimeIdentity ReadRuntimeVersion(VersionBytes bytes, RuntimeEvidence ev
 
   // OTA can map SR and RR under identical .bin basenames. Both report
   // InternalName=DLSS and OriginalFilename can be a changelist number.
-  bool sr_product = false;
+  bool matched_product = false;
   VersionBlock group, table, entry;
   while (!root.children.empty()) {
     if (!VersionBlock::Take(root.children, group)) return {};
@@ -149,17 +152,18 @@ inline RuntimeIdentity ReadRuntimeVersion(VersionBytes bytes, RuntimeEvidence ev
       while (!table.children.empty()) {
         if (!VersionBlock::Take(table.children, entry)) return {};
         if (!VersionBlock::Equals(entry.key, L"ProductName")) continue;
-        if (!VersionBlock::Equals(entry.value, L"NVIDIA Deep Learning SuperSampling")) return {};
-        sr_product = true;
+        if (!VersionBlock::Equals(entry.value, product)) return {};
+        matched_product = true;
       }
     }
   }
-  if (!sr_product) return {};
+  if (!matched_product) return {};
   return {HIWORD(fixed.dwFileVersionMS), LOWORD(fixed.dwFileVersionMS),
           HIWORD(fixed.dwFileVersionLS), LOWORD(fixed.dwFileVersionLS), evidence};
 }
 
-inline RuntimeIdentity RuntimeFromAddress(const void* address, RuntimeEvidence evidence) noexcept {
+inline RuntimeIdentity RuntimeFromAddress(const void* address, RuntimeEvidence evidence,
+                                         std::wstring_view product = SR_PRODUCT) noexcept {
   if (address == nullptr) return {};
   MEMORY_BASIC_INFORMATION region{};
   if (VirtualQuery(address, &region, sizeof(region)) == 0 || region.Type != MEM_IMAGE || region.State != MEM_COMMIT
@@ -174,7 +178,7 @@ inline RuntimeIdentity RuntimeFromAddress(const void* address, RuntimeEvidence e
   if (resource != nullptr && module == region.AllocationBase) {
     const DWORD length = SizeofResource(module, resource);
     const auto* data = static_cast<const uint8_t*>(LockResource(LoadResource(module, resource)));
-    if (data != nullptr && length != 0) result = ReadRuntimeVersion({data, length}, evidence);
+    if (data != nullptr && length != 0) result = ReadRuntimeVersion({data, length}, evidence, product);
   }
   FreeLibrary(module);
   return result;
@@ -202,7 +206,16 @@ inline RuntimeIdentity RuntimeFromParameters(const NVSDK_NGX_Parameter* paramete
 inline RuntimeIdentity ResolveRuntime(const NVSDK_NGX_Parameter* parameters, RuntimeIdentity report = {},
                                       HMODULE feature = nullptr) noexcept {
   const auto image = internal::RuntimeFromAddress(feature, RuntimeEvidence::FEATURE_IMAGE);
-  return internal::RuntimeFromParameters(parameters, MergeRuntime(report, image), internal::RuntimeFromAddress);
+  return internal::RuntimeFromParameters(parameters, MergeRuntime(report, image), [](const void* address, RuntimeEvidence source) {
+    return internal::RuntimeFromAddress(address, source);
+  });
+}
+
+// VSR has no public SR callbacks. Only accept its own documented load
+// record or the image that serviced this particular video feature.
+inline RuntimeIdentity ResolveVideoRuntime(RuntimeIdentity report, HMODULE feature) noexcept {
+  if (feature == nullptr) return report;
+  return MergeRuntime(report, internal::RuntimeFromAddress(feature, RuntimeEvidence::FEATURE_IMAGE, internal::VIDEO_PRODUCT));
 }
 
 // AllocateParameters maps can be empty even after a successful native

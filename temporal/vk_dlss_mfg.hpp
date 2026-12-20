@@ -38,22 +38,56 @@ class VulkanMfg {
     bool edited;
     bool base_accepted = false;
     bool generated = false;
+
+    const temporal_backend::OutputDx12* MatchedGuides() const noexcept {
+      const auto& data = guides.dx12;
+      if (!guides.completion_value || !source.source_epoch || !source.source_sequence
+          || data.source_generation != source.source_epoch || data.source_sequence != source.source_sequence
+          || data.width != source.extent.width || data.height != source.extent.height) return nullptr;
+      return &data;
+    }
+
+    const temporal_backend::OutputDx12* GenerationGuides() const noexcept {
+      const auto* data = MatchedGuides();
+      if (!data || !data->motion_ready || !data->motion || !data->depth_ready || !data->depth
+          || guides.depth.source == vulkan_backend::DepthSource::UNAVAILABLE) return nullptr;
+      return data;
+    }
+
+    bool ResolveGuides(const temporal_backend::WindowFrameDx12& frame,
+                       temporal_backend::standalone_xefg_present::FrameInputs& inputs) const noexcept {
+      const auto* data = GenerationGuides();
+      if (!data || frame.source_epoch != source.source_epoch || frame.source_sequence != source.source_sequence
+          || frame.motion != data->motion || frame.depth != data->depth) return false;
+      // Native depth already left the producer as reverse Z. Only relative
+      // depth needs the SDK's device-depth conversion, with this frame's policy.
+      inputs.shared_depth_policy = guides.depth.RelativePolicy();
+      inputs.motion.state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+      inputs.depth.state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+      return true;
+    }
+
+    temporal_backend::client::DepthBindingDx12 DepthBinding() const noexcept {
+      using Binding = temporal_backend::client::DepthBindingDx12;
+      using Depth = vulkan_backend::DepthSource;
+      if (!guides.dx12.depth_ready || !guides.dx12.depth) return Binding::UNAVAILABLE;
+      switch (guides.depth.source) {
+        case Depth::NATIVE: return Binding::NATIVE;
+        case Depth::FIXED_PLANE: return Binding::FIXED_PLANE;
+        case Depth::FALLBACK_PLANE: return Binding::FALLBACK_PLANE;
+        case Depth::CURRENT_MODEL: return Binding::CURRENT_OR_PLANE;
+        case Depth::INTERMITTENT: return Binding::REPROJECTED_OR_PLANE;
+        default: return Binding::UNAVAILABLE;
+      }
+    }
   };
 
-  explicit VulkanMfg(const Device& device) : interop_(device, UnwrapPresentInteropDevice) {}
+  VulkanMfg(const Device& device, const std::shared_ptr<NativeWsiDevice>& owner)
+      : interop_(device, UnwrapPresentInteropDevice), acquire_queue_mutex_(owner, &owner->acquire_queue_mutex) {}
 
   ~VulkanMfg() {
     Retire();
     const auto device = interop_.native.device;
-    if (identity_) destroy_swapchain_(device, identity_, nullptr);
-    if (identity_surface_) destroy_surface_(interop_.native.instance, identity_surface_, nullptr);
-    if (identity_window_) {
-      if (GetWindowThreadProcessId(identity_window_, nullptr) == GetCurrentThreadId()) {
-        DestroyWindow(identity_window_);
-      } else {
-        PostMessageW(identity_window_, WM_CLOSE, 0, 0);
-      }
-    }
     if (pool_) destroy_pool_(device, pool_, nullptr);
     for (auto& slot : slots_) {
       FreeSharedColor(slot.shared);
@@ -68,8 +102,9 @@ class VulkanMfg {
 
   ID3D12CommandQueue* Queue() const noexcept { return queue_.Get(); }
   std::unique_ptr<Interop> GuideDevice() const { return std::make_unique<Interop>(interop_); }
+  VulkanOutput Output() const noexcept { return output_; }
 
-  VkSwapchainKHR Identity() const noexcept { return identity_; }
+  VkSwapchainKHR Identity() const noexcept { return identity_.chain; }
   bool UsesSharedColor() const noexcept { return shared_retired_ != nullptr; }
   bool UsesVfg() const noexcept { return vfg_ != nullptr; }
 
@@ -82,29 +117,18 @@ class VulkanMfg {
     return vfg_delivery_;
   }
 
-  // Optional operations such as waiting for a Vulkan presentation ID
-  // require an ICD display queue, not a Streamline DXGI output.
   static bool Supported(const VkSwapchainCreateInfoKHR& info, const NativeWsiDevice& owner) {
-    const auto& dispatch = owner.dispatch;
-    const auto flags = VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR;
-    if (info.imageArrayLayers != 1 || (info.flags & ~flags) != 0 || !info.imageExtent.width || !info.imageExtent.height
-        || info.preTransform != VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR || info.imageSharingMode != VK_SHARING_MODE_EXCLUSIVE
-        || !dispatch.acquire || !dispatch.get_images || !dispatch.destroy_swapchain || !dispatch.present
-        || !dispatch.submit || !dispatch.acquire_queue || !dispatch.game_queue
-        || !(dispatch.game_queue_flags & VK_QUEUE_GRAPHICS_BIT)) return false;
-    for (const auto& ext : dispatch.enabled_extensions) {
-      if (ext == "VK_KHR_present_wait" || ext == "VK_KHR_present_wait2" || ext == "VK_GOOGLE_display_timing"
-          || ext == "VK_KHR_shared_presentable_image" || ext == "VK_EXT_swapchain_maintenance1"
-          || ext == "VK_KHR_swapchain_maintenance1" || ext == "VK_EXT_full_screen_exclusive") return false;
-    }
-    return true;
+    return info.imageArrayLayers == 1 && !(info.flags & ~VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR)
+        && info.imageExtent.width && info.imageExtent.height && info.preTransform == VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR
+        && info.imageSharingMode == VK_SHARING_MODE_EXCLUSIVE && owner.SupportsDxgi();
   }
 
-  Startup Create(const VkSwapchainCreateInfoKHR& info, const temporal_backend::client::Module& module, HWND window) {
+  Startup Create(const VkSwapchainCreateInfoKHR& info, const temporal_backend::client::Module& module, HWND window,
+                 VulkanOutput request) {
     using namespace temporal_backend;
     if (!window || !IsWindow(window) || !GetClientRect(window, &client_)) return Startup::UNSUPPORTED;
     const auto choice = dlss_mfg_startup.load(std::memory_order_acquire);
-    const bool vfg = choice.model == ui::independent_fg_panel::kDlssMfgVfgModel;
+    const bool vfg = request.fg && choice.model == ui::independent_fg_panel::kDlssMfgVfgModel;
     auto create_frontend = module.create_frontend12;
     if (vfg) {
       if (fg::xefg::HasExternalReceiver(window)) return Startup::EXTERNAL_PENDING;
@@ -117,14 +141,18 @@ class VulkanMfg {
     format_ = info.imageFormat;
     const auto format = vulkan_backend::Estimator::SourceFormat(format_);
     if (format == DXGI_FORMAT_UNKNOWN || (info.imageUsage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) == 0) return Startup::UNSUPPORTED;
-    // The application writes the real final B. The frontend snapshots it
-    // and performs interpolation, so it needs no second Present-stage NR.
+    // Export and application buffers keep the Vulkan extent. The frontend
+    // selects the physical output size independently when video is attached.
     DXGI_SWAP_CHAIN_DESC1 desc{.Width = extent_.width, .Height = extent_.height, .Format = format,
         .SampleDesc = {1, 0}, .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT, .BufferCount = 3,
         .SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD};
-    const auto hdr = info.imageColorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT;
-    if (!hdr && info.imageColorSpace != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) return Startup::UNSUPPORTED;
-    const auto color_space = hdr ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+    const bool hdr = info.imageColorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT;
+    // The direct frontend preserves FP16. Streamline's HDR output is RGB10/PQ.
+    const bool scrgb = !request.fg && info.imageColorSpace == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT
+        && format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+    if (!hdr && !scrgb && info.imageColorSpace != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) return Startup::UNSUPPORTED;
+    const auto color_space = (hdr ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+        : scrgb ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
     sync_ = (info.presentMode == VK_PRESENT_MODE_FIFO_KHR || info.presentMode == VK_PRESENT_MODE_FIFO_RELAXED_KHR);
     const auto& native = interop_.native;
     const auto get = [&]<class T>(T& fn, const char* name) {
@@ -208,9 +236,9 @@ class VulkanMfg {
           || FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, slot.allocator.Get(),
               nullptr, IID_PPV_ARGS(&slot.commands))) || FAILED(slot.commands->Close())) return Startup::FAILED;
     }
-    if (!CreateIdentity(info)) return Startup::UNSUPPORTED;
+    if (identity_.Create(interop_.native, window_, info, false) != VK_SUCCESS) return Startup::UNSUPPORTED;
     VfgStreamlineCreate streamline{.directory = module.assets / L"streamline"};
-    if (!std::filesystem::exists(streamline.directory / L"sl.interposer.dll")) return Startup::MISSING_COMPONENTS;
+    if (request.fg && !std::filesystem::exists(streamline.directory / L"sl.interposer.dll")) return Startup::MISSING_COMPONENTS;
     temporal_dxgi::InternalCreationScope creation;
     ComPtr<IDXGIFactory4> factory;
     if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return Startup::FAILED;
@@ -218,48 +246,72 @@ class VulkanMfg {
         .window = {.queue = queue_.Get(), .factory = factory.Get(), .window = window_,
             .description = &desc, .color_space = color_space},
         .callbacks = {.prepare = Prepare, .context = this}};
-    if (!vfg) {
-      rate_output_ = std::make_shared<standalone_xefg::streamline::Session::OutputEvidence>();
-      create.window.observer_context = &rate_output_;
+    ComPtr<video::Output> video_output;
+    if (request.video) {
+      video_output = video::MakeOutput(queue_.Get(), sr::Api::VULKAN);
+      if (video_output) {
+        create.abi_version = VIDEO_FRONTEND_ABI_VERSION;
+        create.video = video_output.Get();
+      }
+    }
+    if (request.fg && !vfg) {
+      bindings_.evidence = std::make_shared<standalone_xefg::streamline::Session::OutputEvidence>();
+      bindings_.resolve_context = this;
+      create.window.observer_context = &bindings_;
     }
     std::filesystem::path library;
-    switch (choice.model) {
-      case 0:
-        library = std::move(streamline.directory);
-        create.functions = kDlssMfgFunctions;
-        create.functions.create = &CreateStandaloneDlssMfg<false, Resolve, true>;
-        // The DLSS-G reader seals its list on the export queue itself.
-        create.callbacks.submitted = Submitted<false>;
-        break;
-      case 1:
-        library = module.assets / INDEPENDENT_XEFG_DX12_DLL;
-        if (!std::filesystem::exists(library) || !std::filesystem::exists(module.assets / INDEPENDENT_XELL_DX12_DLL)) {
-          return Startup::MISSING_COMPONENTS;
-        }
-        create.functions = kStandaloneXeFGWindowFunctions;
-        create.callbacks.submitted = Submitted<true>;
-        create.functions.create = +[](const CreateWindowDx12* window, void** owner, IDXGISwapChain4** chain) noexcept {
-          const auto& evidence = *static_cast<decltype(rate_output_)*>(window->observer_context);
-          return CreateStandaloneXeFG(window, owner, chain, StandaloneXeFGHandoff::DX12, true,
-                                      nullptr, Resolve, false, true, evidence);
-        };
-        break;
-      case ui::independent_fg_panel::kDlssMfgVfgModel:
-        library = VfgSdkDirectory(module.assets);
-        create.functions = kStandaloneVfgWindowFunctions;
-        create.window.observer_context = &streamline;
-        break;
-      default: return Startup::UNSUPPORTED;
+    if (!request.fg) {
+      if (!video_output) return Startup::UNSUPPORTED;
+      library = module.assets;
+      create.functions = video::kDirectWindowFunctions;
+      create.callbacks = {};
+      create.window.observer_context = video_output->Direct();
+    } else {
+      switch (choice.model) {
+        case 0:
+          library = std::move(streamline.directory);
+          create.functions = kDlssMfgFunctions;
+          create.functions.create = &CreateStandaloneDlssMfg<false, Resolve, true>;
+          // The DLSS-G reader seals its list on the export queue itself.
+          create.callbacks.submitted = Submitted<false>;
+          break;
+        case 1:
+          library = module.assets / INDEPENDENT_XEFG_DX12_DLL;
+          if (!std::filesystem::exists(library) || !std::filesystem::exists(module.assets / INDEPENDENT_XELL_DX12_DLL)) {
+            return Startup::MISSING_COMPONENTS;
+          }
+          create.functions = kStandaloneXeFGWindowFunctions;
+          create.callbacks.submitted = Submitted<true>;
+          create.functions.create = +[](const CreateWindowDx12* window, void** owner, IDXGISwapChain4** chain) noexcept {
+            const auto& bridge = *static_cast<const VulkanMfgBindings*>(window->observer_context);
+            return CreateStandaloneXeFG(window, owner, chain, StandaloneXeFGHandoff::DX12, true,
+                                        nullptr, Resolve, false, true, bridge.evidence, bridge.resolve_context);
+          };
+          break;
+        case ui::independent_fg_panel::kDlssMfgVfgModel:
+          library = VfgSdkDirectory(module.assets);
+          create.functions = kStandaloneVfgWindowFunctions;
+          create.window.observer_context = &streamline;
+          break;
+        default: return Startup::UNSUPPORTED;
+      }
     }
     create.window.library_path = library.c_str();
     void* owner = nullptr;
-    const auto result = create_frontend(&create, &owner, &frontend_);
+    auto result = create_frontend(&create, &owner, &frontend_);
+    if (request.fg && create.video && result == WindowResult::INVALID_INPUT && !owner && !frontend_) {
+      // A v5 companion can still deliver the original FG path.
+      create.abi_version = WINDOW_ABI_VERSION;
+      create.video = nullptr;
+      result = create_frontend(&create, &owner, &frontend_);
+    }
     if (result != WindowResult::READY || !frontend_) {
       if (result == WindowResult::EXTERNAL_PENDING) return Startup::EXTERNAL_PENDING;
       return result == WindowResult::INVALID_INPUT ? Startup::UNSUPPORTED : Startup::FAILED;
     }
+    output_ = {.dxgi = true, .fg = request.fg, .video = create.video != nullptr};
     vfg_ = streamline.writer;
-    if (hdr && FAILED(frontend_->SetColorSpace1(color_space))) return Startup::UNSUPPORTED;
+    if ((hdr || scrgb) && FAILED(frontend_->SetColorSpace1(color_space))) return Startup::UNSUPPORTED;
     return Startup::UNKNOWN;
   }
 
@@ -283,7 +335,9 @@ class VulkanMfg {
     Drain();
     vfg_ = nullptr;
     frontend_.Reset();
-    NexusStreamlineSession::EndDevice(interop_.dx12.Get());
+    if (output_.fg) {
+      NexusStreamlineSession::EndDevice(interop_.dx12.Get());
+    }
   }
 
   VkResult Images(uint32_t* count, VkImage* images) const noexcept {
@@ -329,7 +383,13 @@ class VulkanMfg {
     // acquisition or present on the private ICD metadata surface.
     const VkSubmitInfo signal{.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
         .signalSemaphoreCount = semaphore ? 1u : 0u, .pSignalSemaphores = semaphore ? &semaphore : nullptr};
-    const auto result = submit_(interop_.native.acquire_queue, 1, &signal, fence);
+    VkResult result;
+    {
+      // Every DXGI window on this device signals through the same VkQueue.
+      // Keep slot selection and fence waits local to the acquiring window.
+      std::lock_guard submit_lock(*acquire_queue_mutex_);
+      result = submit_(interop_.native.acquire_queue, 1, &signal, fence);
+    }
     if (result == VK_SUCCESS) {
       *index = selected;
       slots_[selected].acquired = true;
@@ -414,11 +474,23 @@ class VulkanMfg {
       slot.consumed = value;
       slot.acquired = false;
     }
-    // The frontend always takes the post-effects base. VFG queues it for
-    // a separate writer, so its intake return cannot count a physical flip.
-    current_ = enable ? &frame : nullptr;
+    // The estimator signals completion on this same DIRECT queue before
+    // the color transfer. Its guides stay in NON_PIXEL_SHADER_RESOURCE.
+    std::optional<video::GuideScope> video_guides;
+    if (output_.video) {
+      if (const auto* guides = frame.MatchedGuides()) {
+        video_guides.emplace(frontend_.Get(), guides, frame.guides.motion_source, frame.DepthBinding(), frame.source.reset);
+      }
+    }
+    // Both resolvers run inside the frontend's synchronous Prepare. A nested
+    // Present must restore the outer source before its submitted callback.
+    struct RestoreFrame {
+      Frame*& current;
+      Frame* previous;
+      ~RestoreFrame() { current = previous; }
+    } restore{current_, std::exchange(current_, enable ? &frame : nullptr)};
     const auto hr = frontend_->Present(sync_, 0);
-    current_ = nullptr;
+    // VFG queues the base for a separate writer. Intake is not a physical flip.
     frame.base_accepted = hr == S_OK;
     if (frame.base_accepted && !vfg_) {
       std::lock_guard lock(counters_);
@@ -436,17 +508,17 @@ class VulkanMfg {
     std::lock_guard lock(counters_);
     if (vfg_) ReadWriterCounts();
     *counts = delivered_;
-    if (rate_output_ != nullptr) {
-      counts->generated = rate_output_->Generated();
+    if (bindings_.evidence != nullptr) {
+      counts->generated = bindings_.evidence->Generated();
     }
   }
 
-  bool LiveRateEnabled() const noexcept { return rate_output_ != nullptr || vfg_ != nullptr; }
+  bool LiveRateEnabled() const noexcept { return bindings_.evidence != nullptr || vfg_ != nullptr; }
   uint32_t SubmittedRate() const noexcept {
-    return (rate_output_ != nullptr ? rate_output_->Multiplier() : 0u);
+    return (bindings_.evidence != nullptr ? bindings_.evidence->Multiplier() : 0u);
   }
   uint32_t RejectedRate() const noexcept {
-    return (rate_output_ != nullptr ? rate_output_->RejectedMultiplier() : 0u);
+    return (bindings_.evidence != nullptr ? bindings_.evidence->RejectedMultiplier() : 0u);
   }
 
   static constexpr DXGI_HDR_METADATA_HDR10 EncodeHdr10(const VkHdrMetadataEXT& metadata) noexcept {
@@ -479,6 +551,7 @@ class VulkanMfg {
       case VK_FORMAT_R8G8B8A8_UNORM: return VK_FORMAT_R8G8B8A8_UNORM;
       case VK_FORMAT_B8G8R8A8_SRGB:
       case VK_FORMAT_B8G8R8A8_UNORM: return VK_FORMAT_B8G8R8A8_UNORM;
+      case VK_FORMAT_R16G16B16A16_SFLOAT: return source;
       default: return VK_FORMAT_UNDEFINED;
     }
   }
@@ -575,57 +648,22 @@ class VulkanMfg {
         0, 0, nullptr, 0, nullptr, 2, images);
   }
 
-  // ReShade associates its runtime via vkSetPrivateData immediately after
-  // create. Private data and debug labels need a real ICD object, not a
-  // pointer to our adapter. A tiny non-visible surface supplies that identity
-  // without competing for the game's HWND. It is never acquired or presented.
-  bool CreateIdentity(const VkSwapchainCreateInfoKHR& request) {
-    const auto& vk = interop_.native;
-    const auto create_surface = reinterpret_cast<PFN_vkCreateWin32SurfaceKHR>(
-        vk.instance_proc(vk.instance, "vkCreateWin32SurfaceKHR"));
-    const auto capabilities = reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR>(
-        vk.instance_proc(vk.instance, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR"));
-    destroy_surface_ = reinterpret_cast<PFN_vkDestroySurfaceKHR>(vk.instance_proc(vk.instance, "vkDestroySurfaceKHR"));
-    const auto create = reinterpret_cast<PFN_vkCreateSwapchainKHR>(vk.device_proc(vk.device, "vkCreateSwapchainKHR"));
-    destroy_swapchain_ = reinterpret_cast<PFN_vkDestroySwapchainKHR>(vk.device_proc(vk.device, "vkDestroySwapchainKHR"));
-    if (!create_surface || !destroy_surface_ || !capabilities || !create || !destroy_swapchain_) return false;
-    RECT bounds{};
-    if (!GetWindowRect(window_, &bounds)) return false;
-    const auto module = GetModuleHandleW(nullptr);
-    identity_window_ = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"STATIC", L"", WS_POPUP,
-        bounds.left, bounds.top, 1, 1, nullptr, nullptr, module, nullptr);
-    if (!identity_window_) return false;
-    const VkWin32SurfaceCreateInfoKHR win{.sType = VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR,
-        .hinstance = module, .hwnd = identity_window_};
-    if (create_surface(vk.instance, &win, nullptr, &identity_surface_) != VK_SUCCESS) return false;
-    VkSurfaceCapabilitiesKHR caps{};
-    if (capabilities(vk.physical, identity_surface_, &caps) != VK_SUCCESS) return false;
-    const VkSwapchainCreateInfoKHR info{.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
-        .surface = identity_surface_, .minImageCount = caps.minImageCount,
-        .imageFormat = request.imageFormat, .imageColorSpace = request.imageColorSpace,
-        .imageExtent = caps.currentExtent.width == UINT32_MAX ? caps.minImageExtent : caps.currentExtent,
-        .imageArrayLayers = 1, .imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
-        .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE,
-        .preTransform = caps.currentTransform, .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
-        .presentMode = VK_PRESENT_MODE_FIFO_KHR, .clipped = VK_TRUE};
-    return create(vk.device, &info, nullptr, &identity_) == VK_SUCCESS;
-  }
-
-  static bool Prepare(const temporal_dxgi::Dx12SourceFrame*, temporal_backend::WindowFrameDx12* output, void* instance) noexcept {
+  static bool Prepare(const temporal_dxgi::Dx12SourceFrame* frontend, temporal_backend::WindowFrameDx12* output,
+                      void* instance) noexcept {
     auto* self = static_cast<VulkanMfg*>(instance);
     if (!self->current_) return false;
     const auto& input = *self->current_;
     const auto& source = input.source;
     if (source.media_identified || !source.source_epoch || !source.source_sequence) return false;
     if (!self->vfg_) {
-      const auto& data = input.guides.dx12;
-      if (!input.guides.completion_value || !data.motion_ready || !data.depth_ready || !data.motion || !data.depth
-          || data.source_generation != source.source_epoch || data.source_sequence != source.source_sequence
-          || data.width != source.extent.width || data.height != source.extent.height || input.frame_ms <= 0.f) return false;
-      output->motion = data.motion;
-      output->depth = data.depth;
-      output->motion_scale_x = static_cast<float>(data.width);
-      output->motion_scale_y = static_cast<float>(data.height);
+      const auto* data = input.GenerationGuides();
+      if (!data || !output->complete_base || input.frame_ms <= 0.f) return false;
+      // XeFG upsamples the guide grid itself. Convert UV to pixels of
+      // this grid before any change of presentation resolution.
+      output->motion = data->motion;
+      output->depth = data->depth;
+      output->motion_scale_x = static_cast<float>(data->width);
+      output->motion_scale_y = static_cast<float>(data->height);
       output->inverted_depth = true;
     }
     output->source_epoch = source.source_epoch;
@@ -636,16 +674,21 @@ class VulkanMfg {
     output->maximum_luminance = source.maximum_luminance;
     output->nr_edited = input.edited;
     output->discontinuity = source.reset;
+    // A v5 fallback has no video_edit tail, even if VSR was requested.
+    if (self->output_.video && frontend != nullptr) {
+      output->nr_edited |= frontend->video_edit.nr_edited;
+      output->discontinuity |= frontend->video_edit.reset;
+    }
     output->enabled = true;
     return true;
   }
 
   static void Resolve(const temporal_backend::WindowFrameDx12* frame, IDXGISwapChain4*,
-      temporal_backend::standalone_xefg_present::FrameInputs* inputs, void*) noexcept {
+      temporal_backend::standalone_xefg_present::FrameInputs* inputs, void* context) noexcept {
     using namespace temporal_backend;
-    if (!frame || !frame->enabled || !frame->motion || !frame->depth || !inputs || !inputs->complete_base_known) return;
-    // The Vulkan producer normalizes guides to output-space motion and
-    // reverse depth. No game camera matrix is invented for this pair.
+    const auto* self = static_cast<const VulkanMfg*>(context);
+    if (!self || !self->current_ || !frame || !frame->enabled || !inputs || !inputs->complete_base_known
+        || !inputs->complete_base.texture || !self->current_->ResolveGuides(*frame, *inputs)) return;
     const auto size = inputs->complete_base.texture->GetDesc();
     std::ranges::copy(standalone_xefg_camera::VirtualCamera::VIEW, inputs->camera.view);
     std::ranges::copy(standalone_xefg_camera::VirtualCamera::Projection(static_cast<uint32_t>(size.Width), size.Height),
@@ -654,7 +697,6 @@ class VulkanMfg {
     inputs->camera.available = true;
     inputs->camera.domain = standalone_xefg::CameraDomain::ESTIMATED_GUIDES;
     inputs->camera_read.stage = CameraReadStageDx12::READY;
-    inputs->shared_depth_policy = RequestedTemporalDepthPolicy();
   }
 
   template <bool SeparateReader>
@@ -682,6 +724,8 @@ class VulkanMfg {
   }
 
   Interop interop_;
+  std::shared_ptr<std::mutex> acquire_queue_mutex_;
+  VulkanOutput output_;
   std::vector<Slot> slots_;
   ComPtr<ID3D12CommandQueue> queue_;
   ComPtr<ID3D12Fence> retired_;
@@ -703,17 +747,13 @@ class VulkanMfg {
   VkExtent2D extent_{};
   VkFormat format_{};
   HWND window_ = nullptr;
-  HWND identity_window_ = nullptr;
-  VkSurfaceKHR identity_surface_{};
-  VkSwapchainKHR identity_{};
-  PFN_vkDestroySurfaceKHR destroy_surface_ = nullptr;
-  PFN_vkDestroySwapchainKHR destroy_swapchain_ = nullptr;
+  HiddenSwapchain identity_;
   RECT client_{};
   HANDLE event_ = nullptr;
   std::mutex acquire_, counters_;
   vulkan_backend::SdkPresentCounts delivered_;
   std::optional<VfgDelivery> vfg_delivery_;
-  std::shared_ptr<temporal_backend::standalone_xefg::streamline::Session::OutputEvidence> rate_output_;
+  VulkanMfgBindings bindings_;
   uint64_t sequence_ = 0;
   UINT sync_ = 0;
   Frame* current_ = nullptr;

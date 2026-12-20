@@ -50,6 +50,7 @@ struct Module {
   StageNvofTunedDx12Fn stage_nvof_tuned = nullptr;
   StageNvofWithAnalysisDx12Fn stage_nvof_analysis = nullptr;
   StageNvofWithDeviceIdentityDx12Fn stage_nvof_with_identity = nullptr;
+  StageNvofWithDeviceIdentityDx12Fn stage_nvof_deferred = nullptr;
   DiscardNvofDx12Fn discard_nvof = nullptr;
   void (*release_completed_nvof_sources)(void*) noexcept = nullptr;
   StageMediaDx12Fn stage_media = nullptr;
@@ -187,6 +188,8 @@ inline void Load() {
   candidate->stage_nvof_analysis = reinterpret_cast<StageNvofWithAnalysisDx12Fn>(symbol("NexusTemporalStageNvofWithAnalysisDx12"));
   candidate->stage_nvof_with_identity = reinterpret_cast<StageNvofWithDeviceIdentityDx12Fn>(
       symbol("NexusTemporalStageNvofWithDeviceIdentityDx12"));
+  candidate->stage_nvof_deferred = reinterpret_cast<StageNvofWithDeviceIdentityDx12Fn>(
+      symbol("NexusTemporalStageNvofDeferredDx12"));
   candidate->discard_nvof = reinterpret_cast<DiscardNvofDx12Fn>(symbol("NexusTemporalDiscardNvofDx12"));
   candidate->release_completed_nvof_sources = reinterpret_cast<decltype(candidate->release_completed_nvof_sources)>(
       symbol("NexusTemporalReleaseCompletedNvofSourcesDx12"));
@@ -580,6 +583,23 @@ struct GuideSubmission {
     explicit operator bool() const { return fence != nullptr && value != 0; }
   };
 
+  // A second list can sample this slot after the guide producer has
+  // finished. Its consumer may still be recording when the producer retires.
+  struct Reader {
+    ReadPoint completion;
+    std::atomic_bool recording{false};
+
+    bool Retired() const noexcept {
+      if (recording.load(std::memory_order_acquire)) return false;
+      return completion.value == 0 || (completion.fence && completion.fence->GetCompletedValue() >= completion.value);
+    }
+
+    void Submitted(ID3D12Fence* fence, uint64_t value) noexcept {
+      completion = {.fence = fence, .value = value};
+      recording.store(false, std::memory_order_release);
+    }
+  };
+
   struct SourceVersion {
     uint64_t generation = 0, sequence = 0;
     uintptr_t color = 0, writer = 0;
@@ -601,6 +621,7 @@ struct GuideSubmission {
     Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocator;
     Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> commands;
     std::shared_ptr<Dx12Context> source;
+    std::shared_ptr<Reader> reader;
     std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, 3> inputs;
     Microsoft::WRL::ComPtr<ID3D12Fence> input_fence;
     Microsoft::WRL::ComPtr<ID3D12Fence> submitted_camera_fence;
@@ -657,6 +678,8 @@ struct GuideSubmission {
       return !depth_done || (!depth_unfenced && depth_done.fence->GetCompletedValue() >= depth_done.value);
     }
 
+    bool ReaderRetired() const noexcept { return !reader || reader->Retired(); }
+
     void ClearDepth() noexcept {
       depth_done.value = 0;
       depth_unfenced = false;
@@ -668,6 +691,134 @@ struct GuideSubmission {
   std::shared_ptr<Dx12Context> scene_motion_context;
   uint32_t next_guide_slot = 0, tail_slot = 0;
   uint64_t submitted = 0, signaled = 0;
+
+ private:
+  struct StagedNvof {
+    std::shared_ptr<Dx12Context> context;
+    Microsoft::WRL::ComPtr<ID3D12Resource> color;
+    Microsoft::WRL::ComPtr<ID3D12Fence> input_fence;
+    uint64_t input_value = 0;
+    FrameDx12 frame;
+    Shader shader;
+    NvofOptionDx12 nvof;
+    AmdAnalysisSettings amd;
+    std::optional<DepthPolicy> depth;
+    NvofOutcomeDx12 outcome;
+    NvofSettingsReceiptDx12 settings;
+  } staged_;
+  // The first guide tail after the snapshot covers its source read, even
+  // if a skipped Present cancelled the consumer before it could submit.
+  uint64_t video_source_tail_ = 0;
+
+ public:
+  bool Staged(ID3D12CommandQueue* owner, const IUnknown* color, uint64_t generation, uint64_t sequence,
+              const ID3D12Fence* input_fence = nullptr, uint64_t input_value = 0) const noexcept {
+    using renodx::utils::directx::SameNativeObject;
+    return staged_.context && staged_.frame.source_generation == generation && staged_.frame.source_sequence == sequence
+        && staged_.frame.slot == next_guide_slot && staged_.input_value == input_value
+        && staged_.input_fence.Get() == input_fence && SameNativeObject(queue.Get(), owner)
+        && SameNativeObject(staged_.color.Get(), const_cast<IUnknown*>(color));
+  }
+
+  void CancelStaged() noexcept {
+    if (!staged_.context) return;
+    if (!process_termination_started.load(std::memory_order_relaxed)) {
+      staged_.context->DiscardNvof(staged_.frame);
+    }
+    staged_ = {};
+  }
+
+  bool RetireVideoSourceForResize() noexcept {
+    if (!video_source_tail_) return true;
+    CancelStaged();
+    ReadPoint point{fence, video_source_tail_};
+    if (point.value > submitted) {
+      // No guide list followed the snapshot. Fence just this queue once,
+      // without inventing a guide submission or advancing its history.
+      point = {.value = 1};
+      if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&point.fence)))
+          || FAILED(queue->Signal(point.fence.Get(), point.value))) return false;
+    } else if (point.value > signaled && !SealTail()) {
+      return false;
+    }
+    if (point.fence->GetCompletedValue() < point.value) {
+      HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+      if (event == nullptr) return false;
+      const auto hr = point.fence->SetEventOnCompletion(point.value, event);
+      const auto wait = SUCCEEDED(hr) ? WaitForSingleObject(event, 5000) : WAIT_FAILED;
+      CloseHandle(event);
+      if (wait != WAIT_OBJECT_0) return false;
+    }
+    const auto completed = point.fence->GetCompletedValue();
+    if (completed == UINT64_MAX || completed < point.value) return false;
+    video_source_tail_ = 0;
+    return true;
+  }
+
+  // Only the already established producer may snapshot the source early.
+  // A cold or changed stream still has its ordinary pre-effects Submit turn.
+  bool TryStage(ID3D12CommandQueue* owner, FrameDx12 frame, Shader shader, Delivery* delivery,
+                ID3D12Fence* input_fence, uint64_t input_value, NvofOptionDx12 nvof,
+                AmdAnalysisSettings amd_settings, std::optional<DepthPolicy> depth_policy) {
+    if (staged_.context) {
+      if (Staged(owner, frame.color, frame.source_generation, frame.source_sequence, input_fence, input_value)) return true;
+      CancelStaged();
+    }
+    if (!nvof || !owner || queue.Get() != owner || !frame.color || !delivery || !delivery->context
+        || frame.native_motion || frame.native_depth || frame.media_body.sample || frame.reset
+        || !frame.source_sequence || !delivery->HasGuides(frame.source_generation, frame.source_sequence - 1)
+        || delivery->fence != fence || delivery->value != submitted || submitted != signaled) return false;
+    const auto& context = delivery->context;
+    if (!context->native || !context->module->stage_nvof_deferred || !context->module->discard_nvof
+        || context->device != device.Get() || context->native_only || context->splits_current_depth) return false;
+    const auto completed = fence->GetCompletedValue();
+    const auto& slot = slots[next_guide_slot];
+    if (completed == UINT64_MAX || (slot && (slot->fence_value > completed
+        || !slot->ReaderRetired() || !slot->DepthRetired()))) return false;
+    const auto desc = frame.color->GetDesc();
+    const auto active = AnalysisSourceExtent(context->width, context->height,
+        frame.visible_x, frame.visible_y, frame.visible_width, frame.visible_height);
+    if (context->width != desc.Width || context->height != desc.Height || context->format != desc.Format
+        || context->requested_analysis != AmdAnalysisExtent(context->width, context->height, amd_settings, active)) return false;
+    frame.slot = next_guide_slot;
+    frame.commands = nullptr;
+    const StageNvofDx12 request{.source = &frame, .queue = owner, .source_fence = input_fence, .source_value = input_value,
+                               .shader = nvof.shader, .quality = nvof.quality};
+    NvofSettingsReceiptDx12 settings;
+    const auto outcome = DispatchNvofStage(context->native, nullptr, nullptr, nullptr, request, nvof,
+        {context->width, context->height}, &settings, context->module->stage_nvof_deferred, NATIVE_DEVICE_IDENTITY);
+    if (outcome.result == Result::READY || outcome.result == Result::WARMING) video_source_tail_ = submitted + 1;
+    if (outcome.result != Result::READY) return false;
+    staged_ = {.context = context, .color = frame.color, .input_fence = input_fence, .input_value = input_value,
+               .frame = frame, .shader = shader, .nvof = nvof, .amd = amd_settings, .depth = depth_policy,
+               .outcome = outcome, .settings = settings};
+    return true;
+  }
+
+  bool SubmitStaged(Delivery* delivery) {
+    if (!staged_.context) return false;
+    struct Cleanup {
+      GuideSubmission* owner;
+      ~Cleanup() { owner->CancelStaged(); }
+    } cleanup{this};
+    if (!delivery || delivery->context != staged_.context || next_guide_slot != staged_.frame.slot
+        || delivery->fence != fence || delivery->value != submitted) return false;
+    return Submit(queue.Get(), staged_.frame, staged_.shader, delivery, staged_.input_fence.Get(), staged_.input_value,
+                  nullptr, staged_.nvof, nullptr, nullptr, staged_.amd, nullptr, nullptr, false, false,
+                  staged_.depth, false, false, false, nullptr, &staged_);
+  }
+
+  std::shared_ptr<Reader> ReserveReader(const Delivery& delivery) {
+    if (!delivery.context || !delivery.value || delivery.fence.Get() != fence.Get()) return {};
+    for (auto& slot : slots) {
+      if (!slot || slot->guide_value != delivery.value || slot->source != delivery.context) continue;
+      if (!slot->ReaderRetired()) return {};
+      if (!slot->reader) slot->reader = std::make_shared<Reader>();
+      slot->reader->recording.store(true, std::memory_order_release);
+      return slot->reader;
+    }
+    return {};
+  }
 
   GuideSubmission() = default;
   GuideSubmission(const GuideSubmission&) = delete;
@@ -692,7 +843,8 @@ struct GuideSubmission {
     // to keep an unfenced Execute and its producer alive.
     std::unique_ptr<Slot> pending;
     for (auto& slot : slots) {
-      if (slot != nullptr && (slot->fence_value > std::min(completed, signaled) || !slot->DepthRetired())) {
+      if (slot != nullptr && (slot->fence_value > std::min(completed, signaled)
+          || !slot->DepthRetired() || !slot->ReaderRetired())) {
         slot->retirement_device = device;
         slot->retirement_queue = queue;
         slot->retirement_fence = fence;
@@ -722,7 +874,8 @@ struct GuideSubmission {
         completed = slot->retirement_fence->GetCompletedValue();
       }
       slot->SealDepth();
-      if (!slot->retirement_needs_signal && completed >= slot->fence_value && slot->DepthRetired()) continue;
+      if (!slot->retirement_needs_signal && completed >= slot->fence_value && slot->DepthRetired()
+          && slot->ReaderRetired()) continue;
       slot->next_retired = std::move(pending);
       pending = std::move(slot);
     }
@@ -736,6 +889,7 @@ struct GuideSubmission {
   }
 
   void WaitForRetirement() {
+    CancelStaged();
     if (fence == nullptr) return;
     SealTail();
     // A reserved read point may still lack a real queue Signal.
@@ -750,6 +904,7 @@ struct GuideSubmission {
   }
 
   void ReleaseCompletedSourceColors(const Delivery& delivery) noexcept {
+    CancelStaged();
     const auto completed = (fence != nullptr ? fence->GetCompletedValue() : UINT64_MAX);
     const auto release_uploads = [](const std::shared_ptr<Dx12Context>& source) noexcept {
       if (source != nullptr && source->native != nullptr && source->module != nullptr
@@ -774,12 +929,14 @@ struct GuideSubmission {
   }
 
   void RetireCompleted(Delivery* delivery) {
+    CancelStaged();
     if (fence == nullptr) return;
     SealTail();
     const auto completed = fence->GetCompletedValue();
     for (auto& slot : slots) {
       if (slot != nullptr && (completed == UINT64_MAX
-          || (slot->fence_value <= std::min(completed, signaled) && slot->SealDepth() && slot->DepthRetired()))) {
+          || (slot->fence_value <= std::min(completed, signaled) && slot->SealDepth()
+              && slot->DepthRetired() && slot->ReaderRetired()))) {
         slot->source.reset();
         slot->scene_motion_source.reset();
         slot->submitted_camera_fence.Reset();
@@ -808,9 +965,14 @@ struct GuideSubmission {
               ReadPoint* read_point = nullptr, bool standalone_estimate = false, bool split_estimated_depth = false,
               std::optional<DepthPolicy> depth_policy = std::nullopt, bool snapshot_for_xefg = false,
               bool early_camera_completion = false, bool native_only = false,
-              const NativeStates* native_states = nullptr) {
+              const NativeStates* native_states = nullptr, const StagedNvof* staged = nullptr) {
     if (read_point != nullptr) *read_point = {};
     if (owner == nullptr || frame.color == nullptr || delivery == nullptr) return false;
+    if (staged_.context && !staged) {
+      if (frame.source_generation == staged_.frame.source_generation
+          && frame.source_sequence == staged_.frame.source_sequence) return false;
+      CancelStaged();
+    }
     if (native_only) {
       if (frame.native_motion == nullptr || frame.native_depth == nullptr || edit != nullptr
           || frame.media_body.sample != 0 || (media != nullptr && media->sample != 0)
@@ -826,7 +988,9 @@ struct GuideSubmission {
       RetireCompleted(delivery);
       const auto completed = fence->GetCompletedValue();
       if (completed != UINT64_MAX && (signaled != submitted || completed < submitted
-          || std::ranges::any_of(slots, [](const auto& slot) { return slot != nullptr && !slot->DepthRetired(); }))) {
+          || std::ranges::any_of(slots, [](const auto& slot) {
+               return slot != nullptr && (!slot->DepthRetired() || !slot->ReaderRetired());
+             }))) {
         return false;
       }
       slots = {};
@@ -839,6 +1003,7 @@ struct GuideSubmission {
       queue.Reset();
       device.Reset();
       submitted = signaled = 0;
+      video_source_tail_ = 0;
       next_guide_slot = tail_slot = 0;
       claimed_source = {};
     }
@@ -909,7 +1074,8 @@ struct GuideSubmission {
     }
     const auto index = next_guide_slot;
     auto& ring_slot = slots[index];
-    if (completed == UINT64_MAX || (ring_slot != nullptr && completed < ring_slot->fence_value)) return false;
+    if (completed == UINT64_MAX || (ring_slot != nullptr
+        && (completed < ring_slot->fence_value || !ring_slot->ReaderRetired()))) return false;
     if (ring_slot != nullptr && (!ring_slot->SealDepth() || !ring_slot->DepthRetired())) {
       if (prefer_split || ring_slot->source == nullptr || !ring_slot->source->splits_current_depth) return false;
       // The DIRECT lane can resume with a fresh slot while the former
@@ -921,10 +1087,7 @@ struct GuideSubmission {
     }
     if (ring_slot == nullptr) {
       auto created = std::make_unique<Slot>();
-      if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&created->allocator)))
-          || FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, created->allocator.Get(),
-                                              nullptr, IID_PPV_ARGS(&created->commands)))
-          || FAILED(created->commands->Close())) return false;
+      if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&created->allocator)))) return false;
       ring_slot = std::move(created);
     }
     auto& slot = *ring_slot;
@@ -946,7 +1109,12 @@ struct GuideSubmission {
         snapshot_available = false;
       }
     }
-    if (FAILED(slot.allocator->Reset()) || FAILED(slot.commands->Reset(slot.allocator.Get(), nullptr))) return false;
+    if (FAILED(slot.allocator->Reset())) return false;
+    const auto guide_open = slot.commands != nullptr
+        ? slot.commands->Reset(slot.allocator.Get(), nullptr)
+        : device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, slot.allocator.Get(), nullptr,
+                                    IID_PPV_ARGS(&slot.commands));
+    if (FAILED(guide_open)) return false;
     const auto desc = frame.color->GetDesc();
     const auto& current = delivery->context;
     const auto settings = (body_only ? AmdAnalysisSettings{} : amd_settings);
@@ -956,6 +1124,10 @@ struct GuideSubmission {
     if (current == nullptr || current->width != desc.Width || current->height != desc.Height
         || current->format != desc.Format || current->device != device.Get() || current->requested_analysis != analysis
         || current->splits_current_depth != prefer_split || current->native_only != native_only) {
+      if (staged) {
+        if (FAILED(slot.commands->Close())) slot.commands.Reset();
+        return false;
+      }
       delivery->context = std::make_shared<Dx12Context>(device.Get(), static_cast<uint32_t>(desc.Width),
                                                         desc.Height, desc.Format, shader, 0, 0, !body_only, !body_only, body_only, settings, active, native_only);
       delivery->context->splits_current_depth = prefer_split;
@@ -979,13 +1151,18 @@ struct GuideSubmission {
     frame.commands = slot.commands.Get();
     frame.slot = index;
     NvofSettingsReceiptDx12 nvof_settings;
-    const auto nvof_outcome = (nvof && !body_only ? producer->StageNvof(frame, queue.Get(), nvof, input_fence, input_value, &nvof_settings)
-                                                 : NvofOutcomeDx12{});
+    NvofOutcomeDx12 nvof_outcome;
+    if (staged) {
+      nvof_settings = staged->settings;
+      nvof_outcome = staged->outcome;
+    } else if (nvof && !body_only) {
+      nvof_outcome = producer->StageNvof(frame, queue.Get(), nvof, input_fence, input_value, &nvof_settings);
+    }
     const auto discard_pending = [&] {
       if (camera != nullptr && !body_only && producer->module->discard_camera != nullptr) {
         producer->module->discard_camera(producer->native, &frame);
       }
-      if (nvof && !body_only) {
+      if (nvof && !body_only && !staged) {
         // Staging can have submitted its own snapshot even when the main
         // list was rejected. Leave its owner to drain the actual GPU use.
         producer->DiscardNvof(frame);
@@ -1017,10 +1194,18 @@ struct GuideSubmission {
       }
       frame.commands->ResourceBarrier(count, transitions.data());
     }
-    const bool valid_record = (result == Result::READY || result == Result::WARMING);
+    // A late fallback would copy the application's post-effects colour.
+    // Only submit a recording that consumed the exact staged NVOF product.
+    const bool valid_record = staged
+        ? result == Result::READY && motion_source == MotionSourceDx12::NV_ESTIMATED
+            && output.motion_ready && output.source_generation == frame.source_generation
+            && output.source_sequence == frame.source_sequence
+        : (result == Result::READY || result == Result::WARMING);
     const auto prefix_close = prefix.commands != nullptr ? prefix.commands->Close() : S_OK;
-    if (FAILED(slot.commands->Close()) || FAILED(prefix_close) || !valid_record) {
+    const auto guide_close = slot.commands->Close();
+    if (FAILED(guide_close) || FAILED(prefix_close) || !valid_record) {
       discard_pending();
+      if (FAILED(guide_close)) slot.commands.Reset();
       return false;
     }
     bool ordered_by_nvof = (nvof_outcome.result == Result::READY || nvof_outcome.result == Result::WARMING);
@@ -1096,6 +1281,8 @@ struct GuideSubmission {
       device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&camera_fence));
     }
     queue->ExecuteCommandLists(1, lists);
+    // From Execute onward only the actual queue tail may release this read.
+    if (staged) staged_ = {};
     if (early_camera_completion && !body_only && camera != nullptr && commit_camera != nullptr
         && frame.native_motion != nullptr && frame.native_depth != nullptr && camera_fence != nullptr
         && SUCCEEDED(queue->Signal(camera_fence.Get(), value))) {
@@ -1370,6 +1557,8 @@ struct GuideSubmission {
   }
 
   void Swap(GuideSubmission& other) noexcept {
+    std::swap(staged_, other.staged_);
+    std::swap(video_source_tail_, other.video_source_tail_);
     std::swap(claimed_source, other.claimed_source);
     device.Swap(other.device);
     queue.Swap(other.queue);

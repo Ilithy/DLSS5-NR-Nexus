@@ -12,9 +12,11 @@
 ./tools/preview-ui.ps1 -Scenario quality                    # 单页的登记场景
 ./tools/preview-ui.ps1 -Scenario model-dropdown,preset-save # 精确场景
 ./tools/preview-ui.ps1 -Scenario dlss-sr-en,dlss-sr-zh     # 统一 DLSS 超分控件与驱动反馈
+./tools/preview-ui.ps1 -Scenario video-sr-en,video-sr-zh   # VSR 放大、同分辨率去模糊与 NR 顺序
 ./tools/preview-ui.ps1 -Documentation Check                 # 候选＋比较，不替换
 ./tools/preview-ui.ps1 -Documentation Update                # 校验后只替换有意义变化
 ./tools/preview-ui.ps1 -Documentation Update -DocumentationImage quality,quality-zh,dlss-sr,dlss-sr-zh
+./tools/preview-ui.ps1 -Documentation Update -DocumentationImage video-sr,video-sr-zh
 ./tools/preview-ui.ps1 -ArchiveName layout-milestone         # 显式保存重要快照
 ```
 
@@ -31,6 +33,8 @@
 Quick 使用 Cyber Neon／简体中文，包含实际页面的“展开全部／折叠全部”、模型选择、方案库任务、确认窗、辅助输入入口及代表性 Pass／诊断状态。Full 另作已注册主题、中英与长文本、多宽度／字号的正交覆盖；文档模式覆盖现有七个主题，原有完整菜单回归矩阵仍独立运行。
 
 画质页的 Quick 场景 `dlss-sr-en` 和 `dlss-sr-zh` 分别模拟 XeSS 和 FSR 转入 DLSS SR。夹具用生产控件把平衡档设为 66.67%，再开启 50% 的统一比例并切回逐档设置，检查实际输入、创建参数及驱动反馈。文档场景 `doc-dlss-sr` 和 `doc-dlss-sr-zh` 统一使用 XeSS 示例，按“处理与兼容性”标题至驱动覆盖行的实际边界裁出 `dlss-sr.webp` 和 `dlss-sr-zh.webp`。示例中游戏选 XeSS 平衡档，该档单独设为 66.67%，DLSS 按输入尺寸以画质档创建。请求预设 K，驱动报告覆盖为 M。回执为合成数据。
+
+VSR 的 Quick 场景 `video-sr-en` 演示从 1920×1080 放大到 3840×2160，`video-sr-zh` 演示在 1920×1080 下去模糊。两者都操作画质页的模式、画质、强度和 NR 次数控件，先检查未接入提示，再用合成回执展示 Present 阶段在 VSR 前后各执行一次 NR。文档场景 `doc-video-sr` 和 `doc-video-sr-zh` 统一使用放大示例，按“处理与兼容性”标题到“VSR 输出”完整数值行的边界裁出 `video-sr.webp` 和 `video-sr-zh.webp`。帧数提示统计已接收的基础帧，不能据此判断屏幕实际显示了多少帧。
 
 补帧页的 Quick 场景为 `frame-generation-en` 和 `frame-generation-zh`；被动 F11 场景为 `frame-generation-f11-en` 和 `frame-generation-f11-zh`。夹具通过生产控件修改保存选择、往返页面及改回，并用独立 HUD 回调验证无实显回执时不估填输出。运行状态是隔离的合成输入，不是游戏实显。
 
@@ -54,7 +58,7 @@ Quick 使用 Cyber Neon／简体中文，包含实际页面的“展开全部／
 
 ## 文档同步与质量判断
 
-`-Documentation Check` 和 `-Documentation Update` 均生成完整的双语候选，不能与 `-Scenario` 组合。仅在 Update 时可用 `-DocumentationImage` 指定要写回的文件名（省略扩展名），例如上方命令只更新画质页和统一 DLSS 超分的中英配图。
+`-Documentation Check` 和 `-Documentation Update` 均生成完整的双语候选，不能与 `-Scenario` 组合。仅在 Update 时可用 `-DocumentationImage` 指定要写回的文件名（省略扩展名），例如 `video-sr,video-sr-zh` 只更新 VSR 的中英配图。
 
 文档模式使用同一场景执行器，额外生成中英文文档场景。`regions.doc` 来自当前帧真实控件／子窗口几何，裁剪越界、空图、语言或元数据不匹配均失败；不再用历史固定像素坐标。旧 `NR_NEXUS_DOC_CAPTURES` 仍能生成 `doc-*.json`，并可用原 renderer 的 `--documentation --format webp` 导出。
 

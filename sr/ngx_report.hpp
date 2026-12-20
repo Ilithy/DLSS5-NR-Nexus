@@ -21,6 +21,7 @@ struct NgxLoadReport {
   static inline thread_local NgxLoadReport* active = nullptr;
   NgxLoadReport* outer;
   RuntimeIdentity runtime;
+  RuntimeIdentity video;
 
   explicit NgxLoadReport(bool observe = true) noexcept : outer(std::exchange(active, observe ? this : nullptr)) {}
   ~NgxLoadReport() { active = outer; }
@@ -30,10 +31,9 @@ struct NgxLoadReport {
 
 namespace internal {
 
-inline RuntimeIdentity ParseRuntimeLog(std::string_view line) noexcept {
+inline RuntimeIdentity ParseRuntimeLog(std::string_view line, std::string_view feature) noexcept {
   constexpr std::string_view ORIGIN = "[NGXSecureLoadFeature:";
   constexpr std::string_view APP = "] app ";
-  constexpr std::string_view FEATURE = " feature dlss snippet: ";
   constexpr std::string_view VERSION = " version: ";
   const auto start = line.find(ORIGIN);
   if (start == line.npos) return {};
@@ -47,8 +47,8 @@ inline RuntimeIdentity ParseRuntimeLog(std::string_view line) noexcept {
   if (source_line == 0 || source_line == record.npos || !record.substr(source_line).starts_with(APP)) return {};
   record.remove_prefix(source_line + APP.size());
   const auto app_id = record.find_first_not_of("0123456789abcdefABCDEF");
-  if (app_id == 0 || app_id == record.npos || !record.substr(app_id).starts_with(FEATURE)) return {};
-  record.remove_prefix(app_id + FEATURE.size());
+  if (app_id == 0 || app_id == record.npos || !record.substr(app_id).starts_with(feature)) return {};
+  record.remove_prefix(app_id + feature.size());
   const auto version = record.find(VERSION);
   if (version == 0 || version == record.npos || record.find(ORIGIN) != record.npos
       || record.find(" snippet: ") != record.npos) return {};
@@ -91,7 +91,8 @@ inline void NVSDK_CONV ReceiveNgxLog(const char* message, NVSDK_NGX_Logging_Leve
   auto* load = NgxLoadReport::active;
   if (load == nullptr || source != NVSDK_NGX_Feature_Reserved_Core || message == nullptr) return;
   const std::string_view line(message);
-  load->runtime = MergeRuntime(load->runtime, internal::ParseRuntimeLog(line));
+  load->runtime = MergeRuntime(load->runtime, internal::ParseRuntimeLog(line, " feature dlss snippet: "));
+  load->video = MergeRuntime(load->video, internal::ParseRuntimeLog(line, " feature vsr snippet: "));
   auto* report = internal::NgxCreateReport::current;
   if (report == nullptr || report != load || report->ambiguous) return;
 

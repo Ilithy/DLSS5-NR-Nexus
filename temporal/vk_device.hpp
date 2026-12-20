@@ -49,6 +49,8 @@ constexpr bool AllowsHostTimelineEntry(std::string_view name, bool extension_ena
   return true;
 }
 
+enum class PresentationQueues : uint8_t { NONE, ACQUIRE, PRESENT_AND_ACQUIRE };
+
 struct DeviceCreation {
   VkDeviceCreateInfo info{};
   std::vector<std::string> extensions;
@@ -140,9 +142,10 @@ struct DeviceCreation {
     return true;
   }
 
-  // The SDK's present thread must not share an engine-owned queue. Reserve
-  // native queues at device creation; public Vulkan cannot add them later.
-  void ReservePresentationQueues(std::span<const VkQueueFamilyProperties> families, bool reserve = true) {
+  // DXGI only signals Vulkan acquires. The native SDK also presents from
+  // its own thread, so it needs a second queue isolated from the game.
+  void ReservePresentationQueues(std::span<const VkQueueFamilyProperties> families,
+                                 PresentationQueues reserve = PresentationQueues::PRESENT_AND_ACQUIRE) {
     for (size_t index = 0; index < queues.size(); ++index) {
       auto& queue = queues[index];
       if (queue.queueFamilyIndex >= families.size() || queue.flags != 0) continue;
@@ -151,12 +154,16 @@ struct DeviceCreation {
               != (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)
           || queue.queueCount == 0) continue;
       game_family = queue.queueFamilyIndex;
-      if (!reserve) break;
-      if (family.queueCount < queue.queueCount + 2) continue;
-      present_index = queue.queueCount;
-      acquire_index = queue.queueCount + 1;
-      priorities[index].resize(queue.queueCount + 2, 1.f);
-      queue.queueCount += 2;
+      if (reserve == PresentationQueues::NONE) break;
+      const bool present = reserve == PresentationQueues::PRESENT_AND_ACQUIRE;
+      const uint32_t required = (present ? 2u : 1u);
+      if (family.queueCount < queue.queueCount + required) continue;
+      if (present) {
+        present_index = queue.queueCount;
+      }
+      queue.queueCount += required;
+      acquire_index = queue.queueCount - 1;
+      priorities[index].resize(queue.queueCount, 1.f);
       break;
     }
     for (size_t index = 0; index < queues.size(); ++index) queues[index].pQueuePriorities = priorities[index].data();

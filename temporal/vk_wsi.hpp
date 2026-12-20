@@ -10,6 +10,9 @@ struct DlaaLoaderContext {
 
 struct NativeWsiDevice {
   temporal::vulkan::DeviceDispatch dispatch;
+  PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR native_capabilities = nullptr;
+  bool wsi_covered = false;
+  std::mutex acquire_queue_mutex;
   std::unordered_map<std::string_view, PFN_vkVoidFunction> other;
   temporal::vulkan::BorrowedPrimaryQueues borrowed_primary;  // native_wsi_mutex
   DlaaLoaderContext sr_loader;
@@ -25,6 +28,19 @@ struct NativeWsiDevice {
 
   bool SrBlocked() const noexcept {
     return sr_retiring.load(std::memory_order_acquire) || sr_handoff.load(std::memory_order_acquire);
+  }
+
+  bool SupportsDxgi() const noexcept {
+    if (!dispatch.acquire || !dispatch.get_images || !dispatch.destroy_swapchain || !dispatch.present
+        || !dispatch.submit || !dispatch.acquire_queue || !dispatch.game_queue
+        || !(dispatch.game_queue_flags & VK_QUEUE_GRAPHICS_BIT)) return false;
+    // Operations such as waiting for a presentation ID require an ICD display queue.
+    for (const auto& ext : dispatch.enabled_extensions) {
+      if (ext == "VK_KHR_present_wait" || ext == "VK_KHR_present_wait2" || ext == "VK_GOOGLE_display_timing"
+          || ext == "VK_KHR_shared_presentable_image" || ext == "VK_EXT_swapchain_maintenance1"
+          || ext == "VK_KHR_swapchain_maintenance1" || ext == "VK_EXT_full_screen_exclusive") return false;
+    }
+    return true;
   }
 };
 
@@ -51,6 +67,36 @@ inline Function UnownedNativeEntry(const char* name, size_t slot) {
   return (found != native_wsi_hooks.end() ? reinterpret_cast<Function>((*found)->original) : nullptr);
 }
 
+inline size_t native_wsi_leases = 0;  // native_wsi_mutex
+inline void RemoveIdleNativeWsiHooksLocked() {
+  if (native_wsi_leases || !native_wsi_devices.empty()) return;
+  // ReShade unloads its add-ons before calling the last native DestroyDevice.
+  // Don't leave a cached driver entry jumping to an unloaded NR-only addon.
+  for (auto it = native_wsi_hooks.rbegin(); it != native_wsi_hooks.rend(); ++it) {
+    auto& entry = **it;
+    const detour_guard::Hook hook{entry.name.c_str(), &entry.original, entry.callback, &entry.record};
+    NoteDetourRemoval(detour_guard::Detach(hook));
+  }
+  native_wsi_hooks.clear();
+}
+
+// Queries and native device creation/destruction can outlive the last owner
+// and can nest. Keep their trampolines alive without holding
+// the dispatch lock across the driver or blocking teardown on a driver call.
+struct NativeWsiLease {
+  NativeWsiLease() {
+    std::unique_lock lock(native_wsi_mutex);
+    ++native_wsi_leases;
+  }
+  NativeWsiLease(const NativeWsiLease&) = delete;
+  NativeWsiLease& operator=(const NativeWsiLease&) = delete;
+  ~NativeWsiLease() {
+    std::unique_lock lock(native_wsi_mutex);
+    --native_wsi_leases;
+    RemoveIdleNativeWsiHooksLocked();
+  }
+};
+
 struct PendingDeviceCreation {
   VkPhysicalDevice physical = VK_NULL_HANDLE;
   std::span<const std::string> required;
@@ -58,7 +104,7 @@ struct PendingDeviceCreation {
   std::span<const VkQueueFamilyProperties> families;
   std::span<const std::string> dlaa_extensions;
   temporal::vulkan::DlaaDeviceAvailability dlaa = temporal::vulkan::DlaaDeviceAvailability::NOT_REQUESTED;
-  bool reserve = false;
+  temporal::vulkan::PresentationQueues reserve = temporal::vulkan::PresentationQueues::NONE;
   bool timeline_available = false;
   bool maintenance5_enabled = false;
   std::unique_ptr<temporal::vulkan::DeviceCreation> native;
@@ -69,6 +115,7 @@ inline thread_local PendingDeviceCreation* pending_device_creation = nullptr;
 template <size_t Slot>
 inline VkResult VKAPI_CALL HookedNextCreateDevice(VkPhysicalDevice physical, const VkDeviceCreateInfo* info,
     const VkAllocationCallbacks* allocator, VkDevice* output) {
+  NativeWsiLease lease;
   const auto create = UnownedNativeEntry<PFN_vkCreateDevice>("vkCreateDevice", Slot);
   if (create == nullptr) return VK_ERROR_INITIALIZATION_FAILED;
   auto* pending = pending_device_creation;
@@ -84,14 +131,15 @@ inline VkResult VKAPI_CALL HookedNextCreateDevice(VkPhysicalDevice physical, con
     // requested version isn't always known. With maintenance5, the public
     // loader later proves core command availability for this device.
     pending->maintenance5_enabled = creation.UsesMaintenance5();
-    const bool reserve = pending->reserve && (can_enable_timeline || pending->maintenance5_enabled)
+    using Queues = temporal::vulkan::PresentationQueues;
+    const bool reserve = pending->reserve != Queues::NONE && (can_enable_timeline || pending->maintenance5_enabled)
         && creation.UsePresentationTimeline(pending->timeline_available);
     std::vector<std::string> required(pending->required.begin(), pending->required.end());
     if (reserve && can_enable_timeline) {
       required.emplace_back(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
     }
     creation.AddExtensions(required, pending->available);
-    creation.ReservePresentationQueues(pending->families, reserve);
+    creation.ReservePresentationQueues(pending->families, reserve ? pending->reserve : Queues::NONE);
     using Dlaa = temporal::vulkan::DlaaDeviceAvailability;
     if (pending->dlaa == Dlaa::READY) {
       // These are independent Feature1 requirements, not part of Feature18's
@@ -370,15 +418,7 @@ inline void ReleaseNativeWsiDevice(VkDevice device, const std::shared_ptr<Native
   std::erase_if(native_wsi_queues, [&](const auto& entry) { return entry.second == owner; });
   native_wsi_devices.erase(device);
   ForgetNativeDepthDevice(device);
-  if (!native_wsi_devices.empty()) return;
-  // ReShade unloads its add-ons before calling the last native DestroyDevice.
-  // Don't leave a cached driver entry jumping to an unloaded NR-only addon.
-  for (auto it = native_wsi_hooks.rbegin(); it != native_wsi_hooks.rend(); ++it) {
-    auto& entry = **it;
-    const detour_guard::Hook hook{entry.name.c_str(), &entry.original, entry.callback, &entry.record};
-    NoteDetourRemoval(detour_guard::Detach(hook));
-  }
-  native_wsi_hooks.clear();
+  RemoveIdleNativeWsiHooksLocked();
 }
 
 inline PFN_vkVoidFunction VKAPI_CALL NativeDeviceProc(VkDevice device, const char* name) {
@@ -421,6 +461,8 @@ inline PFN_vkVoidFunction VKAPI_CALL NativeDeviceProc(VkDevice device, const cha
   return dispatch.device_proc(device, name);
 }
 
+#include "vk_video_extent.hpp"
+
 template <size_t Slot>
 inline VkResult VKAPI_CALL HookedNativeCreateSwapchain(VkDevice device, const VkSwapchainCreateInfoKHR* info,
     const VkAllocationCallbacks* allocator, VkSwapchainKHR* output) {
@@ -438,6 +480,13 @@ inline VkResult VKAPI_CALL HookedNativeCreateSwapchain(VkDevice device, const Vk
   if (InvokeTemporalVulkanService([&](const auto& services) {
         return services.create != nullptr && services.create(services.context, &input, info, allocator, output, &result);
       })) return result;
+  // Never forward a size offered by the video frontend to the physical Win32 surface.
+  if (info && VideoExtentFor(input, *info, owner) != VideoExtentOffer::NONE) {
+    VkSurfaceCapabilitiesKHR caps{};
+    const auto queried = NativeSurfaceCapabilities(input, owner, info->surface, &caps);
+    if (queried != VK_SUCCESS) return queried;
+    if (NeedsVideoExtent(caps, info->imageExtent)) return VK_ERROR_INITIALIZATION_FAILED;
+  }
   return owner->dispatch.create_swapchain(device, info, allocator, output);
 }
 
@@ -624,6 +673,8 @@ inline void VKAPI_CALL HookedNativeGetQueue2(VkDevice device, const VkDeviceQueu
 
 template <size_t Slot>
 inline void VKAPI_CALL HookedNativeDestroyDevice(VkDevice device, const VkAllocationCallbacks* allocator) {
+  // ReShade can already have retired the owner before forwarding this call.
+  NativeWsiLease lease;
   const auto owner = NativeWsiDeviceFor(device);
   if (owner == nullptr) {
     if (const auto original = UnownedNativeEntry<PFN_vkDestroyDevice>("vkDestroyDevice", Slot)) {
@@ -649,6 +700,14 @@ inline void* NativeWsiCallback(const char* name, size_t slot, std::index_sequenc
   if (slot >= MAX_NATIVE_WSI_IMPLEMENTATIONS) return nullptr;
   if (std::strcmp(name, "vkCreateDevice") == 0) {
     const void* entries[]{reinterpret_cast<const void*>(&HookedNextCreateDevice<Slots>)...};
+    return const_cast<void*>(entries[slot]);
+  }
+  if (std::strcmp(name, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR") == 0) {
+    const void* entries[]{reinterpret_cast<const void*>(&HookedSurfaceCapabilities<Slots>)...};
+    return const_cast<void*>(entries[slot]);
+  }
+  if (std::strcmp(name, "vkGetPhysicalDeviceSurfaceCapabilities2KHR") == 0) {
+    const void* entries[]{reinterpret_cast<const void*>(&HookedSurfaceCapabilities2<Slots>)...};
     return const_cast<void*>(entries[slot]);
   }
   if (std::strcmp(name, "vkCreateSwapchainKHR") == 0) {

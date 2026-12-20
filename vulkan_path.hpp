@@ -53,6 +53,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <latch>
+#include <numeric>
 #include <thread>
 #include <nvsdk_ngx_vk.h>
 
@@ -478,6 +479,41 @@ inline PFN_vkVoidFunction VKAPI_CALL HookedLayerGipa(VkInstance instance, const 
   }
   return real_layer_gipa(instance, name);
 }
+
+inline bool VulkanFgRequested() noexcept {
+  const auto engine = independent_fg_startup_engine.load(std::memory_order_acquire);
+  if (engine == kNvidiaVfgEngine) return false;
+  return engine == kDlssMfgEngine
+      ? fg::input::route.Selected() == fg::input::Source::NEXUS && IndependentFgEnabledForEngine(engine)
+      : EstimatedIndependentFgEnabled();
+}
+
+inline bool VulkanFgGuidesRequested() noexcept {
+  return VulkanFgRequested() && !UsesVfgGenerator(independent_fg_startup_engine.load(std::memory_order_acquire));
+}
+
+struct VulkanOutput {
+  bool dxgi = false;
+  bool fg = false;
+  bool video = false;
+
+  temporal::vulkan::PresentationQueues Queues() const noexcept {
+    using Queues = temporal::vulkan::PresentationQueues;
+    if (dxgi) return Queues::ACQUIRE;
+    return (fg ? Queues::PRESENT_AND_ACQUIRE : Queues::NONE);
+  }
+};
+
+inline VulkanOutput RequestedVulkanOutput() noexcept {
+  const bool fg = VulkanFgRequested();
+  const bool video = sr::video::Requested();
+  // The native FidelityFX presenter owns its own WSI images. Only the DXGI
+  // bridge can hand the final application color to the video frontend.
+  const bool dxgi = (fg ? independent_fg_startup_engine.load(std::memory_order_acquire) == kDlssMfgEngine
+                        : video);
+  return {.dxgi = dxgi, .fg = fg, .video = dxgi && video};
+}
+
 #include "temporal/vk_wsi.hpp"
 
 struct DlaaApplicationCreation {
@@ -554,6 +590,7 @@ inline void VKAPI_CALL HookedDlaaLoaderDestroyInstance(VkInstance instance, cons
   if (instance != VK_NULL_HANDLE) {
     std::lock_guard lock(context_mutex);
     std::erase_if(dlaa_loader_instances, [instance](const auto& entry) { return entry.second == instance; });
+    surface_windows.erase(instance);
   }
   real_loader_destroy_instance(instance, allocator);
 }
@@ -664,18 +701,6 @@ inline void* InstallNativeWsiEntry(const char* name, void* entry, bool* observed
   return entry;
 }
 
-inline bool VulkanFgRequested() noexcept {
-  const auto engine = independent_fg_startup_engine.load(std::memory_order_acquire);
-  if (engine == kNvidiaVfgEngine) return false;
-  return engine == kDlssMfgEngine
-      ? fg::input::route.Selected() == fg::input::Source::NEXUS && IndependentFgEnabledForEngine(engine)
-      : EstimatedIndependentFgEnabled();
-}
-
-inline bool VulkanFgGuidesRequested() noexcept {
-  return VulkanFgRequested() && !UsesVfgGenerator(independent_fg_startup_engine.load(std::memory_order_acquire));
-}
-
 inline int32_t VKAPI_CALL HookedLayerCreateDevice(
     VkPhysicalDevice physical, const void* info, const void* allocator, VkDevice* out) {
   VkInstance instance = nullptr;
@@ -692,7 +717,7 @@ inline int32_t VKAPI_CALL HookedLayerCreateDevice(
   const auto instance_proc = (link != nullptr ? link->pfnNextGetInstanceProcAddr : nullptr);
   const auto device_proc = (link != nullptr ? link->pfnNextGetDeviceProcAddr : nullptr);
   const auto set_loader_data = temporal::vulkan::DeviceLoaderDataCallback(original);
-  const bool reserve = VulkanFgRequested();
+  const auto reserve = RequestedVulkanOutput().Queues();
   bool timeline_available = false;
   std::vector<std::string> required{"VK_KHR_external_memory_win32", "VK_KHR_external_semaphore_win32"};
   std::vector<VkExtensionProperties> available;
@@ -747,7 +772,7 @@ inline int32_t VKAPI_CALL HookedLayerCreateDevice(
         for (uint32_t index = 0; index < extension_count; ++index) required.emplace_back(extensions[index].extensionName);
       }
     }
-    if (reserve && std::ranges::any_of(available, [](const auto& property) {
+    if (reserve != temporal::vulkan::PresentationQueues::NONE && std::ranges::any_of(available, [](const auto& property) {
           return std::strcmp(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME, property.extensionName) == 0;
         })) {
       const auto features = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(
@@ -774,6 +799,7 @@ inline int32_t VKAPI_CALL HookedLayerCreateDevice(
   // ReShade must still wrap and select its original application queues. Add
   // the SDK's private queues only at the real downstream CreateDevice call,
   // after ReShade has prepared its own effective device parameters.
+  NativeWsiLease registration;
   const auto next_create = (instance_proc != nullptr && instance != VK_NULL_HANDLE
       ? reinterpret_cast<void*>(instance_proc(instance, "vkCreateDevice")) : nullptr);
   if (next_create != nullptr && next_create != context_records[1].target) {
@@ -791,7 +817,7 @@ inline int32_t VKAPI_CALL HookedLayerCreateDevice(
   if (device_proc == nullptr) return result;
   temporal::vulkan::DeviceCreation unadjusted(original);
   if (pending.native == nullptr) {
-    unadjusted.ReservePresentationQueues(families, false);
+    unadjusted.ReservePresentationQueues(families, temporal::vulkan::PresentationQueues::NONE);
   }
   const auto& creation = (pending.native != nullptr ? *pending.native : unadjusted);
   auto owner = std::make_shared<NativeWsiDevice>();
@@ -817,24 +843,54 @@ inline int32_t VKAPI_CALL HookedLayerCreateDevice(
     owner->sr_observed_since_creation = fully_observed_sr_init_core.load(std::memory_order_acquire);
     owner->sr_worker_available = fg::PinRuntimeCallback();
   }
-  const auto hook = [&](const char* name) {
-    return InstallNativeWsiEntry(name, reinterpret_cast<void*>(device_proc(*out, name)));
+  bool wsi_covered = true;
+  const auto hook = [&](const char* name, bool for_video = false) {
+    bool observed = false;
+    const auto entry = InstallNativeWsiEntry(name, reinterpret_cast<void*>(device_proc(*out, name)), &observed);
+    if (for_video && entry && !observed) {
+      wsi_covered = false;
+    }
+    return entry;
   };
   auto& dispatch = owner->dispatch;
-  dispatch.create_swapchain = reinterpret_cast<PFN_vkCreateSwapchainKHR>(hook("vkCreateSwapchainKHR"));
-  dispatch.destroy_swapchain = reinterpret_cast<PFN_vkDestroySwapchainKHR>(hook("vkDestroySwapchainKHR"));
-  dispatch.get_images = reinterpret_cast<PFN_vkGetSwapchainImagesKHR>(hook("vkGetSwapchainImagesKHR"));
-  dispatch.acquire = reinterpret_cast<PFN_vkAcquireNextImageKHR>(hook("vkAcquireNextImageKHR"));
-  dispatch.acquire2 = reinterpret_cast<PFN_vkAcquireNextImage2KHR>(hook("vkAcquireNextImage2KHR"));
+  dispatch.create_swapchain = reinterpret_cast<PFN_vkCreateSwapchainKHR>(hook("vkCreateSwapchainKHR", true));
+  dispatch.destroy_swapchain = reinterpret_cast<PFN_vkDestroySwapchainKHR>(hook("vkDestroySwapchainKHR", true));
+  dispatch.get_images = reinterpret_cast<PFN_vkGetSwapchainImagesKHR>(hook("vkGetSwapchainImagesKHR", true));
+  dispatch.acquire = reinterpret_cast<PFN_vkAcquireNextImageKHR>(hook("vkAcquireNextImageKHR", true));
+  dispatch.acquire2 = reinterpret_cast<PFN_vkAcquireNextImage2KHR>(hook("vkAcquireNextImage2KHR", true));
   dispatch.submit = reinterpret_cast<PFN_vkQueueSubmit>(hook("vkQueueSubmit"));
   for (const char* name : {"vkQueueSubmit2", "vkQueueSubmit2KHR"}) {
     owner->other.emplace(name, reinterpret_cast<PFN_vkVoidFunction>(hook(name)));
   }
-  dispatch.present = reinterpret_cast<PFN_vkQueuePresentKHR>(hook("vkQueuePresentKHR"));
+  dispatch.present = reinterpret_cast<PFN_vkQueuePresentKHR>(hook("vkQueuePresentKHR", true));
   dispatch.set_hdr = reinterpret_cast<PFN_vkSetHdrMetadataEXT>(hook("vkSetHdrMetadataEXT"));
   dispatch.get_queue = reinterpret_cast<PFN_vkGetDeviceQueue>(hook("vkGetDeviceQueue"));
   dispatch.get_queue2 = reinterpret_cast<PFN_vkGetDeviceQueue2>(hook("vkGetDeviceQueue2"));
   dispatch.destroy_device = reinterpret_cast<PFN_vkDestroyDevice>(hook("vkDestroyDevice"));
+  owner->wsi_covered = wsi_covered && dispatch.create_swapchain && dispatch.destroy_swapchain
+      && dispatch.get_images && dispatch.acquire && dispatch.present;
+  if (owner->wsi_covered && instance_proc && RequestedVulkanOutput().video
+      && sr::video::RequestedVulkanInputPercent() < 100u) {
+    VkPhysicalDeviceProperties properties{};
+    const auto query = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(
+        instance_proc(instance, "vkGetPhysicalDeviceProperties"));
+    if (query) query(physical, &properties);
+    if (properties.vendorID == 0x10DE && fg::PinRuntimeCallback()) {
+      // ReShade forwards these two instance commands. Use the existing body
+      // slots so pointers cached at instance creation keep their lifetime.
+      bool observed = false;
+      const auto capabilities = reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR>(
+          InstallNativeWsiEntry("vkGetPhysicalDeviceSurfaceCapabilitiesKHR",
+              reinterpret_cast<void*>(instance_proc(instance, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR")), &observed));
+      if (observed) {
+        const auto query2 = instance_proc(instance, "vkGetPhysicalDeviceSurfaceCapabilities2KHR");
+        if (query2) {
+          InstallNativeWsiEntry("vkGetPhysicalDeviceSurfaceCapabilities2KHR", reinterpret_cast<void*>(query2), &observed);
+        }
+        if (observed) owner->native_capabilities = capabilities;
+      }
+    }
+  }
   if (pending.native_device == *out) {
     GuardHook([&] {
       for (auto* node = static_cast<const VkBaseInStructure*>(creation.info.pNext); node != nullptr; node = node->pNext) {
@@ -854,7 +910,7 @@ inline int32_t VKAPI_CALL HookedLayerCreateDevice(
       }
     });
   }
-  if (creation.present_index != UINT32_MAX) {
+  if (creation.acquire_index != UINT32_MAX) {
     for (const char* name : {
       "vkCreateRenderPass",
       "vkCreateRenderPass2",
@@ -932,13 +988,6 @@ inline int32_t VKAPI_CALL HookedLayerCreateDevice(
       + (pending.native != nullptr ? "; downstream device preparation applied" : "; original device parameters retained"));
   return result;
 }
-// Vulkan does not expose an HWND query on an existing surface. Keep
-// the originating instance and surface together; focus is not an identity.
-struct SurfaceWindow {
-  VkInstance instance = VK_NULL_HANDLE;
-  HWND window = nullptr;
-};
-inline std::unordered_map<VkSurfaceKHR, SurfaceWindow> surface_windows;
 inline PFN_vkCreateWin32SurfaceKHR real_create_surface = nullptr;
 inline PFN_vkDestroySurfaceKHR real_destroy_surface = nullptr;
 inline detour_guard::Record surface_records[2];
@@ -949,7 +998,7 @@ inline VkResult VKAPI_CALL CreateSurface(VkInstance instance, const VkWin32Surfa
   if (result == VK_SUCCESS && info != nullptr && surface != nullptr) {
     GuardHook([&] {
       std::lock_guard lock(context_mutex);
-      surface_windows[*surface] = {instance, info->hwnd};
+      surface_windows[instance][*surface] = {.window = info->hwnd};
     });
   }
   return result;
@@ -958,16 +1007,19 @@ inline VkResult VKAPI_CALL CreateSurface(VkInstance instance, const VkWin32Surfa
 inline void VKAPI_CALL DestroySurface(VkInstance instance, VkSurfaceKHR surface, const VkAllocationCallbacks* allocator) {
   {
     std::lock_guard lock(context_mutex);
-    const auto found = surface_windows.find(surface);
-    if (found != surface_windows.end() && found->second.instance == instance) surface_windows.erase(found);
+    const auto found = surface_windows.find(instance);
+    if (found != surface_windows.end()) {
+      found->second.erase(surface);
+      if (found->second.empty()) surface_windows.erase(found);
+    }
   }
   real_destroy_surface(instance, surface, allocator);
 }
 
 inline HWND SurfaceHwnd(VkInstance instance, VkSurfaceKHR surface) {
   std::lock_guard lock(context_mutex);
-  const auto found = surface_windows.find(surface);
-  return found != surface_windows.end() && found->second.instance == instance ? found->second.window : nullptr;
+  const auto* found = FindSurfaceLocked(instance, surface);
+  return found ? found->window : nullptr;
 }
 
 inline const detour_guard::Hook kSurfaceHooks[] = {
@@ -1010,7 +1062,7 @@ inline void InstallContextHooks(HMODULE host = nullptr) {
     active_vulkan_host = layer;
   }
   context_hooks_installed = true;
-  if (independent_fg_startup_engine.load(std::memory_order_acquire) == kDlssMfgEngine && VulkanFgRequested()) {
+  if (RequestedVulkanOutput().dxgi) {
     for (const auto& hook : kSurfaceHooks) *hook.real = reinterpret_cast<void*>(real_layer_gipa(nullptr, hook.name));
     if (real_create_surface && real_destroy_surface
         && detour_guard::AttachAll(kSurfaceHooks, &failed) != std::size(kSurfaceHooks)) {
@@ -5176,7 +5228,7 @@ inline NVSDK_NGX_Result EvaluateBody(
         std::shared_lock lock(present_windows.mutex);
         present_owns_nr = std::ranges::any_of(present_windows.windows, [&](const auto& entry) {
           const auto& [identity, window] = entry;
-          return window->device.device == evaluating_device && window->nr_capable;
+          return window->device.device == evaluating_device && window->CanPresentNr();
         });
       }
       // The present route owns the one write. We must not feed its estimator

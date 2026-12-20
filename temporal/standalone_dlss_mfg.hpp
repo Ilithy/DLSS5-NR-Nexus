@@ -30,8 +30,8 @@ class Window {
  public:
   Window(std::shared_ptr<sl_output::Session> session, guides::ResolveInputs resolve, uint32_t interpolations,
          uint32_t (*read_rate)() noexcept,
-         std::shared_ptr<sl_output::Session::OutputEvidence> evidence = {})
-      : session_(std::move(session)), resolve_(resolve), startup_multiplier_(interpolations + 1),
+         std::shared_ptr<sl_output::Session::OutputEvidence> evidence = {}, void* resolve_context = nullptr)
+      : session_(std::move(session)), resolve_(resolve), resolve_context_(resolve_context), startup_multiplier_(interpolations + 1),
         read_rate_(read_rate), output_evidence_(std::move(evidence)) {}
 
   Window(const Window&) = delete;
@@ -103,7 +103,7 @@ class Window {
     resolved.motion.texture = source->motion;
     resolved.depth.texture = source->depth;
     resolved.ui.texture = source->ui;
-    resolve_(source, chain_.Get(), &resolved, nullptr);
+    resolve_(source, chain_.Get(), &resolved, resolve_context_);
     if (!resolved.camera.available || !resolved.complete_base_known) return receipt->result;
     if (source->ui && !resolved.hudless.texture && source->final_color != source->complete_base) {
       resolved.hudless = {.texture = source->final_color, .state = source->color_state};
@@ -286,6 +286,7 @@ class Window {
 
   std::shared_ptr<sl_output::Session> session_;
   guides::ResolveInputs resolve_;
+  void* resolve_context_;
   uint32_t startup_multiplier_;
   uint32_t (*read_rate_)() noexcept;
   std::shared_ptr<sl_output::Session::OutputEvidence> output_evidence_;

@@ -112,6 +112,19 @@ try {
     }
     & $taskCmake @taskBuildArguments
     if ($LASTEXITCODE -ne 0) { throw "dlss5 build failed: $LASTEXITCODE" }
+    if (-not $ForTest) {
+        # The optional VFX wheel may be prepared after an otherwise up-to-date build.
+        $taskVfxLock = Get-Content -LiteralPath (Join-Path $taskRoot 'host/nvidia-vfg-lock.json') -Raw | ConvertFrom-Json
+        $taskVsr = $taskVfxLock.videoSuperResolution
+        $taskVsrSource = Join-Path $taskRoot ".local/temporal/nvidia-vfx-python-$($taskVfxLock.wheel.version)/nvvfx/libs/$($taskVsr.dll)"
+        if (Test-Path -LiteralPath $taskVsrSource -PathType Leaf) {
+            if ((Get-FileHash -LiteralPath $taskVsrSource -Algorithm SHA256).Hash -ine $taskVsr.sha256) {
+                throw 'NVIDIA VSR runtime SHA-256 does not match host/nvidia-vfg-lock.json.'
+            }
+            & $taskCmake -E copy_if_different $taskVsrSource (Join-Path $taskBuild "$Configuration/NR-Nexus/$($taskVsr.dll)")
+            if ($LASTEXITCODE -ne 0) { throw "NVIDIA VSR deployment failed: $LASTEXITCODE" }
+        }
+    }
 } finally {
     $env:TEMP = $taskOldTemp[0]
     $env:TMP = $taskOldTemp[1]

@@ -114,6 +114,20 @@ AMD 和 Intel 用例可分别运行。`sr-provider-vk` 的 `$ffxVkDir` 需包含
 
 三项均通过公开 SDK 初始化设备并借用该会话，使用合成输入和真实 GPU。`VK_SR SDK capability SR` 和 `evidence` 记录会话提供的 SR 版本证据，`NR metadata` 单列 NR 文件版本。提交并等待 Fence 后比较 SR 与下游读回的 RGB。两项厂商用例和 `sr-runtime-vk` 中的 FFX 路径还检查 NR 接收原始运动与深度图像、成功执行并写回同一输出。单独的 `PASS MOCK` 验证会话交接与清理。游戏的 Vulkan 设备发现、后处理和送显需另行验证。
 
+## NVIDIA VSR（D3D12）
+
+~~~powershell
+./tools/run-tests.ps1 -Suite fg-native -NativeCase video-sr -SoftwareOnly -DevControlMode Off -UiPreview None
+./tools/run-tests.ps1 -Suite fg-native -NativeCase video-runtime-dx12 -DevControlMode Off -UiPreview None `
+    -NativeNgxSdkLibraryDirectory $ngxLib -NativeNgxVideoRuntimePath $vsrDll
+~~~
+
+两条命令均可改用 `-DevControlMode On`。第一条用 WARP 和替身验证颜色处理与交付，回执为 `PASS NVIDIA VSR color and delivery evidence=WARP+MOCK`。
+
+第二条需要支持 VSR 的 NVIDIA GPU。`$ngxLib` 目录须包含 `nvsdk_ngx_s.lib`，`$vsrDll` 指向项目内与测试输出同卷、带 NVIDIA 有效签名的 `nvngx_vsr.dll`。用例使用生产 NGX 会话，无需额外提供 ProjectID 文件、NR 或 DLSS DLL。脚本登记只读硬链接，结束后移除，记录来源及 SHA-256 到 `fg-native/video-runtime-input.json`。请勿使用游戏安装目录。
+
+在 `fg-native/video-runtime-dx12.stdout.log` 检查 `PASS case=video-runtime-dx12 evidence=NATIVE_NGX+NATIVE_GPU`。用例核对加载的 VSR 映像版本、生产 Feature 启动、Fence 完成、输入保持和会话释放。使用同一张 1920×1080 RGBA8 合成图，先放大至 3840×2160，再切换到原尺寸增强。`changed_pixels` 记录放大档 2 相对双三次插值、档 3、同档 25% 强度的 RGB 差异像素数，以及增强档 13 相对原图的差异像素数。`gpu_ms` 是单次录制区间的 GPU 时间，游戏画质和端到端延迟需另测。
+
 ## 本地发布预检
 
 ~~~powershell

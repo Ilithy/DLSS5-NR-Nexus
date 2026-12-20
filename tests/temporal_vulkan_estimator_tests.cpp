@@ -192,8 +192,19 @@ int wmain(int argc, wchar_t** argv) {
           }
           held_gate.reset(retire_gate.Get());
         }
-        const auto result = estimator.Record(source, targets, pending, true, compare_native ? &fields : nullptr,
-            nullptr, &dlaa_target, {}, dual_motion ? +acquire_test_motion : nullptr);
+        const bool direct_only = argc == 3 && frame == 1;
+        const auto result = estimator.Record(source, direct_only ? vk::Guides{} : targets, pending, !direct_only,
+            compare_native ? &fields : nullptr, nullptr, &dlaa_target, {}, dual_motion ? +acquire_test_motion : nullptr);
+        if (direct_only) {
+          if (!result.source_submitted || !result.completion_value || result.guides_submitted
+              || estimator.motion_buffer || estimator.depth_buffer) {
+            throw std::runtime_error("DXGI-only estimate must not allocate or submit Vulkan guide transfers");
+          }
+          const auto& slot = estimator.slots[frame % backend::RING_SIZE];
+          Require(context.DeviceProc<PFN_vkWaitForFences>("vkWaitForFences")(context.device, 1, &slot.source_complete,
+              VK_TRUE, 10'000'000'000ull), "DXGI-only source export");
+          continue;
+        }
         if (dual_motion && result.dlaa.guides.motion == estimated->image) {
           const auto& same_frame = result.dlaa.guides;
           if (!result.native_motion || result.motion_source != backend::MotionSourceDx12::NATIVE
@@ -208,9 +219,15 @@ int wmain(int argc, wchar_t** argv) {
           throw std::runtime_error("final current dual-motion receipt missing");
         }
         if (compare_native && frame > 12 && frame <= 24) {
+          if (result.native_depth && (result.depth.source != vk::DepthSource::NATIVE || result.depth.RelativePolicy())) {
+            throw std::runtime_error("normalized Vulkan native depth must bypass relative device-depth conversion");
+          }
           estimated_motion_native_depth |= result.guides.motion_ready && !result.native_motion && result.native_depth;
         }
         if (compare_native && frame > 24) {
+          if (result.guides.depth_ready && result.depth.RelativePolicy() != backend::DepthPolicy::INTERMITTENT) {
+            throw std::runtime_error("Vulkan estimated depth lost its producing intermittent policy");
+          }
           native_motion_estimated_depth |= result.native_motion && result.guides.depth_ready && !result.native_depth;
         }
         if (!result.source_submitted || !result.guides_submitted) throw std::runtime_error("Vulkan estimator did not submit actual guide copy");
@@ -235,6 +252,9 @@ int wmain(int argc, wchar_t** argv) {
           held_gate.reset();
         }
         Require(context.DeviceProc<PFN_vkWaitForFences>("vkWaitForFences")(context.device, 1, &slot.guides_complete, VK_TRUE, 10'000'000'000ull), "guide completion");
+        if (argc == 3 && frame == 2) {
+          std::puts("PASS DXGI-only estimate followed by on-demand Vulkan guide import");
+        }
         if (retirement_frame && retire_primary && !estimator.TransfersComplete()) {
           throw std::runtime_error("completed primary transfers must permit DLAA-only retirement");
         }

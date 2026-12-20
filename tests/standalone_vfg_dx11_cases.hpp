@@ -73,8 +73,11 @@ struct CleanPackGate {
   }
 };
 
+enum class VideoOwner { NONE, DIRECT, MANAGED, VFG };
+
 struct Case {
   d3d12_test::Gpu* gpu = nullptr;
+  VideoOwner video_owner = VideoOwner::NONE;
   ComPtr<IDXGISwapChain4> physical;
   HRESULT physical_creation = E_PENDING;
   backend::Dx11SourceFrame source;
@@ -89,7 +92,228 @@ struct Case {
   uint32_t creations = 0, source_prepares = 0, owner_prepares = 0, submissions = 0, presents = 0, tests = 0;
 };
 
-inline void RunCase(d3d12_test::Gpu* gpu, bool metadata_prepare, bool borrow_clean) {
+// Tile the actual closed application image into the output on the frontend's
+// list. This exposes wrong grids, stale dirty regions and BGRA channel swaps.
+struct VideoPass final : backend::VideoOutputDx12 {
+  ULONG references = 1;
+  uint32_t recordings = 0, submissions = 0, presents = 0, retirements = 0;
+  bool submit_prefix = false;
+  backend::VideoFrameDx12 last;
+  ID3D12Fence* submitted_fence = nullptr;
+  uint64_t submitted_value = 0;
+  HRESULT presented = E_PENDING;
+
+  ULONG AddRef() noexcept override { return ++references; }
+  ULONG Release() noexcept override { return --references; }
+  void RetireBuffers() noexcept override {
+    if (submitted_fence && submitted_fence->GetCompletedValue() >= submitted_value) ++retirements;
+  }
+  backend::VideoExtent Destination(HWND window, backend::VideoExtent source, bool windowed) const noexcept override {
+    return window != nullptr && windowed && source.width == 8 ? backend::VideoExtent{16, 16} : source;
+  }
+  HRESULT Record(const backend::VideoFrameDx12& frame) noexcept override {
+    ++recordings;
+    last = frame;
+    if (frame.application == nullptr || frame.queue == nullptr || frame.commands == nullptr || frame.input == nullptr
+        || frame.output == nullptr || frame.output == frame.input) return E_INVALIDARG;
+    const auto source = frame.input->GetDesc();
+    const auto target = frame.output->GetDesc();
+    const auto flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    if (target.Width != 16 || target.Height != 16 || source.Width != source.Height
+        || (source.Width != 8 && source.Width != 16)
+        || (source.Format != DXGI_FORMAT_R8G8B8A8_UNORM && source.Format != DXGI_FORMAT_R16G16B16A16_FLOAT)
+        || target.Format != source.Format || (target.Flags & flags) != flags) return E_INVALIDARG;
+    D3D12_RESOURCE_BARRIER barriers[]{
+        {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+         .Transition = {frame.input, 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE}},
+        {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+         .Transition = {frame.output, 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST}}};
+    frame.commands->ResourceBarrier(2, barriers);
+    const D3D12_TEXTURE_COPY_LOCATION from{.pResource = frame.input, .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, .SubresourceIndex = 0};
+    const D3D12_TEXTURE_COPY_LOCATION to{.pResource = frame.output, .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, .SubresourceIndex = 0};
+    for (UINT y = 0; y < target.Height; y += source.Height) {
+      for (UINT x = 0; x < target.Width; x += static_cast<UINT>(source.Width)) {
+        frame.commands->CopyTextureRegion(&to, x, y, 0, &from, nullptr);
+      }
+    }
+    for (auto& barrier : barriers) std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+    frame.commands->ResourceBarrier(2, barriers);
+    if (submit_prefix && (!frame.prefix || FAILED(frame.prefix->Submit(frame.queue, frame.commands)))) return E_FAIL;
+    return recordings == 1 ? E_ABORT : S_FALSE;
+  }
+  void Submitted(ID3D12Fence* fence, uint64_t value) noexcept override {
+    ++submissions;
+    submitted_fence = fence;
+    submitted_value = value;
+  }
+  void Presented(HRESULT result) noexcept override {
+    ++presents;
+    presented = result;
+  }
+};
+
+inline void RunVideoCase(Case* test, backend::CreateFrontendDx11 create, const backend::WindowFunctionsDx12& functions,
+                         backend::PrepareDx11FrameWithReceipt prepare) {
+  VideoPass video;
+  auto description = *create.window.description;
+  description.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+  create.window.description = &description;
+  create.abi_version = backend::VIDEO_FRONTEND_ABI_VERSION;
+  const bool direct = test->video_owner == VideoOwner::DIRECT;
+  video.submit_prefix = direct;
+  if (direct) create.callbacks = {};
+  const auto factory = test->video_owner == VideoOwner::VFG ? &NexusTemporalCreateNvidiaVfgMetadataFrontendDx11
+                                                            : &NexusTemporalCreateConfiguredFrontendWithReceiptDx11;
+  ComPtr<IDXGISwapChain4> frontend;
+  void* owner = nullptr;
+  Check(factory(&create, &functions, prepare, &owner, &frontend) == backend::WindowResult::INVALID_INPUT
+            && test->creations == 0, "DX11 video ABI rejects an absent stage");
+  create.video = &video;
+  Check(factory(&create, &functions, direct ? nullptr : prepare, &owner, &frontend) == backend::WindowResult::READY
+            && video.references == 2, "DX11 video frontend retains its stage");
+  UINT marker = 0, bytes = sizeof(marker);
+  DXGI_SWAP_CHAIN_DESC1 logical{}, physical{};
+  Check(frontend->GetPrivateData(backend::VIDEO_OUTPUT_DXGI, &bytes, &marker) == S_OK && marker == 1
+            && frontend->GetDesc1(&logical) == S_OK && logical.Width == 8 && logical.Height == 8 && logical.Format == description.Format
+            && test->physical->GetDesc1(&physical) == S_OK && physical.Width == 16 && physical.Height == 16
+            && physical.Format == DXGI_FORMAT_R8G8B8A8_UNORM, "DX11 video keeps BGRA application and RGBA output extents distinct");
+  if (direct) {
+    constexpr UINT WAITABLE = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+    Check(!((physical.Flags | logical.Flags) & WAITABLE) && !frontend->GetFrameLatencyWaitableObject(),
+          "DX11 video preserves the application's frame latency policy");
+  }
+  UINT width = 0, height = 0;
+  Check(frontend->SetSourceSize(9, 8) == DXGI_ERROR_INVALID_CALL && frontend->SetSourceSize(7, 5) == S_OK
+            && test->physical->GetSourceSize(&width, &height) == S_OK && width == 14 && height == 10
+            && frontend->GetSourceSize(&width, &height) == S_OK && width == 7 && height == 5
+            && frontend->SetSourceSize(8, 8) == S_OK, "DX11 video maps source rectangles in both directions");
+  ComPtr<ID3D11Texture2D> application;
+  ComPtr<ID3D11RenderTargetView> view;
+  Check(frontend->GetBuffer(0, IID_PPV_ARGS(&application)) == S_OK
+            && create.application_device->CreateRenderTargetView(application.Get(), nullptr, &view) == S_OK,
+        "DX11 video application drawable");
+  constexpr std::array red{1.f, 0.f, 0.f, 1.f}, blue{0.f, 0.f, 1.f, 1.f};
+  create.application_context->ClearRenderTargetView(view.Get(), blue.data());
+  Check(frontend->Present(0, DXGI_PRESENT_TEST) == S_OK && video.recordings == 0 && video.presents == 0
+            && frontend->Present(0, 0) == E_ABORT && video.recordings == 1 && video.submissions == 0
+            && test->presents == 0 && video.presents == 0, "DX11 video TEST and discarded list never publish old color");
+  Check(NexusTemporalCapturePreEffectsFrontendDx11(frontend.Get()), "DX11 video captures the original guide grid");
+  create.application_context->ClearRenderTargetView(view.Get(), red.data());
+  Check(frontend->Present(0, DXGI_PRESENT_DO_NOT_WAIT) == DXGI_ERROR_WAS_STILL_DRAWING
+            && video.recordings == 2 && video.submissions == 1 && video.presents == 1
+            && video.presented == DXGI_ERROR_WAS_STILL_DRAWING && video.submitted_fence != nullptr
+            && video.submitted_value != 0 && video.last.application == frontend.Get() && video.last.queue == test->gpu->queue.Get(),
+        "DX11 video accepts S_FALSE output and resolves the actual submission");
+  create.application_context->ClearRenderTargetView(view.Get(), blue.data());
+  Check(frontend->Present(0, DXGI_PRESENT_DO_NOT_WAIT) == S_OK && video.recordings == 2 && video.submissions == 1
+            && video.presents == 2 && video.presented == S_OK, "DX11 video retry retains the same closed output");
+  if (!direct) {
+    Check(test->source.shared_color == video.last.input && test->source.pre_effects_color != nullptr
+              && test->source.pre_effects_color->GetDesc().Width == 8 && test->prepared.enabled
+              && test->prepared.final_color == video.last.output && test->prepared.complete_base == video.last.output
+              && test->prepared.producer_fence == video.submitted_fence && test->prepared.producer_value == video.submitted_value
+              && test->prepared.producer_fence != test->source.producer_fence,
+          "DX11 FG receives the filtered base with its own producer and original guide identity");
+  }
+  const auto check_output = [&](bool partial) {
+    ComPtr<ID3D12Resource> color;
+    if (direct) {
+      Check(test->physical->GetBuffer(test->physical->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&color)) == S_OK,
+            "DX11 direct video output buffer");
+    } else {
+      color = test->prepared.complete_base;
+    }
+    auto* gpu = test->gpu;
+    auto transfer = gpu->CreateTextureTransfer(color.Get());
+    gpu->Transition(color.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    gpu->RecordTextureReadback(color.Get(), transfer);
+    gpu->Transition(color.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+    gpu->Submit();
+    const auto pixels = gpu->ReadTexture(transfer);
+    Check(pixels.size() == 16 * 16 * 4 && video.submitted_fence->GetCompletedValue() >= video.submitted_value,
+          "DX11 video readback covers the complete physical grid");
+    for (size_t pixel = 0; pixel < 16 * 16; ++pixel) {
+      const bool changed = partial && pixel % 8 == 0 && (pixel / 16) % 8 == 0;
+      Check(pixels[4 * pixel] == (changed ? 0 : 255) && pixels[4 * pixel + 2] == (changed ? 255 : 0),
+            "DX11 video filters the reconstructed application color with correct BGRA channels");
+    }
+  };
+  check_output(false);
+  RECT dirty{0, 0, 1, 1};
+  const DXGI_PRESENT_PARAMETERS parameters{.DirtyRectsCount = 1, .pDirtyRects = &dirty};
+  Check(frontend->Present1(0, 0, &parameters) == S_OK && video.recordings == 3, "DX11 video partial frame");
+  check_output(true);
+  if (!direct) {
+    Check(!NexusTemporalObserveHostGuiFrontendDx11(frontend.Get(), nullptr) && frontend->Present(0, 0) == S_OK
+              && !test->prepared.enabled && test->prepared.ui == nullptr && test->prepared.complete_base == video.last.output
+              && test->prepared.final_color == video.last.output, "DX11 video GUI frame presents only its complete filtered base");
+  }
+  const auto generation = video.last.buffer_generation;
+  const auto retired = video.retirements;
+  view.Reset();
+  application.Reset();
+  Check(frontend->ResizeBuffers(0, 16, 16, DXGI_FORMAT_UNKNOWN, description.Flags) == S_OK
+            && video.retirements == retired + 1
+            && frontend->Present(0, 0) == S_OK && video.last.buffer_generation != generation
+            && video.last.input->GetDesc().Width == 16 && video.last.output->GetDesc().Width == 16,
+        "DX11 video reallocates the input for same-resolution enhancement at unchanged physical size");
+  if (direct) {
+    // Reproduce a synchronous WM_SIZE handler without changing the desktop mode.
+    using Target = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain4*, const DXGI_MODE_DESC*);
+    using Fullscreen = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain4*, BOOL, IDXGIOutput*);
+    static Target native_target;
+    static Fullscreen native_fullscreen;
+    static detours::Record target_record, fullscreen_record;
+    static thread_local IDXGISwapChain4* application_chain;
+    static thread_local IDXGISwapChain4* expected_chain;
+    auto** methods = *reinterpret_cast<void***>(test->physical.Get());
+    native_target = reinterpret_cast<Target>(methods[14]);
+    native_fullscreen = reinterpret_cast<Fullscreen>(methods[10]);
+    const Target resize = +[](IDXGISwapChain4* chain, const DXGI_MODE_DESC* mode) -> HRESULT {
+      if (chain != expected_chain) return native_target(chain, mode);
+      expected_chain = nullptr;
+      DXGI_SWAP_CHAIN_DESC desc{};
+      if (FAILED(application_chain->GetDesc(&desc))) return E_FAIL;
+      return application_chain->ResizeBuffers(0, mode->Width, mode->Height, DXGI_FORMAT_R16G16B16A16_FLOAT, desc.Flags);
+    };
+    const Fullscreen fullscreen = +[](IDXGISwapChain4* chain, BOOL enabled, IDXGIOutput* output) -> HRESULT {
+      if (chain != expected_chain) return native_fullscreen(chain, enabled, output);
+      expected_chain = nullptr;
+      DXGI_SWAP_CHAIN_DESC1 desc{};
+      if (FAILED(application_chain->GetDesc1(&desc))
+          || FAILED(application_chain->ResizeBuffers(0, 16, 16, DXGI_FORMAT_B8G8R8A8_UNORM, desc.Flags))) return E_FAIL;
+      return E_ABORT;
+    };
+    const detours::Hook target_hook{"test DX11 ResizeTarget", reinterpret_cast<void**>(&native_target),
+        reinterpret_cast<void*>(resize), &target_record};
+    const detours::Hook fullscreen_hook{"test DX11 SetFullscreenState", reinterpret_cast<void**>(&native_fullscreen),
+        reinterpret_cast<void*>(fullscreen), &fullscreen_record};
+    const auto detach = [&](Case*) {
+      expected_chain = application_chain = nullptr;
+      detours::Detach(fullscreen_hook);
+      detours::Detach(target_hook);
+    };
+    const std::unique_ptr<Case, decltype(detach)> registration(test, detach);
+    size_t failed = 0;
+    Check(detours::AttachAll(std::array{target_hook, fullscreen_hook}, &failed) == 2, "DX11 video mode transition hooks");
+    application_chain = frontend.Get();
+    expected_chain = test->physical.Get();
+    const DXGI_MODE_DESC mode{.Width = 8, .Height = 8, .RefreshRate = {75, 1}};
+    DXGI_SWAP_CHAIN_DESC changed{};
+    Check(frontend->ResizeTarget(&mode) == S_OK && expected_chain == nullptr && frontend->GetDesc(&changed) == S_OK
+              && changed.BufferDesc.RefreshRate.Numerator == 75 && changed.BufferDesc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT
+              && frontend->Present(0, 0) == S_OK && video.last.color_space == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709,
+          "DX11 direct ResizeTarget allows synchronous buffer changes and defaults FP16 to scRGB");
+    expected_chain = test->physical.Get();
+    Check(frontend->SetFullscreenState(FALSE, nullptr) == E_ABORT && expected_chain == nullptr
+              && frontend->Present(0, 0) == S_OK && video.last.color_space == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+          "DX11 direct fullscreen failure recovers with the nested resize's SDR buffers");
+  }
+  frontend.Reset();
+  Check(video.references == 1, "DX11 video stage is released after drain");
+}
+
+inline void RunCase(d3d12_test::Gpu* gpu, bool metadata_prepare, bool borrow_clean, VideoOwner video_owner = VideoOwner::NONE) {
   const std::unique_ptr<std::remove_pointer_t<HWND>, decltype(&DestroyWindow)> window(
       CreateWindowExW(WS_EX_NOACTIVATE, L"STATIC", L"NVIDIA VFG DX11 Bridge fixture", WS_POPUP,
                       0, 0, 64, 64, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr),
@@ -107,7 +331,7 @@ inline void RunCase(d3d12_test::Gpu* gpu, bool metadata_prepare, bool borrow_cle
   }
   Check(SUCCEEDED(device_result), "DX11 VFG D3D11 device on the D3D12 WARP adapter");
   CleanPackGate clean_gate;
-  Case test{.gpu = gpu, .clean_gate = borrow_clean ? &clean_gate : nullptr};
+  Case test{.gpu = gpu, .video_owner = video_owner, .clean_gate = borrow_clean ? &clean_gate : nullptr};
   fixture::Case physical_harness{.gpu = gpu, .mock_physical_present = true};
   auto script = std::make_shared<fixture::WorkerScript>();
   auto worker_ready = script->ready.get_future();
@@ -140,6 +364,12 @@ inline void RunCase(d3d12_test::Gpu* gpu, bool metadata_prepare, bool borrow_cle
                           sizeof(backend::NVIDIA_VFG_PHYSICAL_OUTPUT_VERSION), &backend::NVIDIA_VFG_PHYSICAL_OUTPUT_VERSION))
             || FAILED(state.physical->SetPrivateData(backend::NVIDIA_VFG_STATUS_DXGI, sizeof(STATUS), &STATUS))) {
           return backend::WindowResult::FAILED;
+        }
+        if (state.video_owner == VideoOwner::MANAGED) {
+          const backend::XeFGHandoffDx12 handoff{.select_base = +[](void*) noexcept { return false; }};
+          if (FAILED(state.physical->SetPrivateData(backend::XEFG_SELECT_BASE_DXGI, sizeof(handoff), &handoff))) {
+            return backend::WindowResult::FAILED;
+          }
         }
         if (state.clean_gate != nullptr) {
           state.async = std::make_unique<vfg::AsyncWindow>(+[]() noexcept {
@@ -227,6 +457,7 @@ inline void RunCase(d3d12_test::Gpu* gpu, bool metadata_prepare, bool borrow_cle
     receipt->pre_effects_not_read = true;
     return true;
   };
+  if (video_owner != VideoOwner::NONE) return RunVideoCase(&test, create, functions, prepare);
   ComPtr<IDXGISwapChain4> frontend;
   void* owner = nullptr;
   const auto create_frontend = metadata_prepare ? &NexusTemporalCreateNvidiaVfgMetadataFrontendDx11
@@ -566,6 +797,9 @@ inline void RunCase(d3d12_test::Gpu* gpu, bool metadata_prepare, bool borrow_cle
 
 inline void Run(d3d12_test::Gpu* gpu, bool metadata_prepare = false) {
   RunCase(gpu, metadata_prepare, false);
-  if (metadata_prepare) RunCase(gpu, true, true);
+  if (metadata_prepare) {
+    RunCase(gpu, true, true);
+    for (auto owner : {VideoOwner::DIRECT, VideoOwner::MANAGED, VideoOwner::VFG}) RunCase(gpu, true, false, owner);
+  }
 }
 }  // namespace standalone_vfg_dx11_cases

@@ -196,7 +196,8 @@ struct VulkanWindow {
         .queueCreateInfoCount = 1, .pQueueCreateInfos = &queue};
     device_selection::DeviceCreation prepared(create);
     prepared.AddExtensions(required, available);
-    prepared.ReservePresentationQueues(props, !host);
+    using Queues = device_selection::PresentationQueues;
+    prepared.ReservePresentationQueues(props, host ? Queues::NONE : Queues::PRESENT_AND_ACQUIRE);
     if (!prepared.unavailable.empty()) throw std::runtime_error("required external/WSI extensions missing");
     Require(Instance<PFN_vkCreateDevice>("vkCreateDevice")(native.physical, &prepared.info, nullptr, &native.device), "device create");
     if (khr_timeline) {

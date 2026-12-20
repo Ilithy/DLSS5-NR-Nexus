@@ -229,6 +229,88 @@
       ]
     },
     {
+      "id": "nvidia-video-sr",
+      "state": "ready",
+      "intent": ["NRVideoSRMode", "NRVideoSRQuality", "NRVideoSRStrength", "NRVideoSRPassesBefore", "NRVideoSRVulkanInput"],
+      "commands": [],
+      "producer": "The application supplies a composited base frame through DX12, the DX11 bridge or Vulkan interop. Swap-chain creation selects the output mode independently of the game's upscaler.",
+      "consumer": "The video output owner selects upscaling or same-size deblurring from the actual extents. It records the requested quality and strength and divides eligible Present NR passes around the filter.",
+      "success": "Only a submitted VSR frame accepted by Present counts toward the current output. The receipt separates the selected mode, actual dimensions and completed NR passes on either side.",
+      "refusal": "A setting, a warm-up evaluation, unsupported input, busy runtime or unaccepted presentation cannot establish successful VSR delivery.",
+      "fallback": "An attached output preserves ordinary scaling when VSR is disabled or cannot process the frame. The game keeps its original output when the video path is not attached.",
+      "sources": [
+        ["dlssnr.hpp", "ChoiceSetting(text, kSetVideoSrMode,"],
+        ["dlssnr.hpp", "SliderSetting(text, kSetVideoSrVulkanInput,"],
+        ["sr/video.hpp", "inline uint32_t RequestedVulkanInputPercent() noexcept"],
+        ["temporal/vk_video_extent.hpp", "sr::video::RequestedVulkanInputPercent()"],
+        ["temporal/vk_window.hpp", "const auto offer = VideoExtentFor(*device, *info, owner);"],
+        ["temporal/vk_window.hpp", "window->recovery = std::make_unique<HiddenSwapchain>();"],
+        ["dlssnr.hpp", "const auto status = sr::video::Snapshot();"],
+        ["sr/video.hpp", "inline constexpr uint32_t QualityLevel("],
+        ["temporal_window.hpp", "const bool use_video = sr::video::Requested();"],
+        ["temporal_window.hpp", "const bool direct_video = use_video && !independent;"],
+        ["temporal_window.hpp", "const auto& functions = (direct_video ? video::kDirectWindowFunctions"],
+        ["temporal_window.hpp", "video::MakeOutput(queue.Get(), sr::Api::DX12)"],
+        ["temporal_window.hpp", "video::MakeOutput(bridge.queue, sr::Api::DX11)"],
+        ["temporal/vk_dlss_mfg.hpp", "video::MakeOutput(queue_.Get(), sr::Api::VULKAN)"],
+        ["temporal/vk_dlss_mfg.hpp", "output->motion_scale_x = static_cast<float>(data->width);"],
+        ["temporal_window.hpp", "inputs->motion_scale_x = static_cast<float>(motion.Width);"],
+        ["temporal/xefg_streamline_host.hpp", "frame.constants.motionVectorScaleX / static_cast<float>(motion_grid.Width)"],
+        ["temporal_window.hpp", "sr::video::Requested() ? directory_.parent_path() : std::filesystem::path{}"],
+        ["temporal/xefg_streamline_host.hpp", "preferences.numPathsToPlugins = ngx_directory.is_absolute() && ngx_directory != directory ? 2u : 1u;"],
+        ["temporal/standalone_dlss_mfg.hpp", "resolve_(source, chain_.Get(), &resolved, resolve_context_);"],
+        ["temporal_dxgi.hpp", "video->Record({"],
+        ["temporal_dxgi.hpp", "video->Submitted(fence.Get(), slot.value);"],
+        ["temporal_dxgi.hpp", "video->Presented(result);"],
+        ["temporal/dx11_frontend.hpp", "video->Record({"],
+        ["temporal/dx11_frontend.hpp", "video->Submitted(completed12.Get(), copy.completed);"],
+        ["temporal/dx11_frontend.hpp", "video->Presented(result);"],
+        ["sr/video_output.hpp", "VideoExtent Destination("],
+        ["sr/video_output.hpp", "QualityLevel(upscale, quality.load())"],
+        ["sr/video_output.hpp", "passes_before.load()"],
+        ["sr/video_output.hpp", "nr_.Record(frame, pre_color_.Get(),"],
+        ["sr/video_output.hpp", "feature_->Record(list, in, out, latest_.level, amount * .01f)"],
+        ["sr/video_output.hpp", "colors_.Fallback(frame, source)"],
+        ["sr/video_output.hpp", "colors_.RetireBuffers();"],
+        ["temporal_dxgi.hpp", "if (video != nullptr) video->RetireBuffers();"],
+        ["temporal/dx11_frontend.hpp", "if (video != nullptr) video->RetireBuffers();"],
+        ["sr/video_output.hpp", "nr_.Record(frame, frame.output,"],
+        ["sr/video_output.hpp", "++latest_.accepted"],
+        ["sr/video_nr.hpp", "target.video_group = group;"],
+        ["sr/video_nr.hpp", "frame.prefix->Submit(frame.queue, frame.commands)"],
+        ["sr/video_nr.hpp", "producer.SubmitStaged(&delivery)"],
+        ["temporal_client.hpp", "bool TryStage(ID3D12CommandQueue* owner,"],
+        ["temporal/backend.cpp", "NexusTemporalStageNvofDeferredDx12("],
+        ["sr/video_nr.hpp", "ProcessInline(commands_, stream.Handle(),"],
+        ["sr/video_runtime.hpp", "runtime_->api.create(list.Get(), NVSDK_NGX_Feature_Reserved16,"],
+        ["sr/video_runtime.hpp", "params.Set(\"VSR.QualityLevel\", level);"],
+        ["sr/video_runtime.hpp", "params.Set(\"VSR.ModelStrength\", amount);"],
+        ["sr/video_runtime.hpp", "runtime_->api.evaluate(list, handle_, parameters_, nullptr)"],
+        ["sr/video_color.hpp", "Dispatch(frame, Operation::ENCODE,"],
+        ["shaders/video_color.cs_5_1.hlsl", "Source.SampleLevel(LinearClamp, uv, 0)"],
+        ["shaders/video_color.cs_5_1.hlsl", "const float limit = LocalPeak(uv, int2(source_size), same, sc_rgb);"],
+        ["shaders/video_color.cs_5_1.hlsl", "Bt2020ToBt709(color * PQ_PEAK + residual)"]
+      ],
+      "cases": [
+        {
+          "suite": "ui", "name": "monitor-session", "log": "monitor-session", "existingTrace": true,
+          "receipt": "^PASS NVIDIA VSR settings and game-specific preset scope$",
+          "scenarios": ["video-sr-settings"],
+          "expect": {
+            "video-sr-settings": "^PASS NVIDIA VSR settings and game-specific preset scope$"
+          }
+        },
+        {
+          "suite": "fg-native", "name": "video-sr", "log": "video-sr", "existingTrace": true,
+          "receipt": "^PASS NVIDIA VSR color and delivery evidence=WARP\\+MOCK$",
+          "scenarios": ["video-sr-color-and-delivery"],
+          "expect": {
+            "video-sr-color-and-delivery": "^PASS NVIDIA VSR color and delivery evidence=WARP\\+MOCK$"
+          }
+        }
+      ]
+    },
+    {
       "id": "native-present-renderer-color-reuse",
       "state": "ready",
       "intent": [],
@@ -697,8 +779,9 @@
         ],
         [
           "temporal_window.hpp",
-          "const auto& functions = (native_dlss ? kDlssMfgFunctions : use_xefg ? kStandaloneXeFGWindowFunctions"
+          "const auto& functions = (direct_video ? video::kDirectWindowFunctions"
         ],
+        ["temporal_window.hpp", ": native_dlss ? kDlssMfgFunctions : use_xefg ? kStandaloneXeFGWindowFunctions"],
         [
           "temporal/standalone_xefg_dx12.hpp",
           "runtime.xefgSwapChainSetNumInterpolatedFrames"
@@ -958,7 +1041,8 @@
         ["ui/independent_fg_panel.hpp", "inline constexpr uint32_t kDlssMfgVfgModel = 2u;"],
         ["dlssnr.hpp", "dlss_mfg_startup.load(std::memory_order_acquire).model == ui::independent_fg_panel::kDlssMfgVfgModel"],
         ["dlssnr.hpp", "dlss_mfg_startup.store("],
-        ["temporal_window.hpp", "const bool use_vfg = UsesVfgGenerator(engine);"],
+        ["temporal_window.hpp", "const bool independent = IndependentFgEnabledForEngine(engine);"],
+        ["temporal_window.hpp", "const bool use_vfg = independent && UsesVfgGenerator(engine);"],
         ["temporal_window.hpp", "session = NexusStreamlineSession::Acquire(streamline->directory, output_queue,"],
         ["temporal/vk_dlss_mfg.hpp", "create.functions = kStandaloneVfgWindowFunctions;"],
         ["temporal/vk_dlss_mfg.hpp", "delivered_.base = status.base_callbacks;"],
@@ -990,7 +1074,7 @@
         ["temporal/game_xefg_recording_dx12.hpp", "class Recorder {"],
         ["temporal/vk_window.hpp", "VulkanMfg::Supported(adjusted, *owner)"],
         ["temporal/vk_dlss_mfg.hpp", "create.functions.create = &CreateStandaloneDlssMfg<false, Resolve, true>;"],
-        ["temporal/vk_dlss_mfg.hpp", "counts->generated = rate_output_->Generated();"]
+        ["temporal/vk_dlss_mfg.hpp", "counts->generated = bindings_.evidence->Generated();"]
       ],
       "cases": [
         {

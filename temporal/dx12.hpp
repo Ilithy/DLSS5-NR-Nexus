@@ -917,7 +917,8 @@ struct Context {
 
   Result StageNvof(const StageNvofDx12& request, NvofOutcomeDx12* outcome,
                    const NvofTuningDx12& tuning = {}, NvofSettingsReceiptDx12* settings = nullptr,
-                   const AnalysisExtent* explicit_extent = nullptr, DeviceIdentityDx12 identify_device = nullptr) {
+                   const AnalysisExtent* explicit_extent = nullptr, DeviceIdentityDx12 identify_device = nullptr,
+                   bool defer_wait = false) {
     const auto& input = *request.source;
     const auto finish = [&](Result result, const char* reason = nullptr) {
       *outcome = {.result = result, .reason = reason};
@@ -1010,7 +1011,7 @@ struct Context {
     if (settings != nullptr) *settings = read_settings(*nvof_motion);
     auto& captured = source_color[1u - previous_source];
     const auto result = nvof_motion->Stage(request, NvofConstants(input, SourceVisible(input)),
-                                           format, captured.texture.Get(), &captured.state);
+                                           format, captured.texture.Get(), &captured.state, defer_wait);
     return finish(result, result == Result::FAILED ? "nvof_submission_unavailable" : nullptr);
   }
 

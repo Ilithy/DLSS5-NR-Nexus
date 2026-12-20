@@ -79,7 +79,7 @@ inline VkResult CreateAlternateRenderPass(Fn create, VkDevice device, const Info
   // Engines can create a render-pass layout before creating their first
   // window. Prepare the compatible form on a device with an actual reserved
   // presentation route, then select it only for a proved replacement image.
-  if (result != VK_SUCCESS || owner == nullptr || owner->dispatch.present_queue == VK_NULL_HANDLE) return result;
+  if (result != VK_SUCCESS || owner == nullptr || owner->dispatch.acquire_queue == VK_NULL_HANDLE) return result;
   try {
     std::vector<Attachment> adjusted;
     RenderPassAlternates::Pass alternate;

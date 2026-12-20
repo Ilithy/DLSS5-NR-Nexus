@@ -131,21 +131,39 @@ extern "C" __declspec(dllexport) backend::Result NexusTemporalStageNvofDx12(
   }
 }
 
-extern "C" __declspec(dllexport) backend::Result NexusTemporalStageNvofWithDeviceIdentityDx12(
+static backend::Result StageNvofWithDeviceIdentity(
     void* context, const backend::StageNvofDx12* stage, const backend::NvofTuningDx12* tuning,
     const backend::AnalysisExtent* analysis, backend::NvofOutcomeDx12* outcome,
-    backend::NvofSettingsReceiptDx12* settings, backend::DeviceIdentityDx12 identify_device) noexcept {
+    backend::NvofSettingsReceiptDx12* settings, backend::DeviceIdentityDx12 identify_device, bool defer_wait) noexcept {
   if (outcome == nullptr || settings == nullptr) return backend::Result::INVALID_INPUT;
   *outcome = {};
   *settings = {};
   if (context == nullptr || stage == nullptr || stage->source == nullptr || tuning == nullptr) {
     return outcome->result = backend::Result::INVALID_INPUT;
   }
-  try { return static_cast<backend::dx12::Context*>(context)->StageNvof(*stage, outcome, *tuning, settings, analysis, identify_device); }
-  catch (...) {
+  try {
+    return static_cast<backend::dx12::Context*>(context)->StageNvof(
+        *stage, outcome, *tuning, settings, analysis, identify_device, defer_wait);
+  } catch (...) {
     *outcome = {.result = backend::Result::FAILED, .reason = "nvof_setup_failed"};
     return outcome->result;
   }
+}
+
+extern "C" __declspec(dllexport) backend::Result NexusTemporalStageNvofWithDeviceIdentityDx12(
+    void* context, const backend::StageNvofDx12* stage, const backend::NvofTuningDx12* tuning,
+    const backend::AnalysisExtent* analysis, backend::NvofOutcomeDx12* outcome,
+    backend::NvofSettingsReceiptDx12* settings, backend::DeviceIdentityDx12 identify_device) noexcept {
+  return StageNvofWithDeviceIdentity(context, stage, tuning, analysis, outcome, settings, identify_device, false);
+}
+
+// The caller must Record this source on the staging queue or Discard it
+// before advancing the context. Existing exports order the queue immediately.
+extern "C" __declspec(dllexport) backend::Result NexusTemporalStageNvofDeferredDx12(
+    void* context, const backend::StageNvofDx12* stage, const backend::NvofTuningDx12* tuning,
+    const backend::AnalysisExtent* analysis, backend::NvofOutcomeDx12* outcome,
+    backend::NvofSettingsReceiptDx12* settings, backend::DeviceIdentityDx12 identify_device) noexcept {
+  return StageNvofWithDeviceIdentity(context, stage, tuning, analysis, outcome, settings, identify_device, true);
 }
 
 extern "C" __declspec(dllexport) backend::Result NexusTemporalStageNvofWithAnalysisDx12(

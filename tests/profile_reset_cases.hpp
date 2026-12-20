@@ -186,9 +186,12 @@
                      {"NRDLSSSRRatioPerformance", 5000u}, {"NRDLSSSRRatioBalanced", 0u},
                      {"NRDLSSSRRatioQuality", 6667u}, {"NRDLSSSRRatioUltraPerformance", 3333u},
                      {"NRDLSSSRRatioUltraQuality", 7700u}, {"NRDLSSSRRatioNativeAA", 10000u},
-                     {"NRDLSSSRRatioUltraQualityPlus", 8500u}}};
+                     {"NRDLSSSRRatioUltraQualityPlus", 8500u},
+                     {"NRVideoSRMode", 1u}, {"NRVideoSRQuality", 4u}, {"NRVideoSRVulkanInput", 50u},
+                     {"NRVideoSRStrength", 0u}, {"NRVideoSRPassesBefore", 4u}}};
     Check(adapter::Apply(ratios, false, false, &error) && adapter::ReadSetting("NRDLSSSRQuality") == 3u
-              && adapter::ReadSetting("NRDLSSSRUnifiedRatio") == false,
+              && adapter::ReadSetting("NRDLSSSRUnifiedRatio") == false && adapter::ReadSetting("NRVideoSRMode") == 0u
+              && adapter::ReadSetting("NRVideoSRVulkanInput") == 100u,
           "A full import without compatibility settings keeps the game's SR configuration.");
     Check(adapter::Apply(ratios, true, false, &error), "Apply independent SR ratios and the explicit global switch.");
     {
@@ -222,6 +225,10 @@
           "Round-trip a full SR backup.");
     const auto shared = adapter::Capture(presets::Scope::QUALITY_MULTIPASS, Json::object());
     const auto quality = adapter::DefaultsDocument(0);
+    Check(quality.settings.at("NRVideoSRMode") == 0u && quality.settings.at("NRVideoSRQuality") == 2u
+              && quality.settings.at("NRVideoSRStrength") == 100u && quality.settings.at("NRVideoSRPassesBefore") == 0u
+              && quality.settings.at("NRVideoSRVulkanInput") == 100u,
+          "A Quality reset restores the VSR mode, quality, strength and pass order.");
     for (const auto& [key, value] : ratios.settings.items()) {
       Check(backup.settings.at(key) == value && !shared.settings.contains(key)
                 && !profile::Managed(key) && quality.settings.contains(key),

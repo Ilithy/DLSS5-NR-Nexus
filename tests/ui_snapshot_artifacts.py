@@ -22,7 +22,8 @@ from PIL import Image, ImageDraw, ImageFont
 SCHEMA = 'nr-nexus-ui-snapshot/1'
 CAVEAT = '真实生产 ImGui 绘制逻辑；合成测试状态，不代表真实游戏运行、GPU 画质或性能验收。'
 SAFE_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,127}\Z')
-DOC_ROLES = {'quality', 'dlss-sr', 'multipass', 'results', 'diagnostics', 'advanced', 'presets', 'gpu-comparison', 'updates'}
+DOC_ROLES = {'quality', 'dlss-sr', 'video-sr', 'multipass', 'results', 'diagnostics', 'advanced', 'presets',
+             'gpu-comparison', 'updates'}
 THEMES = ('cyber_neon', 'nexus_dark', 'fluent_light', 'midnight_oled',
           'neon_violet', 'tactical_amber', 'aurora_glass')
 THEME_TITLES = ('Cyber Neon', 'Nexus Dark', 'Fluent Light', 'Midnight OLED',

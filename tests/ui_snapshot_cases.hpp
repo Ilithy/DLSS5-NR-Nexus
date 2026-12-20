@@ -42,6 +42,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       const std::string suffix = (language == 14 ? "-zh" : "-en");
       scenarios.push_back({.id = "dlss-sr" + suffix, .action = "r7-dlss-sr", .language = language,
                            .width = (language == 14 ? 620.f : 760.f), .font = 22.f, .passes = 1});
+      scenarios.push_back({.id = "video-sr" + suffix, .action = "r7-video-sr", .language = language,
+                           .width = (language == 14 ? 620.f : 760.f), .font = 22.f, .passes = 2});
       scenarios.push_back({.id = "frame-generation" + suffix, .page = static_cast<int>(fg_panel::Page::FRAME_GENERATION),
                            .action = "frame-generation-restart", .language = language,
                            .width = (language == 14 ? 620.f : 760.f), .font = 24.f});
@@ -311,6 +313,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       const std::string suffix = (language == 14 ? "-zh" : "");
       scenarios.push_back({.id = "doc-dlss-sr" + suffix, .action = "r7-dlss-sr",
                            .language = language, .doc_role = "dlss-sr", .passes = 1});
+      scenarios.push_back({.id = "doc-video-sr" + suffix, .action = "r7-video-sr",
+                           .language = language, .doc_role = "video-sr", .passes = 2});
       scenarios.push_back({.id = "doc-updates" + suffix, .page = 3, .action = "updates-complete",
                            .language = language, .doc_role = "updates"});
       for (const auto& [role, page] : {std::pair{"quality", 0}, {"multipass", 1}, {"results", 0},
@@ -397,6 +401,10 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         == registry["expected"].end()) continue;
     const bool round_seven = scenario.action.starts_with("r7-");
     const bool sr_snapshot = scenario.action == "r7-dlss-sr";
+    const bool video_sr_snapshot = scenario.action == "r7-video-sr";
+    namespace video = renodx::addons::dlss5::sr::video;
+    const auto saved_video = (video_sr_snapshot ? video::Snapshot() : video::Observation{});
+    const auto saved_vulkan_present = runtime::vulkan_present_seen.load();
     const bool edit_reuse_snapshot = scenario.action == "edit-reuse-enabled";
     const bool updates_snapshot = scenario.action.starts_with("updates-");
     const bool fg_panel_snapshot = scenario.action == "frame-generation-restart";
@@ -755,7 +763,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       runtime::stage_telemetry[2].height = 1080;
     }
     if (round_seven) {
-      runtime::hook_point = runtime::kHookRender;
+      runtime::hook_point = (video_sr_snapshot ? runtime::kHookPresent : runtime::kHookRender);
       runtime::preset = 1;
       runtime::stack_passes = scenario.passes;
       runtime::ui_selected_pass = scenario.selected_pass;
@@ -1419,6 +1427,55 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                         : report_row("Game mode in use", ui::Tr("Balanced"))),
             "the application mode, translated DLSS mode and driver preset have independent evidence");
       interaction = "real SR switch, preset and mode controls with a synthetic driver override";
+    }
+    const bool deblur = video_sr_snapshot && scenario.doc_role.empty() && scenario.language == 14;
+    const auto* video_sr_receipt = (deblur ? "1920x1080 -> 1920x1080 · NR x1 -> VSR -> NR x1"
+                                          : "1920x1080 -> 3840x2160 · NR x1 -> VSR -> NR x1");
+    if (video_sr_snapshot) {
+      const auto initial = profile::Snapshot();
+      const auto mode = (deblur ? video::Mode::ENHANCE : video::Mode::FIT);
+      const bool vulkan = !scenario.doc_role.empty() || deblur;
+      runtime::vulkan_present_seen = vulkan;
+      choose_setting(settings, runtime::kSetVideoSrMode, deblur ? "Deblur only" : "Fit window or screen");
+      fit_settings_page();
+      check(shows_temporal_text(ui::Tr("Vulkan input scale")) == (vulkan && !deblur),
+            "the optional Vulkan input scale appears only for fitting a Vulkan window");
+      if (vulkan && !deblur) {
+        click(items.at(setting_value_id(settings, runtime::kSetVideoSrVulkanInput)));
+        const auto percent = video::RequestedVulkanInputPercent();
+        check(percent > 25u && percent < 100u
+                  && runtime::ReadPresentRestoreRaw("NRVideoSRVulkanInput") == std::to_string(percent),
+              "the Vulkan input slider saves a game-specific percentage");
+        runtime::kSetVideoSrVulkanInput.Commit(50.f);
+        fit_settings_page();
+      }
+      check(shows_temporal_text(ui::Tr("VSR is not attached. Restart the game to enable it."))
+                && !runtime::kSetUnifiedDlssSr.Get(),
+            "VSR can be requested on its own without reporting an active output");
+      choose_setting(settings, runtime::kSetVideoSrQuality, "3");
+      choose_setting(settings, runtime::kSetVideoSrPassesBefore, "1");
+      const auto slider = items.at(setting_value_id(settings, runtime::kSetVideoSrStrength));
+      click(slider);
+      const auto strength = video::strength.load();
+      check(runtime::ReadPresentRestoreRaw("NRVideoSRMode") == (deblur ? "2" : "1")
+                && runtime::ReadPresentRestoreRaw("NRVideoSRQuality") == "3"
+                && runtime::ReadPresentRestoreRaw("NRVideoSRPassesBefore") == "1"
+                && strength > 0u && strength < 100u
+                && runtime::ReadPresentRestoreRaw("NRVideoSRStrength") == std::to_string(strength)
+                && profile::Snapshot() == initial,
+            "VSR mode, quality, strength and order persist independently of profile slots");
+      {
+        std::unique_lock lock(video::output.mutex);
+        video::output.latest = {.state = video::State::ACTIVE, .mode = mode,
+            .input_width = 1920, .input_height = 1080,
+            .output_width = (deblur ? 1920u : 3840u), .output_height = (deblur ? 1080u : 2160u),
+            .level = video::QualityLevel(!deblur, 3), .before = 1, .after = 1, .accepted = 73};
+      }
+      fit_settings_page();
+      check(shows_temporal_text(video_sr_receipt)
+                && !shows_temporal_text(ui::Tr("Restart the game to change the VSR output mode.")),
+            "the VSR receipt shows actual dimensions and the successful passes on either side");
+      interaction = "real VSR controls with a synthetic two-pass Present receipt";
     }
     ImGuiID fg_switch_id = 0;
     ImRect motion_bounds;
@@ -3149,25 +3206,27 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     }
     capture(scenario.id.c_str(), diagnostic, false);
     Json regions = Json::object();
-    if (sr_snapshot) {
+    if (sr_snapshot || video_sr_snapshot) {
       const auto heading = std::ranges::find_if(rendered_text, [&](const auto& text) {
         return text.window == settings && text.text == ui::Tr("Processing & compatibility");
       });
       const auto first = std::ranges::find_if(rendered_text, [&](const auto& text) {
         return text.window == settings && text.text == ui::Tr("Unified DLSS SR");
       });
+      // Use the value's full text rectangle so a wrapped execution order is included.
+      const std::string last_value = (video_sr_snapshot ? video_sr_receipt : std::string(ui::Tr("DLSS SR preset")) + " M");
       const auto last = std::ranges::find_if(rendered_text, [&](const auto& text) {
-        return text.window == settings && text.text == std::string(ui::Tr("DLSS SR preset")) + " M";
+        return text.window == settings && text.text == last_value;
       });
       check(heading != rendered_text.end() && first != rendered_text.end() && last != rendered_text.end()
                 && heading->rect.Max.y < first->rect.Min.y && first->rect.Max.y < last->rect.Min.y
                 && settings->InnerClipRect.Contains(heading->rect) && settings->InnerClipRect.Contains(first->rect)
                 && settings->InnerClipRect.Contains(last->rect),
-            "the section heading, SR controls and driver override are visible");
+            "the section heading, SR controls and final output receipt are visible");
       // The prominent heading uses the same inset on all sides.
       const float inset = heading->rect.Min.x - first->rect.Min.x;
-      regions["dlss_sr"] = {first->rect.Min.x, heading->rect.Min.y - inset,
-                             settings->InnerRect.Max.x, last->rect.Max.y + inset};
+      regions[video_sr_snapshot ? "video_sr" : "dlss_sr"] = {
+          first->rect.Min.x, heading->rect.Min.y - inset, settings->InnerRect.Max.x, last->rect.Max.y + inset};
     }
     if (spatial_slider_ids[0] != 0) {
       const std::array labels{"Center position X", "Center position Y", "Transition width",
@@ -3281,6 +3340,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     if (!scenario.doc_role.empty()) {
       const std::string region = (scenario.doc_role == "gpu-comparison" ? "gpu_comparison"
                                   : scenario.doc_role == "dlss-sr" ? "dlss_sr"
+                                  : scenario.doc_role == "video-sr" ? "video_sr"
                                   : scenario.doc_role == "results" ? "result_controls"
                                   : scenario.doc_role == "updates" ? "updates"
                                   : scenario.doc_role == "presets" ? "library" : "page_body");
@@ -3369,7 +3429,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     }
     if (round_seven) {
       entry["editor"] = {{"passes", scenario.passes}, {"selected_pass", scenario.selected_pass + 1},
-                           {"configuration_commit", sr_snapshot}, {"production_overlay", true}};
+                           {"configuration_commit", sr_snapshot || video_sr_snapshot}, {"production_overlay", true}};
     }
     if (cross_stage) {
       const auto plan = runtime::RequestedStagePlan();
@@ -3911,6 +3971,13 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     for (const auto& [setting, value] : round_seven_restore) setting->Store(value);
     if (sr_snapshot) {
       renodx::addons::dlss5::sr::Forget(renodx::addons::dlss5::sr::Snapshot());
+    }
+    if (video_sr_snapshot) {
+      runtime::vulkan_present_seen = saved_vulkan_present;
+      std::unique_lock lock(video::output.mutex);
+      video::output.latest = saved_video;
+    }
+    if (sr_snapshot || video_sr_snapshot) {
       for (const auto* setting : runtime::kDlssSrSettings) {
         setting->Persist();
       }

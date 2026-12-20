@@ -15,6 +15,7 @@
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <string>
 #include <thread>
 #include <type_traits>
@@ -23,6 +24,7 @@
 
 #include "d3d12_test_gpu.hpp"
 #include "sr_runtime_dx12_driver.hpp"
+#include "video_runtime_cases.hpp"
 #include "../bridge_params.hpp"
 
 namespace sr_runtime_dx12_cases {
@@ -131,6 +133,35 @@ inline void CheckRetirementAndStartup(ID3D12Device* device) {
         .may_initialize = +[] { return false; }, .initialize_if_missing = translated ? &api : nullptr}, &opened);
     Check(!opened && starts == 0 && status.result == (translated ? dlss::Result::BUSY : dlss::Result::UNSUPPORTED),
           "a Core appearing before Init can be resolved again only by a translated source");
+  }
+
+  static addon::bridge::OwnedParameters capabilities;
+  auto shared = api;
+  shared.capabilities = +[](NVSDK_NGX_Parameter** out) {
+    *out = &capabilities;
+    return NVSDK_NGX_Result_Success;
+  };
+  shared.destroy_parameters = +[](NVSDK_NGX_Parameter* params) {
+    Check(params == &capabilities, "release only the borrowed Core's returned parameter map");
+    capabilities.Reset();
+    return NVSDK_NGX_Result_Success;
+  };
+  for (const bool video_only : {true, false}) {
+    capabilities.Set("VSR.Available", 1);
+    if (!video_only) {
+      capabilities.Set(NVSDK_NGX_Parameter_SuperSampling_Available, 1);
+      capabilities.Set("VSR.FeatureInitResult", static_cast<int>(NVSDK_NGX_Result_FAIL_FeatureNotSupported));
+    }
+    dlss::RuntimeDx12* runtime = nullptr;
+    std::optional<dlss::Status> video;
+    const auto sr_status = dlss::RuntimeDx12::Create(shared, {.device = device, .video_status = &video}, &runtime);
+    Check(runtime && !runtime->initialized_here && runtime->video_available == video_only && video
+              && sr_status.result == (video_only ? dlss::Result::UNSUPPORTED : dlss::Result::READY)
+              && video->result == (video_only ? dlss::Result::READY : dlss::Result::UNSUPPORTED)
+              && (video_only || video->sdk == NVSDK_NGX_Result_FAIL_FeatureNotSupported),
+          "one available feature retains the shared Core without exposing the unavailable one");
+    Check(dlss::RuntimeDx12::Destroy(&runtime).result == dlss::Result::READY && !runtime && starts == 0,
+          "both kinds of borrowed sessions retire without initializing the Core");
   }
 
   api.release = +[](NVSDK_NGX_Handle*) { ++releases; return NVSDK_NGX_Result_Fail; };
@@ -395,6 +426,10 @@ inline int Run(const char* project_id_path, const wchar_t* ffx_path = nullptr, c
       Check(runtime != nullptr && runtime->initialized_here == owned && runtime->outputs == 1
                 && runtime->CanRecord(gpu.list.Get()) != owned && runtime->CanRecord(native_list) == owned,
             "one live SDK session and only its matching recording face");
+      dlss::Status video_status;
+      Check(session->ReadVideo(&video_status) == (runtime->video_available ? runtime : nullptr)
+                && video_status.result == (runtime->video_available ? dlss::Result::READY : dlss::Result::UNSUPPORTED),
+            "a real shared Core publishes VSR only when that capability is available");
       const auto before = sr::Snapshot();
       dlss::PreparedFeatureOwnerDx12 preparation;
       auto status = preparation.Start(runtime, dlss::PresentDx12::FeatureConfiguration(OUTPUT_WIDTH, OUTPUT_HEIGHT, true, false),

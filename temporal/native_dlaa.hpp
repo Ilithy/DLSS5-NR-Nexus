@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <new>
+#include <optional>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -103,6 +104,7 @@ struct InitializeDx12 {
   std::atomic<const char*>* startup_progress = nullptr;
   bool keep_initialized_device = false;
   const ApiDx12* initialize_if_missing = nullptr;
+  std::optional<Status>* video_status = nullptr;
 };
 
 // This object's lifetime is owned by the NGX session coordinator, not an
@@ -117,6 +119,8 @@ struct RuntimeDx12 {
   DeviceIdentityDx12 identify_device = nullptr;
   const void* device_identity = nullptr;
   sr::RuntimeIdentity runtime_identity;
+  sr::RuntimeIdentity video_identity;
+  bool video_available = false;
 
   const void* Identity(IUnknown* object) const {
     if (object == nullptr) return nullptr;
@@ -196,6 +200,20 @@ struct RuntimeDx12 {
       return Create(*input.initialize_if_missing, request, output);
     }
     if (NVSDK_NGX_SUCCEED(result) && capability != nullptr) {
+      // Availability and the optional per-feature failure code belong to
+      // VSR, independent of the game's DLSS support on the same Core.
+      int video = 0, init = 0;
+      auto video_result = capability->Get("VSR.Available", &video);
+      if (NVSDK_NGX_SUCCEED(capability->Get("VSR.FeatureInitResult", &init)) && NVSDK_NGX_FAILED(init)) {
+        video_result = static_cast<NVSDK_NGX_Result>(init);
+      }
+      runtime->video_available = NVSDK_NGX_SUCCEED(video_result) && video != 0;
+      if (runtime->video_available) runtime->video_identity = load.video;
+      if (input.video_status != nullptr) {
+        *input.video_status = Status{.result = (runtime->video_available ? Result::READY : Result::UNSUPPORTED),
+                                     .sdk = video_result,
+                                     .reason = (runtime->video_available ? nullptr : "official_vsr_unavailable")};
+      }
       result = capability->Get(NVSDK_NGX_Parameter_SuperSampling_Available, &available);
       if (NVSDK_NGX_SUCCEED(result) && available != 0) {
         runtime->runtime_identity = sr::ResolveRuntime(capability, load.runtime);
@@ -205,9 +223,9 @@ struct RuntimeDx12 {
       api.destroy_parameters(capability);
     }
     if (NVSDK_NGX_FAILED(result) || available == 0) {
-      if (runtime->initialized_here && input.keep_initialized_device) {
-        // Capability discovery can fail after Init succeeded. The bridge
-        // can still be using this device for NR; retire at device teardown.
+      if (runtime->video_available || (runtime->initialized_here && input.keep_initialized_device)) {
+        // A VSR-only session and private bridge NR both need the device
+        // to stay alive even though ordinary SR readers see UNSUPPORTED.
         *output = runtime;
       } else {
         if (runtime->initialized_here) {

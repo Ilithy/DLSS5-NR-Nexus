@@ -88,6 +88,7 @@ struct Options {
   ResolveInputs resolve = nullptr;
   RetirementFailure retirement_failure = nullptr;
   void* context = nullptr;
+  void* resolve_context = nullptr;  // Borrowed only by synchronous Prepare, never by the output worker.
   sdk::Settings settings;
   sdk::QuiesceXeLLGpu quiesce_xell_gpu = nullptr;
   sdk::DeviceIdentity device_identity = nullptr;
@@ -1432,7 +1433,10 @@ inline WindowResult Prepare(void* context, const WindowFrameDx12* frame, WindowR
                                         : frame->ui == nullptr ? frame->final_color : nullptr),
                             .state = frame->color_state};
     inputs.complete_base_known = inputs.complete_base.texture != nullptr;
-    if (owner.options.resolve != nullptr) owner.options.resolve(frame, owner.window->SwapChain(), &inputs, owner.options.context);
+    if (owner.options.resolve != nullptr) {
+      auto* resolve_context = owner.options.resolve_context ? owner.options.resolve_context : owner.options.context;
+      owner.options.resolve(frame, owner.window->SwapChain(), &inputs, resolve_context);
+    }
     if (frame->nr_edited && inputs.nr_workload != 0) {
       owner.source_attempt.nr_workload = inputs.nr_workload;
       owner.source_attempt.nr_pending = false;

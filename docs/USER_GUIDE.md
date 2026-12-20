@@ -29,7 +29,7 @@ Use Windows x64 and check the [GPU and driver requirements](../README.md#en-gpu)
 2. For a fresh **DX11 or DX12** setup, put the bundled **`dxgi.dll`** beside that EXE only if ReShade and OptiScaler are not installed and that directory has no `dxgi.dll`. Keep its name. If you already use ReShade or OptiScaler, keep your setup and check full Add-on support compatible with API 18. Avoid loading ReShade twice. For **Vulkan**, keep the compatible setup or select Vulkan in the [official full Add-on installer](https://reshade.me/). Renaming the bundled DLL does not configure the layer.
 3. Copy `renodx-dlss5.addon64` and the entire `NR-Nexus/` folder to the active ReShade Add-on directory. Use `AddonPath` if set, otherwise use the actual EXE directory. Keep the bundled `licenses/` folder. The old `nexus-temporal/` folder is no longer used.
 4. **Neural Rendering.** The main ZIP includes the RTX 20–50 series community runtime as `NR-Nexus/nvngx_dlssnr.dll`. Keep it there; no separate download or replacement of game DLLs is needed. If the bundled copy is missing, fails to load, or lacks the exports required by the graphics API, Nexus checks beside the add-on and then beside the game EXE. After a DLL is selected, SDK initialization failures do not switch the DLL during the session.
-5. **DLSS Super Resolution and Nexus optical-flow DLAA.** Keep `NR-Nexus/nvngx_dlss.dll` in the bundled folder. Do not replace the game's own DLLs. [Check which version is running](#en-unified-sr).
+5. **Upscaling and DLAA.** Keep `NR-Nexus/nvngx_dlss.dll` for DLSS Super Resolution and Nexus optical-flow DLAA. Do not replace the game's own DLLs. [Check which version is running](#en-unified-sr). For [RTX VSR](#en-video-sr) in an unreleased build, keep the optional `NR-Nexus/nvngx_vsr.dll` beside it. The v1.7.0 ZIP does not include VSR.
 6. Open **Home → Add-ons → NR Nexus**. Turn on **Optical flow estimation** for missing motion, Nexus DLAA or frame generation that needs estimates. **Version & about/Diagnostics** lists the loaded version and runtime. **F11** shows active NR and FG status. [Quick start](#en-start)
 
 For an offline copy, open `NR-Nexus-Guide·玩家指南.html` from the extracted ZIP.
@@ -70,6 +70,7 @@ The modern layout has **Quality**, **Multi-Pass**, **Frame generation**, **Diagn
 | Reduce NR cost | Reduce passes, then compare [working resolution](#en-resolution); use [GPU A/B](#en-gpu-ab). |
 | Keep and switch favourites | Create a [custom profile](#en-presets), then export files or copy share text. |
 | Replace FSR/XeSS with DLSS, or adjust native DLSS | [Set up Unified DLSS SR](#en-unified-sr). |
+| Upscale a game without a built-in upscaler or reduce blur at the same resolution | [Set up NVIDIA RTX VSR](#en-video-sr) in an unreleased build. |
 | Add FG to a game without active FG | [Turn on independent frame generation](#en-estimated-guides-and-fg). |
 | Smooth edges at the current output resolution | [Use Nexus DLAA](#en-estimated-guides-and-fg). |
 | Use the game's own FG or another FG tool | Keep its settings; check the NR route and FG status in [Diagnostics](#en-diagnostics). |
@@ -114,6 +115,33 @@ The game decides how to use a recommendation. Nexus keeps the SDK’s dynamic re
 Nexus recognizes specific FSR 3.1.2 and 3.1.4 SDK interfaces on DX11. Vulkan FidelityFX Upscale and standalone FSR 2 still need in-game checks. DX11 XeSS replacement is unavailable.
 
 At startup, with unsupported variants or when required inputs such as depth are missing, the game can keep its original upscaler. Ray Reconstruction and frame generation have separate controls.
+
+<a id="en-video-sr"></a>
+#### Upscale the finished game image or reduce blur with RTX VSR
+
+**Unreleased, off by default.** Standard builds from this checkout include NVIDIA RTX Video Super Resolution (VSR). On a compatible RTX GPU, you can use it with NR, DLSS SR, frame generation and optical flow estimation all off. It processes the finished frame, including text, menus and the game's HUD.
+
+1. Check the [optional VSR component](#en-install). Open **Quality → Processing & compatibility → NVIDIA RTX VSR**.
+2. Select **Fit window or screen** to enlarge the game image while preserving its aspect ratio. Both the width and height of the window or screen must exceed the game's output size. Otherwise VSR reduces blur at the original resolution. **Deblur only** always keeps that resolution.
+3. For **1920×1080 → 3840×2160**, choose 1080p in the game and use a 4K window or screen. Restart the game after enabling VSR or changing output modes. Check **VSR output** for the actual dimensions. Some games still send 4K after you lower the internal render scale. In that case VSR processes **4K → 4K**.
+
+**Vulkan windows (experimental).** If the game still sends 4K, try **Vulkan input scale** under **Fit window or screen**. The default **100%** keeps the game's choice. **50%** requests a 1080p frame for a 4K window. Restart and check the result. Also set the game to 1080p to reduce its rendering work. This setting affects the finished frame, so text and HUD elements can lose detail. Return to **100%** if the game ignores the size or menus stop lining up.
+
+![Vulkan at 50% input scale with VSR upscaling from 1080p to 4K between two Present NR passes](images/ui/video-sr.webp)
+
+You can adjust these controls while playing.
+
+| Control | What to try |
+| --- | --- |
+| **VSR quality** | Start at the default **2**. Deblurring 4K can cost more GPU time than upscaling 1080p to 4K. Try **1** if the frame rate drops. The four settings select standard levels 1–4 for upscaling and Deblur levels 12–15 at the same size. |
+| **VSR strength** | Starts at **100%**. Reduce it toward **0%** if text or fine edges look too sharp. At **0%** the model still runs. |
+| **NR passes before VSR** | Set all NR passes to **Present**. The default **0** runs VSR first. With two passes, **1** runs NR → VSR → NR, and **2** runs VSR last. Values up to **4** are saved and capped at the current pass count. |
+
+**VSR output** shows the passes that ran on either side of VSR. Hover over the result for the number of base frames accepted for this output. The count excludes generated frames and does not measure physical display refreshes. Switch VSR off to compare with ordinary scaling. Restart with VSR off to return to the game's original output path.
+
+In some exclusive fullscreen games, menu clicks can land away from the cursor after upscaling. Use the keyboard or a controller to navigate, or select **Deblur only** and restart to keep the original dimensions.
+
+**Compatibility.** VSR uses DX11 Bridge, DX12 or Vulkan through DXGI. Game and frame generation combinations are still being tested. On Vulkan, the native AMD FSR frame generation path owns the output and cannot run VSR. If VSR stays unattached after a restart, try with frame generation off. Check the companion files if the component is unavailable. During warm-up or when VSR is busy, fails or cannot use the current format, Nexus tries ordinary scaling.
 
 <a id="en-estimated-guides-and-fg"></a>
 #### Estimate missing inputs or turn on independent frame generation
@@ -818,7 +846,7 @@ Full reset retains support policies EnableHooks/DX11Source/ForeignNr, exception 
 2. **DX11 或 DX12** 首次安装、未安装 ReShade 或 OptiScaler，且 EXE 旁没有 `dxgi.dll` 时，把包内 **`dxgi.dll`** 原名放到实际 EXE 旁。已安装 ReShade 或 OptiScaler 时沿用原装法，核对兼容 API 18 的完整 Add-on 支持和实际路径，避免重复加载。**Vulkan** 沿用兼容安装，或用[官方完整 Add-on 安装程序](https://reshade.me/)选择 Vulkan；不能改名套用包内 DLL。
 3. 将 `renodx-dlss5.addon64` 和整个 `NR-Nexus/` 文件夹放到 ReShade 实际加载的 Add-on 目录。已配置 `AddonPath` 时用该路径，否则用实际 EXE 目录。保留随包的 `licenses/` 文件夹。新版不再读取旧的 `nexus-temporal/` 文件夹。
 4. **神经渲染。** 主包已把面向 RTX 20–50 系列的社区运行库放在 `NR-Nexus/nvngx_dlssnr.dll`。保留其位置和原名，无需单独下载，也不用替换游戏 DLL。 若包内副本缺失、加载失败或缺少当前图形 API 需要的导出，Nexus 会依次查找插件同级目录、游戏 EXE 同级目录。选定 DLL 后，SDK 初始化失败不会在本次会话改用其他 DLL。
-5. **DLSS 超分和 Nexus 光流 DLAA。** 将主包中的 `NR-Nexus/nvngx_dlss.dll` 留在原目录，无需替换游戏自带的 DLL。[查看实际运行版本](#zh-unified-sr)。
+5. **超分和 DLAA。** 保留供 DLSS 超分和 Nexus 光流 DLAA 使用的 `NR-Nexus/nvngx_dlss.dll`，无需替换游戏自带的 DLL。[查看实际运行版本](#zh-unified-sr)。在尚未发布的构建中使用 [RTX VSR](#zh-video-sr) 时，将可选组件 `NR-Nexus/nvngx_vsr.dll` 保留在同一目录。v1.7.0 主包未包含 VSR。
 6. 按 **Home → Add-ons → NR Nexus** 打开菜单。需要补足运动矢量、使用 Nexus DLAA 或依赖估算的补帧时，开启**光流估算**。到**版本与关于／诊断**核对版本及 Runtime，按 **F11** 查看 NR 和补帧状态。[快速上手](#zh-start)
 
 需要离线查看时，可打开主包中的 `NR-Nexus-Guide·玩家指南.html`。
@@ -859,6 +887,7 @@ Full reset retains support policies EnableHooks/DX11Source/ForeignNr, exception 
 | 降低 NR 开销 | 先减少层数，再比较[工作分辨率](#zh-resolution)；使用 [GPU A/B](#zh-gpu-ab)。 |
 | 保留并切换喜欢的设置 | 创建[自定义方案](#zh-presets)，需要分享时导出文件或复制分享文本。 |
 | 将 FSR／XeSS 换成 DLSS，或调整原生 DLSS | [开启统一 DLSS 超分](#zh-unified-sr)。 |
+| 给没有自带超分的游戏放大画面，或在原分辨率下去模糊 | 在尚未发布的构建中[设置 NVIDIA RTX VSR](#zh-video-sr)。 |
 | 给没有启用补帧的游戏加补帧 | [开启独立帧生成](#zh-estimated-guides-and-fg)。 |
 | 在当前输出分辨率平滑边缘 | [使用 Nexus DLAA](#zh-estimated-guides-and-fg)。 |
 | 沿用游戏或其他工具的补帧 | 保留原有设置，在[诊断](#zh-diagnostics)查看 NR 路径和补帧状态。 |
@@ -903,6 +932,33 @@ Full reset retains support policies EnableHooks/DX11Source/ForeignNr, exception 
 Nexus 适配了 DX11 下特定的 FSR 3.1.2 和 3.1.4 SDK 接口。Vulkan 下的 FidelityFX Upscale 和独立版 FSR 2 仍待游戏实测。DX11 暂不支持接管 XeSS。
 
 游戏启动期间、遇到未适配的变体或缺少深度等必要输入时，游戏可继续使用原超分。光线重建和补帧各有独立设置。
+
+<a id="zh-video-sr"></a>
+#### 用 RTX VSR 放大游戏最终画面或去模糊
+
+**尚未发布，默认关闭。** 当前源码的普通构建已包含 NVIDIA RTX 视频超分辨率（VSR）。在兼容的 RTX 显卡上，关闭 NR、DLSS 超分、补帧和光流估算也能单独使用。VSR 会处理最终画面，包括文字、菜单和游戏 HUD。
+
+1. 核对 [VSR 可选组件](#zh-install)，打开**画质 → 处理与兼容性 → NVIDIA RTX VSR**。
+2. 选择**适配窗口或全屏**，按原宽高比放大画面。窗口或屏幕的宽和高都要大于游戏输出尺寸，否则 VSR 会在原分辨率下去模糊。选择**仅去模糊**则始终保持原分辨率。
+3. 要实现 **1920×1080 → 3840×2160**，在游戏里选择 1080p，并使用 4K 窗口或屏幕。开启 VSR 或切换输出模式后重启游戏，在 **VSR 输出**查看实际尺寸。有些游戏降低内部渲染比例后仍输出 4K，这时 VSR 处理的就是 **4K → 4K**。
+
+**Vulkan 窗口（实验性）。** 如果游戏仍输出 4K，可在**适配窗口或全屏**下调整 **Vulkan 输入比例**。默认 **100%** 保留游戏的选择，**50%** 则为 4K 窗口请求 1080p 画面。重启后查看实际尺寸。要减少游戏本身的渲染开销，游戏内的分辨率也要设为 1080p。这个选项会影响完整画面，文字和 HUD 可能损失细节。若游戏忽略请求或菜单点击错位，请恢复 **100%**。
+
+![Vulkan 输入比例为 50%，VSR 在两层 Present NR 之间将 1080p 放大到 4K](images/ui/video-sr-zh.webp)
+
+以下选项可在游戏中随时调整。
+
+| 选项 | 调整建议 |
+| --- | --- |
+| **VSR 画质** | 默认 **2 档**。4K 原分辨率去模糊可能比 1080p 放大到 4K 更耗 GPU，掉帧时可先试 **1 档**。四档在放大时对应标准超分 1–4，在同分辨率下对应 Deblur 去模糊 12–15。 |
+| **VSR 强度** | 默认 **100%**。如果文字或细节边缘显得过锐，可逐步降低。设为 **0%** 时模型仍会运行。 |
+| **VSR 前的 NR 次数** | 将所有 NR 层设为 **Present**。默认 **0** 表示先执行 VSR。以两层为例，选 **1** 时依次运行 NR → VSR → NR，选 **2** 时最后执行 VSR。最多可设为 **4**，保存的值超过实际层数时按当前层数执行。 |
+
+**VSR 输出**会显示 VSR 前后实际执行的 NR 次数。将鼠标悬停在结果上，可查看当前输出已接收的基础帧数。该计数不含生成帧，也不衡量屏幕实际刷新次数。关闭 VSR 可与普通缩放对比。保持关闭并重启游戏，可恢复游戏原有的输出路径。
+
+部分游戏在独占全屏下放大画面后，菜单点击位置可能与光标错开。可用键盘或手柄操作，或选择**仅去模糊**并重启游戏，保留原始尺寸。
+
+**兼容性。** VSR 可用于 DX11 Bridge、DX12 和通过 DXGI 输出的 Vulkan，具体游戏与补帧组合仍在验证。Vulkan 原生 AMD FSR 补帧会接管输出，无法同时使用 VSR。重启后仍提示未接入时，可先关闭补帧再试。若提示组件不可用，请检查配套文件。VSR 正在准备、暂时繁忙、处理失败或不支持当前格式时，Nexus 会尝试普通缩放。
 
 <a id="zh-estimated-guides-and-fg"></a>
 #### 使用估算输入或开启独立帧生成

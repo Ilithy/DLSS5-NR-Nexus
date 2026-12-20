@@ -22,7 +22,21 @@ struct NvofMotionStage {
     Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocator;
     Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> commands;
     ComResource source;
+    Microsoft::WRL::ComPtr<ID3D12Fence> source_fence;
     uint64_t value = 0;
+
+    bool Open(ID3D12Device* device) {
+      if (FAILED(allocator->Reset())) return false;
+      if (commands) return SUCCEEDED(commands->Reset(allocator.Get(), nullptr));
+      return SUCCEEDED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr,
+                                                  IID_PPV_ARGS(&commands)));
+    }
+
+    bool Close() {
+      if (SUCCEEDED(commands->Close())) return true;
+      commands.Reset();
+      return false;
+    }
   };
 
   struct Product {
@@ -31,6 +45,7 @@ struct NvofMotionStage {
     uint64_t generation = 0, sequence = 0;
     ID3D12Resource* application_color = nullptr;
     bool copied = false;
+    bool pending_wait = false;
     bool recorded = false;
 
     bool Matches(const FrameDx12& frame) const {
@@ -118,6 +133,7 @@ struct NvofMotionStage {
     for (auto& upload : conversions) {
       if (upload.value != 0 && completed >= upload.value) {
         upload.source.Reset();
+        upload.source_fence.Reset();
       }
     }
   }
@@ -168,11 +184,26 @@ struct NvofMotionStage {
     commands->ResourceBarrier(1, &barrier);
   }
 
+  bool OrderVectors(Product& product) {
+    if (!product.pending_wait) return true;
+    if (FAILED(upload_queue->Wait(product.receipt.fence, product.receipt.value))) {
+      optical_flow.CancelConsumer(product.receipt);
+      product = {};
+      failed = true;
+      return false;
+    }
+    product.pending_wait = false;
+    return true;
+  }
+
   Result Stage(const StageNvofDx12& stage, const Constants& constants, DXGI_FORMAT format,
-               ID3D12Resource* captured_color, D3D12_RESOURCE_STATES* capture_state) {
+               ID3D12Resource* captured_color, D3D12_RESOURCE_STATES* capture_state, bool defer_wait = false) {
     const auto& frame = *stage.source;
     auto& product = products[frame.slot];
-    if (product.Matches(frame)) return product.result;
+    if (product.Matches(frame)) {
+      if (!defer_wait && !OrderVectors(product)) return Result::FAILED;
+      return product.result;
+    }
     if (product.receipt.value != 0) {
       optical_flow.CancelConsumer(product.receipt);
     }
@@ -185,8 +216,7 @@ struct NvofMotionStage {
     auto& upload = conversions[upload_slot];
     const auto completed = upload_fence->GetCompletedValue();
     if (completed == UINT64_MAX || completed < upload.value) return product.result;
-    if (!optical_flow.EnqueueInputWait(queue, next_input) || FAILED(upload.allocator->Reset())
-        || FAILED(upload.commands->Reset(upload.allocator.Get(), nullptr))) return product.result;
+    if (!optical_flow.EnqueueInputWait(queue, next_input) || !upload.Open(device.Get())) return product.result;
     auto* commands = upload.commands.Get();
     auto* const luma = optical_flow.inputs[next_input].texture.Get();
     // Reuse the ordinary estimator snapshot; the main estimator must not
@@ -201,10 +231,11 @@ struct NvofMotionStage {
     Bind(commands, upload_slot, constants, format, {captured_color}, {luma});
     commands->Dispatch((constants.analysis_width + 7) / 8, (constants.analysis_height + 7) / 8, 1);
     Transition(commands, luma, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
-    if (FAILED(commands->Close()) || (stage.source_fence != nullptr
+    if (!upload.Close() || (stage.source_fence != nullptr
         && FAILED(queue->Wait(stage.source_fence, stage.source_value)))) return product.result;
     // Retain the source only after all pre-submit failure points have passed.
     upload.source = frame.color;
+    upload.source_fence = stage.source_fence;
     ID3D12CommandList* lists[]{commands};
     queue->ExecuteCommandLists(1, lists);
     *capture_state = sr;
@@ -222,13 +253,9 @@ struct NvofMotionStage {
       product.result = Result::WARMING;
     }
     if (receipt_status == nvof::Result::READY) {
-      if (SUCCEEDED(queue->Wait(product.receipt.fence, product.receipt.value))) {
-        product.result = Result::READY;
-      } else {
-        optical_flow.CancelConsumer(product.receipt);
-        product = {};
-        failed = true;
-      }
+      product.pending_wait = true;
+      if (!defer_wait && !OrderVectors(product)) return Result::FAILED;
+      product.result = Result::READY;
     }
     return product.result;
   }
@@ -237,6 +264,9 @@ struct NvofMotionStage {
               ID3D12Resource* confidence, bool* ready) {
     auto& product = products[frame.slot];
     if (!product.Matches(frame) || (product.result != Result::READY && product.result != Result::WARMING)) return false;
+    // The deferred entry keeps the same DIRECT owner. Its independent
+    // colour prefix has now been submitted ahead of the first vector read.
+    if (!OrderVectors(product)) return false;
     product.recorded = true;
     *ready = (product.result == Result::READY);
     const auto& written = product.receipt;

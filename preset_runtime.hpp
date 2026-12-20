@@ -1099,6 +1099,12 @@ inline bool Dirty() {
 inline std::string PreviewValue(const presets::FieldRule* rule, const Json& value) {
   if (rule) {
     const std::string_view key(rule->key);
+    if ((key == kSetVideoSrMode.key || key == kSetVideoSrStrength.key || key == kSetVideoSrVulkanInput.key)
+        && ValidateValue(*rule, value)) {
+      const auto number = value.get<uint32_t>();
+      if (key == kSetVideoSrMode.key) return ui::Tr(kVideoSrModes[number]);
+      return std::to_string(number) + "%";
+    }
     if ((key == kSetDlssSrQuality.key || IsDlssSrRatioValue(key)) && ValidateValue(*rule, value)) {
       const auto number = value.get<uint32_t>();
       if (key == kSetDlssSrQuality.key) return ui::Tr(kDlssSrGameModes[number]);

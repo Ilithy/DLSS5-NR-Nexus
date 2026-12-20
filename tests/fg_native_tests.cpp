@@ -943,6 +943,7 @@ void PublishOriginalFgRuntimeMock() {
 #endif
 
 #include "late_bridge_present_cases.hpp"
+#include "video_color_cases.hpp"
 #if defined(NR_NEXUS_TEST_NATIVE_NGX)
 #include "sr_runtime_dx12_cases.hpp"
 #endif
@@ -1128,6 +1129,7 @@ int main(int argc, char** argv) {
   if (argc == 3 && std::strcmp(argv[1], "--adaptive-resource-strategy-native") == 0) {
     return adaptive_resource_strategy_cases::RunNative(argv[2]);
   }
+  if (argc == 2 && std::strcmp(argv[1], "--video-runtime-dx12") == 0) return video_runtime_cases::Run();
   if (argc == 3 && std::strcmp(argv[1], "--sr-runtime-dx12") == 0) {
     const auto provider_path = [](const wchar_t* name) {
       const DWORD required = GetEnvironmentVariableW(name, nullptr, 0);
@@ -1237,6 +1239,106 @@ int main(int argc, char** argv) {
 #endif
   if (argc == 2 && std::strcmp(argv[1], "--vulkan-recorded-use-contract") == 0) {
     try {
+      {
+        namespace video = renodx::addons::dlss5::sr::video;
+        namespace device = renodx::addons::dlss5::temporal::vulkan;
+        namespace backend = renodx::addons::dlss5::temporal_backend;
+        using Engine = renodx::addons::dlss5::ui::independent_fg_panel::Engine;
+        using Queues = device::PresentationQueues;
+        const auto mode = video::mode.exchange(static_cast<uint32_t>(video::Mode::FIT));
+        const auto fg = native::independent_fg_enabled.exchange(0);
+        const auto estimation = native::temporal_guide_estimation_enabled.exchange(true);
+        const auto engine = native::independent_fg_startup_engine.exchange(native::kDlssMfgEngine);
+        const auto direct = native::vk::RequestedVulkanOutput();
+        Check(direct.video && direct.dxgi && !direct.fg && !native::vk::VulkanFgGuidesRequested()
+                  && direct.Queues() == Queues::ACQUIRE, "Vulkan video alone needs no FG provider");
+        native::independent_fg_enabled = 1;
+        const auto combined = native::vk::RequestedVulkanOutput();
+        Check(combined.video && combined.dxgi && combined.fg && combined.Queues() == Queues::ACQUIRE,
+              "Vulkan video and MFG share a single presentation bridge");
+        native::independent_fg_startup_engine = static_cast<uint32_t>(Engine::AMD_FSR);
+        const auto sdk = native::vk::RequestedVulkanOutput();
+        Check(!sdk.video && !sdk.dxgi && sdk.fg && sdk.Queues() == Queues::PRESENT_AND_ACQUIRE,
+              "Vulkan native SDK keeps both private queues and owns its own color");
+        video::mode = mode;
+        native::independent_fg_enabled = fg;
+        native::temporal_guide_estimation_enabled = estimation;
+        native::independent_fg_startup_engine = engine;
+
+        const float priority = 0.5f;
+        const VkDeviceQueueCreateInfo queue{.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+            .queueCount = 1, .pQueuePriorities = &priority};
+        const VkDeviceCreateInfo info{.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .queueCreateInfoCount = 1,
+            .pQueueCreateInfos = &queue};
+        std::array families{VkQueueFamilyProperties{.queueFlags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT,
+            .queueCount = 2}};
+        device::DeviceCreation bridge(info);
+        bridge.ReservePresentationQueues(families, direct.Queues());
+        Check(bridge.acquire_index == 1 && bridge.present_index == UINT32_MAX && bridge.queues[0].queueCount == 2
+                  && bridge.queues[0].pQueuePriorities[0] == priority && queue.queueCount == 1,
+              "Vulkan DXGI reserves the last available queue without changing the game descriptor");
+        device::DeviceCreation insufficient(info);
+        insufficient.ReservePresentationQueues(families, sdk.Queues());
+        Check(insufficient.acquire_index == UINT32_MAX && insufficient.present_index == UINT32_MAX
+                  && insufficient.queues[0].queueCount == 1, "Vulkan native SDK does not share an application queue");
+
+        backend::vulkan::Source source{.extent = {1920, 1080}, .source_epoch = 4, .source_sequence = 23};
+        backend::vulkan::EstimateReceipt guides{.dx12 = {.source_generation = 4, .source_sequence = 23,
+            .width = 1920, .height = 1080}, .completion_value = 18};
+        const native::vk::VulkanMfg::Frame frame{source, guides, 16.f, false};
+        Check(frame.MatchedGuides() == &guides.dx12, "Vulkan video retains the submitted input-resolution guides");
+        using Depth = backend::vulkan::DepthSource;
+        using Policy = backend::DepthPolicy;
+        namespace adapter = backend::standalone_xefg_present;
+        guides.dx12.motion = reinterpret_cast<ID3D12Resource*>(uintptr_t{0xC030});
+        guides.dx12.depth = reinterpret_cast<ID3D12Resource*>(uintptr_t{0xC040});
+        guides.dx12.motion_ready = guides.dx12.depth_ready = true;
+        backend::WindowFrameDx12 output{.motion = guides.dx12.motion, .depth = guides.dx12.depth,
+            .source_epoch = 4, .source_sequence = 23};
+        adapter::FrameInputs resolved;
+        resolved.motion.texture = output.motion;
+        resolved.depth.texture = output.depth;
+        const auto verify = [&](Depth depth, Policy policy, std::optional<Policy> expected) {
+          guides.depth = {.policy = policy, .source = depth};
+          resolved.motion.state = resolved.depth.state = D3D12_RESOURCE_STATE_COMMON;
+          Check(frame.ResolveGuides(output, resolved), "Vulkan resolver accepts the producing frame");
+          const auto sdk = adapter::BuildGuidedFrame(&output, resolved, {}, 1, {}, true);
+          Check(sdk.motion.texture == output.motion && sdk.depth.texture == output.depth
+                    && sdk.motion.state == D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                    && sdk.depth.state == D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                "Vulkan guided FG keeps both producer textures in their actual shader-read state");
+          Check(sdk.shared_depth_policy == expected && !sdk.device_depth.Needed(),
+                "only relative Vulkan depth requests conversion, using its producing policy");
+        };
+        verify(Depth::FIXED_PLANE, Policy::FIXED_PLANE, Policy::FIXED_PLANE);
+        verify(Depth::NATIVE, Policy::FIXED_PLANE, std::nullopt);
+        verify(Depth::CURRENT_MODEL, Policy::EVERY_FRAME, Policy::EVERY_FRAME);
+        verify(Depth::FALLBACK_PLANE, Policy::EVERY_FRAME, Policy::EVERY_FRAME);
+        verify(Depth::INTERMITTENT, Policy::INTERMITTENT, Policy::INTERMITTENT);
+        ++output.source_sequence;
+        Check(!frame.ResolveGuides(output, resolved), "Vulkan resolver rejects another source using the same resources");
+        --output.source_sequence;
+        output.depth = output.motion;
+        Check(!frame.ResolveGuides(output, resolved), "Vulkan resolver rejects a different depth texture");
+        output.depth = guides.dx12.depth;
+        guides.depth.source = Depth::UNAVAILABLE;
+        Check(!frame.GenerationGuides(), "Vulkan FG requires depth provenance even when the resource is ready");
+        guides.depth.source = Depth::NATIVE;
+        guides.completion_value = 0;
+        Check(!frame.MatchedGuides() && !frame.ResolveGuides(output, resolved),
+              "Vulkan video and FG cannot borrow an unsubmitted estimate");
+        guides.completion_value = 18;
+        ++guides.dx12.source_sequence;
+        Check(!frame.MatchedGuides(), "Vulkan video rejects another frame's guides");
+        --guides.dx12.source_sequence;
+        ++guides.dx12.source_generation;
+        Check(!frame.MatchedGuides(), "Vulkan video rejects a stale generation");
+        --guides.dx12.source_generation;
+        guides.dx12.width = 3840;
+        Check(!frame.MatchedGuides(), "Vulkan video matches the input grid independently of the display size");
+        std::cout << "PASS Vulkan FG native and relative depth policy, matching guides and resource states" << std::endl;
+        std::cout << "PASS Vulkan video routing, queue reservation and guide identity" << std::endl;
+      }
       constexpr uint64_t use_id = 0xFFFFFFFFFFFFFFF0ull;
       constexpr uint64_t second_use_id = 0xFFFFFFFFFFFFFFF1ull;
       auto* const recording_a = reinterpret_cast<reshade::api::command_list*>(uintptr_t{0xC010});
@@ -1612,10 +1714,11 @@ int main(int argc, char** argv) {
   if (argc == 2 && std::strcmp(argv[1], "--native-present-decision") == 0) {
     return run_edit_reuse_case(RunNativePresentDecisionTest);
   }
+  const bool video_only = argc == 2 && std::strcmp(argv[1], "--video-sr") == 0;
   const bool trace_metadata_only = argc == 2 && std::strcmp(argv[1], "--trace-metadata") == 0;
   const bool hardware = argc == 2 && std::strcmp(argv[1], "--native-full-hardware") == 0;
   const bool software = argc == 2 && std::strcmp(argv[1], "--native-full") == 0;
-  if (argc != 1 && !trace_metadata_only && !hardware && !software) {
+  if (argc != 1 && !trace_metadata_only && !video_only && !hardware && !software) {
     std::cerr << "FAIL unavailable or unrecognized FG test case: " << argv[1] << '\n';
     return 1;
   }
@@ -1681,6 +1784,22 @@ int main(int argc, char** argv) {
     model_gpu = &gpu;
     ComPtr<ID3D12InfoQueue> info;
     if (debug_available) Check(SUCCEEDED(gpu.device.As(&info)), "debug info queue");
+    if (video_only) {
+      video_color_cases::Run(&gpu);
+      video_color_cases::CheckDelivery(&gpu);
+      if (info) {
+        for (UINT64 i = 0; i < info->GetNumStoredMessagesAllowedByRetrievalFilter(); ++i) {
+          SIZE_T size = 0;
+          info->GetMessage(i, nullptr, &size);
+          std::vector<uint8_t> bytes(size);
+          auto* message = reinterpret_cast<D3D12_MESSAGE*>(bytes.data());
+          Check(SUCCEEDED(info->GetMessage(i, message, &size)), "read VSR debug layer message");
+          if (message->Severity <= D3D12_MESSAGE_SEVERITY_ERROR) throw std::runtime_error(message->pDescription);
+        }
+      }
+      std::cout << "PASS NVIDIA VSR color and delivery evidence=WARP+MOCK\n";
+      return 0;
+    }
     // ID3D12GraphicsCommandList::ResourceBarrier, SDK vtable slot 26.
     real_barrier = reinterpret_cast<BarrierFn>((*reinterpret_cast<void***>(gpu.list.Get()))[26]);
     real_copy = reinterpret_cast<CopyFn>((*reinterpret_cast<void***>(gpu.list.Get()))[16]);

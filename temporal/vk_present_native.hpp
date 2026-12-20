@@ -57,7 +57,7 @@ inline uint32_t RecordNativePresentGuides(
       {
         std::shared_lock lock(present_windows.mutex);
         for (const auto& [identity, window] : present_windows.windows) {
-          if (window->device.device != native || !window->mfg || window->extent.width != output->Width
+          if (window->device.device != native || !window->mfg || !window->Output().fg || window->extent.width != output->Width
               || window->extent.height != output->Height) continue;
           ++windows;
           std::shared_lock slots(window->native_guides_mutex);
@@ -92,29 +92,35 @@ inline uint32_t RecordNativePresentGuides(
 #endif
   std::shared_ptr<PresentWindow> owner;
   PresentSlot* slot = nullptr;
+  bool has_owner = false;
   {
     std::shared_lock lock(present_windows.mutex);
     size_t matching_outputs = 0;
     for (const auto& [identity, window] : present_windows.windows) {
       if (window->device.device != native
-          || (!window->nr_capable && window->proxy == nullptr && (!dlaa || !window->dlaa_color))) continue;
+          || (!window->CanPresentNr() && !window->Output().fg && (!dlaa || !window->dlaa_color))) continue;
       const auto image = std::ranges::find_if(window->images, [&](const PresentSlot& item) { return item.image == output->Image; });
       if (image != window->images.end()) {
         owner = window;
         slot = &*image;
         break;
       }
-      if (fg && window->extent.width == output->Width && window->extent.height == output->Height) {
+      if ((fg || nr) && window->extent.width == output->Width && window->extent.height == output->Height) {
         ++matching_outputs;
-        if (window->mfg) owner = window;
+        const auto route = window->Output();
+        if (route.dxgi && ((fg && route.fg) || (nr && route.video))) {
+          owner = window;
+        }
       }
     }
-    // A full-size SR intermediate can feed a single active MFG output.
+    // A full-size SR intermediate can feed a single active DXGI output.
     // The acquisition below and its actual queue submission delimit use.
     if (!slot && matching_outputs != 1) owner.reset();
+    // A retired window can outlive its borrowed DXGI presenter. Read the
+    // installed route while the registry still protects that presenter.
+    has_owner = owner != nullptr && owner->device.game_queue != VK_NULL_HANDLE
+        && ((nr && owner->CanPresentNr()) || (fg && owner->Output().fg) || (dlaa && owner->dlaa_color));
   }
-  const bool has_owner = owner != nullptr && owner->device.game_queue != VK_NULL_HANDLE
-      && ((nr && owner->nr_capable) || (fg && owner->proxy != nullptr) || (dlaa && owner->dlaa_color));
 #if defined(NR_NEXUS_DEV_CONTROL)
   diagnose_depth(has_owner);
 #endif

@@ -30,7 +30,7 @@ using Microsoft::WRL::ComPtr;
 struct SignalFaultQueue final : ID3D12CommandQueue {
   ID3D12CommandQueue* real = nullptr;
   bool fail_signal = true;
-  uint32_t executions = 0;
+  uint32_t executions = 0, waits = 0, signals = 0;
 
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override { return real->QueryInterface(iid, out); }
   ULONG STDMETHODCALLTYPE AddRef() override { return 1; }
@@ -53,9 +53,13 @@ struct SignalFaultQueue final : ID3D12CommandQueue {
   void STDMETHODCALLTYPE BeginEvent(UINT, const void*, UINT) override {}
   void STDMETHODCALLTYPE EndEvent() override {}
   HRESULT STDMETHODCALLTYPE Signal(ID3D12Fence* fence, UINT64 value) override {
+    ++signals;
     return (fail_signal ? E_FAIL : real->Signal(fence, value));
   }
-  HRESULT STDMETHODCALLTYPE Wait(ID3D12Fence* fence, UINT64 value) override { return real->Wait(fence, value); }
+  HRESULT STDMETHODCALLTYPE Wait(ID3D12Fence* fence, UINT64 value) override {
+    ++waits;
+    return real->Wait(fence, value);
+  }
   HRESULT STDMETHODCALLTYPE GetTimestampFrequency(UINT64*) override { return E_NOTIMPL; }
   HRESULT STDMETHODCALLTYPE GetClockCalibration(UINT64*, UINT64*) override { return E_NOTIMPL; }
   D3D12_COMMAND_QUEUE_DESC STDMETHODCALLTYPE GetDesc() override { return real->GetDesc(); }
@@ -80,8 +84,167 @@ void Wait(const GuideSubmission::ReadPoint& point) {
   CloseHandle(event);
   Check(waited == WAIT_OBJECT_0 && point.fence->GetCompletedValue() != UINT64_MAX, "healthy queue retirement");
 }
+
+void CheckDeferredNvof(d3d12_test::Gpu& gpu) {
+  using backend::MotionSourceDx12;
+  using backend::Result;
+  SignalFaultQueue queue;
+  queue.real = gpu.queue.Get();
+  queue.fail_signal = false;
+  struct Fixture {
+    backend::dx12::NvofMotionStage flow;
+    ComPtr<ID3D12Fence> vectors;
+    ComPtr<ID3D12Resource> motion;
+    unsigned stages = 0, records = 0, commits = 0, discards = 0;
+    bool fallback = false;
+  } fixture;
+  fixture.flow.upload_queue = &queue;
+  fixture.motion = gpu.Texture(32, 32, DXGI_FORMAT_R16G16_FLOAT);
+  auto color = gpu.Texture(32, 32, DXGI_FORMAT_R8G8B8A8_UNORM);
+  auto other = gpu.Texture(32, 32, DXGI_FORMAT_R8G8B8A8_UNORM);
+  ComPtr<ID3D12Fence> writer;
+  Check(SUCCEEDED(gpu.device->CreateFence(1, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&writer)))
+        && SUCCEEDED(gpu.device->CreateFence(1, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fixture.vectors))),
+        "independent snapshot and vector fences");
+  GuideSubmission submission;
+  backend::client::Delivery delivery;
+  auto context = std::make_shared<backend::client::Dx12Context>(
+      gpu.device.Get(), 32, 32, DXGI_FORMAT_R8G8B8A8_UNORM, backend::Shader{});
+  context->module = std::make_shared<backend::client::Module>();
+  context->native = &fixture;
+  delivery.context = context;
+  auto& module = *context->module;
+  module.destroy = +[](void*) noexcept {};
+  module.commit = +[](void* raw, const backend::SubmittedDx12*) noexcept { ++static_cast<Fixture*>(raw)->commits; };
+  module.discard_nvof = +[](void* raw, const backend::FrameDx12* frame) noexcept {
+    auto& state = *static_cast<Fixture*>(raw);
+    ++state.discards;
+    state.flow.Discard(*frame);
+  };
+  module.release_completed_nvof_sources = +[](void* raw) noexcept {
+    static_cast<Fixture*>(raw)->flow.ReleaseCompletedSources();
+  };
+  module.record_shared_guides = +[](void* raw, const backend::FrameDx12* frame, backend::AmdFlowRefinement,
+      backend::OutputDx12* output, MotionSourceDx12* origin, backend::AmdFlowReceiptDx12*,
+      backend::StandaloneDepthPrefixDx12*, backend::DepthPolicy) noexcept {
+    auto& state = *static_cast<Fixture*>(raw);
+    ++state.records;
+    auto& product = state.flow.products[frame->slot];
+    const bool staged = product.Matches(*frame) && !state.fallback;
+    if (staged && !state.flow.OrderVectors(product)) return Result::FAILED;
+    *origin = staged ? MotionSourceDx12::NV_ESTIMATED : MotionSourceDx12::AMD_ESTIMATED;
+    *output = {.result = Result::READY, .motion = state.motion.Get(), .source_generation = frame->source_generation,
+               .source_sequence = frame->source_sequence, .motion_ready = true};
+    return Result::READY;
+  };
+  backend::FrameDx12 frame{.color = color.Get(), .source_generation = 3, .source_sequence = 1};
+  constexpr auto policy = backend::DepthPolicy::FIXED_PLANE;
+  const auto serial = [&] {
+    return submission.Submit(&queue, frame, {}, &delivery, nullptr, 0, nullptr, {}, nullptr, nullptr,
+                             {}, nullptr, nullptr, false, false, policy);
+  };
+  const backend::NvofOptionDx12 options{.shader = {.data = &fixture, .size = 1}};
+  const auto stage = [&] {
+    return submission.TryStage(&queue, frame, {}, &delivery, writer.Get(), 1, options, {}, policy);
+  };
+  Check(!stage() && serial(), "a new producer starts on the ordinary path");
+  Wait({delivery.fence, delivery.value});
+  Check(submission.RetireVideoSourceForResize() && queue.signals == 1, "ordinary guides add no resize marker");
+  ++frame.source_sequence;
+  Check(!stage(), "an older companion keeps immediate staging");
+  module.stage_nvof_deferred = +[](void* raw, const backend::StageNvofDx12* request, const backend::NvofTuningDx12*,
+      const backend::AnalysisExtent*, backend::NvofOutcomeDx12* result, backend::NvofSettingsReceiptDx12* settings,
+      backend::DeviceIdentityDx12) noexcept {
+    auto& state = *static_cast<Fixture*>(raw);
+    ++state.stages;
+    const auto& source = *request->source;
+    if (FAILED(request->queue->Wait(request->source_fence, request->source_value))) return result->result = Result::FAILED;
+    state.flow.products[source.slot] = {.receipt = {.fence = state.vectors.Get(), .value = 1}, .result = Result::READY,
+        .generation = source.source_generation, .sequence = source.source_sequence,
+        .application_color = source.color, .copied = true, .pending_wait = true};
+    settings->initialized_grid = 4;
+    return result->result = Result::READY;
+  };
+  frame.native_depth = other.Get();
+  Check(!stage(), "native depth cannot be delayed past its original borrow");
+  frame.native_depth = nullptr;
+  Check(stage() && stage() && !serial() && fixture.stages == 1 && fixture.records == 1 && queue.waits == 1
+        && !delivery.HasGuides(3, 2), "snapshot is ordered once without a vector wait or premature publication");
+  Check(submission.Staged(gpu.queue.Get(), color.Get(), 3, 2, writer.Get(), 1)
+        && !submission.Staged(&queue, other.Get(), 3, 2, writer.Get(), 1)
+        && !submission.Staged(&queue, color.Get(), 4, 2, writer.Get(), 1)
+        && !submission.Staged(&queue, color.Get(), 3, 3, writer.Get(), 1)
+        && !submission.Staged(&queue, color.Get(), 3, 2, fixture.vectors.Get(), 1)
+        && !submission.Staged(&queue, color.Get(), 3, 2, writer.Get(), 2), "match the exact queue, source and writer");
+  auto moved = std::move(submission);
+  Check(!submission.SubmitStaged(&delivery) && moved.SubmitStaged(&delivery) && !moved.SubmitStaged(&delivery)
+        && queue.waits == 2 && fixture.stages == 1 && fixture.commits == 2 && fixture.discards == 0
+        && delivery.HasGuides(3, 2) && delivery.motion_source == MotionSourceDx12::NV_ESTIMATED
+        && delivery.nvof_settings.initialized_grid == 4, "one vector wait and one delivery survive ownership transfer");
+  Check(moved.RetireVideoSourceForResize() && queue.signals == 2 && delivery.fence->GetCompletedValue() >= delivery.value,
+        "a submitted delayed source reuses its existing guide tail");
+  submission = std::move(moved);
+  ++frame.source_sequence;
+  Check(stage(), "stage a frame before a resize");
+  ComPtr<ID3D12Fence> gate;
+  Check(SUCCEEDED(gpu.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate)))
+        && SUCCEEDED(gpu.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fixture.flow.upload_fence))),
+        "independent upload gate");
+  auto& upload = fixture.flow.conversions[0];
+  upload.source = color;
+  upload.value = 1;
+  const auto blocked = gpu.queue->Wait(gate.Get(), 1);
+  const auto uploaded = gpu.queue->Signal(fixture.flow.upload_fence.Get(), 1);
+  submission.CancelStaged();
+  submission.ReleaseCompletedSourceColors(delivery);
+  const bool retained = upload.source && fixture.flow.upload_fence->GetCompletedValue() == 0;
+  queue.fail_signal = true;
+  const bool rejected = !submission.RetireVideoSourceForResize();
+  queue.fail_signal = false;
+  Check(SUCCEEDED(gate->Signal(1)) && SUCCEEDED(blocked) && SUCCEEDED(uploaded) && retained && rejected,
+        "polling and a failed tail signal preserve the outstanding upload read");
+  Check(submission.RetireVideoSourceForResize() && fixture.flow.upload_fence->GetCompletedValue() == 1
+        && queue.signals == 4 && submission.submitted == delivery.value, "resize drains only the cancelled snapshot");
+  submission.ReleaseCompletedSourceColors(delivery);
+  Check(!upload.source && !submission.SubmitStaged(&delivery) && fixture.discards == 1
+        && submission.RetireVideoSourceForResize() && queue.signals == 4, "one cancellation and no repeated resize wait");
+  Check(stage(), "stage the next frame before a failed tail signal");
+  queue.fail_signal = true;
+  const bool published = submission.SubmitStaged(&delivery);
+  queue.fail_signal = false;
+  Check(!published && !delivery.HasGuides(3, 3) && fixture.discards == 1 && fixture.commits == 2,
+        "an executed vector read cannot be cancelled on Signal failure");
+  Check(submission.RetireVideoSourceForResize() && fixture.commits == 3 && fixture.discards == 1,
+        "the recovered tail commits the exact vector read");
+  ++frame.source_sequence;
+  delivery.context = context;
+  Check(serial(), "prime the next source after the failed delivery");
+  Wait({delivery.fence, delivery.value});
+  ++frame.source_sequence;
+  const auto executions = queue.executions;
+  fixture.fallback = true;
+  Check(stage() && !submission.SubmitStaged(&delivery) && queue.executions == executions && fixture.discards == 2,
+        "a missing staged product must not execute a fallback read of post-effects colour");
+  auto& slot = *submission.slots[submission.next_guide_slot];
+  Check(slot.commands != nullptr, "a rejected model result keeps a healthy closed list");
+  auto* allocator = slot.allocator.Get();
+  slot.commands.Reset();
+  delivery.context = context;
+  ++frame.source_sequence;
+  Check(serial() && slot.commands && slot.allocator.Get() == allocator, "recreate only the discarded guide list");
+  Wait({delivery.fence, delivery.value});
+  Check(SUCCEEDED(gpu.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&upload.allocator)))
+        && upload.Open(gpu.device.Get()) && upload.Close(), "open and close a fresh conversion list");
+  allocator = upload.allocator.Get();
+  upload.commands.Reset();
+  Check(upload.Open(gpu.device.Get()) && upload.Close() && upload.allocator.Get() == allocator,
+        "recreate only the discarded conversion list");
+  std::cout << "PASS WARP+MOCK deferred NVOF snapshot identity, ordering, cancellation and recovery\n";
+}
+
 void CheckCompletedSourceRetirement() {
   d3d12_test::Gpu gpu;
+  CheckDeferredNvof(gpu);
   auto done_color = gpu.Texture(32, 32, DXGI_FORMAT_R8G8B8A8_UNORM);
   auto pending_color = gpu.Texture(32, 32, DXGI_FORMAT_R8G8B8A8_UNORM);
   auto depth_color = gpu.Texture(32, 32, DXGI_FORMAT_R8G8B8A8_UNORM);

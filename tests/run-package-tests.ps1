@@ -129,6 +129,7 @@ if ($PSBoundParameters.ContainsKey('NvidiaVfgWheelPath')) {
     foreach ($taskName in $taskVfgLock.runtime) {
         $taskVfgExpected["NR-Nexus/nvidia-vfg/nvvfx/libs/$taskName"] = "nvvfx/libs/$taskName"
     }
+    $taskVfgExpected['NR-Nexus/nvngx_vsr.dll'] = 'nvvfx/libs/nvngx_vsr.dll'
     foreach ($taskName in $taskVfgLock.licenses) {
         $taskVfgExpected["licenses/temporal/NVIDIA-VFG/$taskName"] = "nvidia_vfx-$($taskVfgLock.wheel.version).dist-info/licenses/packaging/$taskName"
     }
@@ -152,7 +153,7 @@ try {
     $taskExpected += @($taskVfgExpected.Keys)
     $taskImageNames = @('quality', 'multipass', 'results', 'diagnostics', 'advanced', 'themes', 'presets',
         'quality-zh', 'multipass-zh', 'results-zh', 'diagnostics-zh', 'advanced-zh', 'themes-zh', 'presets-zh',
-        'overview', 'overview-zh', 'dlss-sr', 'dlss-sr-zh')
+        'overview', 'overview-zh', 'dlss-sr', 'dlss-sr-zh', 'video-sr', 'video-sr-zh')
     $taskExpected += @($taskImageNames | ForEach-Object { "images/ui/$_.webp" })
     Assert-Test ($taskNames.Count -eq $taskExpected.Count -and
         -not (Compare-Object $taskExpected $taskNames -CaseSensitive)) 'Complete ZIP whitelist mismatch.'
@@ -213,6 +214,8 @@ try {
     $taskVfgSummary = $taskTemporalSummary.NvidiaVfg
     if ($taskVfgLock) {
         Assert-Test ($taskVfgSummary.SdkVersion -ceq $taskVfgLock.sdkVersion -and
+            $taskVfgSummary.VideoSuperResolution.dll -ceq 'nvngx_vsr.dll' -and
+            $taskVfgSummary.VideoSuperResolution.version -ceq $taskVfgLock.videoSuperResolution.version -and
             $taskVfgSummary.Wheel.filename -ceq $taskVfgLock.wheel.filename -and
             $taskVfgSummary.Wheel.url -ceq $taskVfgLock.wheel.url -and
             $taskVfgSummary.Wheel.version -ceq $taskVfgLock.wheel.version -and

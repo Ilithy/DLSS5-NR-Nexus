@@ -898,6 +898,7 @@ struct PresentStream {
   bool temporal_fg_owner = false;
   bool temporal_provider_consumer = false;
   uintptr_t temporal_frontend = 0;
+  temporal_backend::VideoExtent temporal_video_input;
   std::optional<temporal_backend::WindowResult> temporal_fg_status;
   int64_t temporal_fg_status_ns = 0;
   uint64_t temporal_fg_pacing_reset = 0;
@@ -7821,6 +7822,14 @@ inline void RunPresentPath(
         && configuration::Get(nullptr, "renodx-preset1", "ToneMapGameNits", game_nits)
         && game_nits >= 48.f && game_nits <= 10000.f;
     present_mod_white.store(mod_white ? game_nits : 0.f, std::memory_order_relaxed);
+  }
+  // The installed frontend closes this application image once and runs
+  // both groups on that private colour. A request alone does not own it.
+  if (!auto_fallback && video::OwnsNr() && video::Attached(reinterpret_cast<IDXGISwapChain*>(swapchain->get_native()))) {
+    if (screenshot::WantsFinalPresent()) {
+      screenshot::FailRequest("unsupported_present", "VSR resolves the final image after the host capture point");
+    }
+    return;
   }
   const CallbackScope callback_scope;
   if (!callback_scope) return;

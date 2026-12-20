@@ -21,6 +21,212 @@ using internal::ComPtr;
 namespace dxgi = renodx::addons::dlss5::temporal_dxgi;
 namespace backend = renodx::addons::dlss5::temporal_backend;
 
+struct TestVideoOutput final : backend::VideoOutputDx12 {
+  ULONG references = 1;
+  UINT scale = 2, records = 0, submissions = 0, presentations = 0, retirements = 0;
+  HRESULT record_result = S_OK, last_present = E_FAIL;
+  bool submit_prefix = false;
+  backend::VideoFrameDx12 last;
+  ComPtr<ID3D12Fence> fence;
+  uint64_t value = 0;
+
+  ULONG AddRef() noexcept override { return ++references; }
+  ULONG Release() noexcept override { return --references; }
+  void RetireBuffers() noexcept override {
+    if (fence && fence->GetCompletedValue() >= value) ++retirements;
+  }
+  backend::VideoExtent Destination(HWND, backend::VideoExtent source, bool) const noexcept override {
+    return {source.width * scale, source.height * scale};
+  }
+  HRESULT Record(const backend::VideoFrameDx12& frame) noexcept override {
+    ++records;
+    last = frame;
+    if (frame.input == nullptr || frame.output == nullptr || frame.input == frame.output
+        || frame.commands == nullptr || frame.queue == nullptr) return E_INVALIDARG;
+    const auto input = frame.input->GetDesc();
+    const auto output = frame.output->GetDesc();
+    const auto flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    if (input.Format != DXGI_FORMAT_R8G8B8A8_UNORM || output.Format != input.Format
+        || output.Width != input.Width * scale || output.Height != input.Height * scale
+        || (output.Flags & flags) != flags) return E_INVALIDARG;
+    // Tile the input so readback can prove that every output quadrant came
+    // from the reconstructed and channel-converted image.
+    D3D12_RESOURCE_BARRIER barriers[]{
+        {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+         .Transition = {frame.input, 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE}},
+        {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+         .Transition = {frame.output, 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST}}};
+    frame.commands->ResourceBarrier(2, barriers);
+    const D3D12_TEXTURE_COPY_LOCATION source{.pResource = frame.input, .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+    const D3D12_TEXTURE_COPY_LOCATION target{.pResource = frame.output, .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+    for (UINT y = 0; y < scale; ++y) {
+      for (UINT x = 0; x < scale; ++x) {
+        frame.commands->CopyTextureRegion(&target, x * static_cast<UINT>(input.Width), y * input.Height, 0, &source, nullptr);
+      }
+    }
+    for (auto& barrier : barriers) {
+      std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+    }
+    frame.commands->ResourceBarrier(2, barriers);
+    if (submit_prefix && (!frame.prefix || FAILED(frame.prefix->Submit(frame.queue, frame.commands)))) return E_FAIL;
+    return record_result;
+  }
+  void Submitted(ID3D12Fence* producer, uint64_t signal) noexcept override {
+    ++submissions;
+    fence = producer;
+    value = signal;
+  }
+  void Presented(HRESULT result) noexcept override {
+    ++presentations;
+    last_present = result;
+  }
+};
+
+struct Delivery {
+  ComPtr<IDXGISwapChain4> physical;
+  ID3D12Resource* clean = nullptr;
+  ID3D12Resource* layer = nullptr;
+  backend::WindowResult result = backend::WindowResult::FAILED;
+  uint64_t attempt = 0;
+  HRESULT present_result = S_OK;
+  TestVideoOutput* video = nullptr;
+  bool vfg = false, enabled = false;
+};
+
+void CheckVideoFrontendDelivery(d3d12_test::Gpu& gpu, dxgi::CreateFrontendDx12 create, Delivery* delivery) {
+  using d3d12_test::Check;
+  TestVideoOutput video;
+  ComPtr<IDXGISwapChain4> frontend;
+  void* owner = nullptr;
+  create.abi_version = backend::VIDEO_FRONTEND_ABI_VERSION;
+  Check(NexusTemporalCreateFrontendDx12(&create, &owner, &frontend) == backend::WindowResult::INVALID_INPUT,
+        "the video ABI requires a filter");
+  create.video = delivery->video = &video;
+  Check(NexusTemporalCreateFrontendDx12(&create, &owner, &frontend) == backend::WindowResult::READY
+            && video.references == 2, "the video frontend retains its filter");
+  DXGI_SWAP_CHAIN_DESC1 logical{}, output{};
+  DXGI_SWAP_CHAIN_DESC legacy{};
+  UINT active = 0, size = sizeof(active);
+  Check(SUCCEEDED(frontend->GetPrivateData(backend::VIDEO_OUTPUT_DXGI, &size, &active)) && active == 1
+            && SUCCEEDED(frontend->GetDesc1(&logical)) && logical.Width == 8 && logical.Height == 8
+            && logical.Format == DXGI_FORMAT_B8G8R8A8_UNORM && SUCCEEDED(frontend->GetDesc(&legacy))
+            && legacy.BufferDesc.Width == 8 && legacy.BufferDesc.Height == 8
+            && SUCCEEDED(delivery->physical->GetDesc1(&output)) && output.Width == 16 && output.Height == 16
+            && output.Format == DXGI_FORMAT_R8G8B8A8_UNORM, "logical BGRA and physical RGBA extents");
+  constexpr UINT WAITABLE = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+  Check(!((output.Flags | logical.Flags | legacy.Flags) & WAITABLE) && !frontend->GetFrameLatencyWaitableObject(),
+        "video preserves the application's frame latency policy");
+  UINT width = 0, height = 0;
+  Check(FAILED(frontend->SetSourceSize(9, 4)) && FAILED(frontend->SetSourceSize(0, 4))
+            && SUCCEEDED(frontend->SetSourceSize(6, 5)) && SUCCEEDED(frontend->GetSourceSize(&width, &height))
+            && width == 6 && height == 5 && SUCCEEDED(delivery->physical->GetSourceSize(&width, &height))
+            && width == 12 && height == 10 && SUCCEEDED(frontend->SetSourceSize(8, 8)), "logical source crop");
+  ComPtr<ID3D12Resource> application, physical;
+  const auto index = frontend->GetCurrentBackBufferIndex();
+  Check(SUCCEEDED(frontend->GetBuffer(index, IID_PPV_ARGS(&application))) && application->GetDesc().Width == 8
+            && SUCCEEDED(delivery->physical->GetBuffer(index, IID_PPV_ARGS(&physical))) && physical->GetDesc().Width == 16,
+        "distinct video input and presentation buffers");
+  auto upload = gpu.CreateTextureTransfer(application.Get());
+  std::array<uint32_t, 64> pixels;
+  pixels.fill(0xff112233u);
+  gpu.Transition(application.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST);
+  gpu.UploadTexture(application.Get(), upload, reinterpret_cast<const uint8_t*>(pixels.data()), sizeof(pixels), 8 * 4);
+  gpu.Transition(application.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT);
+  gpu.Submit();
+  Check(frontend->Present(0, DXGI_PRESENT_TEST) == S_OK && video.records == 0 && video.presentations == 0,
+        "a TEST present does not process video");
+  delivery->present_result = DXGI_ERROR_WAS_STILL_DRAWING;
+  Check(frontend->Present(0, DXGI_PRESENT_DO_NOT_WAIT) == DXGI_ERROR_WAS_STILL_DRAWING
+            && video.last_present == DXGI_ERROR_WAS_STILL_DRAWING && video.presentations == 1
+            && video.records == 1 && video.submissions == 1 && video.fence != nullptr && video.value != 0
+            && video.last.application == frontend.Get() && video.last.queue == gpu.queue.Get()
+            && video.last.application_attempt == delivery->attempt && delivery->result == backend::WindowResult::READY,
+        "the FG owner receives the resolved B and its producer fence");
+  delivery->present_result = S_OK;
+  Check(frontend->Present(0, DXGI_PRESENT_DO_NOT_WAIT) == S_OK && video.records == 1 && video.submissions == 1
+            && video.presentations == 2 && video.last_present == S_OK, "a retry only repeats presentation");
+  const auto first = video.last;
+  gpu.Write(application.Get(), 0x42);
+  gpu.Submit();
+  const backend::HostGuiDrawDx12 draw{.frontend = frontend.Get(), .queue = gpu.queue.Get(),
+      .complete_base = application.Get(), .buffer_index = index};
+  Check(dxgi::ObserveHostGuiDx12(&draw) == 0, "a video frame cannot publish low-resolution GUI layers");
+  RECT dirty{0, 0, 4, 8};
+  const DXGI_PRESENT_PARAMETERS parameters{.DirtyRectsCount = 1, .pDirtyRects = &dirty};
+  Check(frontend->Present1(0, 0, &parameters) == S_OK && delivery->result == backend::WindowResult::DISABLED
+            && video.last.slot != first.slot && video.last.output != first.output && video.records == 2,
+        "a GUI frame delivers the complete B from a separate video slot without interpolation");
+  const auto readback = gpu.CreateTextureTransfer(physical.Get());
+  gpu.Transition(physical.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE);
+  gpu.RecordTextureReadback(physical.Get(), readback);
+  gpu.Transition(physical.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT);
+  gpu.Submit();
+  const auto data = gpu.ReadTexture(readback);
+  for (size_t pixel = 0; pixel < 16 * 16; ++pixel) {
+    uint32_t actual = 0;
+    std::memcpy(&actual, data.data() + pixel * 4, sizeof(actual));
+    Check(actual == (pixel % 8 < 4 ? 0x42424242u : 0xff332211u), "video sees the complete dirty update after BGRA conversion");
+  }
+  const auto retired = video.retirements;
+  Check(FAILED(frontend->ResizeBuffers(2, 12, 6, DXGI_FORMAT_UNKNOWN, 0)) && video.retirements == retired,
+        "a live application buffer blocks resize before video buffer retirement");
+  application.Reset();
+  physical.Reset();
+  const UINT nodes[]{0, 0};
+  IUnknown* queues[]{gpu.queue.Get(), gpu.queue.Get()};
+  video.scale = 1;
+  Check(SUCCEEDED(frontend->ResizeBuffers1(2, 12, 6, DXGI_FORMAT_R8G8B8A8_UNORM, 0, nodes, queues))
+            && video.retirements == retired + 1
+            && SUCCEEDED(frontend->GetDesc1(&logical)) && logical.Width == 12 && logical.Height == 6
+            && SUCCEEDED(delivery->physical->GetDesc1(&output)) && output.Width == 12 && output.Height == 6,
+        "ResizeBuffers1 recomputes the video destination at native scale");
+  NexusTemporalConfigureFrontendDx12(owner, nullptr);
+  Check(SUCCEEDED(frontend->GetBuffer(frontend->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&application)))
+            && SUCCEEDED(delivery->physical->GetBuffer(delivery->physical->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&physical)))
+            && application != physical, "direct video keeps the application buffer private at native scale");
+  gpu.Write(application.Get(), 0x64);
+  gpu.Submit();
+  video.submit_prefix = true;
+  video.record_result = E_ABORT;
+  Check(frontend->Present(0, 0) == E_ABORT && video.submissions == 2 && video.presentations == 3,
+        "an executed prefix with an abandoned tail does not publish a frame");
+  video.record_result = S_FALSE;
+  Check(frontend->Present(0, 0) == S_OK && video.submissions == 3 && video.presentations == 4
+            && video.last.buffer_generation > first.buffer_generation, "native fallback is presented without FG");
+  gpu.ExpectPixels(physical.Get(), 0x64);
+  application.Reset();
+  physical.Reset();
+  frontend.Reset();
+  Check(video.references == 1 && video.fence->GetCompletedValue() >= video.value, "video output drained and released");
+
+  delivery->physical.Reset();
+  delivery->vfg = true;
+  video.submit_prefix = false;
+  video.scale = 2;
+  video.record_result = S_OK;
+  Check(NexusTemporalCreateNvidiaVfgFrontendDx12(&create, &owner, &frontend) == backend::WindowResult::READY
+            && SUCCEEDED(frontend->GetBuffer(frontend->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&application))),
+        "VFG can present converted video output");
+  gpu.Write(application.Get(), 0x99);
+  gpu.Submit();
+  Check(frontend->Present(0, 0) == S_OK && delivery->result == backend::WindowResult::READY && delivery->enabled,
+        "VFG receives the slot-owned filtered image");
+  gpu.ExpectPixels(video.last.output, 0x99);
+  application.Reset();
+  Check(SUCCEEDED(frontend->GetBuffer(frontend->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&application))),
+        "next VFG input buffer");
+  gpu.Write(application.Get(), 0x78);
+  gpu.Submit();
+  const backend::HostGuiDrawDx12 vfg_draw{.frontend = frontend.Get(), .queue = gpu.queue.Get(),
+      .complete_base = application.Get(), .buffer_index = frontend->GetCurrentBackBufferIndex()};
+  Check(dxgi::ObserveHostGuiDx12(&vfg_draw) == 0 && frontend->Present(0, 0) == S_OK
+            && delivery->result == backend::WindowResult::READY && !delivery->enabled,
+        "VFG receives only the resolved B when the GUI is drawn");
+  gpu.ExpectPixels(video.last.output, 0x78);
+  frontend.Reset();
+  delivery->video = nullptr;
+}
+
 void CheckBgraFrontendDelivery() {
   using d3d12_test::Check;
   d3d12_test::Gpu gpu;
@@ -28,13 +234,7 @@ void CheckBgraFrontendDelivery() {
   constexpr DXGI_FORMAT rgba = DXGI_FORMAT_R8G8B8A8_UNORM;
   const auto clean = gpu.Texture(8, 8, bgra);
   const auto layer = gpu.Texture(8, 8, rgba);
-  struct Delivery {
-    ComPtr<IDXGISwapChain4> physical;
-    ID3D12Resource* clean = nullptr;
-    ID3D12Resource* layer = nullptr;
-    backend::WindowResult result = backend::WindowResult::FAILED;
-    uint64_t attempt = 0;
-  } delivery{.clean = clean.Get(), .layer = layer.Get()};
+  Delivery delivery{.clean = clean.Get(), .layer = layer.Get()};
   const DXGI_SWAP_CHAIN_DESC1 description{.Width = 8, .Height = 8, .Format = bgra, .SampleDesc = {1, 0},
       .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT, .BufferCount = 2, .Scaling = DXGI_SCALING_STRETCH,
       .SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD, .AlphaMode = DXGI_ALPHA_MODE_IGNORE};
@@ -48,16 +248,27 @@ void CheckBgraFrontendDelivery() {
             if (FAILED(window->factory->QueryInterface(IID_PPV_ARGS(&factory)))
                 || FAILED(factory->CreateSwapChainForComposition(window->queue, window->description, nullptr, &swapchain))
                 || FAILED(swapchain.As(&state->physical))) return backend::WindowResult::FAILED;
+            if (state->vfg && FAILED(state->physical->SetPrivateData(backend::NVIDIA_VFG_PHYSICAL_OUTPUT,
+                    sizeof(backend::NVIDIA_VFG_PHYSICAL_OUTPUT_VERSION), &backend::NVIDIA_VFG_PHYSICAL_OUTPUT_VERSION))) {
+              return backend::WindowResult::FAILED;
+            }
             *owner = state;
             return SUCCEEDED(state->physical.CopyTo(output)) ? backend::WindowResult::READY : backend::WindowResult::FAILED;
           },
           .prepare = +[](void* owner, const backend::WindowFrameDx12* frame, backend::WindowReceiptDx12* receipt) noexcept {
             auto& state = *static_cast<Delivery*>(owner);
             ComPtr<ID3D12Resource> back;
-            const bool valid = SUCCEEDED(state.physical->GetBuffer(state.physical->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&back)))
-                               && frame->complete_base == back.Get() && back->GetDesc().Format == rgba
-                               && frame->final_color == state.clean && frame->ui == state.layer && frame->premultiplied_ui
-                               && frame->producer_fence != nullptr && frame->producer_value != 0;
+            state.enabled = frame->enabled;
+            bool valid = SUCCEEDED(state.physical->GetBuffer(state.physical->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&back)))
+                         && back->GetDesc().Format == rgba && frame->producer_fence != nullptr && frame->producer_value != 0;
+            if (state.video != nullptr) {
+              auto* base = state.vfg ? state.video->last.output : back.Get();
+              valid = valid && frame->complete_base == base && frame->final_color == base && frame->ui == nullptr
+                      && frame->producer_fence == state.video->fence.Get() && frame->producer_value == state.video->value;
+            } else {
+              valid = valid && frame->complete_base == back.Get() && frame->final_color == state.clean
+                      && frame->ui == state.layer && frame->premultiplied_ui;
+            }
             receipt->result = valid ? backend::WindowResult::READY : backend::WindowResult::INVALID_INPUT;
             return receipt->result;
           },
@@ -67,9 +278,18 @@ void CheckBgraFrontendDelivery() {
           .end_resize = +[](void*, DXGI_COLOR_SPACE_TYPE) noexcept { return backend::WindowResult::READY; },
           .query = +[](void*, backend::WindowStatusDx12*) noexcept {},
           .destroy = +[](void*) noexcept {},
-          .present = +[](void*, UINT, UINT, backend::WindowReceiptDx12*) noexcept { return S_OK; }},
+          .present = +[](void* owner, UINT, UINT, backend::WindowReceiptDx12*) noexcept {
+            return static_cast<Delivery*>(owner)->present_result;
+          }},
       .callbacks = {
-          .prepare = +[](const dxgi::Dx12SourceFrame*, backend::WindowFrameDx12* frame, void*) noexcept {
+          .prepare = +[](const dxgi::Dx12SourceFrame* source, backend::WindowFrameDx12* frame, void* context) noexcept {
+            if (static_cast<Delivery*>(context)->video != nullptr) {
+              // Even a source callback that offers its unfiltered color must
+              // not replace the high-resolution image consumed by the owner.
+              frame->final_color = source->closed_color;
+              frame->producer_fence = nullptr;
+              frame->producer_value = 0;
+            }
             frame->enabled = true;
             return true;
           },
@@ -105,6 +325,10 @@ void CheckBgraFrontendDelivery() {
         "same-attempt BGRA GUI and full RGBA B reach the owner");
   gpu.Submit();
   Check(reader->GetCompletedValue() == 1, "the frontend retires the published GUI read");
+  application.Reset();
+  frontend.Reset();
+  delivery.physical.Reset();
+  CheckVideoFrontendDelivery(gpu, create, &delivery);
 }
 
 bool CreateGuiDraw(ID3D12Device* device, DXGI_FORMAT format, const std::filesystem::path& source,

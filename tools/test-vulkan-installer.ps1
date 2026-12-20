@@ -1,8 +1,10 @@
-[CmdletBinding()]
+[CmdletBinding(DefaultParameterSetName='Reduced')]
 param(
-    [Parameter(Mandatory)][string]$PackageDirectory,
+    [Parameter(Mandatory,ParameterSetName='Reduced')][string]$PackageDirectory,
     [Parameter(Mandatory)][string]$OfficialHostDll,
-    [Parameter(Mandatory)][string]$LegacyAddonPath,
+    [Parameter(Mandatory,ParameterSetName='Reduced')][string]$LegacyAddonPath,
+    [Parameter(Mandatory,ParameterSetName='FullLegacy')][string]$LegacyPackageZip,
+    [Parameter(Mandatory,ParameterSetName='FullLegacy')][string]$CandidatePackageZip,
     [string]$OutputDirectory,
     [string]$TestGameExe = 'build/Release/embed_file.exe'
 )
@@ -12,9 +14,12 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $repo = Split-Path $PSScriptRoot -Parent
 . (Join-Path $PSScriptRoot 'project-paths.ps1')
-$package = (Resolve-Path -LiteralPath $PackageDirectory).Path
+$package = if ($PackageDirectory) { (Resolve-Path -LiteralPath $PackageDirectory).Path } else { $null }
 $official = (Resolve-Path -LiteralPath $OfficialHostDll).Path
-$legacyAddon = (Resolve-Path -LiteralPath $LegacyAddonPath).Path
+$legacyAddon = if ($LegacyAddonPath) { (Resolve-Path -LiteralPath $LegacyAddonPath).Path } else { $null }
+$legacyZip = if ($LegacyPackageZip) { (Resolve-Path -LiteralPath $LegacyPackageZip).Path } else { $null }
+$candidateZip = if ($CandidatePackageZip) { (Resolve-Path -LiteralPath $CandidatePackageZip).Path } else { $null }
+$script:fullReceipt = $null
 $exeSource = (Resolve-Path -LiteralPath (Join-Path $repo $TestGameExe)).Path
 if (-not $OutputDirectory) { $OutputDirectory = 'tmp/vulkan-installer-tests-' + [guid]::NewGuid().ToString('N') }
 $root = Resolve-NexusProjectPath -Root $repo -Path $OutputDirectory
@@ -128,6 +133,8 @@ function Invoke-Installer($Scenario,$Game,[string]$Action,[bool]$Success,[string
             'multiple-layer'='Multiple ReShade Vulkan manifests found'; 'payload-conflict'='Conflicting file';
             'partial-failure'='Injected test failure'; 'legacy-no-consent'='requires explicit -UpgradeExisting';
             'legacy-failure'='Injected test failure'; 'unknown-upgrade'='Conflicting file'
+            'full-legacy-no-consent'='requires explicit -UpgradeExisting'; 'full-legacy-failure'='Injected test failure';
+            'full-legacy-tainted'='Conflicting file'
         }
         if ($reasons.ContainsKey($Case)) {
             Assert-InstallerTest (($cli | Out-String) -match [regex]::Escape($reasons[$Case])) "$Case failed for the wrong reason; $log"
@@ -136,6 +143,21 @@ function Invoke-Installer($Scenario,$Game,[string]$Action,[bool]$Success,[string
     Assert-InstallerTest ((Snapshot-Tree $Scenario.hostDir) -ceq $inventory) "$Case altered the borrowed host"
     Assert-InstallerTest ((Snapshot-Tree $Scenario.unrelated) -ceq $untouched) "$Case altered unrelated data"
     Assert-InstallerTest ((Get-Hash (Join-Path $Scenario.store 'layers.json')) -ceq $registry) "$Case modified simulated registry"
+}
+function Add-FixtureDiscovery([string]$VulkanDirectory) {
+    # Replace only the registration enumeration provider in the isolated
+    # fixture; actual manifest parsing, effective-layer selection, identity
+    # validation, and installer CLI remain production code.
+    $discovery = Join-Path $VulkanDirectory 'FindLayer.ps1'
+    $provider = @"
+
+function Get-NexusVulkanRegistrations {
+    if (-not `$env:NR_NEXUS_TEST_LAYER_FILE) { throw 'Test fixture requires its isolated registry inventory.' }
+    `$decoded = Get-Content -LiteralPath `$env:NR_NEXUS_TEST_LAYER_FILE -Raw | ConvertFrom-Json
+    foreach (`$item in `$decoded) { `$item }
+}
+"@
+    [IO.File]::AppendAllText($discovery,$provider,[Text.UTF8Encoding]::new($false))
 }
 function New-ReducedPackage([string]$Name,[bool]$Upgrade=$false) {
     # Installer accepts a hash-bound payload manifest, so most cases can use a
@@ -147,19 +169,7 @@ function New-ReducedPackage([string]$Name,[bool]$Upgrade=$false) {
         Where-Object {$_.Name -ne 'PAYLOAD.json'})) {
         Copy-Item -LiteralPath $file.FullName -Destination $vulkan
     }
-    # Replace only the registration enumeration provider in the isolated
-    # fixture; actual manifest parsing, effective-layer selection, identity
-    # validation, and installer CLI remain production code.
-    $discovery = Join-Path $vulkan 'FindLayer.ps1'
-    $provider = @"
-
-function Get-NexusVulkanRegistrations {
-    if (-not `$env:NR_NEXUS_TEST_LAYER_FILE) { throw 'Test fixture requires its isolated registry inventory.' }
-    `$decoded = Get-Content -LiteralPath `$env:NR_NEXUS_TEST_LAYER_FILE -Raw | ConvertFrom-Json
-    foreach (`$item in `$decoded) { `$item }
-}
-"@
-    [IO.File]::AppendAllText($discovery,$provider,[Text.UTF8Encoding]::new($false))
+    Add-FixtureDiscovery $vulkan
     Copy-Item -LiteralPath (Join-Path $package 'dxgi.dll') -Destination (Join-Path $dir 'dxgi.dll')
     Copy-Item -LiteralPath (Join-Path $package 'renodx-dlss5.addon64') -Destination $dir
     [void](New-Directory (Join-Path $dir 'NR-Nexus'))
@@ -176,16 +186,172 @@ function Assert-Installed($Game,[string]$AddonDirectory=$Game.dir,[string]$Packa
     }
     Assert-InstallerTest ([IO.File]::Exists((Join-Path $Game.dir 'ReShade.ini'))) 'ReShade.ini absent after install'
 }
+function Expand-InstallerFixture([string]$Zip,[string]$Destination) {
+    # Independent writable fixture: installation and discovery intentionally modify this copy.
+    [void](New-Directory $Destination)
+    $archive = [IO.Compression.ZipFile]::OpenRead($Zip)
+    try {
+        $rootPrefix = [IO.Path]::GetFullPath($Destination).TrimEnd('\') + '\'
+        $seen = @{}
+        foreach ($entry in $archive.Entries) {
+            $relative = $entry.FullName.Replace('/','\')
+            $path = [IO.Path]::GetFullPath((Join-Path $Destination $relative))
+            if ([IO.Path]::IsPathRooted($relative) -or -not $path.StartsWith($rootPrefix,[StringComparison]::OrdinalIgnoreCase)) {
+                throw "Unsafe ZIP entry: $relative"
+            }
+            if ($entry.Name -eq '') { [void](New-Directory $path); continue }
+            if ($seen.ContainsKey($path)) { throw "Duplicate ZIP entry: $relative" }
+            $seen[$path] = $true
+            [void](New-Directory ([IO.Path]::GetDirectoryName($path)))
+            [IO.Compression.ZipFileExtensions]::ExtractToFile($entry,$path,$false)
+        }
+        return $seen.Count
+    } finally { $archive.Dispose() }
+}
+function Invoke-FullLegacyPackageTest {
+    $oldHash = Get-Hash $legacyZip
+    $newHash = Get-Hash $candidateZip
+    $prior = switch ($oldHash) {
+        '175E86AB71B7D2F5C5DB6F15BDFAF9D9F8A95208ECEA163C6DE4CADFF9ECB1B6' { '1.7.0' }
+        'B64F1789CFC8D55877A27CB1FAC0F7C28EC6C2112F1169C8484173650D80974F' { '1.8.0' }
+        default { throw 'Full legacy fixture must be an authenticated public v1.7.0 or v1.8.0 package.' }
+    }
+    Assert-InstallerTest ($prior -in @('1.7.0','1.8.0')) 'Prior ZIP provenance'
+    $script:package = Join-Path $root 'full-candidate-package'
+    $newFiles = Expand-InstallerFixture $candidateZip $script:package
+    $scriptInputs = @(Get-ChildItem -LiteralPath (Join-Path $script:package 'Vulkan') -File |
+        Where-Object Extension -in @('.ps1','.cmd') | ForEach-Object {[pscustomobject]@{path=$_.Name;sha256=(Get-Hash $_.FullName)}})
+    foreach ($file in $scriptInputs | Where-Object path -in @('Manage.ps1','GameFiles.ps1','FindLayer.ps1','Layer.ps1','Install.cmd','Uninstall.cmd')) {
+        Assert-InstallerTest ((Get-Hash (Join-Path $repo ('distribution/vulkan/' + $file.path))) -eq $file.sha256) "Candidate script does not match working source: $($file.path)"
+    }
+    Add-FixtureDiscovery (Join-Path $script:package 'Vulkan')
+    $script:fixturePackage = $script:package
+    $scenario = New-Scenario 'full-package-upgrade'
+    $gameDir = Join-Path $scenario.games 'full prior package'
+    $oldFiles = Expand-InstallerFixture $legacyZip $gameDir
+    $game = [pscustomobject]@{dir=$gameDir;exe=(Join-Path $gameDir 'game-x64.exe')}
+    Copy-Item -LiteralPath $exeSource -Destination $game.exe
+    Write-Text (Join-Path $game.dir 'ReShade.ini') (@('[ADDON]','[GENERAL]','PresetPath=OriginalPreset.ini') -join [Environment]::NewLine)
+    Write-Text (Join-Path $game.dir 'save.dat') 'unrelated original save'
+    Write-Text (Join-Path $game.dir 'OriginalPreset.ini') 'unrelated original preset'
+    Set-TestLayers $scenario @((Layer $scenario))
+    $baseline = Snapshot-Tree $game.dir
+    $manifest = @(Get-Content -LiteralPath (Join-Path $script:package 'Vulkan/PAYLOAD.json') -Raw | ConvertFrom-Json)
+    $replacements = [Collections.Generic.List[object]]::new()
+    $newPayload = @()
+    $borrowedPayload = @()
+    foreach ($entry in $manifest) {
+        $sourcePath = Join-Path $script:package $entry.path
+        $newPayloadHash = Get-Hash $sourcePath
+        Assert-InstallerTest ($newPayloadHash -eq $entry.sha256) "Candidate manifest hash mismatch: $($entry.path)"
+        $oldPayloadHash = Get-Hash (Join-Path $game.dir $entry.path)
+        if (-not $oldPayloadHash) { $newPayload += $entry.path; continue }
+        if ($oldPayloadHash -eq $newPayloadHash) { $borrowedPayload += $entry.path; continue }
+        $replacements.Add([pscustomobject]@{path=$entry.path;oldSha256=$oldPayloadHash;newSha256=$newPayloadHash})
+    }
+    $expected = @('NR-Nexus/nexus-temporal.dll','NR-Nexus/VERSION.txt','renodx-dlss5.addon64')
+    if ($prior -eq '1.7.0') { $expected += 'NR-Nexus/DEPENDENCIES.json' }
+    $actual = @($replacements | ForEach-Object path | Sort-Object)
+    Assert-InstallerTest ($replacements.Count -eq $expected.Count -and
+        @(Compare-Object -ReferenceObject ($expected | Sort-Object) -DifferenceObject $actual).Count -eq 0) 'Unexpected set of differences between complete legacy and current payloads'
+    $script:fullReceipt = [ordered]@{
+        priorVersion=$prior;oldZipSha256=$oldHash;candidateZipSha256=$newHash;oldFiles=$oldFiles;candidateFiles=$newFiles;installerInputs=$scriptInputs;
+        replacements=$replacements.ToArray();replacementCount=$replacements.Count;newPayload=$newPayload;borrowedPayload=$borrowedPayload;
+        restoredReplacementCount=0;removedBackupCount=0;addedPayloadRemovedCount=0;playerEditOriginalBackupPreserved=$false
+    }
+    Invoke-Installer $scenario $game 'Install' $true 'full-legacy-preview' @('-WhatIf') $script:package -CmdWrapper
+    Assert-InstallerTest ((Snapshot-Tree $game.dir) -ceq $baseline -and (Read-GameCount $scenario.store) -eq 0) 'Full package preview mutated original files'
+    Invoke-Installer $scenario $game 'Install' $false 'full-legacy-no-consent' @() $script:package -CmdWrapper
+    Assert-InstallerTest ((Snapshot-Tree $game.dir) -ceq $baseline -and (Read-GameCount $scenario.store) -eq 0) 'Full package changed without explicit upgrade consent'
+    Invoke-Installer $scenario $game 'Install' $false 'full-legacy-failure' @('-UpgradeExisting','-TestFailAfter','2') $script:package -CmdWrapper
+    Assert-InstallerTest ((Snapshot-Tree $game.dir) -ceq $baseline -and (Read-GameCount $scenario.store) -eq 0) 'Partial full-package failure did not restore entire original installation'
+    Assert-InstallerTest (@(Get-ChildItem -LiteralPath (Join-Path $scenario.store 'state') -Recurse -File -Filter 'backup-*').Count -eq 0) 'Verified rollback left redundant original backups'
+
+    Invoke-Installer $scenario $game 'Install' $true 'full-legacy-upgrade' @('-UpgradeExisting') $script:package -CmdWrapper
+    Assert-Installed $game $game.dir $script:package
+    Assert-InstallerTest ((Read-GameCount $scenario.store) -eq 1) 'Full upgrade did not establish one game ledger'
+    $ledger = Get-Ledger $scenario.store
+    foreach ($file in $replacements) {
+        $path = Join-Path $game.dir $file.path
+        $record = @($ledger.files | Where-Object path -eq $path)
+        Assert-InstallerTest ($record.Count -eq 1 -and $record[0].owned -and $record[0].originalHash -eq $file.oldSha256 -and
+            (Get-Hash $record[0].originalBackup) -eq $file.oldSha256 -and (Get-Hash $path) -eq $file.newSha256) "Missing exact backup for $($file.path)"
+    }
+    $changedOwnership = @($ledger.files | Where-Object {$_.PSObject.Properties['originalHash'] -and $_.originalHash})
+    Assert-InstallerTest ($changedOwnership.Count -eq $replacements.Count) 'Unexpected or incomplete original-file backup list'
+    $originalBackups = @($changedOwnership | ForEach-Object originalBackup)
+    Invoke-Installer $scenario $game 'Uninstall' $true 'full-legacy-restore' @() $script:package -CmdWrapper
+    foreach ($file in $replacements) {
+        Assert-InstallerTest ((Get-Hash (Join-Path $game.dir $file.path)) -eq $file.oldSha256) "Original bytes not restored: $($file.path)"
+        $script:fullReceipt.restoredReplacementCount++
+    }
+    foreach ($backup in $originalBackups) {
+        Assert-InstallerTest (-not (Test-Path -LiteralPath $backup)) "Redundant original backup was not removed after exact restoration: $backup"
+        $script:fullReceipt.removedBackupCount++
+    }
+    Assert-InstallerTest (@(Get-ChildItem -LiteralPath (Join-Path $scenario.store 'state') -Recurse -File -Filter 'backup-*').Count -eq 0) 'Successful uninstall left orphan backups'
+    foreach ($file in $newPayload) {
+        Assert-InstallerTest (-not (Test-Path -LiteralPath (Join-Path $game.dir $file))) "New owned file not removed on uninstall: $file"
+        $script:fullReceipt.addedPayloadRemovedCount++
+    }
+    Assert-InstallerTest ((Snapshot-Tree $game.dir) -ceq $baseline -and (Read-GameCount $scenario.store) -eq 0) 'Full uninstall did not reproduce original complete game tree'
+    # Edit one genuine old component. The whole transaction must reject,
+    # not merely preserve that file while upgrading incompatible siblings.
+    $tampered = Join-Path $game.dir 'NR-Nexus/nexus-temporal.dll'
+    [IO.File]::AppendAllText($tampered,'user modification fixture marker')
+    $changedBaseline = Snapshot-Tree $game.dir
+    Assert-InstallerTest ($changedBaseline -cne $baseline) 'Tamper fixture did not alter old component'
+    Invoke-Installer $scenario $game 'Install' $false 'full-legacy-tainted' @('-UpgradeExisting') $script:package -CmdWrapper
+    Assert-InstallerTest ((Snapshot-Tree $game.dir) -ceq $changedBaseline -and (Read-GameCount $scenario.store) -eq 0) 'Tainted component rejection mutated other files'
+    # Restore our own deliberately tainted fixture from the immutable old ZIP,
+    # then check the inverse case: the player changes an already upgraded file.
+    $archive = [IO.Compression.ZipFile]::OpenRead($legacyZip)
+    try {
+        $entry = $archive.GetEntry('NR-Nexus/nexus-temporal.dll')
+        if (-not $entry) { throw 'Missing original temporal entry in authenticated prior ZIP' }
+        [IO.Compression.ZipFileExtensions]::ExtractToFile($entry,$tampered,$true)
+    } finally { $archive.Dispose() }
+    Assert-InstallerTest ((Snapshot-Tree $game.dir) -ceq $baseline) 'Could not restore controlled fixture for player-edit test'
+    Invoke-Installer $scenario $game 'Install' $true 'full-legacy-reupgrade' @('-UpgradeExisting') $script:package -CmdWrapper
+    $ledger = Get-Ledger $scenario.store
+    $record = @($ledger.files | Where-Object path -eq $tampered)[0]
+    $preservedBackup = $record.originalBackup
+    $preservedHash = $record.originalHash
+    $otherBackups = @($ledger.files | Where-Object {$_.PSObject.Properties['originalHash'] -and $_.originalHash -and $_.path -ne $tampered} |
+        ForEach-Object originalBackup)
+    [IO.File]::AppendAllText($tampered,'player changed current installed component')
+    $playerHash = Get-Hash $tampered
+    Invoke-Installer $scenario $game 'Uninstall' $true 'full-legacy-player-edit' @() $script:package -CmdWrapper
+    Assert-InstallerTest ((Get-Hash $tampered) -eq $playerHash -and (Get-Hash $preservedBackup) -eq $preservedHash) 'Player-edited replacement or genuine old backup was lost'
+    foreach ($file in $replacements | Where-Object path -ne 'NR-Nexus/nexus-temporal.dll') {
+        Assert-InstallerTest ((Get-Hash (Join-Path $game.dir $file.path)) -eq $file.oldSha256) "Other original bytes were not restored: $($file.path)"
+    }
+    foreach ($backup in $otherBackups) {
+        Assert-InstallerTest (-not (Test-Path -LiteralPath $backup)) 'Redundant backup remains for restored component'
+    }
+    $backups = @(Get-ChildItem -LiteralPath (Join-Path $scenario.store 'state') -Recurse -File -Filter 'backup-*')
+    Assert-InstallerTest ($backups.Count -eq 1 -and $backups[0].FullName -eq $preservedBackup) 'Unexpected or missing retained backup after player edit'
+    Assert-InstallerTest ((Read-GameCount $scenario.store) -eq 0) 'Player edit left stale game ownership'
+    $script:fullReceipt.playerEditOriginalBackupPreserved = $true
+    Assert-InstallerTest ((Get-Hash $legacyZip) -eq $oldHash -and (Get-Hash $candidateZip) -eq $newHash) 'Test changed an immutable ZIP input'
+    Write-Host "PASS full prior package: old SHA256=$oldHash candidate SHA256=$newHash; restored=$($script:fullReceipt.restoredReplacementCount) replaced=$($replacements.Count) removed=$($script:fullReceipt.addedPayloadRemovedCount); $script:passed assertions"
+}
+
 try {
     [void](New-Directory $root)
     $env:TEMP=$env:TMP=$env:TMPDIR=(New-Directory (Join-Path $root 'temp'))
     foreach ($name in $environmentNames) { [Environment]::SetEnvironmentVariable($name,$null,'Process') }
     Write-Host "cwd=$repo output=$root TEMP=$env:TEMP TMP=$env:TMP TMPDIR=$env:TMPDIR"
     Assert-InstallerTest ((& $winps -NoLogo -NoProfile -Command '$PSVersionTable.PSVersion.ToString()') -like '5.1.*') 'Windows PowerShell 5.1 is required'
+    Assert-InstallerTest ($PSVersionTable.PSVersion.Major -ge 7) 'CMD wrapper regression requires a PowerShell 7 parent'
+    if ($PSCmdlet.ParameterSetName -eq 'FullLegacy') {
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        Invoke-FullLegacyPackageTest
+        return
+    }
     $script:fixturePackage = New-ReducedPackage 'package-fixture'
     $upgradePackage = New-ReducedPackage 'package-upgrade' $true
 
-    Assert-InstallerTest ($PSVersionTable.PSVersion.Major -ge 7) 'CMD wrapper regression requires a PowerShell 7 parent'
     $scenario = New-Scenario 'cmd-wrapper'
     $game = New-Game $scenario 'game with spaces'
     Set-TestLayers $scenario @((Layer $scenario))
@@ -355,7 +521,7 @@ try {
     Write-Host "PASS Vulkan installer: $script:passed assertions, $($results.Count) WinPS CLI invocations"
 } finally {
     if (Test-Path -LiteralPath $root) {
-        @{assertions=$script:passed;invocations=$results.ToArray();utc=[DateTime]::UtcNow.ToString('o')} |
+        @{assertions=$script:passed;invocations=$results.ToArray();fullLegacy=$script:fullReceipt;utc=[DateTime]::UtcNow.ToString('o')} |
             ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $root 'results.json') -Encoding utf8
     }
     foreach ($name in $environmentNames) { [Environment]::SetEnvironmentVariable($name,$environmentBefore[$name],'Process') }

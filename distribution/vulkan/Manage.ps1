@@ -3,6 +3,7 @@ param(
     [Parameter(Mandatory)][ValidateSet('Install','Uninstall')][string]$Action,
     [string]$GameExe,
     [switch]$Yes,
+    [switch]$UpgradeExisting,
     [switch]$WhatIf,
     [string]$TestStoreRoot,
     [int]$TestFailAfter = 0
@@ -43,6 +44,7 @@ $previous = @($state.games | Where-Object { $_.exe -ieq $exe })
 if ($previous.Count -gt 1) { throw 'Duplicate game ledger entries.' }
 $plan = $null
 $changes = @()
+$legacy = @{}
 if ($Action -eq 'Install') {
     $layer = Find-NexusVulkanHost -GameExe $exe -PackageVulkan $PSScriptRoot
     $plan = Get-NexusGamePlan $exe $layer.Path $packageRoot
@@ -67,7 +69,10 @@ if ($Action -eq 'Install') {
         }
         if ($existing -and $existing -ine $item.hash) {
             if (-not $record.Count -or -not $record[0].owned -or $existing -ine $record[0].hash) {
-                throw "Conflicting file, left unchanged: $($item.path)"
+                $oldVersion = if (-not $record.Count) { Get-NexusLegacyAddon $item.path $item.source } else { $null }
+                if (-not $oldVersion) { throw "Conflicting file, left unchanged: $($item.path)" }
+                $legacy[$item.path] = $existing
+                Write-Host "  Upgrade recognized NR Nexus $oldVersion at $($item.path); original SHA-256 $existing will be backed up and restored on uninstall."
             }
         }
         if ($record.Count -and $record[0].hash -ine $item.hash -and
@@ -85,18 +90,31 @@ if ($Action -eq 'Install') {
         if ($record.Count -ne 1) { throw "Missing ownership record: $path" }
         if (@($state.games | Where-Object { $_.exe -ine $exe -and @($_.paths) -contains $path }).Count) { continue }
         if ($record[0].owned -and (Get-NexusHash $path) -eq $record[0].hash) {
-            $changes += $record[0]; Write-Host "  Remove: $path"
-        } else { Write-Host "  Preserve: $path" }
+            $changes += $record[0]
+            if ($record[0].PSObject.Properties['originalHash'] -and $record[0].originalHash) {
+                Write-Host "  Restore original: $path (from $($record[0].originalBackup))"
+            } else { Write-Host "  Remove: $path" }
+        } else {
+            Write-Host "  Preserve: $path"
+            if ($record[0].PSObject.Properties['originalHash'] -and $record[0].originalHash) {
+                Write-Warning "Player-modified legacy replacement preserved. Original backup: $($record[0].originalBackup)"
+            }
+        }
     }
 }
 if ($WhatIf) { Write-Host 'Preview only; nothing changed.'; return }
+if ($legacy.Count -gt 0 -and -not $UpgradeExisting) {
+    if ($Yes) { throw 'Legacy Nexus upgrade requires explicit -UpgradeExisting; no files changed.' }
+    if ((Read-Host 'Type UPGRADE to accept replacing the listed older Nexus add-on and retaining original backups') -cne 'UPGRADE') {
+        Write-Host 'Cancelled; nothing changed.'; return
+    }
+    $UpgradeExisting = $true
+}
 if (-not $Yes) {
     if ((Read-Host 'Proceed? Type YES to confirm') -cne 'YES') { Write-Host 'Cancelled; nothing changed.'; return }
 }
-if (-not $TestStoreRoot) {
-    $processes = @(Get-CimInstance Win32_Process -Filter ("Name='" + [IO.Path]::GetFileName($exe).Replace("'","''") + "'") | Where-Object { $_.ExecutablePath -ieq $exe })
-    if ($processes.Count) { throw 'Close this game before installing or uninstalling.' }
-}
+$processes = @(Get-CimInstance Win32_Process -Filter ("Name='" + [IO.Path]::GetFileName($exe).Replace("'","''") + "'") | Where-Object { $_.ExecutablePath -ieq $exe })
+if ($processes.Count) { throw 'Close this game before installing or uninstalling.' }
 [void][IO.Directory]::CreateDirectory($stateRoot)
 $lock = [IO.File]::Open((Join-Path $stateRoot 'transaction.lock'),'OpenOrCreate','ReadWrite','None')
 try {
@@ -119,7 +137,8 @@ try {
             $actual = Get-NexusHash $item.path
             $record = @($state.files | Where-Object { $_.path -ieq $item.path })
             if ($Action -eq 'Uninstall' -and $actual -ne $item.hash) { Write-Warning "Preserved changed file: $($item.path)"; continue }
-            if ($actual -and $actual -ne $item.hash -and
+            if ($legacy.ContainsKey($item.path) -and $actual -ne $legacy[$item.path]) { throw "Legacy file changed since preview: $($item.path)" }
+            if ($actual -and $actual -ne $item.hash -and -not ($UpgradeExisting -and $legacy.ContainsKey($item.path)) -and
                 (-not $record.Count -or -not $record[0].owned -or $actual -ne $record[0].hash)) {
                 throw "File changed since preview: $($item.path)"
             }
@@ -134,7 +153,18 @@ try {
                     if (-not $item.ini) { $record[0].hash = $item.hash }
                 } else {
                     $created = @($journal.ops | Where-Object { $_.path -ieq $item.path -and -not $_.before }).Count -gt 0
-                    $state.files = @($state.files) + [pscustomobject]@{path=$item.path; hash=$item.hash; owned=$created}
+                    $newRecord = [pscustomobject]@{path=$item.path; hash=$item.hash; owned=$created; originalHash=$null; originalBackup=$null}
+                    if ($legacy.ContainsKey($item.path)) {
+                        $replacement = @($journal.ops | Where-Object { $_.path -ieq $item.path -and $_.before -eq $legacy[$item.path] })
+                        if ($replacement.Count -ne 1 -or (Get-NexusHash $replacement[0].backup) -ne $replacement[0].before) {
+                            throw "Legacy backup was not verified: $($item.path)"
+                        }
+                        $newRecord.owned = $true
+                        $newRecord.originalHash = $replacement[0].before
+                        $newRecord.originalBackup = $replacement[0].backup
+                        Write-Host "Original saved: $($newRecord.originalBackup)"
+                    }
+                    $state.files = @($state.files) + $newRecord
                 }
             }
             $oldPaths = if ($previous.Count) { @($previous[0].paths) } else { @() }
@@ -161,9 +191,12 @@ try {
             Save-NexusJson $ledgerPath $state
         }
         foreach ($op in @($journal.ops)) {
-            if ($op.backup -and [IO.File]::Exists($op.backup)) { [IO.File]::Delete($op.backup) }
+            if ($op.backup -and [IO.File]::Exists($op.backup) -and
+                -not @($state.files | Where-Object { $_.PSObject.Properties['originalBackup'] -and $_.originalBackup -ieq $op.backup }).Count) {
+                [IO.File]::Delete($op.backup)
+            }
         }
-        [IO.Directory]::Delete($txDir)
+        if (-not @(Get-ChildItem -LiteralPath $txDir -Force).Count) { [IO.Directory]::Delete($txDir) }
         Write-Host "$Action completed. Existing Vulkan host and registration were not modified."
     } catch {
         if ([IO.File]::Exists($journalPath)) {

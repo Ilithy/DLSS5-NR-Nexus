@@ -40,6 +40,31 @@ function Assert-NexusGameExe([string]$Path) {
     return $exe
 }
 
+
+function Get-NexusLegacyAddon([string]$Path, [string]$Incoming) {
+    if ([IO.Path]::GetFileName($Path) -ine 'renodx-dlss5.addon64' -or -not [IO.File]::Exists($Path)) { return $null }
+    $info = [Diagnostics.FileVersionInfo]::GetVersionInfo($Path)
+    if ($info.ProductName -cne 'NR Nexus' -or $info.FileDescription -cne 'DLSS Neural Rendering Add-on for RenoDX' -or
+        $info.OriginalFilename -ine 'renodx-dlss5.addon64' -or $info.ProductVersion -notmatch '^(\d+\.\d+\.\d+)(?:-dev\.\d+)?$') { return $null }
+    $oldVersion = [version]$Matches[1]
+    $newInfo = [Diagnostics.FileVersionInfo]::GetVersionInfo($Incoming)
+    if ($newInfo.ProductName -cne 'NR Nexus' -or $newInfo.OriginalFilename -ine 'renodx-dlss5.addon64' -or
+        $newInfo.ProductVersion -notmatch '^(\d+\.\d+\.\d+)(?:-dev\.\d+)?$' -or $oldVersion -ge [version]$Matches[1]) { return $null }
+    $file = [IO.File]::OpenRead($Path)
+    $reader = New-Object IO.BinaryReader($file)
+    try {
+        if ($file.Length -lt 64 -or $reader.ReadUInt16() -ne 0x5a4d) { return $null }
+        $file.Position = 60
+        $offset = $reader.ReadInt32()
+        if ($offset -lt 0 -or $offset -gt ($file.Length - 24)) { return $null }
+        $file.Position = $offset
+        if ($reader.ReadUInt32() -ne 0x4550 -or $reader.ReadUInt16() -ne 0x8664) { return $null }
+        $file.Position = $offset + 22
+        if (-not ($reader.ReadUInt16() -band 0x2000)) { return $null }
+    } finally { $reader.Dispose() }
+    return $info.ProductVersion
+}
+
 function Get-NexusIniValue([string]$Path, [string]$Section, [string]$Key) {
     if (-not [IO.File]::Exists($Path)) { return $null }
     $active = $false
@@ -140,7 +165,9 @@ function Undo-NexusFiles($Journal) {
 function Invoke-NexusFileMutation($State, $Journal, [string]$JournalPath, [string]$TxDir, $Item, [bool]$Remove) {
     $path = Get-NexusFullPath $Item.path
     $before = Get-NexusHash $path
-    $after = if ($Remove) { $null } else { $Item.hash }
+    $restore = $Remove -and $Item.PSObject.Properties['originalHash'] -and $Item.originalHash
+    if ($restore -and (Get-NexusHash $Item.originalBackup) -ne $Item.originalHash) { throw "Original legacy backup missing or changed: $($Item.originalBackup)" }
+    $after = if ($restore) { $Item.originalHash } elseif ($Remove) { $null } else { $Item.hash }
     if ($before -eq $after) { return }
     $backup = $null
     if ($before) {
@@ -151,14 +178,26 @@ function Invoke-NexusFileMutation($State, $Journal, [string]$JournalPath, [strin
     $Journal.ops = @($Journal.ops) + [pscustomobject]@{path=$path; before=$before; after=$after; backup=$backup}
     Save-NexusJson $JournalPath $Journal
     if ((Get-NexusHash $path) -ne $before) { throw "File changed: $path" }
-    if ($Remove) { [IO.File]::Delete($path); return }
+    if ($Remove -and -not $restore) { [IO.File]::Delete($path); return }
     Add-NexusDirectories ([IO.Path]::GetDirectoryName($path)) $State $Journal $JournalPath
-    if ($Item.ini) {
-        $content = [Text.Encoding]::UTF8.GetBytes("[ADDON]" + [Environment]::NewLine)
-        $file = [IO.File]::Open($path,[IO.FileMode]::CreateNew)
-        try { $file.Write($content,0,$content.Length) } finally { $file.Dispose() }
-    } else {
-        [IO.File]::Copy($Item.source,$path,[bool]$before)
+    # Stage in the target directory for an atomic rename, also on another volume.
+    $stage = Join-Path ([IO.Path]::GetDirectoryName($path)) ('.nexus-stage-' + [guid]::NewGuid().ToString('N'))
+    try {
+        if ($restore) { [IO.File]::Copy($Item.originalBackup,$stage) }
+        elseif ($Item.ini) {
+            $content = [Text.Encoding]::UTF8.GetBytes("[ADDON]" + [Environment]::NewLine)
+            [IO.File]::WriteAllBytes($stage,$content)
+        } else { [IO.File]::Copy($Item.source,$stage) }
+        if ((Get-NexusHash $stage) -ne $after -or (Get-NexusHash $path) -ne $before) {
+            throw "Staged hash or destination changed: $path"
+        }
+        if ($before) {
+            [IO.File]::Replace($stage,$path,"$stage.old")
+            if ((Get-NexusHash "$stage.old") -ne $before) { throw "Replaced file changed during transaction: $path. Latest original saved at $stage.old" }
+            [IO.File]::Delete("$stage.old")
+        } else { [IO.File]::Move($stage,$path) }
+        if ((Get-NexusHash $path) -ne $after) { throw "Installed payload hash mismatch: $path" }
+    } finally {
+        if ([IO.File]::Exists($stage)) { [IO.File]::Delete($stage) }
     }
-    if ((Get-NexusHash $path) -ne $after) { throw "Installed payload hash mismatch: $path" }
 }

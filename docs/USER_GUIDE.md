@@ -21,12 +21,12 @@ Images are reviewed offscreen previews with example states and numbers. See each
 <a id="en-install"></a>
 ### Install, upgrade and uninstall
 
-Use Windows x64 and check the [GPU and driver requirements](../README.md#en-gpu). The Windows x64 main ZIP includes source-built ReShade with full Add-on support for x64, the Nexus add-on, companion files (including the NVIDIA VFG runtime and model), and `nvngx_dlss.dll` for DLSS Super Resolution and Nexus DLAA. NR Nexus v1.7.0 bundles ReShade 6.8.0. Packages built from this checkout use 6.9.0. The full Add-on build and injection can trigger anti-cheat. Use them only in single-player environments that permit modifications.
+Use Windows x64 and check the [GPU and driver requirements](../README.md#en-gpu). The Windows x64 main ZIP includes source-built ReShade with full Add-on support for x64, the Nexus add-on, companion files (including the NVIDIA VFG runtime and model), and `nvngx_dlss.dll` for DLSS Super Resolution and Nexus DLAA. NR Nexus v1.7.0 bundles ReShade 6.8.0. Packages built from this checkout include a source-built ReShade 6.9.1, with `dxgi.dll` in the ZIP root as before. The source-built host may display `UNOFFICIAL`; this is normal and does not indicate file corruption. The full Add-on build and injection can trigger anti-cheat. Use them only in single-player environments that permit modifications.
 
 #### Install ReShade and NR Nexus
 
 1. Close the game, back up existing add-ons, ReShade settings and DLLs, and download the [latest stable Windows x64 main ZIP](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest#release-assets). Find the actual game EXE; it may be under `Binaries/Win64`.
-2. For a fresh **DX11 or DX12** setup, put the bundled **`dxgi.dll`** beside that EXE only if ReShade and OptiScaler are not installed and that directory has no `dxgi.dll`. Keep its name. If you already use ReShade or OptiScaler, keep your setup and check full Add-on support compatible with API 18. Avoid loading ReShade twice. For **Vulkan**, keep the compatible setup or select Vulkan in the [official full Add-on installer](https://reshade.me/). Renaming the bundled DLL does not configure the layer.
+2. For a fresh **DX11 or DX12** setup, put the bundled **`dxgi.dll`** beside that EXE only if ReShade and OptiScaler are not installed and that directory has no `dxgi.dll`. Keep its name. If you already use ReShade or OptiScaler, keep your setup and check full Add-on support compatible with API 18. Do not overwrite the existing official ReShade host when extracting the ZIP. For a fresh installation you can also use the [official full Add-on installer](https://reshade.me/). Avoid loading ReShade twice. For **Vulkan**, keep the compatible setup or select Vulkan in the [official full Add-on installer](https://reshade.me/). Renaming the bundled DLL does not configure the layer.
 3. Copy `renodx-dlss5.addon64` and the entire `NR-Nexus/` folder to the active ReShade Add-on directory. Use `AddonPath` if set, otherwise use the actual EXE directory. Keep the bundled `licenses/` folder. The old `nexus-temporal/` folder is no longer used.
 4. **Neural Rendering.** The main ZIP includes the RTX 20–50 series community runtime as `NR-Nexus/nvngx_dlssnr.dll`. Keep it there; no separate download or replacement of game DLLs is needed. If the bundled copy is missing, fails to load, or lacks the exports required by the graphics API, Nexus checks beside the add-on and then beside the game EXE. After a DLL is selected, SDK initialization failures do not switch the DLL during the session.
 5. **Upscaling and DLAA.** Keep `NR-Nexus/nvngx_dlss.dll` for DLSS Super Resolution and Nexus optical-flow DLAA. Do not replace the game's own DLLs. [Check which version is running](#en-unified-sr). For [RTX VSR](#en-video-sr) in an unreleased build, keep the optional `NR-Nexus/nvngx_vsr.dll` beside it. The v1.7.0 ZIP does not include VSR.
@@ -667,7 +667,7 @@ Final presentation captures the same frame before and after Present NR, without 
 | Size combination unavailable | Use compatible pass count/location or restore base-size inheritance. |
 | No/expired GPU time | Check NR activity and timer controls, then wait. Missing means no current measurement. |
 | Unknown FG multiplier/fallback | Read FG activity and NR route separately; check resources/fallback reasons. |
-| Independent FG in *The Bridge Curse* (DX12) hides the RTSS overlay and the game crashes shortly after launch | Close the game and update the active ReShade installation to [6.9.0 with full Add-on support](https://reshade.me/). Check the version and loaded path in the first line of `ReShade.log`. With RTSS 7.3.7, the overlay worked in DX12 without a game profile. If it is missing in DX11 even with FG off, use DX12. If you must stay on 6.8.0, add `TBC-Win64-Shipping.exe` in RTSS and set `D3D11on12=0` under `[RendererDirect3D12]` in `Profiles\tbc-win64-shipping.exe.cfg`. Leave Global unchanged. |
+| Independent FG in *The Bridge Curse* (DX12) hides the RTSS overlay and the game crashes shortly after launch | Close the game and update the active ReShade installation to [6.9.0 with full Add-on support](https://reshade.me/). Check the version and loaded path in the first line of `ReShade.log`. In the ReShade 6.9.0 test with RTSS 7.3.7, the overlay worked in DX12 without a game profile. If it is missing in DX11 even with FG off, use DX12. If you must stay on 6.8.0, add `TBC-Win64-Shipping.exe` in RTSS and set `D3D11on12=0` under `[RendererDirect3D12]` in `Profiles\tbc-win64-shipping.exe.cfg`. Leave Global unchanged. |
 | Profile save failure | Resolve permissions/storage and retry; switching waits for saving. Stop concurrent editing and exit/reload for conflicts. |
 | Garbled Chinese/boxes | Use assisted input for garbling; check ReShade language/custom font for boxes. |
 | Capture busy/failed | Wait, then read status, path and log; mixed-stage chains use F6 or buffers. |
@@ -842,12 +842,12 @@ Full reset retains support policies EnableHooks/DX11Source/ForeignNr, exception 
 <a id="zh-install"></a>
 ### 安装、升级与卸载
 
-需要 Windows x64。请核对[显卡与驱动要求](../README.md#zh-gpu)。Windows x64 主包包含从源码构建的 x64 ReShade 完整 Add-on 版、Nexus 插件、配套文件（含 NVIDIA VFG 运行库和模型）及 DLSS 超分和 Nexus DLAA 所需的 `nvngx_dlss.dll`。NR Nexus v1.7.0 随附 ReShade 6.8.0，用当前源码打包时随附 6.9.0。完整 Add-on 和注入可能触发反作弊，仅用于允许修改的单机环境。
+需要 Windows x64。请核对[显卡与驱动要求](../README.md#zh-gpu)。Windows x64 主包包含从源码构建的 x64 ReShade 完整 Add-on 版、Nexus 插件、配套文件（含 NVIDIA VFG 运行库和模型）及 DLSS 超分和 Nexus DLAA 所需的 `nvngx_dlss.dll`。NR Nexus v1.7.0 随附 ReShade 6.8.0，用当前源码打包时随附自编的 ReShade 6.9.1，并继续在 ZIP 根目录提供 `dxgi.dll`。自编宿主可能显示 `UNOFFICIAL`，属正常现象，并非文件损坏。完整 Add-on 和注入可能触发反作弊，仅用于允许修改的单机环境。
 
 #### 安装 ReShade 和 NR Nexus
 
 1. 关闭游戏，备份已有插件、ReShade 配置和 DLL。下载 [最新正式版 Windows x64 主包](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest#release-assets)，找到游戏实际运行的 EXE，可能在 `Binaries/Win64` 等子目录。
-2. **DX11 或 DX12** 首次安装、未安装 ReShade 或 OptiScaler，且 EXE 旁没有 `dxgi.dll` 时，把包内 **`dxgi.dll`** 原名放到实际 EXE 旁。已安装 ReShade 或 OptiScaler 时沿用原装法，核对兼容 API 18 的完整 Add-on 支持和实际路径，避免重复加载。**Vulkan** 沿用兼容安装，或用[官方完整 Add-on 安装程序](https://reshade.me/)选择 Vulkan；不能改名套用包内 DLL。
+2. **DX11 或 DX12** 首次安装、未安装 ReShade 或 OptiScaler，且 EXE 旁没有 `dxgi.dll` 时，把包内 **`dxgi.dll`** 原名放到实际 EXE 旁。已安装 ReShade 或 OptiScaler 时沿用原装法，核对兼容 API 18 的完整 Add-on 支持和实际路径，避免重复加载。解压 ZIP 时不要覆盖已有官方 ReShade 宿主。首次安装也可使用 [ReShade 官方完整 Add-on 安装器](https://reshade.me/)。**Vulkan** 沿用兼容安装，或用[官方完整 Add-on 安装程序](https://reshade.me/)选择 Vulkan；不能改名套用包内 DLL。
 3. 将 `renodx-dlss5.addon64` 和整个 `NR-Nexus/` 文件夹放到 ReShade 实际加载的 Add-on 目录。已配置 `AddonPath` 时用该路径，否则用实际 EXE 目录。保留随包的 `licenses/` 文件夹。新版不再读取旧的 `nexus-temporal/` 文件夹。
 4. **神经渲染。** 主包已把面向 RTX 20–50 系列的社区运行库放在 `NR-Nexus/nvngx_dlssnr.dll`。保留其位置和原名，无需单独下载，也不用替换游戏 DLL。 若包内副本缺失、加载失败或缺少当前图形 API 需要的导出，Nexus 会依次查找插件同级目录、游戏 EXE 同级目录。选定 DLL 后，SDK 初始化失败不会在本次会话改用其他 DLL。
 5. **超分和 DLAA。** 保留供 DLSS 超分和 Nexus 光流 DLAA 使用的 `NR-Nexus/nvngx_dlss.dll`，无需替换游戏自带的 DLL。[查看实际运行版本](#zh-unified-sr)。在尚未发布的构建中使用 [RTX VSR](#zh-video-sr) 时，将可选组件 `NR-Nexus/nvngx_vsr.dll` 保留在同一目录。v1.7.0 主包未包含 VSR。
@@ -1488,7 +1488,7 @@ NR 优先使用与当前帧对应的游戏运动，也能复用已为本帧准�
 | 尺寸组合不可用 | 按兼容性表改层数／位置，或恢复基础分辨率继承。 |
 | GPU 时间暂无／过期 | 检查 NR 活动和计时开关，等待新读数；暂无是缺少当前测量。 |
 | FG 倍率未知／回退 | 分开看 FG 活动与 NR 路径，检查资源和回退原因。 |
-| 《女鬼桥》（DX12）开启独立补帧后，RTSS 监控叠层不显示，游戏启动不久就崩溃 | 退出游戏，将实际加载的 ReShade 更新到 [6.9.0 完整 Add-on 版](https://reshade.me/)，重启后在 `ReShade.log` 首行核对版本和路径。实测 DX12 配合 RTSS 7.3.7 无需单独配置此游戏。若在 DX11 下关闭补帧仍看不到叠层，请切换到 DX12。必须沿用 6.8.0 时，可在 RTSS 中添加 `TBC-Win64-Shipping.exe`，在 `Profiles\tbc-win64-shipping.exe.cfg` 的 `[RendererDirect3D12]` 段设置 `D3D11on12=0`，保留 Global 不变。 |
+| 《女鬼桥》（DX12）开启独立补帧后，RTSS 监控叠层不显示，游戏启动不久就崩溃 | 退出游戏，将实际加载的 ReShade 更新到 [6.9.0 完整 Add-on 版](https://reshade.me/)，重启后在 `ReShade.log` 首行核对版本和路径。此前实测 ReShade 6.9.0 在 DX12 下配合 RTSS 7.3.7 无需单独配置此游戏。若在 DX11 下关闭补帧仍看不到叠层，请切换到 DX12。必须沿用 6.8.0 时，可在 RTSS 中添加 `TBC-Win64-Shipping.exe`，在 `Profiles\tbc-win64-shipping.exe.cfg` 的 `[RendererDirect3D12]` 段设置 `D3D11on12=0`，保留 Global 不变。 |
 | 方案保存失败 | 解决权限／存储错误后重试，保存成功前不会继续切换；冲突时停止并发编辑，正常退出重载。 |
 | 中文乱码／方框 | 乱码用辅助输入；方框同时检查 ReShade 语言及自定义字体。 |
 | 截图繁忙／失败 | 等完成，检查状态、路径和日志；跨阶段链用 F6 或模型缓冲。 |

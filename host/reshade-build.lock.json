@@ -2,14 +2,14 @@
   "schema": "nr-nexus-reshade-build-lock/1",
   "source": {
     "repository": "https://github.com/crosire/reshade",
-    "tag": "v6.9.0",
-    "revision": "d03319013bac5bae5ed0b9675e69bf391765b648",
-    "tree": "dbb027aa5457e6c99f0c2914317b51a35f0db557",
+    "tag": "v6.9.1",
+    "revision": "564c6c1b0c5fe5861ce3adc3ce8573ef9ecd492a",
+    "tree": "ecf9b280689bbd757b57fb303791cd16d4a3165d",
     "archive": {
       "filename": "reshade.tar.gz",
-      "sha256": "C486733B2ABF1EEC0F77875C465CDC12143E6307C762ECE20D23EF9BF9782F55",
-      "prefix": "reshade-d03319013bac5bae5ed0b9675e69bf391765b648",
-      "url": "https://codeload.github.com/crosire/reshade/tar.gz/d03319013bac5bae5ed0b9675e69bf391765b648"
+      "sha256": "D511B5D70AD1F6E1EE1FC38FE663E75AE50D26C353B5EEB4204C08B01056F4AD",
+      "prefix": "reshade-564c6c1b0c5fe5861ce3adc3ce8573ef9ecd492a",
+      "url": "https://codeload.github.com/crosire/reshade/tar.gz/564c6c1b0c5fe5861ce3adc3ce8573ef9ecd492a"
     }
   },
   "dependencies": [

@@ -194,9 +194,9 @@ RenoDX, ReShade, Dear ImGui, nlohmann/json, Streamline and DLSS SDK headers.
 `tools/package.ps1` obtains the applicable license texts from the commits in
 `host/lock.json`, preserves additional header copyright notices and includes
 them under `licenses/` alongside this notice and the original project license.
-The package includes `dxgi.dll`, an x64 full add-on build compiled from
-[ReShade v6.9.0 source](https://github.com/crosire/reshade/tree/v6.9.0) under
-the upstream BSD-3-Clause license. `tools/setup-bundled-reshade.ps1` uses the
+The package includes `dxgi.dll` at its root, an x64 full add-on build compiled from
+[ReShade v6.9.1 source](https://github.com/crosire/reshade/tree/v6.9.1) under
+the upstream BSD-3-Clause license. This is a project-built binary rather than an official prebuilt release; its `UNOFFICIAL` label is normal. `tools/setup-bundled-reshade.ps1` uses the
 pinned inputs in `host/reshade-build.lock.json`. The archive includes the
 source and build identity in `licenses/ReShade/SOURCE.json` and the exact
 upstream runtime notices under `licenses/ReShade/Runtime/`. The main package
@@ -205,7 +205,7 @@ NR DLL. The latter is copied unchanged from the release attachment pinned in
 `host/dlssnr-runtime-lock.json`; it remains subject to its applicable terms and
 is not covered by the NR Nexus MIT license.
 `host_gui_dx12.hpp` recognizes the stock ReShade GUI pixel shader used by
-both 6.8.0.2155 and the bundled 6.9.0 build
+both 6.8.0.2155 and the previously bundled 6.9.0 build
 and transforms its output declaration at runtime to capture a separate UI layer
 while preserving SDR blending on the original backbuffer. This adaptation uses
 ReShade's BSD-3-Clause shader asset; no original or transformed shader blob is

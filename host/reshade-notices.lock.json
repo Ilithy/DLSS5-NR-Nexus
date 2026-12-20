@@ -1,12 +1,12 @@
 {
   "schema": "nr-nexus-reshade-notice-lock/1",
-  "sourceRevision": "d03319013bac5bae5ed0b9675e69bf391765b648",
+  "sourceRevision": "564c6c1b0c5fe5861ce3adc3ce8573ef9ecd492a",
   "notices": [
     {
       "name": "ReShade-LICENSE.md",
       "location": "source",
       "file": "LICENSE.md",
-      "url": "https://raw.githubusercontent.com/crosire/reshade/d03319013bac5bae5ed0b9675e69bf391765b648/LICENSE.md",
+      "url": "https://raw.githubusercontent.com/crosire/reshade/564c6c1b0c5fe5861ce3adc3ce8573ef9ecd492a/LICENSE.md",
       "sourceSha256": "237DED5B8344F820113EFAB1E65E91E1F159D9202C5B4856606A0590D3FFDAB0",
       "sha256": "237DED5B8344F820113EFAB1E65E91E1F159D9202C5B4856606A0590D3FFDAB0"
     },
@@ -22,7 +22,7 @@
       "name": "D3D11On12-LICENSE.txt",
       "location": "source",
       "file": "deps/d3d911on12/LICENSE.txt",
-      "url": "https://raw.githubusercontent.com/crosire/reshade/d03319013bac5bae5ed0b9675e69bf391765b648/deps/d3d911on12/LICENSE.txt",
+      "url": "https://raw.githubusercontent.com/crosire/reshade/564c6c1b0c5fe5861ce3adc3ce8573ef9ecd492a/deps/d3d911on12/LICENSE.txt",
       "sourceSha256": "FD532481D828E13A0B13CCB598E02338A3617740675A862EE6BDC1541B68E93D",
       "sha256": "FD532481D828E13A0B13CCB598E02338A3617740675A862EE6BDC1541B68E93D"
     },
@@ -30,7 +30,7 @@
       "name": "D3D12On7-LICENSE.txt",
       "location": "source",
       "file": "deps/d3d12on7/LICENSE.txt",
-      "url": "https://raw.githubusercontent.com/crosire/reshade/d03319013bac5bae5ed0b9675e69bf391765b648/deps/d3d12on7/LICENSE.txt",
+      "url": "https://raw.githubusercontent.com/crosire/reshade/564c6c1b0c5fe5861ce3adc3ce8573ef9ecd492a/deps/d3d12on7/LICENSE.txt",
       "sourceSha256": "DB7F7695C04C02150BE7EF961A106120E7CB516584CE6BCF9E14DC4907851887",
       "sha256": "DB7F7695C04C02150BE7EF961A106120E7CB516584CE6BCF9E14DC4907851887"
     },
@@ -138,7 +138,7 @@
       "name": "OpenVR-LICENSE.txt",
       "location": "source",
       "file": "deps/openvr/LICENSE",
-      "url": "https://raw.githubusercontent.com/crosire/reshade/d03319013bac5bae5ed0b9675e69bf391765b648/deps/openvr/LICENSE",
+      "url": "https://raw.githubusercontent.com/crosire/reshade/564c6c1b0c5fe5861ce3adc3ce8573ef9ecd492a/deps/openvr/LICENSE",
       "sourceSha256": "F56FF606104D4EF18E617921A75C73AD73B5A1A1D70C69590C29DE16919E04AD",
       "sha256": "F56FF606104D4EF18E617921A75C73AD73B5A1A1D70C69590C29DE16919E04AD"
     },
@@ -186,7 +186,7 @@
       "name": "stb-DDS-notice.txt",
       "location": "source",
       "file": "deps/stb_image/stb_image_dds.h",
-      "url": "https://raw.githubusercontent.com/crosire/reshade/d03319013bac5bae5ed0b9675e69bf391765b648/deps/stb_image/stb_image_dds.h",
+      "url": "https://raw.githubusercontent.com/crosire/reshade/564c6c1b0c5fe5861ce3adc3ce8573ef9ecd492a/deps/stb_image/stb_image_dds.h",
       "sourceSha256": "6740AF5E5D6E6BDA48AD25B7F5FD990E5CD2F2C0442F9BA060700171F76A2EA0",
       "offset": 0,
       "length": 212,
@@ -196,7 +196,7 @@
       "name": "stb-HDR-PNG-notice.txt",
       "location": "source",
       "file": "deps/stb_image/stb_image_write_hdr_png.h",
-      "url": "https://raw.githubusercontent.com/crosire/reshade/d03319013bac5bae5ed0b9675e69bf391765b648/deps/stb_image/stb_image_write_hdr_png.h",
+      "url": "https://raw.githubusercontent.com/crosire/reshade/564c6c1b0c5fe5861ce3adc3ce8573ef9ecd492a/deps/stb_image/stb_image_write_hdr_png.h",
       "sourceSha256": "DBC51AC9FCE576DDA6C37A3C7CB485E93056488E86A210964C85A615BC2B8415",
       "offset": 0,
       "length": 127,

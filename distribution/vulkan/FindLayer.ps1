@@ -72,7 +72,7 @@ function Find-NexusVulkanHost([string]$GameExe, [string]$PackageVulkan) {
         if (![IO.Path]::IsPathRooted($dll)) { $dll = Join-Path ([IO.Path]::GetDirectoryName($file)) $dll }
         $found[$file] = [pscustomobject]@{Path=[IO.Path]::GetFullPath($dll); Manifest=$file; Source=$reg.Source; Evidence=$null}
     }
-    if ($found.Count -eq 0) { throw "No installed x64 ReShade Vulkan layer found. $repair" }
+    if ($found.Count -eq 0) { throw [System.Management.Automation.ItemNotFoundException]::new("No installed x64 ReShade Vulkan layer found. $repair") }
     if ($found.Count -ne 1) { throw "Multiple ReShade Vulkan manifests found. Resolve the conflict with ReShade Setup before continuing. No files changed." }
     $record = @($found.Values)[0]
     $identity = Test-NexusReShadeHost -HostDll $record.Path -PackageVulkan $PackageVulkan

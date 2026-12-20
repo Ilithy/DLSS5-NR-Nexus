@@ -1,7 +1,12 @@
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][ValidateSet('Install','Uninstall')][string]$Action,
+    [Parameter(Mandatory)][ValidateSet('Install','Uninstall','Plan','Apply','List')][string]$Action,
     [string]$GameExe,
+    [ValidateSet('Install','Uninstall')][string]$Operation,
+    [ValidateSet('Vulkan','DX')][string]$Mode = 'Vulkan',
+    [switch]$Json,
+    [string]$ExpectedPlan,
+    [switch]$ConfirmSharedPath,
     [switch]$Yes,
     [switch]$UpgradeExisting,
     [switch]$WhatIf,
@@ -15,7 +20,16 @@ Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot 'FindLayer.ps1')
 if ($TestFailAfter -and -not $TestStoreRoot) { throw 'Failure injection requires an isolated test store.' }
 $packageRoot = Split-Path -Parent $PSScriptRoot
-if (-not $GameExe) {
+$request = $Action
+$structured = $Json -or $request -in 'Plan','Apply','List'
+if ($request -in 'Plan','Apply') {
+    if (-not $Operation) { throw 'Specify -Operation Install or Uninstall.' }
+    if ($request -eq 'Apply' -and -not $ExpectedPlan) { throw 'Apply requires the confirmed plan token.' }
+    $Action = $Operation
+}
+function Invoke-NexusManagement {
+if ($request -ne "List" -and -not $GameExe) {
+    if ($structured) { throw "Select the actual game EXE." }
     Add-Type -AssemblyName System.Windows.Forms
     $dialog = New-Object Windows.Forms.OpenFileDialog
     $dialog.Title = 'Select the actual x64 Vulkan game executable (not the launcher)'
@@ -23,7 +37,7 @@ if (-not $GameExe) {
     if ($dialog.ShowDialog() -ne [Windows.Forms.DialogResult]::OK) { return }
     $GameExe = $dialog.FileName
 }
-$exe = Assert-NexusGameExe $GameExe
+
 if ($TestStoreRoot) {
     $TestStoreRoot = Get-NexusFullPath $TestStoreRoot
     if (-not $TestStoreRoot.StartsWith('D:\',[StringComparison]::OrdinalIgnoreCase)) { throw 'Test store must be on D:.' }
@@ -40,19 +54,31 @@ if ($initialLedgerHash) {
     $state = Get-Content -Raw -LiteralPath $ledgerPath | ConvertFrom-Json
     if ($state.schema -ne 1) { throw 'Unknown ledger format. No files changed.' }
 }
-$previous = @($state.games | Where-Object { $_.exe -ieq $exe })
+if ($request -eq 'List') {
+    return [pscustomobject]@{status='Ready';games=@($state.games | ForEach-Object {
+        [pscustomobject]@{exe=$_.exe;mode=(Get-NexusLedgerMode $_);config=$_.config;addonDir=$_.addonDir;host=$_.host;paths=@($_.paths);available=[IO.File]::Exists($_.exe)}
+    })}
+}
+$exe = Assert-NexusGameExe $GameExe
+$compatibility = Join-Path $packageRoot 'Installer/Compatibility.ini'
+if ($Action -eq 'Install' -and (Get-NexusIniValue $compatibility ([IO.Path]::GetFileName($exe)) 'Banned') -eq '1') {
+    throw "ReShade upstream explicitly does not support installation in this game: $exe (Compatibility.ini Banned=1)."
+}
+$previous = @($state.games | Where-Object { $_.exe -ieq $exe -and (Get-NexusLedgerMode $_) -eq $Mode })
+$otherGames = @($state.games | Where-Object { $_.exe -ine $exe -or (Get-NexusLedgerMode $_) -ne $Mode })
 if ($previous.Count -gt 1) { throw 'Duplicate game ledger entries.' }
 $plan = $null
 $changes = @()
 $legacy = @{}
+$details = @()
 if ($Action -eq 'Install') {
-    $layer = Find-NexusVulkanHost -GameExe $exe -PackageVulkan $PSScriptRoot
-    $plan = Get-NexusGamePlan $exe $layer.Path $packageRoot
+    $layer = if ($Mode -eq 'Vulkan') { Find-NexusVulkanHost -GameExe $exe -PackageVulkan $PSScriptRoot } else { Find-NexusDirectXHost -GameExe $exe -PackageVulkan $PSScriptRoot }
+    $plan = Get-NexusGamePlan $exe $layer.Path $packageRoot $Mode
     if ($previous.Count -and ($previous[0].config -ine $plan.config -or $previous[0].addonDir -ine $plan.addonDir)) {
         throw 'Current ReShade paths differ from the previous installation. Uninstall that ledger entry first.'
     }
     Write-Host "Game: $exe"
-    Write-Host "Vulkan host (borrowed, unchanged): $($layer.Path)"
+    Write-Host "$Mode host (borrowed, unchanged): $($layer.Path)"
     Write-Host "Compatibility evidence: $($layer.Evidence)"
     Write-Host "Config: $($plan.config)"
     Write-Host "Add-on destination: $($plan.addonDir)"
@@ -66,6 +92,7 @@ if ($Action -eq 'Install') {
                 $record[0].owned = $false
                 $record[0].hash = $existing
             }
+            $details += [pscustomobject]@{path=$item.path;action="Preserve";reason="Existing configuration";before=$existing;after=$existing;originalBackup=$null}
             continue
         }
         if ($existing -and $existing -ine $item.hash) {
@@ -77,19 +104,35 @@ if ($Action -eq 'Install') {
             }
         }
         if ($record.Count -and $record[0].hash -ine $item.hash -and
-            @($state.games | Where-Object { $_.exe -ine $exe -and @($_.paths) -contains $item.path }).Count) {
+            @($otherGames | Where-Object { @($_.paths) -contains $item.path }).Count) {
             throw "Shared installed file belongs to another game: $($item.path). Remove its installation first."
         }
+        $fileAction = if ($legacy.ContainsKey($item.path)) {'BackupUpgrade'} elseif ($existing -eq $item.hash) {'Reuse'} elseif ($existing) {'UpdateOwned'} else {'Create'}
+        $details += [pscustomobject]@{path=$item.path;action=$fileAction;reason=$fileAction;before=$existing;after=$item.hash;originalBackup=$null}
         if ($existing -ne $item.hash) { $changes += $item; Write-Host "  Install: $($item.path)" }
     }
 } else {
-    if (-not $previous.Count) { Write-Host 'No Nexus Vulkan installation ledger for this game.'; return }
+    if (-not $previous.Count) {
+        if ($structured) { throw [System.Management.Automation.ItemNotFoundException]::new('No installation ledger for this game and mode.') }
+        Write-Host 'No Nexus Vulkan installation ledger for this game.'; return
+    }
+    $layer = [pscustomobject]@{Path=$previous[0].host;Evidence='Recorded borrowed host; will not be altered'}
+    $plan = [pscustomobject]@{config=$previous[0].config;addonDir=$previous[0].addonDir}
     Write-Host "Game: $exe"
-    Write-Host 'Vulkan host and registration will be left unchanged.'
+    Write-Host "$Mode host and registration will be left unchanged."
     foreach ($path in @($previous[0].paths)) {
         $record = @($state.files | Where-Object { $_.path -ieq $path })
         if ($record.Count -ne 1) { throw "Missing ownership record: $path" }
-        if (@($state.games | Where-Object { $_.exe -ine $exe -and @($_.paths) -contains $path }).Count) { continue }
+        if (@($otherGames | Where-Object { @($_.paths) -contains $path }).Count) {
+            $details += [pscustomobject]@{path=$path;action='Preserve';reason='Shared reference';before=(Get-NexusHash $path);after=(Get-NexusHash $path);originalBackup=$null}
+            continue
+        }
+        $actualHash = Get-NexusHash $path
+        $original = if ($record[0].PSObject.Properties['originalHash']) { $record[0].originalHash } else { $null }
+        $backup = if ($record[0].PSObject.Properties['originalBackup']) { $record[0].originalBackup } else { $null }
+        $fileAction = if ($record[0].owned -and $actualHash -eq $record[0].hash) { if ($original) {'Restore'} else {'Remove'} } else {'Preserve'}
+        $after = if ($fileAction -eq 'Restore') { $original } elseif ($fileAction -eq 'Remove') { $null } else { $actualHash }
+        $details += [pscustomobject]@{path=$path;action=$fileAction;reason=if ($fileAction -eq 'Preserve') {'Borrowed or changed'} else {$fileAction};before=$actualHash;after=$after;originalBackup=$backup}
         if ($record[0].owned -and (Get-NexusHash $path) -eq $record[0].hash) {
             $changes += $record[0]
             if ($record[0].PSObject.Properties['originalHash'] -and $record[0].originalHash) {
@@ -103,7 +146,26 @@ if ($Action -eq 'Install') {
         }
     }
 }
-if ($WhatIf) { Write-Host 'Preview only; nothing changed.'; return }
+if ($structured) {
+    $access = @()
+    foreach ($item in $changes) {
+        $access += Get-NexusPathAccess $item.path
+        $access += Get-NexusPathAccess ([IO.Path]::GetDirectoryName($item.path))
+    }
+    $access = @($access | Sort-Object path -Unique)
+    $elevationPaths = @($access | Where-Object { $_.access -ne 'Writable' })
+    $gameDir = [IO.Path]::GetDirectoryName($exe).TrimEnd('\') + '\'
+    $shared = $Action -eq 'Install' -and (-not ($plan.addonDir.TrimEnd('\') + '\').StartsWith($gameDir,[StringComparison]::OrdinalIgnoreCase) -or -not $plan.config.StartsWith($gameDir,[StringComparison]::OrdinalIgnoreCase))
+    $running = @(Get-CimInstance Win32_Process -Filter ("Name='" + [IO.Path]::GetFileName($exe).Replace("'","''") + "'") | Where-Object { $_.ExecutablePath -ieq $exe }).Count -gt 0
+    $tokenData = [ordered]@{operation=$Action;mode=$Mode;exe=$exe;exeHash=(Get-NexusHash $exe);ledgerHash=$initialLedgerHash;host=$layer.Path;hostHash=(Get-NexusHash $layer.Path);config=$plan.config;configHash=(Get-NexusHash $plan.config);addonDir=$plan.addonDir;items=$details;shared=$shared}
+    $result = [pscustomobject]@{status=if ($running) {'Conflict'} else {'Ready'};reason=if ($running) {'Close the selected game before installing or uninstalling.'} else {''};operation=$Action;mode=$Mode;exe=$exe;host=[pscustomobject]@{path=$layer.Path;action='Reuse';evidence=$layer.Evidence};config=$plan.config;addonDir=$plan.addonDir;requiresElevation=($elevationPaths.Count -gt 0);elevationPaths=$elevationPaths;requiresUpgrade=($legacy.Count -gt 0);requiresSharedConfirmation=$shared;items=$details;token=(Get-NexusPlanToken $tokenData)}
+    if ($request -eq 'Plan' -or $WhatIf) { return $result }
+    if ($result.status -ne 'Ready') { throw $result.reason }
+    if ($request -eq 'Apply' -and $ExpectedPlan -ne $result.token) { throw 'Plan changed. Refresh the preview before continuing.' }
+    if ($shared -and -not $ConfirmSharedPath) { throw 'Confirm the shared add-on destination explicitly.' }
+    if ($elevationPaths.Count) { throw 'Current account cannot establish write access to all game-file destinations. Review the paths and filesystem permissions.' }
+    $Yes = $true
+} elseif ($WhatIf) { Write-Host 'Preview only; nothing changed.'; return }
 if ($legacy.Count -gt 0 -and -not $UpgradeExisting) {
     if ($Yes) { throw 'Legacy Nexus upgrade requires explicit -UpgradeExisting; no files changed.' }
     if ((Read-Host 'Type UPGRADE to accept replacing the listed known Nexus release files and retaining original backups') -cne 'UPGRADE') {
@@ -127,6 +189,13 @@ try {
         throw 'Recovered an interrupted transaction. Run this action again to refresh the preview.'
     }
     if ((Get-NexusHash $ledgerPath) -ne $initialLedgerHash) { throw 'Installation ledger changed concurrently. Rerun to refresh preview.' }
+    if ($structured) {
+        if ((Get-NexusHash $exe) -ne $tokenData.exeHash -or (Get-NexusHash $layer.Path) -ne $tokenData.hostHash -or
+            (Get-NexusHash $plan.config) -ne $tokenData.configHash) { throw 'Game, host, or configuration changed since preview.' }
+        foreach ($detail in $details) {
+            if ((Get-NexusHash (Get-NexusFullPath $detail.path)) -ne $detail.before) { throw "File changed since preview: $($detail.path)" }
+        }
+    }
     $tx = [guid]::NewGuid().ToString('N')
     $txDir = Join-Path $stateRoot "transaction-$tx"
     [void][IO.Directory]::CreateDirectory($txDir)
@@ -178,10 +247,10 @@ try {
             }
             $oldPaths = if ($previous.Count) { @($previous[0].paths) } else { @() }
             $paths = @(@($oldPaths) + @($plan.items.path) | Select-Object -Unique)
-            $state.games = @($state.games | Where-Object { $_.exe -ine $exe }) +
-                [pscustomobject]@{exe=$exe; config=$plan.config; addonDir=$plan.addonDir; host=$layer.Path; paths=$paths}
+            $state.games = $otherGames +
+                [pscustomobject]@{exe=$exe; mode=$Mode; config=$plan.config; addonDir=$plan.addonDir; host=$layer.Path; paths=$paths}
         } else {
-            $state.games = @($state.games | Where-Object { $_.exe -ine $exe })
+            $state.games = $otherGames
             $state.files = @($state.files | Where-Object {
                 $path = $_.path
                 @($state.games | Where-Object { @($_.paths) -contains $path }).Count -gt 0
@@ -192,6 +261,9 @@ try {
         [IO.File]::Delete($journalPath)
         if ($Action -eq 'Uninstall') {
             foreach ($dir in @($state.dirs | Sort-Object Length -Descending)) {
+                $prefix = $dir.TrimEnd('\') + '\'
+                if (-not @($previous[0].paths | Where-Object { $_.StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase) }).Count) { continue }
+                if (@($state.files | Where-Object { $_.path.StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase) }).Count) { continue }
                 if ([IO.Directory]::Exists($dir) -and -not @(Get-ChildItem -LiteralPath $dir -Force).Count) {
                     [IO.Directory]::Delete($dir)
                 }
@@ -216,7 +288,8 @@ try {
             }
         }
         if ([IO.Directory]::Exists($txDir) -and -not @(Get-ChildItem -LiteralPath $txDir -Force).Count) { [IO.Directory]::Delete($txDir) }
-        Write-Host "$Action completed. Existing Vulkan host and registration were not modified."
+        Write-Host "$Action completed. Existing $Mode host and registration were not modified."
+        if ($structured) { $result.status = "Completed"; return $result }
     } catch {
         if ([IO.File]::Exists($journalPath)) {
             Undo-NexusFiles $journal
@@ -226,3 +299,14 @@ try {
         throw
     }
 } finally { $lock.Dispose() }
+
+}
+if ($structured) {
+    try {
+        $result = Invoke-NexusManagement 3>$null 6>$null
+        $result | ConvertTo-Json -Depth 16 -Compress
+    } catch {
+        $status = if ($_.Exception -is [System.Management.Automation.ItemNotFoundException]) { 'Missing' } else { 'Conflict' }
+        [pscustomobject]@{status=$status;reason=$_.Exception.Message;operation=$Action;mode=$Mode;exe=$GameExe} | ConvertTo-Json -Compress
+    }
+} else { Invoke-NexusManagement }

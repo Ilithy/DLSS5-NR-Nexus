@@ -5,6 +5,7 @@ param(
     [Parameter(Mandatory,ParameterSetName='Reduced')][string]$LegacyAddonPath,
     [Parameter(Mandatory,ParameterSetName='FullLegacy')][string]$LegacyPackageZip,
     [Parameter(Mandatory,ParameterSetName='FullLegacy')][string]$CandidatePackageZip,
+    [switch]$WorkingEngine,
     [string]$OutputDirectory,
     [string]$TestGameExe = 'build/Release/embed_file.exe'
 )
@@ -182,6 +183,12 @@ function New-ReducedPackage([string]$Name,[bool]$Upgrade=$false) {
     foreach ($file in @(Get-ChildItem -LiteralPath (Join-Path $package 'Vulkan') -File |
         Where-Object {$_.Name -ne 'PAYLOAD.json'})) {
         Copy-Item -LiteralPath $file.FullName -Destination $vulkan
+    }
+    if ($WorkingEngine) {
+        foreach ($file in @('Manage.ps1','GameFiles.ps1','Layer.ps1','FindLayer.ps1')) {
+            Copy-Item -LiteralPath (Join-Path $repo "distribution/vulkan/$file") -Destination $vulkan -Force
+        }
+        Write-Text (Join-Path $dir 'Installer/Compatibility.ini') "[cs2.exe]`r`nBanned=1"
     }
     Add-FixtureDiscovery $vulkan
     Copy-Item -LiteralPath (Join-Path $package 'dxgi.dll') -Destination (Join-Path $dir 'dxgi.dll')
@@ -535,6 +542,61 @@ try {
     Assert-InstallerTest ((Get-Hash $iniPath) -eq $iniHash -and (Get-Hash $payloadPath) -eq $payloadHash) 'Uninstall removed player edits'
     Assert-InstallerTest (-not (Test-Path -LiteralPath (Join-Path $game.dir 'renodx-dlss5.addon64'))) 'Uninstall left untouched owned add-on'
     Assert-InstallerTest ((Read-GameCount $scenario.store) -eq 0) 'Player edits kept a stale game reference'
+    if ($WorkingEngine) {
+        $scenario = New-Scenario 'structured-plan'
+        $game = New-Game $scenario 'structured'
+        Set-TestLayers $scenario @()
+        function Invoke-Structured([string]$Action, [string]$Mode, [string]$Operation, [string]$Token, [string]$Status, [string[]]$Extra=@()) {
+            $script:cliNumber++
+            $old = $env:NR_NEXUS_TEST_LAYER_FILE
+            $env:NR_NEXUS_TEST_LAYER_FILE = Join-Path $scenario.store 'layers.json'
+            try {
+                $args = @('-NoLogo','-NoProfile','-ExecutionPolicy','Bypass','-NonInteractive','-File',(Join-Path $script:fixturePackage 'Vulkan/Manage.ps1'),'-Action',$Action,'-Mode',$Mode,'-GameExe',$game.exe,'-TestStoreRoot',$scenario.store)
+                if ($Operation) { $args += @('-Operation',$Operation) }
+                if ($Token) { $args += @('-ExpectedPlan',$Token) }
+                $response = & $winps @args @Extra 2>&1
+                $log = Join-Path $root ('cli-{0:00}-structured.log' -f $script:cliNumber)
+                $response | Set-Content -LiteralPath $log -Encoding utf8
+                $parsed = ($response | Out-String) | ConvertFrom-Json
+                Assert-InstallerTest ($LASTEXITCODE -eq 0 -and $parsed.status -eq $Status) "Unexpected structured status. $log"
+                $results.Add([pscustomobject]@{Case="structured-$Action-$Mode-$Operation";Status=$parsed.status;ExitCode=$LASTEXITCODE;Log=$log;Entry='Manage.ps1'})
+                return $parsed
+            } finally { $env:NR_NEXUS_TEST_LAYER_FILE = $old }
+        }
+        $baseline = Snapshot-Tree $game.dir
+        $missing = Invoke-Structured Plan Vulkan Install '' Missing
+        Assert-InstallerTest ($missing.reason -match 'No installed x64' -and (Snapshot-Tree $game.dir) -ceq $baseline) 'Missing layer incorrectly wrote files'
+        $conflict = Invoke-Structured Plan DX Install '' Conflict
+        Assert-InstallerTest ($conflict.reason -match 'unverified') 'Unknown DX host was accepted'
+        [IO.File]::Delete((Join-Path $game.dir 'dxgi.dll'))
+        $missing = Invoke-Structured Plan DX Install '' Missing
+        Assert-InstallerTest (-not [IO.File]::Exists((Join-Path $game.dir 'dxgi.dll'))) 'Missing DX host was deployed automatically'
+        Copy-Item -LiteralPath $official -Destination (Join-Path $game.dir 'dxgi.dll')
+        $hostHash = Get-Hash (Join-Path $game.dir 'dxgi.dll')
+        $baseline = Snapshot-Tree $game.dir
+        $plan = Invoke-Structured Plan DX Install '' Ready
+        Assert-InstallerTest ($plan.host.action -eq 'Reuse' -and -not $plan.requiresElevation -and (Snapshot-Tree $game.dir) -ceq $baseline -and -not (Test-Path (Join-Path $scenario.store 'state'))) 'DX preview changed files or classified permissions incorrectly'
+        $stale = Invoke-Structured Apply DX Install ('0' * 64) Conflict
+        Assert-InstallerTest ($stale.reason -match 'Plan changed' -and (Snapshot-Tree $game.dir) -ceq $baseline) 'Stale token accepted'
+        $null = Invoke-Structured Apply DX Install $plan.token Completed
+        Assert-Installed $game
+        Set-TestLayers $scenario @((Layer $scenario))
+        $plan = Invoke-Structured Plan Vulkan Install '' Ready
+        $null = Invoke-Structured Apply Vulkan Install $plan.token Completed
+        $list = Invoke-Structured List DX '' '' Ready
+        Assert-InstallerTest (@($list.games).Count -eq 2 -and (@($list.games.mode | Sort-Object) -join ',') -eq 'DX,Vulkan') 'DX and Vulkan modes were not separately recorded'
+        $plan = Invoke-Structured Plan DX Uninstall '' Ready
+        Assert-InstallerTest (@($plan.items | Where-Object action -ne 'Preserve').Count -eq 0) 'DX uninstall planned removal of shared mode files'
+        $null = Invoke-Structured Apply DX Uninstall $plan.token Completed
+        Assert-Installed $game
+        Invoke-Installer $scenario $game Uninstall $true 'structured-vulkan-legacy-uninstall'
+        Assert-InstallerTest ((Snapshot-Tree $game.dir) -ceq $baseline -and (Get-Hash (Join-Path $game.dir 'dxgi.dll')) -eq $hostHash) 'Shared mode uninstall removed borrowed host or player files'
+        $banned = Join-Path $game.dir 'cs2.exe'
+        Copy-Item -LiteralPath $exeSource -Destination $banned
+        $game.exe = $banned
+        $blocked = Invoke-Structured Plan DX Install '' Conflict
+        Assert-InstallerTest ($blocked.reason -match 'Banned=1') 'Upstream banned executable was accepted'
+    }
     Write-Host "PASS Vulkan installer: $script:passed assertions, $($results.Count) WinPS CLI invocations"
     $outcome = 'Passed'
 } finally {

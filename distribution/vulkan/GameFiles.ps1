@@ -104,19 +104,29 @@ function Get-NexusIniValue([string]$Path, [string]$Section, [string]$Key) {
     return $null
 }
 
-function Get-NexusGamePlan([string]$Exe, [string]$HostDll, [string]$PackageRoot) {
+function Get-NexusGamePlan([string]$Exe, [string]$HostDll, [string]$PackageRoot, [string]$Mode = "Vulkan") {
     $gameDir = [IO.Path]::GetDirectoryName($Exe)
     $hostDir = [IO.Path]::GetDirectoryName($HostDll)
-    $base = $gameDir
+    $base = if ($Mode -eq "DX") { $hostDir } else { $gameDir }
     $localIni = Join-Path $gameDir 'ReShade.ini'
     $override = Get-NexusIniValue $localIni 'INSTALL' 'BasePath'
-    if (-not $override) { $override = $env:RESHADE_BASE_PATH_OVERRIDE }
+
     if ($override) {
         if (-not [IO.Path]::IsPathRooted($override)) { $override = Join-Path $hostDir $override }
         $override = Get-NexusFullPath $override
-        if ([IO.Directory]::Exists($override)) { $base = $override }
+        if ([IO.Directory]::Exists($override)) { $base = $override } else { $override = $null }
+    }
+    if (-not $override -and $env:RESHADE_BASE_PATH_OVERRIDE) {
+        $environmentBase = $env:RESHADE_BASE_PATH_OVERRIDE
+        if (-not [IO.Path]::IsPathRooted($environmentBase)) { $environmentBase = Join-Path $hostDir $environmentBase }
+        $environmentBase = Get-NexusFullPath $environmentBase
+        if ([IO.Directory]::Exists($environmentBase)) { $base = $environmentBase }
     }
     $ini = Get-NexusFullPath (Join-Path $base 'ReShade.ini')
+    $disabled = Get-NexusIniValue $ini 'ADDON' 'DisabledAddons'
+    if ($disabled -match '(?i)(?:^|,)\s*NR Nexus\s*(?:,|$)|@renodx-dlss5\.addon64(?:,|$)') {
+        throw "NR Nexus is disabled in $ini. Enable the add-on in ReShade before installing."
+    }
     $addonDir = $base
     $addonPath = Get-NexusIniValue $ini 'ADDON' 'AddonPath'
     if ($addonPath) {
@@ -258,4 +268,65 @@ function Remove-NexusRollbackBackups([string]$StateRoot, $Journal) {
     $dir = Join-Path $StateRoot ("transaction-" + $Journal.id)
     if ($Journal.id -match '^[a-f0-9]{32}$' -and [IO.Directory]::Exists($dir) -and
         -not @(Get-ChildItem -LiteralPath $dir -Force).Count) { [IO.Directory]::Delete($dir) }
+}
+
+# DX is a borrowed-host path only. Never place or rename a graphics proxy.
+function Find-NexusDirectXHost([string]$GameExe, [string]$PackageVulkan) {
+    $dir = [IO.Path]::GetDirectoryName($GameExe)
+    $found = @()
+    foreach ($name in @('dxgi.dll','d3d11.dll','d3d12.dll','d3d10.dll','d3d9.dll','opengl32.dll','dinput8.dll','ddraw.dll')) {
+        $dll = Join-Path $dir $name
+        if ([IO.File]::Exists($dll)) {
+            $identity = Test-NexusReShadeHost -HostDll (Get-NexusFullPath $dll) -PackageVulkan $PackageVulkan
+            if ($identity.Compatible -or $identity.Status -eq 'PackageConsistent' -or
+                ($identity.Status -eq 'Unknown' -and (Test-NexusPreviousGameLoad $GameExe $identity))) {
+                $found += [pscustomobject]@{Path=$identity.Path; Evidence=$identity.Reason}
+            } else { throw "Existing graphics proxy has unverified full add-on compatibility: $dll. Existing files left unchanged." }
+        }
+    }
+    if ($found.Count -eq 0) {
+        throw [System.Management.Automation.ItemNotFoundException]::new('No compatible DirectX ReShade host found. Install full add-on ReShade using its official setup, then refresh.')
+    }
+    if ($found.Count -ne 1) { throw 'Multiple graphics proxies found. Resolve the host conflict before continuing.' }
+    return $found[0]
+}
+
+function Get-NexusLedgerMode($Game) {
+    if ($Game.PSObject.Properties['mode']) { return $Game.mode }
+    return 'Vulkan'
+}
+
+# Read ACLs without creating a probe file. The result is advisory: filesystem
+# policy and concurrent changes can still reject a later transaction.
+function Get-NexusPathAccess([string]$Path) {
+    $probe = $Path
+    while (-not (Test-Path -LiteralPath $probe)) { $probe = [IO.Path]::GetDirectoryName($probe) }
+    try {
+        $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+        try {
+            $principal = [Security.Principal.WindowsPrincipal]::new($identity)
+            $allowed = [Security.AccessControl.FileSystemRights]0
+            $denied = [Security.AccessControl.FileSystemRights]0
+            foreach ($rule in (Get-Acl -LiteralPath $probe).GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])) {
+                if ($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) { continue }
+                if ($rule.IdentityReference -ne $identity.User -and -not $principal.IsInRole($rule.IdentityReference)) { continue }
+                if ($rule.AccessControlType -eq 'Deny') { $denied = $denied -bor $rule.FileSystemRights }
+                else { $allowed = $allowed -bor $rule.FileSystemRights }
+            }
+            $required = [Security.AccessControl.FileSystemRights]::Modify
+            if (($denied -band $required) -or ($allowed -band $required) -ne $required) {
+                return [pscustomobject]@{path=$Path; access='NeedsPermission'; reason="Current account lacks modify rights in $probe"}
+            }
+            if ([IO.File]::Exists($Path) -and ((Get-Item -LiteralPath $Path).Attributes -band [IO.FileAttributes]::ReadOnly)) {
+                return [pscustomobject]@{path=$Path; access='Blocked'; reason='Existing file is read-only'}
+            }
+            return [pscustomobject]@{path=$Path; access='Writable'; reason='Current account has modify rights'}
+        } finally { $identity.Dispose() }
+    } catch { return [pscustomobject]@{path=$Path; access='Unknown'; reason=$_.Exception.Message} }
+}
+
+function Get-NexusPlanToken($Data) {
+    $bytes = [Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $Data -Depth 16 -Compress))
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { return ([BitConverter]::ToString($sha.ComputeHash($bytes))).Replace('-', '') } finally { $sha.Dispose() }
 }

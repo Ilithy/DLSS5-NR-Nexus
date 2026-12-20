@@ -194,7 +194,12 @@ namespace NexusSetup
                     var game = Entry("Steam", id, app.Text("name"), folder);
                     if (game != null) records.Add(game);
                 }
-            return Distinct(records);
+            var requestedIds = new HashSet<uint>(records.Select(game => UInt32.Parse(game.Id)));
+            var types = CatalogSteamTypes.ReadInstalledTypes(steamRoot, requestedIds);
+            return Distinct(records.Where(game => {
+                uint type;
+                return !types.TryGetValue(UInt32.Parse(game.Id), out type) || !CatalogSteamTypes.IsExplicitNonGame(type);
+            }));
         }
 
         // Show a store's own relative filename as a hint only. It is not an
@@ -359,7 +364,9 @@ namespace NexusSetup
                             foreach (var list in xml.Root.Elements().Where(e => e.Name.LocalName == "ExecutableList"))
                                 foreach (var item in list.Elements().Where(e => e.Name.LocalName == "Executable"))
                                     AddLaunchHint(game, (string)item.Attribute("Name"), "Xbox launch record");
-                            result.Add(game);
+                            // Add-on packages such as DLC can have game identity
+                            // metadata without an independently launchable game.
+                            if (game.Launches.Count > 0) result.Add(game);
                         }
                     }
                 } catch (XmlException) { }

@@ -1,5 +1,6 @@
 # Synthetic storefront metadata fixtures; no real game/registry writes.
 # Run using PowerShell 7: ./tools/test-installer-catalog.ps1
+param([switch]$RealInventory)
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot -Parent
 . (Join-Path $PSScriptRoot 'project-paths.ps1')
@@ -33,6 +34,19 @@ class Harness {
         return "\"AppState\" { \"appid\" \""+id+"\" \"name\" \""+name+
             "\" \"StateFlags\" \""+flags+"\" \"installdir\" \""+dir+"\" }";
     }
+    static void WriteSteamIndex(string steam) {
+        var dir=Path.Combine(steam,@"appcache\appinfo"); Directory.CreateDirectory(dir);
+        using(var w=new BinaryWriter(File.Create(Path.Combine(dir,"appinfo_00.vdf")))){
+            uint[] ids={1,2,20,21,22}; uint[] types={1,1,2,4,32};
+            w.Write(0x0756442au);w.Write(1u);w.Write(0u);w.Write(256u);
+            w.Write((uint)ids.Length);w.Write((uint)(ids.Length*57));
+            w.Write(new byte[20]);
+            for(int i=0;i<ids.Length;i++){
+                w.Write(ids[i]);w.Write(0u);w.Write(0u);w.Write(41u);
+                w.Write(new byte[37]);w.Write(types[i]);
+            }
+        }
+    }
     public static void Main(string[] args) {
         var root=args[0]; var steam=Path.Combine(root,"Steam"); var other=Path.Combine(root,"Other Steam");
         var one=Path.Combine(steam,@"steamapps\common\One"); var two=Path.Combine(other,@"steamapps\common\Two");
@@ -45,6 +59,12 @@ class Harness {
         Write(Path.Combine(other,@"steamapps\appmanifest_4.acf"),App(4,"Pending","Two",2));
         Write(Path.Combine(other,@"steamapps\appmanifest_5.acf"),App(5,"Traversal","..",4));
         Write(Path.Combine(steam,@"steamapps\appmanifest_6.acf"),"\"AppState\" { broken");
+        foreach(int id in new[]{20,21,22}){
+            string folder="NonGame"+id;
+            Directory.CreateDirectory(Path.Combine(steam,@"steamapps\common",folder));
+            Write(Path.Combine(steam,@"steamapps\appmanifest_"+id+".acf"),App(id,folder,folder,4));
+        }
+        WriteSteamIndex(steam);
         var epic=Path.Combine(root,"EpicManifest"); var install=Path.Combine(root,"EpicGame"); Directory.CreateDirectory(install);
         var p=install.Replace("\\","\\\\");
         Write(Path.Combine(install,@"Sub\Game.exe"),"inert filename fixture");
@@ -58,6 +78,7 @@ class Harness {
         Write(Path.Combine(xbox,@"Game Three\Content\MicrosoftGame.config"),"<Game><Identity Name=\"Synthetic.Game\"/><ShellVisuals DefaultDisplayName=\"Xbox Game\"/><ExecutableList><Executable Name=\"Game.exe\"/><Executable Name=\"Missing.exe\"/><Executable Name=\"../../Outside.exe\"/></ExecutableList></Game>");
         Write(Path.Combine(xbox,@"Malformed\Content\MicrosoftGame.config"),"<Game>");
         Write(Path.Combine(xbox,@"NoIdentity\Content\MicrosoftGame.config"),"<Game/>");
+        Write(Path.Combine(xbox,@"DLC\Content\MicrosoftGame.config"),"<Game><Identity Name=\"Synthetic.DLC\"/><ShellVisuals DefaultDisplayName=\"Xbox DLC\"/></Game>");
         Directory.CreateDirectory(Path.Combine(xbox,@"Unknown\Content"));
         var before=State(root);
         var s=Catalog.ReadSteam(steam);
@@ -74,14 +95,20 @@ class Harness {
         Check(Catalog.FromFolder(Path.Combine(root,"missing"))==null,"Missing manual folder");
         Check(before==State(root),"Catalog did not write fixture tree");
         Console.WriteLine("Catalog synthetic checks passed: "+n);
+        if(args.Length>1){
+            var live=Catalog.ListGames();
+            Console.WriteLine("Real game entries: "+live.Count+", Steam: "+live.Count(g=>g.Store=="Steam")+", Xbox: "+live.Count(g=>g.Store=="Xbox"));
+            Console.WriteLine("BG3 visible: "+live.Any(g=>g.Store=="Steam" && g.Id=="1086940")+", Stray visible: "+live.Any(g=>g.Store=="Steam" && g.Id=="1332010"));
+            Console.WriteLine("Known non-games visible: "+live.Count(g=>g.Id=="228980" || g.Id=="1905180" || (g.Store=="Xbox" && (g.Name.IndexOf("Hot Wheels",StringComparison.OrdinalIgnoreCase)>=0 || g.Name.IndexOf("Rally Adventure",StringComparison.OrdinalIgnoreCase)>=0))));
+        }
     }
 }
 '@
     [IO.File]::WriteAllText($harness, $code, [Text.UTF8Encoding]::new($false))
     $csc = Join-Path $env:WINDIR 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
-    & $csc /nologo /target:exe /platform:x64 "/out:$binary" /r:System.Web.Extensions.dll /r:System.Xml.Linq.dll (Join-Path $repo 'distribution/installer/Catalog.cs') $harness
+    & $csc /nologo /target:exe /platform:x64 "/out:$binary" /r:System.Web.Extensions.dll /r:System.Xml.Linq.dll (Join-Path $repo 'distribution/installer/Catalog.cs') (Join-Path $repo 'distribution/installer/CatalogSteamTypes.cs') $harness
     if ($LASTEXITCODE -ne 0) { throw 'Catalog compile failed' }
-    & $binary $fixture
+    if ($RealInventory) { & $binary $fixture 'real' } else { & $binary $fixture }
     if ($LASTEXITCODE -ne 0) { throw 'Catalog test failed' }
     $outcome = 'Passed'
 } finally {

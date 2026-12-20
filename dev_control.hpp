@@ -876,6 +876,18 @@ inline Json Execute(const Json& request) {
   }
   const bool marker_operation = *operation == "fg_output_marker";
   const bool sr_marker_operation = *operation == "sr_output_marker";
+  const auto video_snapshot = [] {
+    const auto capture = video_capture::Read();
+    const auto directory = capture.directory.u8string();
+    return Json{{"capture_id", capture.id}, {"status", capture.phase}, {"reason", capture.reason},
+                {"directory", std::string(directory.begin(), directory.end())}};
+  };
+  if (sr_marker_operation && request.value("action", Json(nullptr)) == "video_status") {
+    const bool valid = request.size() == 3;
+    return {{"id", *id}, {"ok", valid}, {"status", valid ? "observed" : "rejected"},
+            {"reason", valid ? "video_status" : "invalid_video_request"},
+            {"capture", video_snapshot()}, {"state", ProcessIdentityState()}};
+  }
   const bool consumer_operation = *operation == "fg_consumer_capture";
   const bool benchmark_operation = *operation == "sr_benchmark";
   const bool handoff_capture_operation = *operation == "present_handoff_capture";
@@ -1017,6 +1029,21 @@ inline Json Execute(const Json& request) {
       || profile_ui::pending_action != profile_ui::Action::NONE || preset_ui::manager_geometry.was_open;
   if (sr_marker_operation) {
     const auto action = request.value("action", Json(nullptr));
+    if (action == "video_capture") {
+      const auto directory = request.find("output_directory");
+      response["reason"] = "invalid_video_request";
+      if (request.size() == 4 && directory != request.end() && directory->is_string()) {
+        const auto& utf8 = directory->get_ref<const std::string&>();
+        const auto error = video_capture::Start(std::filesystem::path(std::u8string(utf8.begin(), utf8.end())));
+        if (error != nullptr) {
+          response["reason"] = error;
+        } else {
+          response.update({{"ok", true}, {"status", "accepted"}, {"reason", "video_capture_requested"}});
+        }
+      }
+      response["capture"] = video_snapshot();
+      return finish();
+    }
     const auto stage = request.value("stage", Json(nullptr));
     const bool observing = action == "status";
     response["state"] = ProcessIdentityState();
@@ -1167,6 +1194,15 @@ inline Json Execute(const Json& request) {
         for (const auto* setting : kDlssSrSettings) {
           response["settings"][setting->key] = preset_ui::ReadSetting(setting->key);
         }
+        const auto video = sr::video::Snapshot();
+        response["video_sr"] = {
+            {"state", video_capture::StateName(video.state)}, {"mode", static_cast<uint32_t>(video.mode)},
+            {"input_width", video.input_width}, {"input_height", video.input_height},
+            {"output_width", video.output_width}, {"output_height", video.output_height},
+            {"level", video.level}, {"sdk_result", video.sdk_result},
+            {"nr_motion", video.nr_motion}, {"guide_width", video.guide_width}, {"guide_height", video.guide_height},
+            {"deferred_wait", video.flow_deferred},
+            {"before", video.before}, {"after", video.after}, {"accepted", video.accepted}};
         const bool ngx_reported = status.active && status.ngx_preset > 0;
         response["sr"] = {
             {"token", status.token}, {"source", status.token == 0 ? "unknown" : source_name(status.source)},

@@ -3215,6 +3215,22 @@ inline void StopReplayLocked(const char* reason) {
   replay_status.reason = reason;
 }
 
+inline bool WriteRawReadback(const std::filesystem::path& path, ID3D12Resource* buffer,
+                             const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& layout, UINT height, size_t row_bytes) {
+  std::ofstream raw(path, std::ios::binary);
+  if (!raw) return false;
+  void* mapped = nullptr;
+  if (FAILED(buffer->Map(0, nullptr, &mapped)) || mapped == nullptr) return false;
+  const auto* base = static_cast<const char*>(mapped) + layout.Offset;
+  for (uint32_t y = 0; y != height && raw; ++y) {
+    raw.write(base + size_t(y) * layout.Footprint.RowPitch, static_cast<std::streamsize>(row_bytes));
+  }
+  const D3D12_RANGE no_writes{0, 0};
+  buffer->Unmap(0, &no_writes);
+  raw.close();
+  return static_cast<bool>(raw);
+}
+
 inline bool WriteUpscaledReplayFrame(const std::filesystem::path& directory, ReplayFrame& frame) {
   const auto prefix = directory / ("frame-" + std::to_string(frame.index));
   auto path = prefix;
@@ -3263,18 +3279,7 @@ inline bool WriteUpscaledReplayFrame(const std::filesystem::path& directory, Rep
     const auto row_bytes = size_t(plane.width) * DiagnosticPixelBytes(plane.format);
     auto raw_path = prefix;
     raw_path += std::string(".") + name + ".raw";
-    std::ofstream raw(raw_path, std::ios::binary);
-    if (!raw) return false;
-    void* mapped = nullptr;
-    if (FAILED(plane.readback->Map(0, nullptr, &mapped)) || mapped == nullptr) return false;
-    const auto* base = static_cast<const char*>(mapped) + plane.footprint.Offset;
-    for (uint32_t y = 0; y != plane.height && raw; ++y) {
-      raw.write(base + size_t(y) * plane.footprint.Footprint.RowPitch, static_cast<std::streamsize>(row_bytes));
-    }
-    const D3D12_RANGE no_writes{0, 0};
-    plane.readback->Unmap(0, &no_writes);
-    raw.close();
-    if (!raw) return false;
+    if (!WriteRawReadback(raw_path, plane.readback, plane.footprint, plane.height, row_bytes)) return false;
     meta << name << "=" << raw_path.filename().string() << '\n'
          << name << ".dxgi=" << static_cast<uint32_t>(plane.source_format) << '\n';
     if (plane.format != plane.source_format) {
@@ -5806,26 +5811,31 @@ inline void AbortPending() {
 // worker; all heavy work happens off this thread.
 
 #if defined(NR_NEXUS_DEV_CONTROL)
-inline bool StartUpscaledReplay(const std::filesystem::path& parent, uint32_t frame_count) {
-  using namespace internal;
-  if (frame_count < kReplayMinFrames || frame_count > kReplayMaxFrames
-      || shutdown_requested.load() || !parent.is_absolute()
-      || _wcsicmp(parent.root_name().c_str(), L"D:") != 0) return false;
+inline bool ResolveCaptureParent(const std::filesystem::path& parent, std::filesystem::path* output) {
+  if (!parent.is_absolute() || _wcsicmp(parent.root_name().c_str(), L"D:") != 0
+      || parent.native().find(L'\0') != std::wstring::npos) return false;
   std::error_code ec;
   const auto resolved = std::filesystem::canonical(parent, ec);
   if (ec || _wcsicmp(resolved.root_name().c_str(), L"D:") != 0
       || !std::filesystem::is_directory(resolved, ec)) return false;
   auto ancestor = resolved;
-  bool inside_project_tmp = false;
   while (ancestor.has_relative_path()) {
     if (ancestor.filename() == L"tmp" && std::filesystem::is_regular_file(ancestor.parent_path() / L"screenshot.hpp", ec)
         && std::filesystem::is_regular_file(ancestor.parent_path() / L"AGENTS.md", ec)) {
-      inside_project_tmp = true;
-      break;
+      *output = resolved;
+      return true;
     }
     ancestor = ancestor.parent_path();
   }
-  if (!inside_project_tmp) return false;
+  return false;
+}
+
+inline bool StartUpscaledReplay(const std::filesystem::path& parent, uint32_t frame_count) {
+  using namespace internal;
+  std::filesystem::path resolved;
+  if (frame_count < kReplayMinFrames || frame_count > kReplayMaxFrames
+      || shutdown_requested.load() || !ResolveCaptureParent(parent, &resolved)) return false;
+  std::error_code ec;
   const auto space = std::filesystem::space(resolved, ec);
   if (ec || space.available < kReplayMaxBytes + 128ull * 1024 * 1024) return false;
   std::scoped_lock lock(replay_mutex);

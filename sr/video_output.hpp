@@ -1,6 +1,9 @@
 /* Copyright (C) 2026. SPDX-License-Identifier: MIT */
 #pragma once
 
+#if defined(NR_NEXUS_DEV_CONTROL)
+#include "dev_video_capture.hpp"
+#endif
 
 // Included inside dlssnr.hpp's internal namespace, next to the foreground
 // Present owner. The companion supplies a closed image, never a game list.
@@ -142,6 +145,9 @@ class Output final : public temporal_backend::VideoOutputDx12 {
  public:
   Output(ID3D12Device* device, sr::Api api, Mode mode) : device_(device), api_(api), mode_(mode) {}
   ~Output() {
+#if defined(NR_NEXUS_DEV_CONTROL)
+    video_capture::Retire(this);
+#endif
     auto& published = sr::video::output;
     std::unique_lock lock(published.mutex);
     if (published.owner == this) {
@@ -190,6 +196,9 @@ class Output final : public temporal_backend::VideoOutputDx12 {
       *frame.edit = {.nr_edited = written.pass_count != 0, .reset = signature_ != accepted_signature_,
                      .nr_workload = written.workload};
     }
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (SUCCEEDED(hr)) video_capture::Record(this, frame, api_, latest_);
+#endif
     if (FAILED(hr)) Submitted(nullptr, 0);
     return hr;
   }
@@ -202,6 +211,9 @@ class Output final : public temporal_backend::VideoOutputDx12 {
   }
 
   void Submitted(ID3D12Fence* fence, uint64_t value) noexcept override {
+#if defined(NR_NEXUS_DEV_CONTROL)
+    video_capture::Submitted(this, fence, value);
+#endif
     nr_.Submitted(fence, value);
     guides_.Submitted(fence, value);
     submitted_ = fence && value != 0 && value != UINT64_MAX;
@@ -213,6 +225,9 @@ class Output final : public temporal_backend::VideoOutputDx12 {
   }
 
   void Presented(HRESULT result) noexcept override {
+#if defined(NR_NEXUS_DEV_CONTROL)
+    video_capture::Presented(this, result);
+#endif
     nr_.Presented(result);
     if (result == DXGI_ERROR_WAS_STILL_DRAWING || !std::exchange(submitted_, false)) return;
     if (SUCCEEDED(result) && result != S_OK) return;

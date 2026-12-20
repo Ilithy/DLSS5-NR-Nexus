@@ -565,6 +565,28 @@
       return control::Execute({{"id", id}, {"op", "sr_output_marker"}, {"action", "status"}});
     };
     const auto before = read_sr("sr-before").at("settings");
+    const auto mode = set("NRVideoSRMode", 1u);
+    const auto input_scale = set("NRVideoSRVulkanInput", 50u);
+    const auto level = set("NRVideoSRQuality", 3u);
+    const auto strength = set("NRVideoSRStrength", 75u);
+    const auto passes_before = set("NRVideoSRPassesBefore", 1u);
+    const auto pending = read_sr("vsr-pending");
+    check(mode["ok"] && mode["state"]["settings"]["NRVideoSRMode"] == 1u
+              && input_scale["ok"] && input_scale["state"]["settings"]["NRVideoSRVulkanInput"] == 50u
+              && level["ok"] && level["state"]["settings"]["NRVideoSRQuality"] == 3u
+              && strength["ok"] && strength["state"]["settings"]["NRVideoSRStrength"] == 75u
+              && passes_before["ok"] && passes_before["state"]["settings"]["NRVideoSRPassesBefore"] == 1u
+              && pending["settings"]["NRVideoSRMode"] == 1u && pending["video_sr"]["mode"] == 0u
+              && pending["video_sr"]["state"] == "not_attached" && pending["video_sr"]["accepted"] == 0u,
+          "a VSR request is persisted independently of an actual attached output or accepted frame");
+    check(set("NRVideoSRMode", 3u)["reason"] == "invalid_value"
+              && set("NRVideoSRVulkanInput", 24u)["reason"] == "invalid_value"
+              && set("NRVideoSRVulkanInput", 101u)["reason"] == "invalid_value"
+              && set("NRVideoSRQuality", 0u)["reason"] == "invalid_value"
+              && set("NRVideoSRQuality", 5u)["reason"] == "invalid_value"
+              && set("NRVideoSRStrength", 50.5)["reason"] == "invalid_value"
+              && set("NRVideoSRPassesBefore", 5u)["reason"] == "invalid_value",
+          "VSR requests use the same type and range checks as the production configuration");
     const auto requested = set("NRUnifiedDLSSSR", true);
     const auto preset = set("NRDLSSSRPreset", 11u);
     const auto editor = set("NRDLSSSRQuality", 7u);
@@ -1189,6 +1211,7 @@
     for (const auto* setting : {&runtime::kSetXeFGInterpolations, &runtime::kSetXeFGHighMultiplierPacing,
              &runtime::kSetUnifiedDlssSr, &runtime::kSetDlssSrPreset, &runtime::kSetDlssSrQuality,
              &runtime::kSetDlssSrUnifiedRatio, &runtime::kSetDlssSrGlobalRatio, &runtime::kSetDlssSrRatios[6],
+             &runtime::kSetVideoSrPassesBefore,
              &runtime::kSetFoveatedEnabled, &runtime::kSetLookUpsample}) {
       const auto value = runtime::preset_ui::ReadSetting(setting->key);
       const Json set_request{{"id", std::string("maximum-status-") + setting->key},
@@ -1262,6 +1285,43 @@
     while (project.filename() != L"RenoDX-DLSSNR-Nexus" && project.has_parent_path()
            && project.parent_path() != project) project = project.parent_path();
     check(project.filename() == L"RenoDX-DLSSNR-Nexus", "ROI control fixture resolves the authorized project");
+    {
+      namespace capture = runtime::video_capture;
+      const auto observe = [] {
+        return control::Execute({{"id", "video-observe"}, {"op", "sr_output_marker"}, {"action", "video_status"}});
+      };
+      const auto initial = observe();
+      check(initial["ok"] && initial["capture"]["status"] == "idle"
+                && !control::Execute({{"id", "video-missing"}, {"op", "sr_output_marker"}, {"action", "video_capture"}})["ok"]
+                && control::Execute({{"id", "video-drive"}, {"op", "sr_output_marker"}, {"action", "video_capture"},
+                                     {"output_directory", "C:/invalid"}})["reason"] == "invalid_output_directory"
+                && !control::Execute({{"id", "video-status-invalid"}, {"op", "sr_output_marker"},
+                                      {"action", "video_status"}, {"stage", "sr"}})["ok"]
+                && observe()["capture"] == initial["capture"], "video capture requires an explicit, separate request");
+      std::filesystem::path parent;
+      if (screenshot::ResolveCaptureParent(project / L"tmp", &parent)) {
+        const auto utf8 = parent.u8string();
+        const Json request{{"id", "video-arm"}, {"op", "sr_output_marker"}, {"action", "video_capture"},
+                           {"output_directory", std::string(utf8.begin(), utf8.end())}};
+        const auto receipt = control::Execute(request);
+        const auto wait_for = [](const char* phase) {
+          const auto deadline = GetTickCount64() + 3000;
+          while (std::strcmp(capture::Read().phase, phase) != 0 && GetTickCount64() < deadline) Sleep(1);
+          return std::strcmp(capture::Read().phase, phase) == 0;
+        };
+        check(receipt["ok"] && wait_for("armed") && observe()["capture"]["capture_id"] == receipt["capture"]["capture_id"]
+                  && control::Execute(request) == receipt, "video status polling preserves the original one-shot receipt");
+        auto other = request;
+        other["id"] = "video-busy";
+        check(control::Execute(other)["reason"] == "capture_busy", "a second request cannot replace the armed capture");
+        capture::Record(&request, {}, renodx::addons::dlss5::sr::Api::DX12, {});
+        check(wait_for("failed") && observe()["capture"]["reason"] == "invalid_source"
+                  && observe()["capture"]["directory"] == "" && control::Identity() == before_identity
+                  && runtime::history_reset_epoch == before_history && runtime::hook_point == before_route
+                  && configuration_writes == before_writes,
+              "a missing source releases the request without files, settings, history changes or GPU access");
+      }
+    }
     const auto output = project / L"tmp" / L"mafia-same-frame-roi" / L"dev-control-contract";
     const auto worker_started = screenshot::internal::worker_started.exchange(true);
     const Json request{{"id", "roi-idempotent"}, {"op", "inline_restore_roi"},

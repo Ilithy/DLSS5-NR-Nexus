@@ -392,8 +392,14 @@ class Client:
             return self._request(request, deadline)
         return self._mutation(request, deadline)
 
-    def sr_output_marker(self, action='status', *, stage=None, x=None, y=None, linear_white_scale=None, deadline=None):
-        """Read the SR and driver report, or mark the pre-NR SR or final NR surface briefly."""
+    def sr_output_marker(self, action='status', *, stage=None, x=None, y=None, linear_white_scale=None,
+                         output_directory=None, deadline=None):
+        """Read SR status, mark SR/NR output, or capture one accepted video input/output pair."""
+        if action == 'video_capture':
+            if not isinstance(output_directory, str) or not output_directory or '\0' in output_directory:
+                raise ValueError('video_capture requires an existing project tmp output directory')
+        elif output_directory is not None:
+            raise ValueError('output_directory applies only to video_capture')
         if action == 'arm':
             if stage not in ('sr', 'nr'):
                 raise ValueError('arm requires stage sr or nr')
@@ -402,8 +408,9 @@ class Client:
             if linear_white_scale is not None and (type(linear_white_scale) not in (int, float)
                                                    or not 1 / 4096 <= linear_white_scale <= 1):
                 raise ValueError('linear_white_scale must be a number from 1/4096 to 1')
-        elif action not in ('status', 'stop') or any(v is not None for v in (stage, x, y, linear_white_scale)):
-            raise ValueError('sr_output_marker requires status, stop, or arm with stage')
+        elif (action not in ('status', 'stop', 'video_capture', 'video_status')
+              or any(v is not None for v in (stage, x, y, linear_white_scale))):
+            raise ValueError('sr_output_marker accepts status, stop, arm with stage, video_capture or video_status')
         request = dict(id=str(uuid.uuid4()), op='sr_output_marker', action=action)
         if action == 'arm':
             request['stage'] = stage
@@ -411,8 +418,10 @@ class Client:
                 request.update(x=x, y=y)
             if linear_white_scale is not None:
                 request['linear_white_scale'] = linear_white_scale
+        elif action == 'video_capture':
+            request['output_directory'] = output_directory
         deadline = deadline if deadline is not None else time.monotonic() + self.timeout
-        if action == 'status':
+        if action in ('status', 'video_status'):
             return self._request(request, deadline)
         return self._mutation(request, deadline)
 
@@ -521,11 +530,11 @@ def main():
                 parser.error('output directory applies to arm only')
             response = client.upscaled_replay_capture(args.key, output_directory=args.value, frames=args.frames)
         elif args.op == 'sr-output-marker':
-            if args.value is not None or args.query_id is not None or args.confirm:
-                parser.error('sr-output-marker accepts status, stop, or arm with --stage and optional coordinates and scale')
+            if args.query_id is not None or args.confirm:
+                parser.error('sr-output-marker does not accept --query-id or --confirm')
             try:
                 response = client.sr_output_marker(args.key or 'status', stage=args.stage, x=args.x, y=args.y,
-                                                   linear_white_scale=args.linear_white_scale)
+                                                   linear_white_scale=args.linear_white_scale, output_directory=args.value)
             except ValueError as error:
                 parser.error(str(error))
         elif args.op == 'reset-nr':

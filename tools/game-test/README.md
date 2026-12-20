@@ -434,6 +434,24 @@ DX12 Upscaled 记录直接使用的资源接口地址，DX11 和 Present 的原�
 对齐 Present 选源及 NR 事件。屏幕前后对照和 GPU 完成另取证。判断底帧与生成帧上屏还需要结合
 XeFG 的 PresentId、输出事件及 DXGI／DxgKrnl 显示记录。上方 WARP 用例覆盖标记像素和模拟调用。
 
+**VSR 同一帧输入与输出**。在 DEV 构建中调用
+`client.sr_output_marker("video_capture", output_directory=str(run_directory))`，
+传入本轮受保护的 D 盘项目 `tmp/` 下已有目录。命令行对应
+`sr-output-marker video_capture "<本轮目录>"` 和 `sr-output-marker video_status`，沿用进程身份参数。
+按回执中的 `capture.capture_id` 轮询 `client.sr_output_marker("video_status")["capture"]`。
+每次请求只读一帧，30 秒内等待录制、提交与 Present 接受。非阻塞重试沿用原帧。
+`status=failed` 时读 `reason`，仅 `status=saved` 时使用 `directory` 指向的独立子目录。
+
+`input.raw` 是本帧进入视频处理前的完整颜色，`output.raw` 是所有视频和 NR 阶段结束后的底帧。
+两者可不同尺寸，按行紧排，不做色调映射。按 `metadata.json` 中 `input`、`output` 各自的
+`width`、`height`、`format`（DXGI 枚举）、`row_bytes` 和顶层 `color_space` 解码 RGBA8、BGRA8、RGB10A2 或 RGBA16F。
+按 `api`、`buffer_generation`、`application_attempt`、`slot` 配对。仅 `model.state=active` 表示本帧实际采用 VSR，
+`model.level` 与 `sdk_result` 记录请求档位和 SDK 返回值，`nr_before`、`nr_after` 记录实际执行的 Pass 数。
+`nr_motion` 标记实际写色时使用的运动来源（`native`、`nvof`、`amd`、`neutral`），`none` 表示没有相应记录。
+`guide_width` 和 `guide_height` 为 NR 实际引导网格。只有已提交 VSR 再等待光流时 `deferred_wait` 才为真，实际重叠时长需要 GPU 计时。
+成功文件要求精确 GPU 围栏完成且 Present 返回 S_OK。屏幕可见性、插帧和性能需另行测量。
+原始文件随本轮游戏测试产物统一收尾，性能测量期间不要发起采集。
+
 普通DEV另有一次性`fg_consumer_capture`：`action=arm`要求当前NR开启、native FG环境和Upscaled入口，
 提供绝对`output_directory`、1–80位ASCII字母数字／下划线／连字符的`capture_id`及`roi={x,y,width,height}`（最多256×192）；`action=status`读取终态。
 它在真实NGX调用前捕获typed主颜色（优先HUDLess），返回后捕获typed `OutputInterpolated`，两者独立记录格式和尺寸。

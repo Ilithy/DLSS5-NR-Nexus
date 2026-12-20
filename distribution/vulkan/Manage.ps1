@@ -53,6 +53,7 @@ if ($Action -eq 'Install') {
     }
     Write-Host "Game: $exe"
     Write-Host "Vulkan host (borrowed, unchanged): $($layer.Path)"
+    Write-Host "Compatibility evidence: $($layer.Evidence)"
     Write-Host "Config: $($plan.config)"
     Write-Host "Add-on destination: $($plan.addonDir)"
     foreach ($item in $plan.items) {

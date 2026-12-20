@@ -2021,10 +2021,21 @@ inline void RunDoubleBusy(Case* test, IDXGISwapChain4* frontend, HANDLE frame_ca
   SubmitBase(test, frontend, BASE_B, FLAGS, DXGI_ERROR_WAS_STILL_DRAWING);
   const auto i1 = Pixels(WIDTH, GENERATED_COLORS[0]);
   const auto base = Pixels(WIDTH, BASE_B);
+  // DO_NOT_WAIT can retain the prepared I1 when the real copy finishes
+  // before its predicted submission time. Neither scripted busy has fired.
+  const bool staged = test->present_count == 1;
+  if (staged) {
+    Check(test->busy_physical_calls == 2 && test->preparations == 2 && test->submission_count == 2
+              && frontend->GetCurrentBackBufferIndex() == app_index,
+          "VFG retains the application attempt before the first physical call");
+    Check(frontend->Present(0, FLAGS) == DXGI_ERROR_WAS_STILL_DRAWING,
+          "VFG reports the first physical busy after staging I1");
+  }
   CheckPresent(*test, 1, DXGI_ERROR_WAS_STILL_DRAWING, i1, "VFG scripted nonblocking I1 busy");
   Check(frontend->Present(0, FLAGS) == DXGI_ERROR_WAS_STILL_DRAWING, "VFG reports a second physical busy result");
   CheckPresent(*test, 2, DXGI_ERROR_WAS_STILL_DRAWING, i1, "VFG keeps the same nonblocking I1 on the second busy retry");
-  Check(test->busy_physical_calls == 0 && test->present_count == 3 && test->submission_count == 3
+  Check(test->busy_physical_calls == 0 && test->present_count == 3 && test->submission_count == (staged ? 4u : 3u)
+            && test->submissions[1].attempt == test->submissions[test->submission_count - 1].attempt
             && test->submissions[1].receipt.generation_scheduled && frontend->GetCurrentBackBufferIndex() == app_index,
         "VFG retains the application frame when both physical submissions are busy");
 

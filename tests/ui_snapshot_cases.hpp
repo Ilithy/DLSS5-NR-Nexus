@@ -1680,17 +1680,18 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                   && shows(std::string(ui::Tr("Restart required")) + ": " + ui::Tr("FG input"))
                   && input::route.Selected() == input::Source::NEXUS,
               "a native request is separate from the engine and does not transfer the live swap chain");
+        fit_settings_page();
         const auto reflex_toggle = toggle_id(runtime::kSetNativeReflexToXeLL);
         check(runtime::kSetNativeReflexToXeLL.fallback == 0.f && runtime::kSetNativeReflexToXeLL.Get() == 0.f
                   && items.contains(reflex_toggle) && shows(ui::Tr("Use XeLL instead of Reflex (experimental)")),
               "DLSS-G conversion offers the default-off experimental XeLL option");
         click(items.at(reflex_toggle));
-        settle();
+        fit_settings_page();
         check(runtime::kSetNativeReflexToXeLL.Get() == 1.f
                   && !renodx::addons::dlss5::fg::native_reflex::active.load(),
               "the menu saves the new choice without changing the live input wait");
         click(items.at(reflex_toggle));
-        settle();
+        fit_settings_page();
         check(runtime::kSetNativeReflexToXeLL.Get() == 0.f, "the XeLL choice is reversible");
         choose_setting(fg_window, runtime::kSetFgInput, "Nexus FG");
         input::available.store(prior);

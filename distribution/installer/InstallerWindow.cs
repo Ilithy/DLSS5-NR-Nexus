@@ -32,7 +32,7 @@ namespace NexusSetup
         private readonly ListBox games=new ListBox();
         private readonly ComboBox modes=new ComboBox();
         private readonly CheckBox expand=new CheckBox();
-        private readonly Label summary=new Label(), title=new Label();
+        private readonly Label summary=new Label(), title=new Label(), storefront=new Label();
         private readonly Button choose=new Button(), folder=new Button(), install=new Button(), remove=new Button(), refresh=new Button();
         private List<GameEntry> known=new List<GameEntry>();
         private List<IDictionary<string,object>> ledger=new List<IDictionary<string,object>>();
@@ -60,7 +60,8 @@ namespace NexusSetup
             SetButton(folder,"BrowseFolder",T("Browse folder…","浏览游戏文件夹…"),BrowseFolder);
             SetButton(choose,"BrowseExe",T("Select game EXE…","选择游戏 EXE…"),BrowseExe);
             SetButton(refresh,"RefreshGames",T("Refresh","重新扫描"),async (s,e)=>await Reload());
-            browse.Controls.AddRange(new Control[]{folder,choose,refresh});layout.Controls.Add(browse);
+            storefront.Name="StorefrontLaunchLabels";storefront.AutoSize=false;storefront.Size=new Size(310,32);storefront.TextAlign=ContentAlignment.MiddleLeft;storefront.AutoEllipsis=true;
+            browse.Controls.AddRange(new Control[]{folder,choose,refresh,storefront});layout.Controls.Add(browse);
             modes.Name="GraphicsMode";modes.DropDownStyle=ComboBoxStyle.DropDownList;modes.Dock=DockStyle.Fill;layout.Controls.Add(modes);
             summary.Name="InstallSummary";summary.Dock=DockStyle.Fill;summary.TextAlign=ContentAlignment.MiddleLeft;summary.AutoEllipsis=true;layout.Controls.Add(summary);
             expand.Name="FullDetails";expand.Text=T("Show full paths, host evidence and planned file changes","显示完整路径、宿主依据和文件改动");expand.Dock=DockStyle.Fill;layout.Controls.Add(expand);
@@ -111,7 +112,11 @@ namespace NexusSetup
         private void SelectGame() {
             if(rebuilding||busy)return; ++edition;current=null;install.Enabled=false;remove.Enabled=false;
             rebuilding=true;modes.Items.Clear(); details.Text="";
-            if(Game!=null){ foreach(var m in GameSelection.Choices(Game))modes.Items.Add(m); }
+            storefront.Text="";
+            if(Game!=null){
+                var game=Game; var reading=ShowStorefrontLabels(game);
+                foreach(var m in GameSelection.Choices(game))modes.Items.Add(m);
+            }
             if(modes.Items.Count==1)modes.SelectedIndex=0;
             rebuilding=false;
             if(Mode!=null){var pending=Preview(false); return;}
@@ -120,6 +125,13 @@ namespace NexusSetup
             else summary.Text=modes.Items.Count>0?T("Choose the mode you use in the game launcher.","选择平时在游戏启动器使用的图形模式。"):
                 T("Select the game's executable. The file picker will start in its installed folder.","请选择游戏 EXE，文件选择器会从该游戏的安装文件夹打开。");
             if(Game!=null)details.Text=Game.Name+Environment.NewLine+Game.Root;
+        }
+        private async Task ShowStorefrontLabels(GameEntry game) {
+            try {
+                var labels=await Task.Run(()=>Catalog.DescribeSteamLaunchOptions(game));
+                if(!IsDisposed && Game==game && labels.Count!=0)
+                    storefront.Text=T("Steam: ","Steam 启动项：")+String.Join(" / ",labels);
+            } catch(IOException) { /* Storefront data is optional; selection remains available. */ }
         }
         private void BrowseFolder(object s,EventArgs e) {
             using(var d=new FolderBrowserDialog{ShowNewFolderButton=false,Description=T("Select the game folder","选择游戏文件夹")}) {

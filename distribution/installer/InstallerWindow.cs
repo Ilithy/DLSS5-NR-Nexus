@@ -71,7 +71,7 @@ namespace NexusSetup
             SetButton(remove,"UninstallNexus",T("Uninstall Nexus…","卸载 Nexus…"),async (s,e)=>await Preview(true));
             var versions=new Button();
             SetButton(versions,"ManageVersions",T("Versions…","版本管理…"),(s,e)=>{
-                using(var view=new VersionWindow(()=>engine.Invoke("List",null,null).Rows("games").ToList(),known)){view.ShowDialog(this);}
+                using(var view=new VersionWindow(engine.ListGames,known)){view.ShowDialog(this);}
             });
             footer.Controls.AddRange(new Control[]{install,remove,versions});layout.Controls.Add(footer);
             install.Enabled=remove.Enabled=false;search.TextChanged+=(s,e)=>Filter();
@@ -88,9 +88,9 @@ namespace NexusSetup
                 var found=await Task.Run(()=>Catalog.ListGames());
                 if(IsDisposed||n!=edition)return;
                 known=found;Filter();
-                var rows=await Task.Run(()=>engine.Invoke("List",null,null));
+                var rows=await Task.Run(engine.ListGames);
                 if(IsDisposed)return;
-                ledger=rows.Rows("games").ToList();
+                ledger=rows;
                 foreach(var r in ledger) {
                     string x=r.Str("exe"); if(x=="" || known.Any(item=>IsUnder(x,item.Root)))continue;
                     var g=new GameEntry{Name=Path.GetFileNameWithoutExtension(x),Id=x,Store=T("Installed by Nexus","Nexus 安装记录"),Root=Path.GetDirectoryName(x)};
@@ -240,7 +240,7 @@ namespace NexusSetup
                 var result=await Task.Run(()=>engine.Invoke("Apply",uninstall?"Uninstall":"Install",m,r.Str("token"),r.Flag("requiresUpgrade"),r.Flag("requiresSharedConfirmation")));
                 details.Text=Describe(result,m,result.Str("status")=="Completed");
                 if(result.Str("status")!="Completed"){summary.Text=result.Str("reason");return;}
-                var records=await Task.Run(()=>engine.Invoke("List",null,null));ledger=records.Rows("games").ToList();
+                ledger=await Task.Run(engine.ListGames);
                 summary.Text=uninstall?T("Nexus uninstalled. Player changes and the ReShade host were kept.","Nexus 已卸载；玩家改动和 ReShade 宿主已保留。"):
                     T("Files installed. Launch the game normally to verify loading.","文件已安装。请正常启动游戏以验证实际加载。");
                 current=null;opRemove=false;

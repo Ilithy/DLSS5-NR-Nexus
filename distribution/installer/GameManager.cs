@@ -44,6 +44,25 @@ namespace NexusSetup
             // The runner never uses a command shell. Double trailing separators for the Windows argument parser.
             return "\""+value+new string('\\',value.Length-value.TrimEnd('\\').Length)+"\"";
         }
+        internal List<IDictionary<string,object>> ListGames() {
+            return ParseListGames(Invoke("List",null,null));
+        }
+        internal static List<IDictionary<string,object>> ParseListGames(IDictionary<string,object> response) {
+            if(!String.Equals(response.Str("status"),"Ready",StringComparison.Ordinal)) {
+                string reason=response.Str("reason");
+                throw new InvalidOperationException(String.IsNullOrWhiteSpace(reason)?"The installation record could not be read.":reason);
+            }
+            object data;
+            if(!response.TryGetValue("games",out data)||!(data is IList))
+                throw new InvalidDataException("Invalid installation record response.");
+            var rows=new List<IDictionary<string,object>>();
+            foreach(var row in (IList)data) {
+                var record=row as IDictionary<string,object>;
+                if(record==null)throw new InvalidDataException("Invalid installation record response.");
+                rows.Add(record);
+            }
+            return rows;
+        }
         internal IDictionary<string,object> Invoke(string action, string operation, GameMode mode,
                                                  string token=null,bool upgrade=false,bool shared=false) {
             if(!File.Exists(script))throw new FileNotFoundException("Extract the entire NR Nexus ZIP before starting NR Nexus Manager.",script);

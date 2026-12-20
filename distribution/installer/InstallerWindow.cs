@@ -94,7 +94,7 @@ namespace NexusSetup
                 var found=await Task.Run(()=>Catalog.ListGames());
                 if(IsDisposed||n!=edition)return;
                 known=found;Filter();
-                var rows=await Task.Run(engine.ListGames);
+                var rows=await Task.Run(()=>engine.ListGames());
                 if(IsDisposed)return;
                 ledger=rows;
                 foreach(var r in ledger) {
@@ -237,7 +237,7 @@ namespace NexusSetup
                 var result=await Task.Run(()=>engine.Invoke("Apply",uninstall?"Uninstall":"Install",m,r.Str("token"),r.Flag("requiresUpgrade"),r.Flag("requiresSharedConfirmation")));
                 details.Text=Describe(result,m,result.Str("status")=="Completed");
                 if(result.Str("status")!="Completed"){summary.Text=result.Str("reason");return;}
-                ledger=await Task.Run(engine.ListGames);
+                ledger=await Task.Run(()=>engine.ListGames());
                 summary.Text=uninstall?T("Nexus uninstalled. Player changes and the ReShade host were kept.","Nexus 已卸载；玩家改动和 ReShade 宿主已保留。"):
                     T("Files installed. Launch the game normally to verify loading.","文件已安装。请正常启动游戏以验证实际加载。");
                 current=null;opRemove=false;

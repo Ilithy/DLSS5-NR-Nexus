@@ -390,7 +390,19 @@ try {
         [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($taskFiles['Installer/Compatibility.ini'])) -cne $taskSetup.CompatibilitySha256) {
         throw 'Installer inputs changed during packaging.'
     }
+    # The native helper reuses the add-on's official release metadata parser.
+    # Pin its inputs to the same checkout as the manager.
+    if ((& git --no-optional-locks -C $taskRoot rev-parse HEAD) -cne $taskCommit -or
+        @(& git --no-optional-locks -C $taskRoot status --porcelain --untracked-files=all -- 'distribution/installer/native' 'update_release.hpp' 'tools/build-release-info.ps1' 'tests/test-support.ps1').Count) {
+        throw 'Freeze release metadata helper source before packaging.'
+    }
+    $taskReleaseInfo = & (Join-Path $PSScriptRoot 'build-release-info.ps1') -OutputDirectory $taskSetupBuild -HostRoot $taskHost
+    $taskFiles['Installer/NR-Nexus-ReleaseInfo.exe'] = [IO.File]::ReadAllBytes($taskReleaseInfo.Path)
+    if ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($taskFiles['Installer/NR-Nexus-ReleaseInfo.exe'])) -cne $taskReleaseInfo.Sha256) {
+        throw 'Release metadata helper changed during packaging.'
+    }
     $taskSetupReceipt = [ordered]@{
+        releaseInfoSha256 = $taskReleaseInfo.Sha256
         version = $taskSetup.Version
         source = $taskSetup.Source
         executableSha256 = $taskSetup.Sha256
@@ -405,6 +417,10 @@ try {
 } finally {
     $taskSetupExe = Join-Path $taskSetupBuild 'NR-Nexus-Manager.exe'
     if ([IO.File]::Exists($taskSetupExe)) { [IO.File]::Delete($taskSetupExe) }
+    foreach ($name in @('NR-Nexus-ReleaseInfo.exe','release-info.obj','release-info-compile.log')) {
+        $file = Join-Path $taskSetupBuild $name
+        if ([IO.File]::Exists($file)) { [IO.File]::Delete($file) }
+    }
     if ([IO.Directory]::Exists($taskSetupBuild)) { [IO.Directory]::Delete($taskSetupBuild, $false) }
 }
 [IO.Directory]::CreateDirectory($taskOutput) | Out-Null

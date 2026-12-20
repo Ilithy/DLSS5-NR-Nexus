@@ -147,7 +147,7 @@ try {
         'licenses/NVIDIA-DLSS/LICENSE.txt')
     $taskExpected += @($taskCompanionName, 'NR-Nexus/DEPENDENCIES.json', 'dxgi.dll', 'licenses/ReShade/SOURCE.json')
     $taskVulkanEntries = @('Install.cmd','Uninstall.cmd','Manage.ps1','GameFiles.ps1','Layer.ps1','FindLayer.ps1')
-    $taskExpected += @('NR-Nexus-Manager.exe', 'Installer/Compatibility.ini', 'Installer/SOURCE.json')
+    $taskExpected += @('NR-Nexus-Manager.exe', 'Installer/Compatibility.ini', 'Installer/SOURCE.json', 'Installer/NR-Nexus-ReleaseInfo.exe')
     $taskExpected += @('Vulkan/ReShade64.dll','Vulkan/ReShade64.json','Vulkan/PAYLOAD.json') + @($taskVulkanEntries | ForEach-Object { "Vulkan/$_" })
     $taskExpected += @($taskReShadeNotices.notices | ForEach-Object { "licenses/ReShade/Runtime/$($_.name)" })
     $taskExpected += @($taskTemporalLock.redistributables | ForEach-Object package)
@@ -161,7 +161,7 @@ try {
     Assert-Test ($taskNames.Count -eq $taskExpected.Count -and
         -not (Compare-Object $taskExpected $taskNames -CaseSensitive)) 'Complete ZIP whitelist mismatch.'
     $taskBinaries = @($taskNames | Where-Object { $_ -match '(?i)\.(addon64|dll|exe|pdb|lib|exp|ini|bin|fatbin|onnx|safetensors)$' })
-    $taskExpectedBinaries = @('NR-Nexus-Manager.exe', 'Installer/Compatibility.ini', 'renodx-dlss5.addon64', 'dxgi.dll', 'Vulkan/ReShade64.dll', 'NR-Nexus/nvngx_dlssnr.dll', $taskCompanionName) + @($taskTemporalLock.redistributables | ForEach-Object package)
+    $taskExpectedBinaries = @('NR-Nexus-Manager.exe', 'Installer/Compatibility.ini', 'Installer/NR-Nexus-ReleaseInfo.exe', 'renodx-dlss5.addon64', 'dxgi.dll', 'Vulkan/ReShade64.dll', 'NR-Nexus/nvngx_dlssnr.dll', $taskCompanionName) + @($taskTemporalLock.redistributables | ForEach-Object package)
     $taskExpectedBinaries += @($taskXeFgExpected.Keys | Where-Object { $_ -cmatch '\.(dll|fatbin)$' })
     $taskExpectedBinaries += @($taskVfgExpected.Keys | Where-Object { $_ -clike '*.dll' })
     Assert-Test ($taskBinaries.Count -eq $taskExpectedBinaries.Count -and
@@ -178,6 +178,10 @@ try {
         Assert-Test ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($compatibilityStream)) -ceq $taskSetupReceipt.compatibilitySha256 -and
             $taskSetupReceipt.compatibilitySha256 -ceq (Get-FileHash -LiteralPath (Join-Path $taskRoot 'distribution/installer/data/Compatibility.ini')).Hash) 'Installer compatibility facts hash mismatch.'
     } finally { $compatibilityStream.Dispose() }
+    $metadataStream = $taskZip.GetEntry('Installer/NR-Nexus-ReleaseInfo.exe').Open()
+    try {
+        Assert-Test ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($metadataStream)) -ceq $taskSetupReceipt.releaseInfoSha256) 'Release metadata helper hash mismatch.'
+    } finally { $metadataStream.Dispose() }
     $taskHostTag = (Get-Content -LiteralPath (Join-Path $taskRoot 'host/reshade-build.lock.json') -Raw | ConvertFrom-Json).source.tag
     Assert-Test ("v$($taskSetupReceipt.officialSetup.version)" -ceq $taskHostTag -and
         $taskSetupReceipt.officialSetup.sha256 -cmatch '^[A-F0-9]{64}$' -and

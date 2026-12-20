@@ -1495,6 +1495,77 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       return label != rendered_text.end() && std::next(label) != rendered_text.end()
           && std::next(label)->window == window && std::next(label)->text == value;
     };
+    if (fg_vfg_snapshot || fg_dlss_mfg_snapshot) {
+      const auto wait_for_driver = [&]() {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        do {
+          frame();
+          std::this_thread::yield();
+        } while (ui::driver_settings::state.Busy() && std::chrono::steady_clock::now() < deadline);
+        check(!ui::driver_settings::state.Busy(), "the mocked driver profile worker publishes its result");
+        fit_settings_page();
+      };
+      fit_settings_page();
+      wait_for_driver();
+      check(items.contains(ImHashStr("##driver_vsync", 0, settings->ID))
+                && items.contains(ImHashStr("##driver_fps", 0, settings->ID))
+                && items.contains(ImHashStr("##driver_gsync", 0, settings->ID)),
+            "every FG backend exposes all three per-game driver controls");
+      check(shows_temporal_text(ui::Tr("For smoother frame pacing, enable G-SYNC and driver V-Sync, then set a driver FPS limit here."))
+                == fg_dlss_mfg_snapshot,
+            "the DLSS MFG recommendation is visible only for the DLSS MFG backend");
+      if (fg_dlss_mfg_snapshot && !fg_mfg_vfg_snapshot) {
+        const auto original_cap = runtime::kSetIndependentFgOutputFps.Get();
+        const auto original_xefg_cap = runtime::kSetIndependentXeFGTargetLimit.Get();
+        const auto original_vfg_cap = runtime::kSetIndependentVfgTargetLimit.Get();
+        const auto select_driver = [&](const char* id, const char* label) {
+          click(items.at(ImHashStr(id, 0, settings->ID)));
+          click(find(ui::Tr(label)));
+          wait_for_driver();
+        };
+        const unsigned prior_writes = driver_fixture_writes;
+        check(driver_fixture.vsync.inherited && driver_fixture.fps.inherited && driver_fixture.gsync.inherited,
+              "opening the driver settings does not change any profile setting");
+        select_driver("##driver_gsync", "Disabled");
+        check(driver_fixture.gsync.value == driver::kGsyncDisabled && !driver_fixture.gsync.inherited,
+              "the production G-SYNC combo explicitly disables G-SYNC");
+        select_driver("##driver_gsync", "Enabled");
+        check(driver_fixture.gsync.value == driver::kGsyncEnabled && driver_fixture.gsync.inherited,
+              "the production G-SYNC combo enables G-SYNC and reads back the profile");
+        select_driver("##driver_vsync", "Force on");
+        check(driver_fixture.vsync.value == driver::kVsyncOn && !driver_fixture.vsync.inherited,
+              "the production V-Sync combo explicitly forces on and reads back the game profile");
+        select_driver("##driver_fps", "116 FPS (120 Hz)");
+        check(driver_fixture.fps.value == 116 && !driver_fixture.fps.inherited,
+              "the production FPS combo writes the 120 Hz VRR cap and reads it back");
+        select_driver("##driver_fps", "Custom");
+        const auto custom_id = ImHashStr("##driver_custom_fps", 0, settings->ID);
+        check(items.contains(custom_id), "selecting Custom opens the real numeric FPS field");
+        click(items.at(custom_id));
+        io.AddKeyEvent(ImGuiMod_Ctrl, true);
+        io.AddKeyEvent(ImGuiKey_A, true);
+        frame();
+        io.AddKeyEvent(ImGuiKey_A, false);
+        io.AddKeyEvent(ImGuiMod_Ctrl, false);
+        frame();
+        io.AddInputCharactersUTF8("111");
+        frame();
+        frame();
+        click(find("driver_apply"));
+        wait_for_driver();
+        check(driver_fixture.fps.value == 111 && !driver_fixture.fps.inherited,
+              "custom FPS is written through the actual input and Apply button");
+        select_driver("##driver_fps", "Global");
+        select_driver("##driver_vsync", "Global");
+        check(driver_fixture.vsync.inherited && driver_fixture.fps.inherited && driver_fixture.gsync.inherited
+                  && driver_fixture_writes == prior_writes + 7
+                  && runtime::kSetIndependentFgOutputFps.Get() == original_cap
+                  && runtime::kSetIndependentXeFGTargetLimit.Get() == original_xefg_cap
+                  && runtime::kSetIndependentVfgTargetLimit.Get() == original_vfg_cap,
+              "Global restores inheritance without modifying the independent FG limit or target linkage");
+      }
+    }
+
     if (fg_panel_snapshot) {
       const auto& shows = shows_temporal_text;
       const auto* cap_guidance = ui::Tr(
@@ -1557,6 +1628,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       };
 
       select_page(fg_panel::Page::FRAME_GENERATION);
+      check(shows(ui::Tr("Driver V-Sync")) && shows(ui::Tr("Driver FPS limit")) && shows(ui::Tr("Driver G-SYNC"))
+                && !shows(ui::Tr("For smoother frame pacing, enable G-SYNC and driver V-Sync, then set a driver FPS limit here.")),
+            "the initial AMD FSR page has all three driver controls without the DLSS recommendation");
       check(wait_for_fg_disk(0u), "the worker has seen the initial AMD engine in the isolated INI");
       settle();
       if (scenario.language == 14) {
@@ -2151,6 +2225,10 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                 return item.window == window && item.text == ui::Tr("FG multiplier");
               }) == 1,
               "each selected backend renders exactly one shared multiplier row");
+        check(items.contains(ImHashStr("##driver_vsync", 0, settings->ID))
+                  && items.contains(ImHashStr("##driver_fps", 0, settings->ID))
+                && items.contains(ImHashStr("##driver_gsync", 0, settings->ID)),
+              "switching engines retains all three per-game driver controls");
       };
       select_engine(fg_panel::Engine::INTEL_XEFG);
       check(shows(restart_line) && shows(ui::Tr(fg_panel::OwnerLabel(fg_panel::Owner::NEXUS_VFG)))
@@ -3418,6 +3496,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       entry["checks"]["dlss_mfg_vfg_color_only_quality_and_group"] = true;
     } else if (fg_dlss_mfg_snapshot) {
       entry["checks"]["dlss_mfg_model_and_multiplier_live_choices"] = true;
+      entry["checks"]["driver_profile_ui_mock_roundtrip_and_independent_limits"] = true;
     } else if (fg_vfg_snapshot) {
       entry["checks"]["vfg_live_choices_and_window_receipts"] = true;
       entry["checks"]["engine_settings_follow_selection"] = true;

@@ -1229,6 +1229,35 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   std::puts("production menu phase=initialize");
+  namespace driver = renodx::addons::dlss5::driver_game_settings;
+  static driver::Snapshot driver_fixture{.status = 0,
+      .vsync = {.value = driver::kVsyncApp, .inherited = true, .status = 0},
+      .fps = {.value = 0, .inherited = true, .status = 0},
+      .gsync = {.value = driver::kGsyncEnabled, .inherited = true, .status = 0}};
+  static unsigned driver_fixture_writes = 0;
+  ui::driver_settings::state.read = []() { return driver_fixture; };
+  ui::driver_settings::state.write = [](driver::Kind kind, std::optional<uint32_t> value) -> int32_t {
+    driver::Setting* setting = nullptr;
+    uint32_t inherited_value = 0;
+    switch (kind) {
+      case driver::Kind::VSYNC:
+        setting = &driver_fixture.vsync;
+        inherited_value = driver::kVsyncApp;
+        break;
+      case driver::Kind::FPS_LIMIT:
+        setting = &driver_fixture.fps;
+        break;
+      case driver::Kind::GSYNC:
+        setting = &driver_fixture.gsync;
+        inherited_value = driver::kGsyncEnabled;
+        break;
+    }
+    *setting = {.value = value.value_or(inherited_value),
+                 .inherited = !value || (kind == driver::Kind::GSYNC && *value == driver::kGsyncEnabled),
+                 .status = 0};
+    ++driver_fixture_writes;
+    return 0;
+  };
   const auto profile_fixture_root = std::filesystem::current_path() / L"profile-fixture-local";
   std::filesystem::create_directories(profile_fixture_root);
   SetEnvironmentVariableW(L"LOCALAPPDATA", profile_fixture_root.c_str());

@@ -136,6 +136,7 @@
 #include "ui/profile_hotkeys.hpp"
 #include "ui/runtime_monitor.hpp"
 #include "ui/text_input.hpp"
+#include "ui/driver_settings.hpp"
 #include "ui/update.hpp"
 #include "submission_tracker.hpp"
 #include "edit_reuse.hpp"
@@ -37441,6 +37442,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   }
   const auto requested_engine = static_cast<panel::Engine>(settings.engine.requested);
   const auto settings_engine = requested_engine;
+  ui::driver_settings::Draw(settings_engine == panel::Engine::NVIDIA_DLSS_MFG);
   const bool vfg_controls = !external && !vulkan_output && settings_engine == panel::Engine::NVIDIA_VFG;
   const bool xefg_controls = !external && settings_engine == panel::Engine::INTEL_XEFG;
   const bool dlss_controls = !external && settings_engine == panel::Engine::NVIDIA_DLSS_MFG;

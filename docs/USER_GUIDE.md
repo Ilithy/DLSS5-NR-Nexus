@@ -176,6 +176,8 @@ Choose a location for your goal: **Upscaled**, after DLSS upscaling, is useful f
 
 Use **Frame generation** as its own tab. It separates saved settings from the engine actually attached to this window. Changing the attached engine, or enabling frame generation for a window that was created without it, requires a game restart. The warning stays on the relevant control until the setting is reverted or the new window adopts it. If a game or OptiScaler already owns presentation, **Provide inputs to external FG** controls only Nexus’s contribution on a supported route. **External frame input submitted** confirms the handoff, while the external generator’s use of the input and actual display remain unconfirmed.
 
+**Driver G-SYNC, Driver V-Sync and Driver FPS limit (unreleased).** On NVIDIA hardware, these controls are available for every frame generation engine and change the current game’s NVIDIA driver profile, leaving global driver settings unchanged. If the profile contains multiple executables, those executables share these settings. G-SYNC offers Enabled and Disabled. Enabled lets the game use G-SYNC when it is enabled for your display; it does not enable G-SYNC system-wide. V-Sync offers Global, App controlled, Force off, Force on and Fast Sync. The driver FPS limit offers Global, Off, VRR cap and Custom (20–1000 FPS). Global removes the game-specific override and restores the driver's default, normally inherited from the global setting unless NVIDIA has predefined a value for this game. For DLSS MFG, try enabling G-SYNC on a compatible display and driver V-Sync, then set a suitable driver FPS limit for your display. Restart the game if the new settings have not taken effect. The separate Nexus FPS limits for standalone XeSS-FG and standalone VFG remain unchanged.
+
 **Menus and pre-rendered cutscenes.** Nexus independent frame generation can also work in these scenes when estimated optical flow can use the frames the game presents. This was observed in Mafia: Definitive Edition. Press **F11** to check whether frame generation is active in your scene.
 
 New profiles select **NVIDIA DLSS MFG** with the **XeSS-FG** model. Existing saved choices stay in effect. Choose another supported engine if DLSS MFG is unavailable; on Vulkan, the alternative is **AMD FSR**, which needs optical flow estimation. The **DLSS-G** and **XeSS-FG** models in NVIDIA DLSS MFG can use matching motion and depth from the game’s upscaler or let Nexus estimate them when needed. Independent frame generation starts off.
@@ -994,6 +996,8 @@ Nexus 适配了 DX11 下特定的 FSR 3.1.2 和 3.1.4 SDK 接口。Vulkan 下的
 #### 补帧：查看所选引擎和当前窗口
 
 使用独立**补帧**页签，分开显示已保存的设置与当前窗口实际接入的引擎。更换引擎，或窗口创建时未装配补帧而现在开启，需要重启游戏。对应控件会持续提示，改回当前值或新窗口采用设置后才撤下。若游戏或 OptiScaler 已经负责出画，**向外部补帧提供输入**只控制 Nexus 在可用路径上的供帧。**已向外部补帧提交输入**表示 Nexus 已经提交，外部补帧方是否使用、生成画面是否实际显示仍未确认。
+
+**驱动 G-SYNC、驱动垂直同步和驱动帧率限制（尚未发布）。** NVIDIA 显卡上，所有补帧后端均可在补帧页调整这三项设置，写入当前游戏的 NVIDIA 驱动配置，不修改驱动全局设置。若配置包含多个可执行文件，这些文件共享这三项设置。G-SYNC 可选开启和关闭；开启允许游戏在显示器已启用 G-SYNC 时使用该功能，不会为系统全局启用 G-SYNC。垂直同步可选继承全局、由应用程序控制、强制关闭、强制开启或快速同步。驱动帧率限制可选继承全局、关闭、VRR 上限或自定义（20–1000 FPS）。选择继承全局会移除游戏专用的覆盖值，恢复驱动默认值：通常继承全局设置；若 NVIDIA 已为此游戏预设了默认值，则恢复该默认值。使用 DLSS MFG 时，建议在兼容显示器上开启 G-SYNC 和驱动垂直同步，并根据显示器设置合适的驱动帧率上限。如设置未生效，请重启游戏。独立 XeSS-FG 和独立 VFG 原有的 Nexus 帧率限制保持独立，不会被驱动限帧替代。
 
 **菜单和预渲染过场。** 在兼容的呈现路径中，独立补帧可用估算光流处理菜单和预渲染过场。《Mafia: Definitive Edition》的菜单和预渲染过场已实测可补帧；可按 **F11** 查看当前场景的补帧状态。
 

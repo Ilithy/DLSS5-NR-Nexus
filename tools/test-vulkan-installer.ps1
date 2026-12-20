@@ -88,7 +88,7 @@ function Layer($Scenario,[int]$Value=0,[string]$Manifest=(Join-Path $Scenario.ho
     return [pscustomobject]@{Manifest=$Manifest;Enabled=($Value -eq 0);Source='HKCU'}
 }
 function Invoke-Installer($Scenario,$Game,[string]$Action,[bool]$Success,[string]$Case,[string[]]$Extra=@(),
-                          [string]$PackageRoot=$script:fixturePackage) {
+                          [string]$PackageRoot=$script:fixturePackage,[switch]$CmdWrapper) {
     $script:cliNumber++
     $log = Join-Path $root ('cli-{0:00}-{1}.log' -f $script:cliNumber,$Case)
     $inventory = Snapshot-Tree $Scenario.hostDir
@@ -99,13 +99,27 @@ function Invoke-Installer($Scenario,$Game,[string]$Action,[bool]$Success,[string
         '-GameExe',$Game.exe,'-Yes','-TestStoreRoot',$Scenario.store) + $Extra
     # Explicit TestStoreRoot, all fixture paths under D:/project/tmp; no real layer writes.
     $oldLayerFile = $env:NR_NEXUS_TEST_LAYER_FILE
+    $oldModulePath = $env:PSModulePath
     try {
         $env:NR_NEXUS_TEST_LAYER_FILE = Join-Path $Scenario.store 'layers.json'
-        $cli = & $winps @args 2>&1
+        if ($CmdWrapper) {
+            # Launch the actual packaged .cmd from a PowerShell 7 parent whose
+            # module path deliberately excludes Windows PowerShell modules.
+            # The batch entry must establish the built-in module path itself.
+            $env:PSModulePath = New-Directory (Join-Path $root 'isolated-parent-modules')
+            $wrapper = Join-Path $PackageRoot ("Vulkan/$Action.cmd")
+            $wrapperArgs = @('-GameExe',$Game.exe,'-Yes','-TestStoreRoot',$Scenario.store) + $Extra
+            $cli = & $wrapper @wrapperArgs 2>&1
+        } else {
+            $cli = & $winps @args 2>&1
+        }
         $code = $LASTEXITCODE
-    } finally { $env:NR_NEXUS_TEST_LAYER_FILE = $oldLayerFile }
+    } finally {
+        $env:PSModulePath = $oldModulePath
+        $env:NR_NEXUS_TEST_LAYER_FILE = $oldLayerFile
+    }
     $cli | Out-String | Set-Content -LiteralPath $log -Encoding utf8
-    $results.Add([pscustomobject]@{Case=$Case;Action=$Action;ExpectedSuccess=$Success;ExitCode=$code;Log=$log})
+    $results.Add([pscustomobject]@{Case=$Case;Action=$Action;ExpectedSuccess=$Success;ExitCode=$code;Log=$log;Entry=$(if ($CmdWrapper) { "$Action.cmd" } else { 'Manage.ps1' })})
     Assert-InstallerTest (($code -eq 0) -eq $Success) "$Case returned unexpected exit code $code. $log"
     if (-not $Success) {
         $reasons = @{
@@ -170,6 +184,19 @@ try {
     Assert-InstallerTest ((& $winps -NoLogo -NoProfile -Command '$PSVersionTable.PSVersion.ToString()') -like '5.1.*') 'Windows PowerShell 5.1 is required'
     $script:fixturePackage = New-ReducedPackage 'package-fixture'
     $upgradePackage = New-ReducedPackage 'package-upgrade' $true
+
+    Assert-InstallerTest ($PSVersionTable.PSVersion.Major -ge 7) 'CMD wrapper regression requires a PowerShell 7 parent'
+    $scenario = New-Scenario 'cmd-wrapper'
+    $game = New-Game $scenario 'game with spaces'
+    Set-TestLayers $scenario @((Layer $scenario))
+    $baseline = Snapshot-Tree $game.dir
+    $modulePathBefore = $env:PSModulePath
+    Invoke-Installer $scenario $game 'Install' $true 'wrapper-install' @() $script:fixturePackage -CmdWrapper
+    Assert-Installed $game
+    Assert-InstallerTest ((Read-GameCount $scenario.store) -eq 1) 'Install.cmd failed to record the game'
+    Invoke-Installer $scenario $game 'Uninstall' $true 'wrapper-uninstall' @() $script:fixturePackage -CmdWrapper
+    Assert-InstallerTest ((Snapshot-Tree $game.dir) -ceq $baseline -and (Read-GameCount $scenario.store) -eq 0) 'Uninstall.cmd did not restore the fixture'
+    Assert-InstallerTest ($env:PSModulePath -ceq $modulePathBefore) 'Parent process module path was not restored'
 
     $scenario = New-Scenario 'missing'
     $game = New-Game $scenario 'fixture'

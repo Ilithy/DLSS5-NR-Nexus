@@ -80,8 +80,10 @@ namespace NexusSetup
             using (var process = PromptAndOpenProcess(owner, path)) return process != null;
         }
 
-        public static Process PromptAndOpenProcess(IWin32Window owner, string path)
+        public static Process PromptAndOpenProcess(IWin32Window owner, string path, string selectedGame = null)
         {
+            if(selectedGame != null && (Discovery.InspectSelectedExecutable(selectedGame).Status != "Checked" || selectedGame.IndexOf('"') >= 0))
+                throw new ArgumentException("Select a supported game before opening the official Setup.");
             string full = System.IO.Path.GetFullPath(path);
             if (!String.Equals(System.IO.Path.GetExtension(full), ".exe", StringComparison.OrdinalIgnoreCase))
                 throw new ArgumentException("Select the original ReShade Full Add-on Setup executable.");
@@ -99,14 +101,15 @@ namespace NexusSetup
                 }
 
                 if (MessageBox.Show(owner, summary
-                    + "\n\nOpen the official interactive Setup? Select the intended game and API in Setup."
+                    + "\n\nOpen the official interactive Setup? Confirm the graphics API in its own window."
+                    + (selectedGame == null ? "" : "\nSelected game: " + selectedGame)
                     + "\nVulkan installation may affect a shared component. Review Setup's choices before confirming."
                     + "\nOpening Setup does not install Nexus. Return to this window after Setup completes.",
                     "Open official ReShade Setup", MessageBoxButtons.YesNo, MessageBoxIcon.Question,
                     MessageBoxDefaultButton.Button2) != DialogResult.Yes)
                     return null;
 
-                return Process.Start(new ProcessStartInfo(full) { UseShellExecute = true });
+                return Process.Start(new ProcessStartInfo(full) { UseShellExecute = true, Arguments = selectedGame == null ? "" : "\"" + selectedGame + "\"" });
             }
         }
 

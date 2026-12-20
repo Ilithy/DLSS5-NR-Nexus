@@ -195,7 +195,7 @@ namespace NexusSetup
             finally{LockUi(false);}
         }
         private async Task HostFlow(GameMode selected) {
-            if(Discovery.InspectSelectedExecutable(selected.Exe).Status!="Checked")return;
+            try { HostHandoff.Check(selected); } catch(Exception ex) {summary.Text=ex.Message;return;}
             var choice=MessageBox.Show(this,T("A compatible ReShade host is missing. Use an existing official Full Add-on Setup (Yes), or visit the official download page (No). No Nexus files will be installed before the host is verified.","未找到兼容宿主。选择“是”使用已有的官方完整 Add-on 安装器，“否”打开官网下载页。宿主核验通过前不会写入 Nexus 文件。"),
                 "ReShade "+OfficialSetup.Version,MessageBoxButtons.YesNoCancel,MessageBoxIcon.Question,MessageBoxDefaultButton.Button3);
             if(choice==DialogResult.No){OfficialSetup.OpenDownloadPage();return;}if(choice!=DialogResult.Yes)return;
@@ -203,15 +203,24 @@ namespace NexusSetup
                 if(d.ShowDialog(this)!=DialogResult.OK)return;
                 LockUi(true);
                 try {
-                    using(var proc=OfficialSetup.PromptAndOpenProcess(this,d.FileName)) {
+                    HostHandoff.Check(selected);
+                    using(var proc=OfficialSetup.PromptAndOpenProcess(this,d.FileName,selected.Exe)) {
                         if(proc==null)return;
                         await Task.Run(()=>proc.WaitForExit());
+                        // UAC can replace the original vendor process. Do not infer successful setup from its exit.
+                        if(MessageBox.Show(this,T("Have you finished the visible official ReShade Setup? Recheck the selected game now.","是否已在官方 ReShade 安装器中完成操作？将重新检查所选游戏。"),"ReShade",MessageBoxButtons.YesNo,MessageBoxIcon.Question,MessageBoxDefaultButton.Button2)!=DialogResult.Yes)return;
                     }
                 } catch(Exception ex){summary.Text=ex.Message;return;}
                 finally {LockUi(false);}
             }
             await Preview(false);
-            if(current!=null&&current.Str("status")=="Ready")await ConfirmApply();
+            if(current!=null&&current.Str("status")=="Ready") {
+                var host=current.Obj("host");
+                if(host==null||host.Str("evidence").IndexOf("6.9.1 official full",StringComparison.OrdinalIgnoreCase)<0) {
+                    current=null;install.Enabled=false;summary.Text=T("The installed host is not the expected official release. No game files were changed.","实际宿主不是预期的官方版本，未写入游戏文件。");return;
+                }
+                await ConfirmApply();
+            }
         }
     }
 }

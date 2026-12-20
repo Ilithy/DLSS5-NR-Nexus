@@ -45,7 +45,7 @@ static class Test
 '@
     [IO.File]::WriteAllText($source, $body, [Text.UTF8Encoding]::new($false))
     $csc = Join-Path $env:WINDIR 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
-    & $csc /nologo /langversion:5 /platform:x64 /target:exe /reference:System.Windows.Forms.dll "/out:$program" $source (Join-Path $repo 'distribution/installer/OfficialSetup.cs')
+    & $csc /nologo /langversion:5 /platform:x64 /target:exe /reference:System.Windows.Forms.dll "/out:$program" $source (Join-Path $repo 'distribution/installer/OfficialSetup.cs') (Join-Path $repo 'distribution/installer/Discovery.cs')
     if ($LASTEXITCODE -ne 0) { throw 'Compilation failed.' }
     # Read-only original download; never launch Setup, change any layer or write into a game.
     & $program $inputFile $modified

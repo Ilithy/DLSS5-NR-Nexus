@@ -3,6 +3,9 @@
 Local release checks. Software is the default; native modes require a separately
 coordinated device window and never start a game.
 .DESCRIPTION
+Before freezing a release candidate, compare the current stable version on reshade.me and its upstream tag
+with host/reshade-build.lock.json. If newer, update the pinned sources, dependencies and notices, rebuild the
+full add-on host, and verify the resulting root dxgi.dll in the package before running preflight.
 Software runs Suite all, existing independent stage/resolution/FG cases,
 the core ordinary/DEV parity, and the CI evidence and Publishing tool tests.
 Core reuses exact ordinary suite receipts and independent runs when available.

@@ -40,6 +40,9 @@ using System.Reflection;
 [assembly: AssemblyFileVersion("$($version.NumericFileVersion)")]
 [assembly: AssemblyInformationalVersion("$($version.Version)")]
 "@
+# Keep compiler scratch data with this invocation; do not change system settings.
+$oldTemp = @($env:TEMP, $env:TMP, $env:TMPDIR)
+$env:TEMP = $env:TMP = $env:TMPDIR = $output
 try {
     [IO.File]::WriteAllText($metadata, $attributes, [Text.UTF8Encoding]::new($true))
     $compilerArguments = @('/nologo', '/target:winexe', '/platform:x64', '/optimize+', '/langversion:5',
@@ -72,4 +75,7 @@ try {
     throw
 } finally {
     if ([IO.File]::Exists($metadata)) { [IO.File]::Delete($metadata) }
+    $env:TEMP = $oldTemp[0]
+    $env:TMP = $oldTemp[1]
+    $env:TMPDIR = $oldTemp[2]
 }

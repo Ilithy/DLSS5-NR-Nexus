@@ -241,7 +241,7 @@ if ($taskReShadeDll.Length -ne $taskReShadeReceipt.dllBytes -or
     $taskReShadeVersion.ProductVersion -cne $taskReShadeReceipt.productVersion -or $taskReShadeVersion.ProductVersion -cne $taskReShadeProduct) {
     throw 'The ReShade DLL differs from its source build receipt.'
 }
-$taskFiles['Optional/ReShade/dxgi.dll'] = $taskReShadeDll
+$taskFiles['dxgi.dll'] = $taskReShadeDll
 $taskFiles['licenses/ReShade/SOURCE.json'] = [IO.File]::ReadAllBytes($taskReShadeSource)
 foreach ($taskNotice in $taskReShadeNoticeLock.notices) {
     if ($taskNotice.name -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]+$') { throw 'Invalid ReShade notice name.' }

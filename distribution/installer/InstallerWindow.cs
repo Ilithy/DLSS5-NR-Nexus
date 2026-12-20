@@ -235,8 +235,11 @@ namespace NexusSetup
             try { HostHandoff.Check(selected); } catch(Exception ex) {summary.Text=ex.Message;return;}
             var choice=MessageBox.Show(this,T("A compatible ReShade host is missing. Use an existing official Full Add-on Setup (Yes), or visit the official download page (No). No Nexus files will be installed before the host is verified.","未找到兼容宿主。选择“是”使用已有的官方完整 Add-on 安装器，“否”打开官网下载页。宿主核验通过前不会写入 Nexus 文件。"),
                 "ReShade "+OfficialSetup.Version,MessageBoxButtons.YesNoCancel,MessageBoxIcon.Question,MessageBoxDefaultButton.Button3);
-            if(choice==DialogResult.No){OfficialSetup.OpenDownloadPage();return;}if(choice!=DialogResult.Yes)return;
-            using(var d=new OpenFileDialog{Title="ReShade Full Add-on Setup",Filter="ReShade Setup (*.exe)|*.exe"}) {
+            if(choice==DialogResult.No) {
+                try { OfficialSetup.OpenDownloadPage(); } catch(Exception ex){summary.Text=ex.Message;return;}
+                if(MessageBox.Show(this,T("After the official installation finishes, choose OK to recheck this game. If Windows blocked Setup, cancel; Nexus will leave the game unchanged.","官方安装完成后点“确定”重新检查本游戏。如果 Windows 阻止了安装，请点“取消”，Nexus 会原样保留游戏。"),"ReShade",MessageBoxButtons.OKCancel,MessageBoxIcon.Information,MessageBoxDefaultButton.Button2)!=DialogResult.OK)return;
+            } else if(choice!=DialogResult.Yes)return;
+            else using(var d=new OpenFileDialog{Title="ReShade Full Add-on Setup",Filter="ReShade Setup (*.exe)|*.exe"}) {
                 if(d.ShowDialog(this)!=DialogResult.OK)return;
                 LockUi(true);
                 try {
@@ -253,8 +256,8 @@ namespace NexusSetup
             await Preview(false);
             if(current!=null&&current.Str("status")=="Ready") {
                 var host=current.Obj("host");
-                if(host==null||host.Str("evidence").IndexOf("6.9.1 official full",StringComparison.OrdinalIgnoreCase)<0) {
-                    current=null;install.Enabled=false;summary.Text=T("The installed host is not the expected official release. No game files were changed.","实际宿主不是预期的官方版本，未写入游戏文件。");return;
+                if(host==null||!String.Equals(host.Str("sha256"),OfficialSetup.ExpectedHostSha256,StringComparison.OrdinalIgnoreCase)) {
+                    current=null;install.Enabled=false;summary.Text=T("The installed host does not match the expected official release. Nexus files were not installed.","实际宿主与预期的官方版本不符，尚未安装 Nexus 文件。");return;
                 }
                 await ConfirmApply();
             }

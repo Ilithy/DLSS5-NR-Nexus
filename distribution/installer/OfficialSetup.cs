@@ -24,6 +24,7 @@ namespace NexusSetup
     public static class OfficialSetup
     {
         public const string Version = "6.9.1";
+        public const string ExpectedHostSha256 = "DF86E94E6ED75C8CC19866A33064CA6467E6122F8BCDB595F8D234241540852B";
         public const string DownloadPage = "https://reshade.me/#download";
         public const string DownloadUrl = "https://reshade.me/downloads/ReShade_Setup_6.9.1_Addon.exe";
         public const string ExpectedSha256 = "BBC176D567B1C4F68B91F1362FB24F3F607104A494F431D99427C2D819551F5A";

@@ -718,16 +718,16 @@
     const auto& pacing = runtime::kSetXeFGHighMultiplierPacing;
     const auto saved_count = static_cast<uint32_t>(count.Get());
     const auto saved_pacing = static_cast<uint32_t>(pacing.Get());
-    for (uint32_t requested : {2u, 1u, 3u}) {
+    for (uint32_t requested : {2u, 1u, 3u, 4u, 5u}) {
       const auto reply = set(count.key, requested);
       check(reply["ok"] && reply["state"]["settings"][count.key] == requested
                 && !reply["state"]["settings"].contains(pacing.key)
                 && runtime::RequestedStandaloneXeFGSettings().interpolations == requested,
             "the XeFG live command uses the player's multiplier setting");
     }
-    check(set(count.key, 4u)["reason"] == "invalid_value" && set(count.key, 5u)["reason"] == "invalid_value"
-              && count.Get() == 3.f,
-          "disabled XeFG multipliers cannot be selected through DEV");
+    check(set(count.key, 0u)["reason"] == "invalid_value" && set(count.key, 6u)["reason"] == "invalid_value"
+              && count.Get() == 5.f,
+          "out-of-range XeFG multipliers keep the last valid selection");
     for (uint32_t mode : {2u, 3u, 1u, 0u}) {
       const auto reply = set(pacing.key, mode);
       check(reply["ok"] && reply["state"]["settings"][pacing.key] == mode

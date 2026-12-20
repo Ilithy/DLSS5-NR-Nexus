@@ -88,6 +88,8 @@ Choose the Windows x64 installation ZIP under **Assets** on the release page.
 
 **Requirements.** Use Windows x64. The main ZIP includes NR Nexus and a full Add-on build of ReShade 6.9.1 compiled from upstream source. The ReShade startup banner may show `UNOFFICIAL` for that build.
 
+**Game setup (new in development builds).** If your extracted ZIP includes `NR-Nexus-Setup.exe`, open it, choose an installed game or browse to its actual game executable, and select the graphics API you normally use. Review the proposed action before continuing. A missing ReShade host requires the official full Add-on Setup and your confirmation in its own window; for Vulkan this can install a shared system component. Return to NR Nexus Setup after the official program finishes. Existing compatible ReShade hosts and user settings are retained. You can also use the manual instructions below. This entry is not included in the published v1.8.0 ZIP.
+
 1. Close the game and find its actual EXE, which may be in a subfolder such as `Binaries/Win64`. Back up the existing installation and settings.
 2. **DX11 or DX12.** If you have no ReShade or other DXGI loader, place the bundled ReShade 6.9.1 full Add-on DLL (`dxgi.dll`) beside the game EXE. If you already use a ReShade version older than 6.9.1, back up and replace the ReShade DLL the game actually loads with the DLL from this ZIP, keeping the installed filename. Do not overwrite OptiScaler or another loader; update only the ReShade DLL in that chain. If your full Add-on ReShade is already 6.9.1 or newer, keep it. For **Vulkan (x64, new installation entry in development builds)**, extract the whole ZIP to a working directory and run `Vulkan/Install.cmd`. Select the actual Vulkan game EXE and review the proposed installation. `Vulkan/Uninstall.cmd` reverses the selected game's installation. A compatible existing ReShade layer is reused. If missing or incompatible, first install or repair it with the [official full Add-on installer](https://reshade.me/) and select Vulkan. Do not copy or rename the root `dxgi.dll` for Vulkan. [ReShade setup and naming](docs/USER_GUIDE.md#en-install)
 3. Copy the complete Nexus add-on together: `renodx-dlss5.addon64` and the whole `NR-Nexus/` folder go in ReShade’s active Add-on directory. It usually sits next to the game EXE; use `AddonPath` if configured. Keep the folder layout and bundled licenses, and leave the game’s own DLLs in place.
@@ -385,6 +387,8 @@ NR Nexus 通过 [ReShade](https://reshade.me/) 为兼容游戏提供 NVIDIA DLSS
 在版本页面的 **Assets** 列表选择 Windows x64 安装 ZIP。
 
 **运行条件。** 需要 Windows x64。主包包含 NR Nexus 和从上游源码构建的 ReShade 6.9.1 完整 Add-on 版。自编 ReShade 启动时可能显示 `UNOFFICIAL`，属正常现象。
+
+**游戏安装器（开发版新增）。** 如果解压后的 ZIP 包含 `NR-Nexus-Setup.exe`，打开它，选择已安装的游戏或手动浏览至实际游戏 EXE，再选平时使用的图形 API，核对操作预览后继续。缺少 ReShade 宿主时，请在官方完整 Add-on 安装器的可见窗口中亲自确认安装；Vulkan 可能需要安装系统共享组件。官方安装器结束后回到 NR Nexus 安装器。兼容的已有 ReShade 宿主和玩家设置会保留。也可按下方步骤手动安装。已发布的 v1.8.0 ZIP 尚无此入口。
 
 1. 关闭游戏，找到实际游戏 EXE，可能在 `Binaries/Win64` 等子目录。备份已有安装及设置。
 2. **DX11／DX12。** 首次安装且没有 ReShade 或其他 DXGI 加载器时，把包内的 ReShade 6.9.1 完整 Add-on 版（`dxgi.dll`）放到游戏 EXE 旁。已有 ReShade 但低于 6.9.1 时，先备份实际加载的 ReShade DLL，再用主包里的 DLL 更新，保留原先的文件名。不要覆盖 OptiScaler 或其他加载器，只更新链路中的 ReShade DLL。已使用 6.9.1 或更新的完整 Add-on 版则无需替换。 **Vulkan（x64，开发版新增安装入口）** 将完整 ZIP 解压到一个工作目录，双击 `Vulkan/Install.cmd`，选择实际的 Vulkan 游戏 EXE 并核对安装预览。卸载时使用 `Vulkan/Uninstall.cmd` 选择游戏。兼容的已有 ReShade 层会复用；如缺少或不兼容，先用 [ReShade 官方完整 Add-on 安装器](https://reshade.me/) 选择 Vulkan 安装或修复。Vulkan 无需复制或改名主包根目录的 `dxgi.dll`。[ReShade 安装及命名](docs/USER_GUIDE.md#zh-install)

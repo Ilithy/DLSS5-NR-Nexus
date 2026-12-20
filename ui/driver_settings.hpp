@@ -176,7 +176,7 @@ inline void Draw(bool dlss) {
   }
   if (state.editing) {
     ImGui::SetNextItemWidth(ImGui::GetFontSize() * 7.f);
-    const bool enter = ImGui::InputInt("##driver_custom_fps", &state.custom, 0, 0, ImGuiInputTextFlags_EnterReturnsTrue);
+    ImGui::InputInt("##driver_custom_fps", &state.custom, 0, 0);
     ImGui::SameLine();
     const bool valid = state.custom >= 20 && state.custom <= 1000;
     ImGui::BeginDisabled(!valid);
@@ -184,7 +184,7 @@ inline void Draw(bool dlss) {
     ImGui::EndDisabled();
     ImGui::SameLine();
     ImGui::TextDisabled("20-1000 FPS");
-    if (valid && (enter || apply)) state.Start(drs::Kind::FPS_LIMIT, static_cast<uint32_t>(state.custom));
+    if (valid && apply) state.Start(drs::Kind::FPS_LIMIT, static_cast<uint32_t>(state.custom));
   }
   ImGui::EndDisabled();
   if (state.Busy()) {

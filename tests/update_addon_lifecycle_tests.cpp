@@ -63,6 +63,7 @@ struct HostRegistration {
 
 HostRegistration host;
 std::string base_path;
+unsigned frontend_clears = 0;
 
 void Check(bool condition, const char* message) {
   if (condition) return;
@@ -133,6 +134,24 @@ void UnloadWithinBound(HMODULE module) {
   CloseHandle(thread);
   const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count();
   std::printf("host unload returned in %lld ms\n", static_cast<long long>(elapsed));
+}
+
+void WatchFrontends(HMODULE module) {
+  using Watch = void (*)(void (*)(const void*) noexcept);
+  const auto watch = reinterpret_cast<Watch>(GetProcAddress(module, "FixtureWatchFrontends"));
+  Check(watch != nullptr, "missing frontend observer");
+  watch([](const void*) noexcept { ++frontend_clears; });
+}
+
+void UnloadAtExit() {
+  const auto uninit = reinterpret_cast<void (*)(HMODULE, HMODULE)>(GetProcAddress(host.module, "AddonUninit"));
+  Check(uninit != nullptr, "missing AddonUninit at exit");
+  uninit(host.module, GetModuleHandleW(nullptr));
+  Check(host.unregistered == 1, "missing host unregister at exit");
+  Check(frontend_clears == 0, "process exit called the retired companion");
+  constexpr char receipt[] = "PASS process exit\n";
+  DWORD written = 0;
+  WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), receipt, sizeof(receipt) - 1, &written, nullptr);
 }
 
 struct AddonApi {
@@ -230,7 +249,7 @@ extern "C" __declspec(dllexport) void ReShadeUnregisterAddon(void* module) {
   for (const auto event : VULKAN_DEVICE_EVENTS) {
     const auto callbacks = host.events.find(event);
     Check(callbacks == host.events.end() || callbacks->second.empty(),
-        "Vulkan device callbacks were not explicitly released before add-on unregister");
+        "camera or Vulkan callbacks were not explicitly released before add-on unregister");
   }
   host.module = nullptr;
   host.external = false;
@@ -299,6 +318,19 @@ extern "C" __declspec(dllexport) void ReShadeLogMessage(void*, int, const char* 
 
 int wmain(int argc, wchar_t** argv) {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
+  const auto scratch = fs::current_path();
+  const auto utf8_path = scratch.u8string();
+  base_path.assign(utf8_path.begin(), utf8_path.end());
+  Check(SetEnvironmentVariableW(L"LOCALAPPDATA", scratch.c_str()) == TRUE, "could not isolate profile storage");
+  if (argc == 3) {
+    WatchFrontends(LoadAddon(argv[1]));
+    const auto dependency = LoadLibraryW(argv[2]);
+    Check(dependency != nullptr, "failed to load exit host");
+    const auto arm = reinterpret_cast<void (*)(void (*)())>(GetProcAddress(dependency, "OnHostExit"));
+    Check(arm != nullptr, "missing host exit trigger");
+    arm(UnloadAtExit);
+    ExitProcess(0);
+  }
   Check(argc == 5, "expected DLL path, loopback port, case and gate directory");
   const fs::path dll = argv[1];
   wchar_t* port_end = nullptr;
@@ -315,12 +347,8 @@ int wmain(int argc, wchar_t** argv) {
   const fs::path gate_directory = argv[4];
   const auto entered = gate_directory / (route + ".entered");
   const auto release = gate_directory / (route + ".release");
-  const auto scratch = fs::current_path();
   const auto downloads = scratch / "downloads";
   fs::create_directory(downloads);
-  const auto utf8_path = scratch.u8string();
-  base_path.assign(utf8_path.begin(), utf8_path.end());
-  Check(SetEnvironmentVariableW(L"LOCALAPPDATA", scratch.c_str()) == TRUE, "could not isolate profile storage");
   const auto lastgasp = dll.parent_path() / "RenoDX-DLSS5-crash.log";
 
   const auto old_module = LoadAddon(dll);
@@ -348,7 +376,9 @@ int wmain(int argc, wchar_t** argv) {
 
   Dispatch<Event::destroy_effect_runtime>(nullptr);
   Dispatch<Event::destroy_device>(&old_device);
+  WatchFrontends(old_module);
   UnloadWithinBound(old_module);
+  Check(frontend_clears == 2, "live unload did not clear both frontend registrations");
   Check(!fs::exists(release) && WaitForSingleObject(worker, 0) == WAIT_TIMEOUT,
       "worker stopped while the server gate remained closed");
   Check(GetModuleHandleW(dll.filename().c_str()) == old_module && PhysicalUnloads(lastgasp) == 0,

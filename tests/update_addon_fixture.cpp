@@ -7,6 +7,8 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <memory>
+#include <mutex>
 #include <new>
 #include <string>
 #include <utility>
@@ -32,6 +34,15 @@ HANDLE WINAPI CaptureDownloadThread(LPSECURITY_ATTRIBUTES attributes, SIZE_T sta
 }
 
 }  // namespace
+
+extern "C" __declspec(dllexport) void FixtureWatchFrontends(nr::temporal_backend::client::Module::ClearFrontends clear) {
+  auto module = std::make_shared<nr::temporal_backend::client::Module>();
+  module->clear_frontends11 = clear;
+  module->clear_frontends12 = clear;
+  auto& modules = nr::temporal_backend::client::modules;
+  std::unique_lock lock(modules.mutex);
+  modules.current = std::move(module);
+}
 
 extern "C" __declspec(dllexport) bool FixtureConfigure(uint16_t port, const char* route, const wchar_t* directory) {
   if (configured || port == 0 || update::GetSnapshot().busy) return false;

@@ -42,11 +42,12 @@ try {
     $testInputs = @($PSCommandPath, $serverScript, (Join-Path $PSScriptRoot 'test-support.ps1'))
     $fixtureSource = Join-Path $PSScriptRoot 'update_addon_fixture.cpp'
     $harnessSource = Join-Path $PSScriptRoot 'update_addon_lifecycle_tests.cpp'
+    $exitSource = Join-Path $PSScriptRoot 'addon_unload_host.cpp'
     $addonSource = Join-Path $SourceRoot 'addon.cpp'
     $fixtureInputs = $testInputs + @($BuildProject, $fixtureSource, $addonSource,
         (Join-Path $SourceRoot 'update.hpp'), (Join-Path $SourceRoot 'dlssnr.hpp'), (Join-Path $SourceRoot 'vulkan_path.hpp'))
     $fixtureInputs += @($projectInputs.Libraries | Where-Object { [IO.Path]::IsPathFullyQualified($_) })
-    $harnessInputs = $testInputs + @($harnessSource, (Join-Path $PSScriptRoot 'vulkan_test_api_stubs.hpp'))
+    $harnessInputs = $testInputs + @($harnessSource, $exitSource, (Join-Path $PSScriptRoot 'vulkan_test_api_stubs.hpp'))
     $before = @{}
     foreach ($path in @($fixtureInputs + $harnessInputs | Sort-Object -Unique)) {
         $before[$path] = (Get-FileHash -LiteralPath $path).Hash
@@ -55,6 +56,7 @@ try {
         '/bigobj', '/utf-8', '/DNOMINMAX', '/DNDEBUG', '/DRESHADE_ADDON=2')
     $fixture = Join-Path $OutputDirectory 'update_addon_fixture.dll'
     $harness = Join-Path $OutputDirectory 'update_addon_lifecycle_tests.exe'
+    $exitHost = Join-Path $OutputDirectory 'addon_unload_host.dll'
     $targets = @(
         @{name='harness'; path=$harness; source=$harnessSource; inputs=$harnessInputs; prefix='harness-'
           compile=@("/I$HostRoot/external/reshade", "/I$HostRoot/external/reshade/include")
@@ -62,6 +64,8 @@ try {
         @{name='fixture'; path=$fixture; source=$fixtureSource; inputs=$fixtureInputs; prefix=''
           compile=@('/LD', '/DWIN32=1') + @($projectInputs.Includes | ForEach-Object { "/I$_" })
           link=@('/DELAYLOAD:winhttp.dll') + $projectInputs.Libraries; object="$OutputDirectory/update_addon_fixture.obj"}
+        @{name='exit-host'; path=$exitHost; source=$exitSource; inputs=($testInputs + $exitSource); prefix='exit-'
+          compile=@('/LD'); link=@(); object="$OutputDirectory/addon_unload_host.obj"}
     )
     if ($DevControlMode -eq 'On') { $targets[1].compile += '/DNR_NEXUS_DEV_CONTROL' }
     if ($DevControlMode -eq 'Off') { $targets[1].compile += '/UNR_NEXUS_DEV_CONTROL' }
@@ -106,6 +110,7 @@ try {
             dependenciesSha256=$fixtureIdentity.dependenciesSha256; executable=$fixtureIdentity.executable
             executableSha256=$fixtureIdentity.sha256; softwareOnly=$true; cases=@('host-lifecycle')
             harness=$targets[0].identity
+            exitHost=$targets[2].identity
         }
     }
     if (-not $BuildOnly) {
@@ -131,6 +136,18 @@ try {
         try {
             $env:RENODX_NR_TEST_UI_CAPTURE = $null
             $env:RENODX_NR_TEST_REPORT = $null
+            $exitScratch = (New-Item -ItemType Directory -Path (Join-Path $OutputDirectory 'process-exit')).FullName
+            try {
+                Invoke-TestProcess $harness $exitScratch 'process-exit' @(('"' + $fixture + '"'),
+                    ('"' + $exitHost + '"')) -TimeoutMilliseconds 10000 -DeferFailureCleanup
+                $exitLog = Join-Path $exitScratch 'process-exit.stdout.log'
+                if ((Get-Content -LiteralPath $exitLog) -notcontains 'PASS process exit') { throw 'Missing process exit receipt.' }
+                Get-Content -LiteralPath $exitLog | Add-Content -LiteralPath $receipt
+            } finally {
+                Get-ChildItem -LiteralPath $exitScratch -Recurse -File |
+                    Where-Object Name -notin @('process-exit.stdout.log','process-exit.stderr.log') |
+                    ForEach-Object { Register-TestDisposable $OutputDirectory $_.FullName 'synthetic-lifecycle-files' }
+            }
             $server = Start-Process -FilePath $PythonExecutable -WindowStyle Hidden -PassThru -ArgumentList @(
                 '-u', '-B', ('"' + $serverScript + '"'), '--ready', ('"' + $ready + '"'),
                 '--log', ('"' + $requestsPath + '"'), '--gate-directory', ('"' + $OutputDirectory + '"')

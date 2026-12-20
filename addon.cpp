@@ -26,6 +26,10 @@ namespace {
 namespace nr = renodx::addons::dlss5;
 
 bool addon_registered = false;
+// Resolve while loading. A late AddonUninit can run inside another DLL's
+// process detach, before our DllMain receives its own termination flag.
+const auto process_shutdown_in_progress = reinterpret_cast<BOOLEAN(NTAPI*)()>(
+    GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlDllShutdownInProgress"));
 
 void ObserveOutputInit(reshade::api::swapchain* swapchain, bool) {
   if (swapchain == nullptr) return;
@@ -111,11 +115,19 @@ extern "C" __declspec(dllexport) void AddonUninit(HMODULE module, HMODULE reshad
 #endif
   nr::internal::frame_contract_writer.Stop();
   if (!addon_registered) return;
-  nr::internal::OnTemporalHostUnload();
-  nr::internal::vk::StopPresentWindowAcceptedOutputSampling();
-  nr::update::OnHostUnload();
+  // ReShade still owns its callbacks during termination, but the dynamically
+  // loaded companion may already have destroyed both frontend registries.
+  const bool terminating = process_shutdown_in_progress != nullptr && process_shutdown_in_progress();
+  if (terminating) {
+    nr::temporal_backend::client::BeginProcessTermination();
+    nr::temporal_backend::standalone_camera_source::UnregisterEvents();
+  } else {
+    nr::internal::OnTemporalHostUnload();
+    nr::internal::vk::StopPresentWindowAcceptedOutputSampling();
+    nr::update::OnHostUnload();
+  }
   nr::internal::vk::UnregisterDeviceEvents();
-  nr::internal::vk::UninstallContextHooks();
+  if (!terminating) nr::internal::vk::UninstallContextHooks();
   // Removing the entry makes the next device load acquire its own DLL reference.
   reshade::unregister_addon(module, reshade_module);
   addon_registered = false;

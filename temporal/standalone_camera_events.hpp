@@ -545,13 +545,17 @@ inline void Install() {
   internal::events_installed = true;
 }
 
-inline void Stop() {
+inline void UnregisterEvents() {
   if (internal::events_installed) {
 #define NR_NEXUS_CAMERA_UNREGISTER(event, callback) reshade::unregister_event<reshade::addon_event::event>(&internal::callback);
     NR_NEXUS_STANDALONE_CAMERA_EVENTS(NR_NEXUS_CAMERA_UNREGISTER)
 #undef NR_NEXUS_CAMERA_UNREGISTER
     internal::events_installed = false;
   }
+}
+
+inline void Stop() {
+  UnregisterEvents();
   observer.Clear();
 }
 

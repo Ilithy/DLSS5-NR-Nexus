@@ -1,0 +1,90 @@
+# Synthetic storefront metadata fixtures; no real game/registry writes.
+# Run using PowerShell 7: ./tools/test-installer-catalog.ps1
+$ErrorActionPreference = 'Stop'
+$repo = Split-Path $PSScriptRoot -Parent
+. (Join-Path $PSScriptRoot 'project-paths.ps1')
+. (Join-Path $repo 'tests/test-support.ps1')
+$root = Resolve-NexusProjectPath -Root $repo -Path ('tmp/game-installer-1221/catalog/run-' + [guid]::NewGuid().ToString('N'))
+if ($root -notlike 'D:\*' -or (Test-Path -LiteralPath $root)) { throw 'Expected a fresh D: output.' }
+$previous = @($env:TEMP, $env:TMP, $env:TMPDIR)
+$root = Initialize-TestOutput $root
+$env:TEMP = $env:TMP = $env:TMPDIR = $root
+$outcome = 'Failed'
+try {
+    $fixture = Join-Path $root 'fixtures'
+    [void][IO.Directory]::CreateDirectory($fixture)
+    $harness = Join-Path $root 'Harness.cs'
+    $binary = Join-Path $root 'CatalogTests.exe'
+    $code = @'
+using System;
+using System.IO;
+using System.Linq;
+using System.Security.Cryptography;
+using NexusSetup;
+class Harness {
+    static int n;
+    static void Check(bool ok, string message) { if (!ok) throw new Exception(message); n++; }
+    static void Write(string p,string value) { Directory.CreateDirectory(Path.GetDirectoryName(p)); File.WriteAllText(p,value); }
+    static string State(string root) {
+        using(var sha=SHA256.Create()) return String.Join("\n",Directory.EnumerateFileSystemEntries(root,"*",SearchOption.AllDirectories).OrderBy(p=>p)
+            .Select(p=>File.Exists(p)?p+Convert.ToBase64String(sha.ComputeHash(File.ReadAllBytes(p))):p).ToArray());
+    }
+    static string App(int id,string name,string dir,int flags) {
+        return "\"AppState\" { \"appid\" \""+id+"\" \"name\" \""+name+
+            "\" \"StateFlags\" \""+flags+"\" \"installdir\" \""+dir+"\" }";
+    }
+    public static void Main(string[] args) {
+        var root=args[0]; var steam=Path.Combine(root,"Steam"); var other=Path.Combine(root,"Other Steam");
+        var one=Path.Combine(steam,@"steamapps\common\One"); var two=Path.Combine(other,@"steamapps\common\Two");
+        Directory.CreateDirectory(one); Directory.CreateDirectory(two);
+        Write(Path.Combine(steam,@"steamapps\libraryfolders.vdf"),
+            "\"libraryfolders\" { \"1\" { \"path\" \""+other.Replace("\\","\\\\")+"\" } }");
+        Write(Path.Combine(steam,@"steamapps\appmanifest_1.acf"),App(1,"Game One","One",4));
+        Write(Path.Combine(other,@"steamapps\appmanifest_2.acf"),App(2,"Game Two","Two",4));
+        Write(Path.Combine(other,@"steamapps\appmanifest_3.acf"),App(3,"Missing","Missing",4));
+        Write(Path.Combine(other,@"steamapps\appmanifest_4.acf"),App(4,"Pending","Two",2));
+        Write(Path.Combine(other,@"steamapps\appmanifest_5.acf"),App(5,"Traversal","..",4));
+        Write(Path.Combine(steam,@"steamapps\appmanifest_6.acf"),"\"AppState\" { broken");
+        var epic=Path.Combine(root,"EpicManifest"); var install=Path.Combine(root,"EpicGame"); Directory.CreateDirectory(install);
+        var p=install.Replace("\\","\\\\");
+        Write(Path.Combine(epic,"game.item"),"{\"AppName\":\"One\",\"MainGameAppName\":\"One\",\"DisplayName\":\"Epic Game\",\"InstallLocation\":\""+p+"\"}");
+        Write(Path.Combine(epic,"dlc.item"),"{\"AppName\":\"DLC\",\"MainGameAppName\":\"One\",\"DisplayName\":\"DLC\",\"InstallLocation\":\""+p+"\"}");
+        Write(Path.Combine(epic,"bad.item"),"{ broken");
+        Write(Path.Combine(epic,"pending.item"),"{\"AppName\":\"Pending\",\"DisplayName\":\"Pending\",\"bIsIncompleteInstall\":true,\"InstallLocation\":\""+p+"\"}");
+        var xbox=Path.Combine(root,"XboxGames");
+        Write(Path.Combine(xbox,@"Game Three\Content\MicrosoftGame.config"),"<Game><Identity Name=\"Synthetic.Game\"/><ShellVisuals DefaultDisplayName=\"Xbox Game\"/></Game>");
+        Write(Path.Combine(xbox,@"Malformed\Content\MicrosoftGame.config"),"<Game>");
+        Write(Path.Combine(xbox,@"NoIdentity\Content\MicrosoftGame.config"),"<Game/>");
+        Directory.CreateDirectory(Path.Combine(xbox,@"Unknown\Content"));
+        var before=State(root);
+        var s=Catalog.ReadSteam(steam);
+        Check(s.Count==2,"Steam installed records only");
+        Check(s.Any(g=>g.Id=="2" && g.Root==two),"Steam second library");
+        Check(s.All(g=>g.Store=="Steam" && g.Launches.Count==0),"Steam inventory only");
+        var e=Catalog.ReadEpic(epic);
+        Check(e.Count==1 && e[0].Name=="Epic Game" && e[0].Root==install,"Epic valid entry only");
+        Check(e[0].Launches.Count==0,"Epic inventory only");
+        var x=Catalog.ReadXbox(xbox);
+        Check(x.Count==1 && x[0].Id=="Synthetic.Game" && x[0].Name=="Xbox Game","Xbox game metadata only");
+        Check(x[0].Launches.Count==0,"Xbox inventory only");
+        Check(Catalog.FromFolder(install).Root==install,"Manual folder");
+        Check(Catalog.FromFolder(Path.Combine(root,"missing"))==null,"Missing manual folder");
+        Check(before==State(root),"Catalog did not write fixture tree");
+        Console.WriteLine("Catalog synthetic checks passed: "+n);
+    }
+}
+'@
+    [IO.File]::WriteAllText($harness, $code, [Text.UTF8Encoding]::new($false))
+    $csc = Join-Path $env:WINDIR 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
+    & $csc /nologo /target:exe /platform:x64 "/out:$binary" /r:System.Web.Extensions.dll /r:System.Xml.Linq.dll (Join-Path $repo 'distribution/installer/Catalog.cs') $harness
+    if ($LASTEXITCODE -ne 0) { throw 'Catalog compile failed' }
+    & $binary $fixture
+    if ($LASTEXITCODE -ne 0) { throw 'Catalog test failed' }
+    $outcome = 'Passed'
+} finally {
+    foreach ($file in Get-ChildItem -LiteralPath $root -File -Recurse | Where-Object Name -ne 'artifact-lifecycle.json') {
+        Register-TestDisposable -Directory $root -Path $file.FullName -Kind 'synthetic-installer-fixture'
+    }
+    Complete-TestOutput $root -Outcome $outcome
+    $env:TEMP, $env:TMP, $env:TMPDIR = $previous
+}

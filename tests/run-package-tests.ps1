@@ -147,6 +147,7 @@ try {
         'licenses/NVIDIA-DLSS/LICENSE.txt')
     $taskExpected += @($taskCompanionName, 'NR-Nexus/DEPENDENCIES.json', 'dxgi.dll', 'licenses/ReShade/SOURCE.json')
     $taskVulkanEntries = @('Install.cmd','Uninstall.cmd','Manage.ps1','GameFiles.ps1','Layer.ps1','FindLayer.ps1')
+    $taskExpected += @('NR-Nexus-Setup.exe', 'Installer/Compatibility.ini', 'Installer/SOURCE.json')
     $taskExpected += @('Vulkan/ReShade64.dll','Vulkan/ReShade64.json','Vulkan/PAYLOAD.json') + @($taskVulkanEntries | ForEach-Object { "Vulkan/$_" })
     $taskExpected += @($taskReShadeNotices.notices | ForEach-Object { "licenses/ReShade/Runtime/$($_.name)" })
     $taskExpected += @($taskTemporalLock.redistributables | ForEach-Object package)
@@ -160,11 +161,23 @@ try {
     Assert-Test ($taskNames.Count -eq $taskExpected.Count -and
         -not (Compare-Object $taskExpected $taskNames -CaseSensitive)) 'Complete ZIP whitelist mismatch.'
     $taskBinaries = @($taskNames | Where-Object { $_ -match '(?i)\.(addon64|dll|exe|pdb|lib|exp|ini|bin|fatbin|onnx|safetensors)$' })
-    $taskExpectedBinaries = @('renodx-dlss5.addon64', 'dxgi.dll', 'Vulkan/ReShade64.dll', 'NR-Nexus/nvngx_dlssnr.dll', $taskCompanionName) + @($taskTemporalLock.redistributables | ForEach-Object package)
+    $taskExpectedBinaries = @('NR-Nexus-Setup.exe', 'Installer/Compatibility.ini', 'renodx-dlss5.addon64', 'dxgi.dll', 'Vulkan/ReShade64.dll', 'NR-Nexus/nvngx_dlssnr.dll', $taskCompanionName) + @($taskTemporalLock.redistributables | ForEach-Object package)
     $taskExpectedBinaries += @($taskXeFgExpected.Keys | Where-Object { $_ -cmatch '\.(dll|fatbin)$' })
     $taskExpectedBinaries += @($taskVfgExpected.Keys | Where-Object { $_ -clike '*.dll' })
     Assert-Test ($taskBinaries.Count -eq $taskExpectedBinaries.Count -and
         -not (Compare-Object $taskBinaries $taskExpectedBinaries -CaseSensitive)) 'Unexpected binary/config/model in ZIP.'
+    $taskSetupReceipt = Read-ZipText 'Installer/SOURCE.json' | ConvertFrom-Json
+    Assert-Test ($taskSetupReceipt.version -ceq $taskVersion.Version -and
+        $taskSetupReceipt.source -ceq (& git -C $taskRoot rev-parse HEAD)) 'Installer version/source mismatch.'
+    $setupStream = $taskZip.GetEntry('NR-Nexus-Setup.exe').Open()
+    try {
+        Assert-Test ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($setupStream)) -ceq $taskSetupReceipt.executableSha256) 'Installer executable hash mismatch.'
+    } finally { $setupStream.Dispose() }
+    $compatibilityStream = $taskZip.GetEntry('Installer/Compatibility.ini').Open()
+    try {
+        Assert-Test ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($compatibilityStream)) -ceq $taskSetupReceipt.compatibilitySha256 -and
+            $taskSetupReceipt.compatibilitySha256 -ceq (Get-FileHash -LiteralPath (Join-Path $taskRoot 'distribution/installer/data/Compatibility.ini')).Hash) 'Installer compatibility facts hash mismatch.'
+    } finally { $compatibilityStream.Dispose() }
     $taskReShadeReceipt = Read-ZipText 'licenses/ReShade/SOURCE.json' | ConvertFrom-Json
     $taskReShadeStream = $taskZip.GetEntry('dxgi.dll').Open()
     try { $taskReShadeHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($taskReShadeStream)) }

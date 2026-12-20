@@ -378,6 +378,30 @@ $taskVulkanPayload = @($taskFiles.Keys | Where-Object { $_ -ceq 'renodx-dlss5.ad
     [ordered]@{path=$_; sha256=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($taskFiles[$_]))}
 })
 $taskFiles['Vulkan/PAYLOAD.json'] = [Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $taskVulkanPayload -Depth 4) + "`n")
+# Build the small GUI from this package's frozen checkout. The official
+# ReShade installer is not embedded; only the project executable and the
+# pinned compatibility facts are added to the existing manual package.
+$taskSetupBuild = Join-Path $taskOutput ('.setup-' + [guid]::NewGuid().ToString('N'))
+try {
+    $taskSetup = & (Join-Path $PSScriptRoot 'build-game-installer.ps1') -OutputDirectory $taskSetupBuild -SourceCommit $taskCommit
+    $taskFiles['NR-Nexus-Setup.exe'] = [IO.File]::ReadAllBytes($taskSetup.Path)
+    $taskFiles['Installer/Compatibility.ini'] = [IO.File]::ReadAllBytes($taskSetup.CompatibilityPath)
+    if ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($taskFiles['NR-Nexus-Setup.exe'])) -cne $taskSetup.Sha256 -or
+        [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($taskFiles['Installer/Compatibility.ini'])) -cne $taskSetup.CompatibilitySha256) {
+        throw 'Installer inputs changed during packaging.'
+    }
+    $taskSetupReceipt = [ordered]@{
+        version = $taskSetup.Version
+        source = $taskSetup.Source
+        executableSha256 = $taskSetup.Sha256
+        compatibilitySha256 = $taskSetup.CompatibilitySha256
+    }
+    $taskFiles['Installer/SOURCE.json'] = [Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $taskSetupReceipt) + [Environment]::NewLine)
+} finally {
+    $taskSetupExe = Join-Path $taskSetupBuild 'NR-Nexus-Setup.exe'
+    if ([IO.File]::Exists($taskSetupExe)) { [IO.File]::Delete($taskSetupExe) }
+    if ([IO.Directory]::Exists($taskSetupBuild)) { [IO.Directory]::Delete($taskSetupBuild, $false) }
+}
 [IO.Directory]::CreateDirectory($taskOutput) | Out-Null
 $taskCreatedArchive = $false
 $taskCreatedChecksum = $false

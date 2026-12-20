@@ -405,6 +405,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     namespace video = renodx::addons::dlss5::sr::video;
     const auto saved_video = (video_sr_snapshot ? video::Snapshot() : video::Observation{});
     const auto saved_vulkan_present = runtime::vulkan_present_seen.load();
+    const auto saved_vulkan_ready = runtime::temporal_vulkan_present_ready.load();
     const bool edit_reuse_snapshot = scenario.action == "edit-reuse-enabled";
     const bool updates_snapshot = scenario.action.starts_with("updates-");
     const bool fg_panel_snapshot = scenario.action == "frame-generation-restart";
@@ -1436,6 +1437,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       const auto mode = (deblur ? video::Mode::ENHANCE : video::Mode::FIT);
       const bool vulkan = !scenario.doc_role.empty() || deblur;
       runtime::vulkan_present_seen = vulkan;
+      runtime::temporal_vulkan_present_ready = false;
       choose_setting(settings, runtime::kSetVideoSrMode, deblur ? "Deblur only" : "Fit window or screen");
       fit_settings_page();
       check(shows_temporal_text(ui::Tr("Vulkan input scale")) == (vulkan && !deblur),
@@ -1454,17 +1456,21 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
             "VSR can be requested on its own without reporting an active output");
       choose_setting(settings, runtime::kSetVideoSrQuality, "3");
       choose_setting(settings, runtime::kSetVideoSrPassesBefore, "1");
+      // Start away from the midpoint so the click exercises persistence.
+      runtime::kSetVideoSrStrength.Commit(75.f);
       const auto slider = items.at(setting_value_id(settings, runtime::kSetVideoSrStrength));
       click(slider);
       const auto strength = video::strength.load();
       check(runtime::ReadPresentRestoreRaw("NRVideoSRMode") == (deblur ? "2" : "1")
                 && runtime::ReadPresentRestoreRaw("NRVideoSRQuality") == "3"
                 && runtime::ReadPresentRestoreRaw("NRVideoSRPassesBefore") == "1"
-                && strength > 0u && strength < 100u
+                && strength == 50u
                 && runtime::ReadPresentRestoreRaw("NRVideoSRStrength") == std::to_string(strength)
                 && profile::Snapshot() == initial,
             "VSR mode, quality, strength and order persist independently of profile slots");
       {
+        // A Vulkan window accepting both Present passes has registered its NR route.
+        runtime::temporal_vulkan_present_ready = vulkan;
         std::unique_lock lock(video::output.mutex);
         video::output.latest = {.state = video::State::ACTIVE, .mode = mode,
             .input_width = 1920, .input_height = 1080,
@@ -3974,6 +3980,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     }
     if (video_sr_snapshot) {
       runtime::vulkan_present_seen = saved_vulkan_present;
+      runtime::temporal_vulkan_present_ready = saved_vulkan_ready;
       std::unique_lock lock(video::output.mutex);
       video::output.latest = saved_video;
     }

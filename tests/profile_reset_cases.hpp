@@ -226,7 +226,7 @@
     const auto shared = adapter::Capture(presets::Scope::QUALITY_MULTIPASS, Json::object());
     const auto quality = adapter::DefaultsDocument(0);
     Check(quality.settings.at("NRVideoSRMode") == 0u && quality.settings.at("NRVideoSRQuality") == 2u
-              && quality.settings.at("NRVideoSRStrength") == 100u && quality.settings.at("NRVideoSRPassesBefore") == 0u
+              && quality.settings.at("NRVideoSRStrength") == 50u && quality.settings.at("NRVideoSRPassesBefore") == 0u
               && quality.settings.at("NRVideoSRVulkanInput") == 100u,
           "A Quality reset restores the VSR mode, quality, strength and pass order.");
     for (const auto& [key, value] : ratios.settings.items()) {

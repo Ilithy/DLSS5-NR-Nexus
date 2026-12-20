@@ -10,7 +10,8 @@
 namespace renodx::addons::dlss5::sr::video {
 
 enum class Mode : uint32_t { OFF, FIT, ENHANCE };
-inline std::atomic_uint32_t mode{0}, quality{2}, strength{100}, passes_before{0};
+inline constexpr uint32_t DEFAULT_STRENGTH = 50u;
+inline std::atomic_uint32_t mode{0}, quality{2}, strength{DEFAULT_STRENGTH}, passes_before{0};
 inline std::atomic_uint32_t vulkan_input_percent{100};
 
 inline bool Requested() noexcept {

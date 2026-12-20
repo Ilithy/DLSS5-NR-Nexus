@@ -389,7 +389,7 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
       namespace adapter = runtime::preset_ui;
       check(sr::ReadSettings() == sr::Settings{}, "missing SR keys keep the game in control");
       const auto video_defaults = [] {
-        return !sr::video::Requested() && sr::video::quality == 2u && sr::video::strength == 100u
+        return !sr::video::Requested() && sr::video::quality == 2u && sr::video::strength == 50u
             && sr::video::passes_before == 0u && sr::video::vulkan_input_percent == 100u;
       };
       check(video_defaults(), "older configurations leave VSR off at the default quality and strength");

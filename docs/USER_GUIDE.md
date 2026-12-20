@@ -134,7 +134,7 @@ You can adjust these controls while playing.
 | Control | What to try |
 | --- | --- |
 | **VSR quality** | Start at the default **2**. Deblurring 4K can cost more GPU time than upscaling 1080p to 4K. Try **1** if the frame rate drops. The four settings select standard levels 1–4 for upscaling and Deblur levels 12–15 at the same size. |
-| **VSR strength** | Starts at **100%**. Reduce it toward **0%** if text or fine edges look too sharp. At **0%** the model still runs. |
+| **VSR strength** | Starts at **50%**. Raise it for sharper outlines or lower it if fine textures shimmer, text looks too sharp or film grain stands out. At **0%** the model still runs. To reduce GPU load, lower VSR quality. |
 | **NR passes before VSR** | Set all NR passes to **Present**. The default **0** runs VSR first. With two passes, **1** runs NR → VSR → NR, and **2** runs VSR last. Values up to **4** are saved and capped at the current pass count. |
 
 **VSR output** shows the passes that ran on either side of VSR. Hover over the result for the number of base frames accepted for this output. The count excludes generated frames and does not measure physical display refreshes. Switch VSR off to compare with ordinary scaling. Restart with VSR off to return to the game's original output path.
@@ -951,7 +951,7 @@ Nexus 适配了 DX11 下特定的 FSR 3.1.2 和 3.1.4 SDK 接口。Vulkan 下的
 | 选项 | 调整建议 |
 | --- | --- |
 | **VSR 画质** | 默认 **2 档**。4K 原分辨率去模糊可能比 1080p 放大到 4K 更耗 GPU，掉帧时可先试 **1 档**。四档在放大时对应标准超分 1–4，在同分辨率下对应 Deblur 去模糊 12–15。 |
-| **VSR 强度** | 默认 **100%**。如果文字或细节边缘显得过锐，可逐步降低。设为 **0%** 时模型仍会运行。 |
+| **VSR 强度** | 默认 **50%**。想让轮廓更清晰可调高。细纹闪烁、文字过锐或颗粒明显时可调低。设为 **0%** 时模型仍会运行。要降低 GPU 负载，请调低 VSR 画质档位。 |
 | **VSR 前的 NR 次数** | 将所有 NR 层设为 **Present**。默认 **0** 表示先执行 VSR。以两层为例，选 **1** 时依次运行 NR → VSR → NR，选 **2** 时最后执行 VSR。最多可设为 **4**，保存的值超过实际层数时按当前层数执行。 |
 
 **VSR 输出**会显示 VSR 前后实际执行的 NR 次数。将鼠标悬停在结果上，可查看当前输出已接收的基础帧数。该计数不含生成帧，也不衡量屏幕实际刷新次数。关闭 VSR 可与普通缩放对比。保持关闭并重启游戏，可恢复游戏原有的输出路径。

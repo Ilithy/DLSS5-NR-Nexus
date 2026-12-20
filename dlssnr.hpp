@@ -34431,7 +34431,8 @@ inline constexpr Setting kSetVideoSrMode{"NRVideoSRMode", &sr::video::mode, 0u, 
 inline constexpr Setting kSetVideoSrVulkanInput{
     "NRVideoSRVulkanInput", &sr::video::vulkan_input_percent, 100u, SettingEffect::kNone};
 inline constexpr Setting kSetVideoSrQuality{"NRVideoSRQuality", &sr::video::quality, 2u, SettingEffect::kNone};
-inline constexpr Setting kSetVideoSrStrength{"NRVideoSRStrength", &sr::video::strength, 100u, SettingEffect::kNone};
+inline constexpr Setting kSetVideoSrStrength{
+    "NRVideoSRStrength", &sr::video::strength, sr::video::DEFAULT_STRENGTH, SettingEffect::kNone};
 inline constexpr Setting kSetVideoSrPassesBefore{
     "NRVideoSRPassesBefore", &sr::video::passes_before, 0u, SettingEffect::kNone};
 inline constexpr Setting kSetDlssSrPreset{"NRDLSSSRPreset", &sr::preset, 0u, SettingEffect::kNone};

@@ -162,8 +162,9 @@ if ($structured) {
     $gameDir = [IO.Path]::GetDirectoryName($exe).TrimEnd('\') + '\'
     $shared = $Action -eq 'Install' -and (-not ($plan.addonDir.TrimEnd('\') + '\').StartsWith($gameDir,[StringComparison]::OrdinalIgnoreCase) -or -not $plan.config.StartsWith($gameDir,[StringComparison]::OrdinalIgnoreCase))
     $running = @(Get-CimInstance Win32_Process -Filter ("Name='" + [IO.Path]::GetFileName($exe).Replace("'","''") + "'") | Where-Object { $_.ExecutablePath -ieq $exe }).Count -gt 0
-    $tokenData = [ordered]@{operation=$Action;mode=$Mode;exe=$exe;exeHash=(Get-NexusHash $exe);ledgerHash=$initialLedgerHash;host=$layer.Path;hostHash=(Get-NexusHash $layer.Path);config=$plan.config;configHash=(Get-NexusHash $plan.config);addonDir=$plan.addonDir;items=$details;shared=$shared;access=$access}
-    $result = [pscustomobject]@{status=if ($running -or $blockedPaths.Count) {'Conflict'} else {'Ready'};reason=if ($running) {'Close the selected game before installing or uninstalling.'} elseif ($blockedPaths.Count) {'One or more destinations are read-only or cannot be inspected.'} else {''};operation=$Action;mode=$Mode;exe=$exe;host=[pscustomobject]@{path=$layer.Path;action='Reuse';evidence=$layer.Evidence};config=$plan.config;addonDir=$plan.addonDir;requiresElevation=($elevationPaths.Count -gt 0);elevationPaths=$elevationPaths;blockedPaths=$blockedPaths;requiresUpgrade=($legacy.Count -gt 0);requiresSharedConfirmation=$shared;items=$details;token=(Get-NexusPlanToken $tokenData)}
+    $protectedProxies = @(if ($layer.PSObject.Properties["ProtectedProxies"]) { $layer.ProtectedProxies })
+    $tokenData = [ordered]@{operation=$Action;mode=$Mode;exe=$exe;exeHash=(Get-NexusHash $exe);ledgerHash=$initialLedgerHash;host=$layer.Path;hostHash=(Get-NexusHash $layer.Path);config=$plan.config;configHash=(Get-NexusHash $plan.config);addonDir=$plan.addonDir;items=$details;shared=$shared;access=$access;protectedProxies=$protectedProxies}
+    $result = [pscustomobject]@{status=if ($running -or $blockedPaths.Count) {'Conflict'} else {'Ready'};reason=if ($running) {'Close the selected game before installing or uninstalling.'} elseif ($blockedPaths.Count) {'One or more destinations are read-only or cannot be inspected.'} else {''};operation=$Action;mode=$Mode;exe=$exe;host=[pscustomobject]@{path=$layer.Path;action='Reuse';evidence=$layer.Evidence;protectedProxies=@($protectedProxies)};config=$plan.config;addonDir=$plan.addonDir;requiresElevation=($elevationPaths.Count -gt 0);elevationPaths=$elevationPaths;blockedPaths=$blockedPaths;requiresUpgrade=($legacy.Count -gt 0);requiresSharedConfirmation=$shared;items=$details;token=(Get-NexusPlanToken $tokenData)}
     if ($request -eq 'Plan' -or $WhatIf) { return $result }
     if ($result.status -ne 'Ready') { return $result }
     if ($request -eq 'Apply' -and $ExpectedPlan -ne $result.token) { throw 'Plan changed. Refresh the preview before continuing.' }
@@ -197,6 +198,9 @@ try {
     if ($structured) {
         if ((Get-NexusHash $exe) -ne $tokenData.exeHash -or (Get-NexusHash $layer.Path) -ne $tokenData.hostHash -or
             (Get-NexusHash $plan.config) -ne $tokenData.configHash) { throw 'Game, host, or configuration changed since preview.' }
+        foreach ($proxy in $protectedProxies) {
+            if ((Get-NexusHash $proxy.path) -ne $proxy.sha256) { throw "Existing proxy changed since preview: $($proxy.path)" }
+        }
         foreach ($detail in $details) {
             if ((Get-NexusHash (Get-NexusFullPath $detail.path)) -ne $detail.before) { throw "File changed since preview: $($detail.path)" }
         }

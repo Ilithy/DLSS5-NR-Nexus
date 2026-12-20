@@ -7,6 +7,8 @@ param(
     [Parameter(Mandatory,ParameterSetName='FullLegacy')][string]$CandidatePackageZip,
     [switch]$WorkingEngine,
     [switch]$StructuredOnly,
+    [string]$OptiScalerFixtureDll,
+    [string]$Official690FixtureDll,
     [string]$OutputDirectory,
     [string]$TestGameExe = 'build/Release/embed_file.exe'
 )
@@ -667,6 +669,56 @@ try {
         $game.exe = $banned
         $blocked = Invoke-Structured Plan DX Install '' Conflict
         Assert-InstallerTest ($blocked.reason -match 'Banned=1') 'Upstream banned executable was accepted'
+    }
+    if ($WorkingEngine -and $Official690FixtureDll) {
+        $oldHostSource = (Resolve-Path -LiteralPath $Official690FixtureDll).Path
+        Assert-InstallerTest ((Get-Hash $oldHostSource) -eq '3077D9683D2A567DC86C2D936D817B6E9CB7BDD31F060EB8223F6ABD6ADDC75B') 'Wrong official ReShade 6.9.0.2243 fixture'
+        $scenario = New-Scenario 'official-690-no-history'
+        $game = New-Game $scenario 'game'
+        Copy-Item -LiteralPath $oldHostSource -Destination (Join-Path $game.dir 'dxgi.dll') -Force
+        Set-TestLayers $scenario @()
+        $plan = Invoke-Structured Plan DX Install '' Ready
+        Assert-InstallerTest ($plan.host.evidence -match '6.9.0.2243 official full add-on' -and -not (Test-Path (Join-Path $game.dir 'ReShade.log'))) 'Verified old official host requires game history'
+    }
+    if ($WorkingEngine -and $OptiScalerFixtureDll) {
+        $optiSource = (Resolve-Path -LiteralPath $OptiScalerFixtureDll).Path
+        if (-not $optiSource.StartsWith((Join-Path $repo 'tmp') + '\',[StringComparison]::OrdinalIgnoreCase)) { throw 'Use an existing isolated project OptiScaler fixture, not a player installation.' }
+        $optiHash = Get-Hash $optiSource
+        Assert-InstallerTest ((Get-Item -LiteralPath $optiSource).VersionInfo.ProductName -eq 'OptiScaler') 'OptiScaler fixture has incorrect product identity'
+        $scenario = New-Scenario 'optiscaler-coexistence'
+        $game = New-Game $scenario 'game'
+        Set-TestLayers $scenario @()
+        $dxgi = Join-Path $game.dir 'dxgi.dll'
+        Copy-Item -LiteralPath $optiSource -Destination $dxgi -Force
+        $baseline = Snapshot-Tree $game.dir
+        $refusal = Invoke-Structured Plan DX Install '' Conflict
+        Assert-InstallerTest ($refusal.reason -match 'unverified' -and (Snapshot-Tree $game.dir) -ceq $baseline -and (Get-Hash $dxgi) -eq $optiHash) 'OptiScaler-only case overwrote or accepted unknown host'
+        # This is an existing, authentic ReShade binary and a synthetic prior
+        # session log, not a claim that the test game actually loaded it.
+        $independent = Join-Path $game.dir 'ReShade64.dll'
+        Copy-Item -LiteralPath $official -Destination $independent
+        $refusal = Invoke-Structured Plan DX Install '' Conflict
+        Assert-InstallerTest ((Get-Hash $dxgi) -eq $optiHash -and $refusal.reason -match 'no independently verified ReShade load') 'Dormant ReShade DLL was treated as active alongside OptiScaler'
+        $version = (Get-Item -LiteralPath $independent).VersionInfo.FileVersion
+        $log = Join-Path $game.dir 'ReShade.log'
+        $prior = "Initializing crosire's ReShade version '$version' (64-bit) loaded from '$independent' into '$($game.exe)' (fixture)`r`nLoading add-on from 'renodx-dlss5.addon64'`r`nRegistered add-on `"NR Nexus`" v1.8.0 using ReShade API version 18"
+        Write-Text $log $prior
+        $baseline = Snapshot-Tree $game.dir
+        $plan = Invoke-Structured Plan DX Install '' Ready
+        Assert-InstallerTest ($plan.host.path -eq $independent -and @($plan.host.protectedProxies | Where-Object { $_.path -eq $dxgi -and $_.sha256 -eq $optiHash }).Count -eq 1) 'Coexistence plan did not identify exact protected OptiScaler proxy'
+        Write-Text $log 'fixture record with no successful ReShade load'
+        $before = Snapshot-Tree $game.dir
+        $null = Invoke-Structured Apply DX Install $plan.token Conflict
+        Assert-InstallerTest ((Snapshot-Tree $game.dir) -ceq $before) 'Removed independent host evidence was ignored'
+        Write-Text $log $prior
+        $plan = Invoke-Structured Plan DX Install '' Ready
+        $null = Invoke-Structured Apply DX Install $plan.token Completed
+        Assert-Installed $game
+        Assert-InstallerTest ((Get-Hash $dxgi) -eq $optiHash -and (Get-Hash $independent) -eq (Get-Hash $official)) 'Install touched existing OptiScaler or independent ReShade bytes'
+        $plan = Invoke-Structured Plan DX Uninstall '' Ready
+        $null = Invoke-Structured Apply DX Uninstall $plan.token Completed
+        Assert-InstallerTest ((Snapshot-Tree $game.dir) -ceq $baseline -and (Get-Hash $optiSource) -eq $optiHash) 'Uninstall touched existing host/proxy or fixture input'
+        Write-Host "PASS existing OptiScaler fixture SHA-256=$optiHash; independent ReShade SHA-256=$(Get-Hash $official)"
     }
     Write-Host "PASS Vulkan installer: $script:passed assertions, $($results.Count) CLI invocations"
     $outcome = 'Passed'

@@ -27,6 +27,8 @@ function Test-NexusReShadeHost {
         $known = @{
             # Official full add-on 6.9.1, from the published setup payload.
             'DF86E94E6ED75C8CC19866A33064CA6467E6122F8BCDB595F8D234241540852B' = '6.9.1 official full add-on x64'
+            # Official full add-on 6.9.0.2243 x64, extracted from the published Setup and verified in-game.
+            '3077D9683D2A567DC86C2D936D817B6E9CB7BDD31F060EB8223F6ABD6ADDC75B' = '6.9.0.2243 official full add-on x64'
             # Official full add-on 6.8.0, verified against the published setup payload.
             '0CEE63F9C9F13F3AC909C5B4903F4DBB4B719A7AB3B4F13B0DEAF83C814B94F7' = '6.8.0 official full add-on x64'
             # This exact unofficial build registered the Nexus add-on on Vulkan via API 18.

@@ -274,21 +274,33 @@ function Remove-NexusRollbackBackups([string]$StateRoot, $Journal) {
 function Find-NexusDirectXHost([string]$GameExe, [string]$PackageVulkan) {
     $dir = [IO.Path]::GetDirectoryName($GameExe)
     $found = @()
-    foreach ($name in @('dxgi.dll','d3d11.dll','d3d12.dll','d3d10.dll','d3d9.dll','opengl32.dll','dinput8.dll','ddraw.dll')) {
+    $other = @()
+    foreach ($name in @('dxgi.dll','d3d11.dll','d3d12.dll','d3d10.dll','d3d9.dll','opengl32.dll','dinput8.dll','ddraw.dll','ReShade64.dll','ReShade.dll')) {
         $dll = Join-Path $dir $name
-        if ([IO.File]::Exists($dll)) {
-            $identity = Test-NexusReShadeHost -HostDll (Get-NexusFullPath $dll) -PackageVulkan $PackageVulkan
-            if ($identity.Compatible -or $identity.Status -eq 'PackageConsistent' -or
-                ($identity.Status -eq 'Unknown' -and (Test-NexusPreviousGameLoad $GameExe $identity))) {
-                $found += [pscustomobject]@{Path=$identity.Path; Evidence=$identity.Reason}
-            } else { throw "Existing graphics proxy has unverified full add-on compatibility: $dll. Existing files left unchanged." }
+        if (-not [IO.File]::Exists($dll)) { continue }
+        $identity = Test-NexusReShadeHost -HostDll (Get-NexusFullPath $dll) -PackageVulkan $PackageVulkan
+        try { $loaded = Test-NexusPreviousGameLoad $GameExe $identity } catch { $loaded = $false }
+        $compatible = $identity.Compatible -or $identity.Status -eq 'PackageConsistent'
+        # A non-proxy DLL sitting next to a game is not a configured host by
+        # itself; require evidence it actually loaded in the selected game.
+        $nonProxy = $name -in 'ReShade64.dll','ReShade.dll'
+        if (($compatible -and (-not $nonProxy -or $loaded)) -or ($identity.Status -eq 'Unknown' -and $loaded)) {
+            $found += [pscustomobject]@{Path=$identity.Path; Evidence=$identity.Reason; PreviouslyLoaded=$loaded}
+        } else {
+            $other += [pscustomobject]@{path=$identity.Path;sha256=$identity.Sha256;reason=$identity.Reason}
         }
     }
-    if ($found.Count -eq 0) {
+    if ($found.Count -gt 1) { throw 'Multiple compatible graphics hosts found. Resolve the host conflict before continuing.' }
+    if ($found.Count -eq 0 -and -not $other.Count) {
         throw [System.Management.Automation.ItemNotFoundException]::new('No compatible DirectX ReShade host found. Install full add-on ReShade using its official setup, then refresh.')
     }
-    if ($found.Count -ne 1) { throw 'Multiple graphics proxies found. Resolve the host conflict before continuing.' }
-    return $found[0]
+    if ($found.Count -eq 0 -or ($other.Count -and -not $found[0].PreviouslyLoaded)) {
+        throw "Existing graphics proxy has unverified full add-on compatibility or no independently verified ReShade load: $($other.path -join ', '). Existing files left unchanged."
+    }
+    $selected = $found[0]
+    if ($other.Count) { $selected.Evidence += '; independently loaded in the selected game; other existing proxies will be preserved.' }
+    $selected | Add-Member -NotePropertyName ProtectedProxies -NotePropertyValue @($other)
+    return $selected
 }
 
 function Get-NexusLedgerMode($Game) {

@@ -60,7 +60,7 @@ class Harness {
             Action<byte,uint> key=(tag,k)=>{d.Write(tag);d.Write(k);};
             Action<uint,string> text=(k,v)=>{key(1,k);d.Write(System.Text.Encoding.UTF8.GetBytes(v+"\0"));};
             key(0,0);key(0,1);key(0,2);key(0,3);
-            text(5,"Example Windows mode");text(6,"not-exported.exe");text(7,"windows");
+            text(5,"Example Windows mode");text(6,"private/sub/display.exe");text(7,"windows");
             d.Write((byte)8);key(0,4);text(5,"Linux only");text(6,"not-exported");text(7,"linux");
             d.Write((byte)8);d.Write((byte)8);d.Write((byte)8);d.Write((byte)8);d.Write((byte)8);
             data=m.ToArray();
@@ -108,7 +108,7 @@ class Harness {
         Directory.CreateDirectory(Path.Combine(xbox,@"Unknown\Content"));
         var before=State(root);
         var labels=CatalogSteamLabels.Read(steam,99);
-        Check(labels.Count==1 && labels[0]=="Example Windows mode","Only selected Windows launch display label, no path");
+        Check(labels.Count==1 && labels[0].Label=="Example Windows mode" && labels[0].Executable=="display.exe" && labels[0].HasExecutableDeclaration && labels[0].OperatingSystems=="windows","Only selected Windows launch display information, no parent path");
         Check(CatalogSteamLabels.Read(steam,98).Count==0,"Unselected/missing application absent");
         var s=Catalog.ReadSteam(steam);
         Check(s.Count==2,"Steam installed records only");
@@ -128,8 +128,22 @@ class Harness {
             var live=Catalog.ListGames();
             Console.WriteLine("Real game entries: "+live.Count+", Steam: "+live.Count(g=>g.Store=="Steam")+", Xbox: "+live.Count(g=>g.Store=="Xbox"));
             Console.WriteLine("BG3 visible: "+live.Any(g=>g.Store=="Steam" && g.Id=="1086940")+", Stray visible: "+live.Any(g=>g.Store=="Steam" && g.Id=="1332010"));
-            foreach (var game in live.Where(g=>g.Store=="Steam" && (g.Id=="1086940" || g.Id=="1332010")))
-                Console.WriteLine("Selected "+game.Id+" display labels: "+Catalog.DescribeSteamLaunchOptions(game).Count);
+            var steamGames=live.Where(g=>g.Store=="Steam").ToList();
+            var known=new[]{"1086940","1332010","1611430","1729740","637650","1446780","1030840","1326470","1543030"};
+            int found=0, named=0, noNamed=0, total=0, multi=0, unknown=0, unknownFound=0;
+            foreach(var game in steamGames) {
+                var choices=Catalog.ReadSteamLaunchChoices(game);
+                bool unlisted=!known.Contains(game.Id);
+                if(unlisted) unknown++;
+                if(choices.Count>0) {found++; if(unlisted) unknownFound++;}
+                if(choices.Count>1) multi++;
+                total+=choices.Count;
+                named+=choices.Count(c=>!String.IsNullOrWhiteSpace(c.Executable));
+                noNamed+=choices.Count(c=>String.IsNullOrWhiteSpace(c.Executable));
+                if(game.Id=="1086940" || game.Id=="1332010")
+                    Console.WriteLine("Selected "+game.Id+" labels: "+choices.Count+", named: "+choices.Count(c=>!String.IsNullOrWhiteSpace(c.Executable)));
+            }
+            Console.WriteLine("Steam launch metadata: found="+found+" absent="+(steamGames.Count-found)+" options="+total+" withName="+named+" withoutName="+noNamed+" multiple="+multi+" outsideKnown="+unknownFound+"/"+unknown);
             Console.WriteLine("Known non-games visible: "+live.Count(g=>g.Id=="228980" || g.Id=="1905180" || (g.Store=="Xbox" && (g.Name.IndexOf("Hot Wheels",StringComparison.OrdinalIgnoreCase)>=0 || g.Name.IndexOf("Rally Adventure",StringComparison.OrdinalIgnoreCase)>=0))));
         }
     }

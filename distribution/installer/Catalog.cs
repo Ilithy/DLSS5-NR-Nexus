@@ -12,6 +12,17 @@ using Microsoft.Win32;
 
 namespace NexusSetup
 {
+    public sealed class StoreLaunchChoice
+    {
+        public string Label { get; set; }
+        // A storefront display filename, never a path or launch argument.
+        public string Executable { get; set; }
+        public string Type { get; set; }
+        public string OperatingSystems { get; set; }
+        public string Architecture { get; set; }
+        public bool HasExecutableDeclaration { get; set; }
+    }
+
     public sealed class LaunchEntry
     {
         // Relative storefront metadata for display; never a file operation target.
@@ -61,15 +72,20 @@ namespace NexusSetup
         // Called only for the selected Steam game. Returns platform labels, never paths.
         public static List<string> DescribeSteamLaunchOptions(GameEntry game)
         {
+            return ReadSteamLaunchChoices(game).Select(choice => choice.Label).ToList();
+        }
+
+        public static List<StoreLaunchChoice> ReadSteamLaunchChoices(GameEntry game)
+        {
             uint id;
             if (game == null || game.Store != "Steam" || !UInt32.TryParse(game.Id, out id))
-                return new List<string>();
+                return new List<StoreLaunchChoice>();
             foreach (string root in RegistryInstallValues(@"Software\Valve\Steam", "SteamPath", "InstallPath"))
             {
                 var labels = CatalogSteamLabels.Read(root, id);
                 if (labels.Count > 0) return labels;
             }
-            return new List<string>();
+            return new List<StoreLaunchChoice>();
         }
 
         private static List<GameEntry> Distinct(IEnumerable<GameEntry> entries)

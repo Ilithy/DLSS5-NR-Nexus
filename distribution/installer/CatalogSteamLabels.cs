@@ -20,7 +20,7 @@ namespace NexusSetup
             }
         }
 
-        internal static List<string> Read(string steamRoot, uint id)
+        internal static List<StoreLaunchChoice> Read(string steamRoot, uint id)
         {
             uint shard = Shard(id);
             string file = Path.Combine(steamRoot, @"appcache\appinfo", "appinfo_" + shard.ToString("x2") + ".vdf");
@@ -30,13 +30,13 @@ namespace NexusSetup
                     return ReadFile(reader, shard, id);
             } catch (IOException) { } catch (UnauthorizedAccessException) { }
               catch (SecurityException) { } catch (ArgumentException) { }
-            return new List<string>();
+            return new List<StoreLaunchChoice>();
         }
 
-        private static List<string> ReadFile(BinaryReader reader, uint shard, uint wanted)
+        private static List<StoreLaunchChoice> ReadFile(BinaryReader reader, uint shard, uint wanted)
         {
             Stream s = reader.BaseStream;
-            var empty = new List<string>();
+            var empty = new List<StoreLaunchChoice>();
             if (s.Length < 44 || reader.ReadUInt32() != 0x0756442a ||
                 reader.ReadUInt32() != 1 || reader.ReadUInt32() != shard ||
                 reader.ReadUInt32() != 256) return empty;
@@ -65,7 +65,7 @@ namespace NexusSetup
             for (uint i = 0; i < strings; ++i) keys.Add(ReadString(reader, dataStart, true));
             if (s.Position != dataStart) return empty;
             s.Position = entry + 20; // skip binary-data hash
-            var labels = new List<string>();
+            var labels = new List<StoreLaunchChoice>();
             Walk(reader, entry + entrySize, keys, 0, "", labels);
             return labels;
         }
@@ -107,8 +107,18 @@ namespace NexusSetup
             if (end - reader.BaseStream.Position < size) throw new EndOfStreamException();
             reader.BaseStream.Position += size;
         }
+        private static string DisplayLeaf(string text)
+        {
+            // Never resolve this value against a filesystem path.
+            string[] parts = text.Split('\\','/');
+            string leaf = parts[parts.Length - 1];
+            if (leaf.Length == 0 || leaf.Length > 128 || leaf.Any(c => Char.IsControl(c) || "<>:\"|?*".IndexOf(c) >= 0) ||
+                !leaf.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) return "";
+            return leaf;
+        }
+        private static string Clean(string s) { return new string(s.Where(c => !Char.IsControl(c)).Take(128).ToArray()).Trim(); }
         private static bool Same(string a, string b) { return String.Equals(a, b, StringComparison.OrdinalIgnoreCase); }
-        private static void Walk(BinaryReader reader, long end, List<string> keys, int depth, string state, List<string> labels)
+        private static void Walk(BinaryReader reader, long end, List<string> keys, int depth, string state, List<StoreLaunchChoice> labels)
         {
             if (depth > 32) throw new InvalidDataException("Unexpected metadata nesting.");
             for (;;) {
@@ -127,9 +137,9 @@ namespace NexusSetup
                 Walk(reader, end, keys, depth + 1, next, labels);
             }
         }
-        private static void ReadOption(BinaryReader reader, long end, List<string> keys, int depth, List<string> labels)
+        private static void ReadOption(BinaryReader reader, long end, List<string> keys, int depth, List<StoreLaunchChoice> labels)
         {
-            string title = "", os = ""; bool declared = false;
+            string title = "", os = "", launchType = "", osArch = "", filename = ""; bool declared = false;
             for (;;) {
                 byte type = Tag(reader, end);
                 if (type == 8) break;
@@ -139,22 +149,24 @@ namespace NexusSetup
                         byte sub = Tag(reader, end); if (sub == 8) break;
                         string name = Key(reader, end, keys);
                         if (sub == 1 && Same(name, "oslist")) os = ReadString(reader, end, true);
+                        else if (sub == 1 && Same(name, "osarch")) osArch = ReadString(reader, end, true);
                         else if (sub == 0) Walk(reader, end, keys, depth + 2, "", labels);
                         else Skip(reader, end, sub);
                     }
                 } else if (type == 1 && Same(key, "description"))
                     title = ReadString(reader, end, true);
+                else if (type == 1 && Same(key, "type")) launchType = ReadString(reader, end, true);
                 else if (type == 1 && Same(key, "oslist"))
                     os = ReadString(reader, end, true);
                 else if (type == 1 && Same(key, "executable")) {
-                    // Presence only. Its value is deliberately not captured or returned.
-                    Skip(reader, end, type); declared = true;
+                    // Discard all parent path components. Retain a plain display leaf only.
+                    filename = DisplayLeaf(ReadString(reader, end, true)); declared = true;
                 } else if (type == 0) Walk(reader, end, keys, depth + 1, "", labels);
                 else Skip(reader, end, type);
             }
-            if (!declared || (os.Length != 0 && !os.Split(',').Any(x => Same(x.Trim(), "windows")))) return;
+            if ((!declared && String.IsNullOrWhiteSpace(title)) || (os.Length != 0 && !os.Split(',').Any(x => Same(x.Trim(), "windows")))) return;
             title = new string(title.Where(c => !Char.IsControl(c)).Take(128).ToArray()).Trim();
-            labels.Add(title.Length == 0 ? "Steam launch option (unnamed)" : title);
+            labels.Add(new StoreLaunchChoice { Label = title.Length == 0 ? "Steam launch option (unnamed)" : title, Executable = filename, Type = Clean(launchType), OperatingSystems = Clean(os), Architecture = Clean(osArch), HasExecutableDeclaration = declared });
         }
     }
 }

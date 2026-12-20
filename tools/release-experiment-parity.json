@@ -1061,7 +1061,7 @@
       "state": "ready",
       "intent": ["NRIndependentXeFGStreamline"],
       "commands": [],
-      "producer": "Nexus requests an owned Streamline host for the physical output. The staged XeFG receiver retains each confirmed interpolation and the matching base, depth and motion until the presentation queue is done.",
+      "producer": "Nexus requests an owned Streamline host for the physical output. The staged XeFG receiver retains each confirmed interpolation and the matching base, depth and motion until the presentation queue is done. At 2x the presentation queue orders the Intel snapshot and the retained base on their respective producer fences.",
       "consumer": "The provider supplies XeFG output only to the bound NGX feature, module slot and device. Streamline receives one proxy Present for the base and schedules the recorded phases.",
       "success": "A complete provider mask and matching successful host report identify a generated group. The output budget uses that count without inventing individual display timestamps. Software CI exercises the provider, retirement, group accounting and refusal paths. Live Streamline, Reflex and displayed cadence require separate native verification.",
       "refusal": "An unavailable handoff or existing foreign host cannot become a Nexus Streamline session. Missing, disabled and rejected phases do not confirm a generated group.",

@@ -485,24 +485,28 @@ class StagedOutput {
                         PhysicalOutput* output, const void* writer, HANDLE deadline = nullptr,
                         const BaseFrame* retained_base = nullptr, bool gpu_ordered = false) noexcept {
     BaseFrame source;
-    if (retained_base != nullptr) {
-      if (retained_base->image == nullptr || (retained_base->ready_value != 0 && retained_base->ready_fence == nullptr)) {
-        return E_INVALIDARG;
-      }
-      // I still belongs to this snapshot. BeginCopy waits separately for
-      // the ingress B that will populate the physical backbuffer.
-      if (const auto hr = WaitForSnapshot(index, deadline); hr != S_OK) return hr;
-    } else {
+    uint64_t interpolation_ready = 0;
+    {
       std::shared_lock lock(mutex_);
       if (index >= snapshot_count_ || !snapshots_[index].pending) return DXGI_ERROR_INVALID_CALL;
       const auto& snapshot = snapshots_[index];
-      source.image = snapshot.image;
-      source.ready_fence = handoff_fence_;
-      source.ready_value = snapshot.write_retire;
-      retained_base = &source;
+      if (retained_base != nullptr) {
+        if (retained_base->image == nullptr || (retained_base->ready_value != 0 && retained_base->ready_fence == nullptr)) {
+          return E_INVALIDARG;
+        }
+        interpolation_ready = snapshot.write_retire;
+      } else {
+        source.image = snapshot.image;
+        source.ready_fence = handoff_fence_;
+        source.ready_value = snapshot.write_retire;
+        retained_base = &source;
+      }
+    }
+    if (!gpu_ordered && interpolation_ready != 0) {
+      if (const auto hr = WaitForFence(handoff_fence_.Get(), interpolation_ready, snapshot_stopped_, deadline); hr != S_OK) return hr;
     }
     return BeginCopy(physical, index, transfer, output, writer, retained_base, index, snapshot_stopped_,
-                     gpu_ordered ? CopyMode::FENCE_ORDERED : CopyMode::QUEUED, deadline);
+                     gpu_ordered ? CopyMode::FENCE_ORDERED : CopyMode::QUEUED, deadline, interpolation_ready);
   }
 
   // The sole worker seals a complete presentation batch after Present. Its
@@ -620,7 +624,8 @@ class StagedOutput {
 
   HRESULT BeginCopy(IDXGISwapChain4* physical, UINT slot, Transfer* transfer,
                     PhysicalOutput* output, const void* writer, const BaseFrame* base, UINT snapshot_index,
-                     HANDLE cancelled, CopyMode mode = CopyMode::QUEUED, HANDLE deadline = nullptr) noexcept {
+                     HANDLE cancelled, CopyMode mode = CopyMode::QUEUED, HANDLE deadline = nullptr,
+                    uint64_t interpolation_ready = 0) noexcept {
     if (transfer == nullptr) return E_POINTER;
     if (output != nullptr && !output->CanPresent(writer)) return S_FALSE;
     const bool snapshot = snapshot_index != UINT_MAX;
@@ -725,10 +730,26 @@ class StagedOutput {
 #endif
     if (const auto hr = commands_->Close(); FAILED(hr)) return fail(hr);
 
-    if (mode == CopyMode::FENCE_ORDERED && ready_value != 0) {
-      // For Streamline this is the client Present queue. Its fence orders
-      // the copy of B and SDK access to all earlier Intel snapshots.
-      if (const auto hr = display_->Wait(ready_fence, ready_value); FAILED(hr)) return fail(hr);
+    if (mode == CopyMode::FENCE_ORDERED) {
+      // The last Intel snapshot orders all earlier I frames. At 2x the
+      // retained B comes from ingress and has its own producer fence.
+      if (interpolation_ready != 0) {
+        if (const auto hr = display_->Wait(handoff_fence_.Get(), interpolation_ready); FAILED(hr)) return fail(hr);
+      }
+      if (ready_value != 0) {
+        if (const auto hr = display_->Wait(ready_fence, ready_value); FAILED(hr)) {
+          // The first Wait still owns the handoff fence even without a copy.
+          if (interpolation_ready != 0) {
+            signal_error_ = display_->Signal(fence_.Get(), ++submitted_);
+          }
+          return fail(hr);
+        }
+        // Until SealPresentation retains the full input batch, the copy
+        // must also cover cancellation or a failed retirement signal.
+        if (interpolation_ready != 0) {
+          copy->input_fence = ready_fence;
+        }
+      }
     }
     if (relay && producer_ != nullptr) {
       // The SDK completed submission of its writes before this callback. Keep

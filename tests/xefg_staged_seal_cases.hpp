@@ -30,6 +30,7 @@ bool RunStreamlinePairs(const Check& check, const DXGI_SWAP_CHAIN_DESC1& descrip
   const bool direct = scenario == PairCase::RETAINED_BASE;
   const bool windowed = scenario == PairCase::WINDOWED_CALLBACK;
   struct PairSession final : sl_fg::Session {
+    explicit PairSession(bool ordered) : Session(ordered) {}
     Fixture* state = nullptr;
     UINT held_source = 1;
     UINT windowed_source = 0;
@@ -82,7 +83,7 @@ bool RunStreamlinePairs(const Check& check, const DXGI_SWAP_CHAIN_DESC1& descrip
   if (!check(SUCCEEDED(state.InitializeFixture(description))
                  && SUCCEEDED(state.graphics_device->CreateCommandQueue(&queue, IID_PPV_ARGS(&state.generation_queue))),
              "Streamline pairs use an independent WARP producer")) return false;
-  const auto session = std::make_shared<PairSession>();
+  const auto session = std::make_shared<PairSession>(direct);
   if (direct) session->held_source = 2;
   if (windowed) {
     session->windowed_source = 3;
@@ -503,6 +504,90 @@ void Run(const Check& check) {
   namespace adapter = backend::standalone_xefg_present;
   namespace sdk = backend::standalone_xefg;
   namespace staged = backend::standalone_xefg_output;
+  // Hold both images until the CPU queues the pair, then release them in opposite orders.
+  enum class PairFence { BASE_FIRST, INTERPOLATION_FIRST, REJECT_BASE };
+  for (const auto order : {PairFence::BASE_FIRST, PairFence::INTERPOLATION_FIRST, PairFence::REJECT_BASE}) {
+    const bool base_first = order == PairFence::BASE_FIRST;
+    // Forward only the two expected waits. A wrong value would strand the WARP queue on teardown.
+    Com display{&fixture};
+    display.entries = fixture.queue.entries;
+    display.Set(15, +[](Com* self, ID3D12Fence* fence, UINT64 value) -> HRESULT {
+      auto& owner = Fixture::Get(self);
+      if (std::erase(owner.waits, std::pair{fence, value}) != 1) return E_INVALIDARG;
+      return owner.display_queue->Wait(fence, value);
+    });
+    display.Set(10, +[](Com* self, UINT n, ID3D12CommandList* const* lists) {
+      auto& owner = Fixture::Get(self);
+      if (owner.waits.empty()) {
+        ++owner.executed;
+      }
+      owner.display_queue->ExecuteCommandLists(n, lists);
+    });
+
+    constexpr uint64_t UNBLOCK_VALUE = 2;
+    sdk::ComPtr<ID3D12Fence> producer;
+    staged::BaseFrame base{.ready_value = UNBLOCK_VALUE};
+    Output output;
+    if (!require(output.Initialize(fixture.application_queue.Get(), display.As<ID3D12CommandQueue>(), chain,
+                                   description.BufferCount, count) == S_OK
+                     && SUCCEEDED(output.GetBuffer(1, IID_PPV_ARGS(&base.image)))
+                     && SUCCEEDED(fixture.graphics_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&producer)))
+                     && SUCCEEDED(fixture.graphics_device->CreateFence(0, D3D12_FENCE_FLAG_NONE,
+                                                                       IID_PPV_ARGS(&base.ready_fence))),
+                 "prepare independent I and retained B fences")) return;
+    const auto release = [](ID3D12Fence* fence) { fence->Signal(UNBLOCK_VALUE); };
+    std::unique_ptr<ID3D12Fence, decltype(release)> interpolation(producer.Get(), release);
+    std::unique_ptr<ID3D12Fence, decltype(release)> ingress(base.ready_fence.Get(), release);
+    UINT image = 0;
+    if (!require(SUCCEEDED(fixture.application_queue->Wait(producer.Get(), UNBLOCK_VALUE))
+                     && output.AdmitSnapshot(false, &slot, &ready, &image) == S_OK && slot != 1,
+                 "the pending interpolation uses a different image from the retained base")) return;
+
+    fixture.signals.clear();
+    fixture.waits = {{output.HandoffFence(), ready}};
+    if (order != PairFence::REJECT_BASE) {
+      fixture.waits.emplace_back(base.ready_fence.Get(), base.ready_value);
+    }
+    const auto executed = fixture.executed;
+    Output::Transfer transfer;
+    auto inputs = std::make_shared<int>(1);
+    retained = inputs;
+    auto submitted = std::async(std::launch::async, [&] {
+      const auto result = output.BeginSnapshot(chain, image, &transfer, nullptr, nullptr, nullptr, &base, true);
+      if (result != S_OK) return result;
+      return output.SealPresentation(&transfer, nullptr, 0, std::move(inputs));
+    });
+    const bool early = submitted.wait_for(std::chrono::seconds(1)) == std::future_status::ready;
+    if (!early) {
+      // A CPU wait must be released before joining the worker, including on regression.
+      interpolation.reset();
+      ingress.reset();
+    }
+    const auto result = submitted.get();
+    if (order == PairFence::REJECT_BASE) {
+      if (!require(early && result == E_INVALIDARG && fixture.executed == executed && fixture.waits.empty()
+                       && fixture.signals == std::vector<uint64_t>{1} && output.WaitForPresentation(0) == E_INVALIDARG,
+                   "a refused B fence retires the queued I wait without executing a copy")) return;
+      continue;
+    }
+    if (!require(result == S_OK && early && fixture.executed == executed + 1
+                     && transfer.source == base.image.Get(),
+                 "both dependencies precede the retained B copy without stopping the CPU")) return;
+    output.ReleaseSnapshot(image, transfer.fence_value);
+    auto& first = (base_first ? ingress : interpolation);
+    first.reset();
+    auto* released = (base_first ? base.ready_fence.Get() : output.HandoffFence());
+    const auto expected = (base_first ? base.ready_value : ready);
+    if (!require(Await([&] { return released->GetCompletedValue() == expected; })
+                     && output.WaitForPresentation(0) == DXGI_ERROR_WAIT_TIMEOUT
+                     && output.Fence()->GetCompletedValue() == 0 && !output.SnapshotWritable(count) && !retained.expired(),
+                 "one ready image cannot retire the copy, interpolation slot or input lease")) return;
+    interpolation.reset();
+    ingress.reset();
+    if (!require(output.WaitForPresentation(4000) == S_OK && output.DisplayIdle() && output.SnapshotWritable(count)
+                     && retained.expired(), "the pair and its inputs retire once both images are ready")) return;
+  }
+
   constexpr UINT waitable = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
   struct Latency : Fixture {
     UINT physical_calls = 0;

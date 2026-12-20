@@ -59,7 +59,10 @@ function Find-NexusVulkanHost([string]$GameExe, [string]$PackageVulkan) {
             continue
         }
         $layer = $json.PSObject.Properties['layer']
-        if (!$layer -or !$layer.Value.PSObject.Properties['name'] -or $layer.Value.name -cne 'VK_LAYER_reshade') { continue }
+        if (!$layer -or !$layer.Value.PSObject.Properties['name'] -or $layer.Value.name -cne 'VK_LAYER_reshade') {
+            if ([IO.Path]::GetFileName($file) -ieq 'ReShade64.json') { throw "Unexpected ReShade layer manifest: $file. $repair" }
+            continue
+        }
         $layer = $layer.Value
         if (!$reg.Enabled) { throw "ReShade layer registration is disabled: $file. $repair" }
         if ($layer.PSObject.Properties['disable_environment']) {

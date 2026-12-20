@@ -108,7 +108,10 @@ if ($Action -eq 'Install') {
             throw "Shared installed file belongs to another game: $($item.path). Remove its installation first."
         }
         $fileAction = if ($legacy.ContainsKey($item.path)) {'BackupUpgrade'} elseif ($existing -eq $item.hash) {'Reuse'} elseif ($existing) {'UpdateOwned'} else {'Create'}
-        $details += [pscustomobject]@{path=$item.path;action=$fileAction;reason=$fileAction;before=$existing;after=$item.hash;originalBackup=$null}
+        $reason = if ($fileAction -eq 'BackupUpgrade') { "Recognized NR Nexus release $oldVersion; back up exact original bytes for restoration" } else { $fileAction }
+        $originalHash = if ($legacy.ContainsKey($item.path)) { $existing } elseif ($record.Count -and $record[0].PSObject.Properties['originalHash']) { $record[0].originalHash } else { $null }
+        $originalBackup = if ($record.Count -and $record[0].PSObject.Properties['originalBackup']) { $record[0].originalBackup } else { $null }
+        $details += [pscustomobject]@{path=$item.path;action=$fileAction;reason=$reason;before=$existing;after=$item.hash;originalHash=$originalHash;originalBackup=$originalBackup}
         if ($existing -ne $item.hash) { $changes += $item; Write-Host "  Install: $($item.path)" }
     }
 } else {
@@ -131,8 +134,9 @@ if ($Action -eq 'Install') {
         $original = if ($record[0].PSObject.Properties['originalHash']) { $record[0].originalHash } else { $null }
         $backup = if ($record[0].PSObject.Properties['originalBackup']) { $record[0].originalBackup } else { $null }
         $fileAction = if ($record[0].owned -and $actualHash -eq $record[0].hash) { if ($original) {'Restore'} else {'Remove'} } else {'Preserve'}
+        if ($fileAction -eq 'Restore' -and (Get-NexusHash $backup) -ne $original) { throw "Original legacy backup missing or changed: $backup" }
         $after = if ($fileAction -eq 'Restore') { $original } elseif ($fileAction -eq 'Remove') { $null } else { $actualHash }
-        $details += [pscustomobject]@{path=$path;action=$fileAction;reason=if ($fileAction -eq 'Preserve') {'Borrowed or changed'} else {$fileAction};before=$actualHash;after=$after;originalBackup=$backup}
+        $details += [pscustomobject]@{path=$path;action=$fileAction;reason=if ($fileAction -eq 'Preserve') {'Borrowed or changed'} else {$fileAction};before=$actualHash;after=$after;originalHash=$original;originalBackup=$backup}
         if ($record[0].owned -and (Get-NexusHash $path) -eq $record[0].hash) {
             $changes += $record[0]
             if ($record[0].PSObject.Properties['originalHash'] -and $record[0].originalHash) {
@@ -153,17 +157,18 @@ if ($structured) {
         $access += Get-NexusPathAccess ([IO.Path]::GetDirectoryName($item.path))
     }
     $access = @($access | Sort-Object path -Unique)
-    $elevationPaths = @($access | Where-Object { $_.access -ne 'Writable' })
+    $elevationPaths = @($access | Where-Object { $_.access -eq 'NeedsPermission' })
+    $blockedPaths = @($access | Where-Object { $_.access -in 'Unknown','Blocked' })
     $gameDir = [IO.Path]::GetDirectoryName($exe).TrimEnd('\') + '\'
     $shared = $Action -eq 'Install' -and (-not ($plan.addonDir.TrimEnd('\') + '\').StartsWith($gameDir,[StringComparison]::OrdinalIgnoreCase) -or -not $plan.config.StartsWith($gameDir,[StringComparison]::OrdinalIgnoreCase))
     $running = @(Get-CimInstance Win32_Process -Filter ("Name='" + [IO.Path]::GetFileName($exe).Replace("'","''") + "'") | Where-Object { $_.ExecutablePath -ieq $exe }).Count -gt 0
-    $tokenData = [ordered]@{operation=$Action;mode=$Mode;exe=$exe;exeHash=(Get-NexusHash $exe);ledgerHash=$initialLedgerHash;host=$layer.Path;hostHash=(Get-NexusHash $layer.Path);config=$plan.config;configHash=(Get-NexusHash $plan.config);addonDir=$plan.addonDir;items=$details;shared=$shared}
-    $result = [pscustomobject]@{status=if ($running) {'Conflict'} else {'Ready'};reason=if ($running) {'Close the selected game before installing or uninstalling.'} else {''};operation=$Action;mode=$Mode;exe=$exe;host=[pscustomobject]@{path=$layer.Path;action='Reuse';evidence=$layer.Evidence};config=$plan.config;addonDir=$plan.addonDir;requiresElevation=($elevationPaths.Count -gt 0);elevationPaths=$elevationPaths;requiresUpgrade=($legacy.Count -gt 0);requiresSharedConfirmation=$shared;items=$details;token=(Get-NexusPlanToken $tokenData)}
+    $tokenData = [ordered]@{operation=$Action;mode=$Mode;exe=$exe;exeHash=(Get-NexusHash $exe);ledgerHash=$initialLedgerHash;host=$layer.Path;hostHash=(Get-NexusHash $layer.Path);config=$plan.config;configHash=(Get-NexusHash $plan.config);addonDir=$plan.addonDir;items=$details;shared=$shared;access=$access}
+    $result = [pscustomobject]@{status=if ($running -or $blockedPaths.Count) {'Conflict'} else {'Ready'};reason=if ($running) {'Close the selected game before installing or uninstalling.'} elseif ($blockedPaths.Count) {'One or more destinations are read-only or cannot be inspected.'} else {''};operation=$Action;mode=$Mode;exe=$exe;host=[pscustomobject]@{path=$layer.Path;action='Reuse';evidence=$layer.Evidence};config=$plan.config;addonDir=$plan.addonDir;requiresElevation=($elevationPaths.Count -gt 0);elevationPaths=$elevationPaths;blockedPaths=$blockedPaths;requiresUpgrade=($legacy.Count -gt 0);requiresSharedConfirmation=$shared;items=$details;token=(Get-NexusPlanToken $tokenData)}
     if ($request -eq 'Plan' -or $WhatIf) { return $result }
-    if ($result.status -ne 'Ready') { throw $result.reason }
+    if ($result.status -ne 'Ready') { return $result }
     if ($request -eq 'Apply' -and $ExpectedPlan -ne $result.token) { throw 'Plan changed. Refresh the preview before continuing.' }
     if ($shared -and -not $ConfirmSharedPath) { throw 'Confirm the shared add-on destination explicitly.' }
-    if ($elevationPaths.Count) { throw 'Current account cannot establish write access to all game-file destinations. Review the paths and filesystem permissions.' }
+    if ($elevationPaths.Count) { $result.status = "Conflict"; $result.reason = "Current account cannot establish write access to all game-file destinations. Review the paths and filesystem permissions."; return $result }
     $Yes = $true
 } elseif ($WhatIf) { Write-Host 'Preview only; nothing changed.'; return }
 if ($legacy.Count -gt 0 -and -not $UpgradeExisting) {
@@ -199,12 +204,16 @@ try {
     $tx = [guid]::NewGuid().ToString('N')
     $txDir = Join-Path $stateRoot "transaction-$tx"
     [void][IO.Directory]::CreateDirectory($txDir)
-    $journal = [pscustomobject]@{id=$tx; ops=@(); dirs=@()}
+    $journal = [pscustomobject]@{id=$tx; exe=$exe; mode=$Mode; ops=@(); dirs=@()}
     Save-NexusJson $journalPath $journal
     try {
         $mutations = 0
         foreach ($item in $changes) {
             $actual = Get-NexusHash $item.path
+            if ($structured) {
+                $expected = @($details | Where-Object { $_.path -ieq $item.path })
+                if ($expected.Count -ne 1 -or $actual -ne $expected[0].before) { throw "File changed since preview: $($item.path)" }
+            }
             $record = @($state.files | Where-Object { $_.path -ieq $item.path })
             if ($Action -eq 'Uninstall' -and $actual -ne $item.hash) { Write-Warning "Preserved changed file: $($item.path)"; continue }
             if ($legacy.ContainsKey($item.path) -and $actual -ne $legacy[$item.path]) { throw "Legacy file changed since preview: $($item.path)" }
@@ -289,7 +298,19 @@ try {
         }
         if ([IO.Directory]::Exists($txDir) -and -not @(Get-ChildItem -LiteralPath $txDir -Force).Count) { [IO.Directory]::Delete($txDir) }
         Write-Host "$Action completed. Existing $Mode host and registration were not modified."
-        if ($structured) { $result.status = "Completed"; return $result }
+        if ($structured) {
+            foreach ($detail in $result.items) {
+                if ($Action -eq 'Install' -and $detail.action -eq 'BackupUpgrade') {
+                    $record = @($state.files | Where-Object { $_.path -ieq $detail.path })
+                    $detail.originalBackup = $record[0].originalBackup
+                }
+                if ($Action -eq 'Uninstall' -and $detail.originalBackup) {
+                    $detail | Add-Member -NotePropertyName backupRetained -NotePropertyValue ([IO.File]::Exists($detail.originalBackup))
+                }
+            }
+            $result.status = "Completed"
+            return $result
+        }
     } catch {
         if ([IO.File]::Exists($journalPath)) {
             Undo-NexusFiles $journal
@@ -307,6 +328,6 @@ if ($structured) {
         $result | ConvertTo-Json -Depth 16 -Compress
     } catch {
         $status = if ($_.Exception -is [System.Management.Automation.ItemNotFoundException]) { 'Missing' } else { 'Conflict' }
-        [pscustomobject]@{status=$status;reason=$_.Exception.Message;operation=$Action;mode=$Mode;exe=$GameExe} | ConvertTo-Json -Compress
+        [pscustomobject]@{status=$status;reason=$_.Exception.Message;operation=$Action;mode=$Mode;exe=$GameExe;host=$null;config=$null;addonDir=$null;requiresElevation=$false;elevationPaths=@();blockedPaths=@();requiresUpgrade=$false;requiresSharedConfirmation=$false;items=@();token=$null;games=@()} | ConvertTo-Json -Compress -Depth 16
     }
 } else { Invoke-NexusManagement }

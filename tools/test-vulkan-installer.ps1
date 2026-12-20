@@ -6,6 +6,7 @@ param(
     [Parameter(Mandatory,ParameterSetName='FullLegacy')][string]$LegacyPackageZip,
     [Parameter(Mandatory,ParameterSetName='FullLegacy')][string]$CandidatePackageZip,
     [switch]$WorkingEngine,
+    [switch]$StructuredOnly,
     [string]$OutputDirectory,
     [string]$TestGameExe = 'build/Release/embed_file.exe'
 )
@@ -373,9 +374,11 @@ try {
         $outcome = 'Passed'
         return
     }
+    if ($StructuredOnly -and -not $WorkingEngine) { throw "-StructuredOnly requires -WorkingEngine." }
     $script:fixturePackage = New-ReducedPackage 'package-fixture'
     $upgradePackage = New-ReducedPackage 'package-upgrade' $true
 
+    if (-not $StructuredOnly) {
     $scenario = New-Scenario 'cmd-wrapper'
     $game = New-Game $scenario 'game with spaces'
     Set-TestLayers $scenario @((Layer $scenario))
@@ -542,6 +545,7 @@ try {
     Assert-InstallerTest ((Get-Hash $iniPath) -eq $iniHash -and (Get-Hash $payloadPath) -eq $payloadHash) 'Uninstall removed player edits'
     Assert-InstallerTest (-not (Test-Path -LiteralPath (Join-Path $game.dir 'renodx-dlss5.addon64'))) 'Uninstall left untouched owned add-on'
     Assert-InstallerTest ((Read-GameCount $scenario.store) -eq 0) 'Player edits kept a stale game reference'
+    }
     if ($WorkingEngine) {
         $scenario = New-Scenario 'structured-plan'
         $game = New-Game $scenario 'structured'
@@ -551,10 +555,10 @@ try {
             $old = $env:NR_NEXUS_TEST_LAYER_FILE
             $env:NR_NEXUS_TEST_LAYER_FILE = Join-Path $scenario.store 'layers.json'
             try {
-                $args = @('-NoLogo','-NoProfile','-ExecutionPolicy','Bypass','-NonInteractive','-File',(Join-Path $script:fixturePackage 'Vulkan/Manage.ps1'),'-Action',$Action,'-Mode',$Mode,'-GameExe',$game.exe,'-TestStoreRoot',$scenario.store)
+                $args = @('-NoLogo','-NoProfile','-NonInteractive','-File',(Join-Path $script:fixturePackage 'Vulkan/Manage.ps1'),'-Action',$Action,'-Mode',$Mode,'-GameExe',$game.exe,'-TestStoreRoot',$scenario.store)
                 if ($Operation) { $args += @('-Operation',$Operation) }
                 if ($Token) { $args += @('-ExpectedPlan',$Token) }
-                $response = & $winps @args @Extra 2>&1
+                $response = & (Get-Process -Id $PID).Path @args @Extra 2>&1
                 $log = Join-Path $root ('cli-{0:00}-structured.log' -f $script:cliNumber)
                 $response | Set-Content -LiteralPath $log -Encoding utf8
                 $parsed = ($response | Out-String) | ConvertFrom-Json
@@ -566,6 +570,14 @@ try {
         $baseline = Snapshot-Tree $game.dir
         $missing = Invoke-Structured Plan Vulkan Install '' Missing
         Assert-InstallerTest ($missing.reason -match 'No installed x64' -and (Snapshot-Tree $game.dir) -ceq $baseline) 'Missing layer incorrectly wrote files'
+        $badManifest = Join-Path $scenario.hostDir 'ReShade64.json'
+        $oldManifest = [IO.File]::ReadAllBytes($badManifest)
+        try {
+            Write-Text $badManifest '{"layer":{"name":"not-reshade"}}'
+            Set-TestLayers $scenario @((Layer $scenario))
+            $badLayer = Invoke-Structured Plan Vulkan Install '' Conflict
+            Assert-InstallerTest ($badLayer.reason -match 'Unexpected ReShade layer manifest') 'Malformed ReShade manifest treated as a fresh missing layer'
+        } finally { [IO.File]::WriteAllBytes($badManifest,$oldManifest); Set-TestLayers $scenario @() }
         $conflict = Invoke-Structured Plan DX Install '' Conflict
         Assert-InstallerTest ($conflict.reason -match 'unverified') 'Unknown DX host was accepted'
         [IO.File]::Delete((Join-Path $game.dir 'dxgi.dll'))
@@ -589,15 +601,74 @@ try {
         Assert-InstallerTest (@($plan.items | Where-Object action -ne 'Preserve').Count -eq 0) 'DX uninstall planned removal of shared mode files'
         $null = Invoke-Structured Apply DX Uninstall $plan.token Completed
         Assert-Installed $game
+        # Mimic a released schema=1 ledger with no mode property. The legacy CMD
+        # must still remove its Vulkan entry and preserve the borrowed host.
+        $oldLedger = Get-Ledger $scenario.store
+        foreach ($row in $oldLedger.games) { $row.PSObject.Properties.Remove('mode') }
+        Write-Text (Join-Path $scenario.store 'state/ledger.json') ($oldLedger | ConvertTo-Json -Depth 16)
+        $list = Invoke-Structured List DX '' '' Ready
+        Assert-InstallerTest ($list.games[0].mode -eq 'Vulkan') 'Schema=1 old entry did not map to Vulkan'
+        $protected = Join-Path $game.dir 'NR-Nexus/fixture-payload.dat'
+        $file = Get-Item -LiteralPath $protected
+        $file.IsReadOnly = $true
+        try {
+            $blockedPlan = Invoke-Structured Plan Vulkan Uninstall '' Conflict
+            Assert-InstallerTest (-not $blockedPlan.requiresElevation -and @($blockedPlan.blockedPaths | Where-Object path -eq $protected).Count -eq 1) 'Read-only file misclassified as elevation request'
+        } finally { $file.IsReadOnly = $false }
         Invoke-Installer $scenario $game Uninstall $true 'structured-vulkan-legacy-uninstall'
         Assert-InstallerTest ((Snapshot-Tree $game.dir) -ceq $baseline -and (Get-Hash (Join-Path $game.dir 'dxgi.dll')) -eq $hostHash) 'Shared mode uninstall removed borrowed host or player files'
+        # Real ReShade paths: game config redirects the base to a different
+        # existing directory, whose relative AddonPath is resolved from there.
+        $external = New-Directory (Join-Path $scenario.root 'external-base')
+        Write-Text (Join-Path $game.dir 'ReShade.ini') "[INSTALL]`r`nBasePath=$external"
+        Write-Text (Join-Path $external 'ReShade.ini') "[ADDON]`r`nAddonPath=Shared"
+        $originalAcl = Get-Acl -LiteralPath $external
+        $deniedAcl = Get-Acl -LiteralPath $external
+        $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+        $denyWrite = [Security.AccessControl.FileSystemAccessRule]::new($sid,[Security.AccessControl.FileSystemRights]::WriteData,[Security.AccessControl.AccessControlType]::Deny)
+        $deniedAcl.AddAccessRule($denyWrite)
+        try {
+            Set-Acl -LiteralPath $external -AclObject $deniedAcl
+            $beforeAcl = (Get-Acl -LiteralPath $external).Sddl
+            $permissionPlan = Invoke-Structured Plan DX Install '' Ready
+            Assert-InstallerTest ($permissionPlan.requiresElevation -and @($permissionPlan.elevationPaths).Count -gt 0) 'Protected add-on path not classified as requiring permission'
+            $permissionRefusal = Invoke-Structured Apply DX Install $permissionPlan.token Conflict @('-ConfirmSharedPath')
+            Assert-InstallerTest ($permissionRefusal.requiresElevation -and (Get-Acl -LiteralPath $external).Sddl -eq $beforeAcl -and -not (Test-Path (Join-Path $external 'Shared'))) 'Permission refusal altered ACL or installed payload'
+        } finally { Set-Acl -LiteralPath $external -AclObject $originalAcl }
+        $initialGame = Snapshot-Tree $game.dir
+        $initialExternal = Snapshot-Tree $external
+        $plan = Invoke-Structured Plan DX Install '' Ready
+        Assert-InstallerTest ($plan.requiresSharedConfirmation -and $plan.addonDir -eq (Join-Path $external 'Shared')) 'External AddonPath plan mismatch'
+        $refusal = Invoke-Structured Apply DX Install $plan.token Conflict
+        Assert-InstallerTest ($refusal.reason -match 'Confirm the shared' -and (Snapshot-Tree $game.dir) -ceq $initialGame -and (Snapshot-Tree $external) -ceq $initialExternal) 'Shared confirmation refusal changed files'
+        $null = Invoke-Structured Apply DX Install $plan.token Completed @('-ConfirmSharedPath')
+        $plan = Invoke-Structured Plan DX Uninstall '' Ready
+        $null = Invoke-Structured Apply DX Uninstall $plan.token Completed
+        Assert-InstallerTest ((Snapshot-Tree $game.dir) -ceq $initialGame -and (Snapshot-Tree $external) -ceq $initialExternal) 'External path uninstall failed exact restoration'
+        $legacyPath = Join-Path (Join-Path $external 'Shared') 'renodx-dlss5.addon64'
+        [void](New-Directory ([IO.Path]::GetDirectoryName($legacyPath)))
+        Copy-Item -LiteralPath $legacyAddon -Destination $legacyPath
+        $legacyHash = Get-Hash $legacyPath
+        $oldTree = Snapshot-Tree $external
+        $plan = Invoke-Structured Plan DX Install '' Ready
+        Assert-InstallerTest ($plan.requiresUpgrade -and @($plan.items | Where-Object { $_.action -eq 'BackupUpgrade' -and $_.originalHash -eq $legacyHash }).Count -eq 1) 'Structured preview omitted exact known original'
+        $null = Invoke-Structured Apply DX Install $plan.token Conflict @('-ConfirmSharedPath')
+        $null = Invoke-Structured Apply DX Install $plan.token Conflict @('-ConfirmSharedPath','-UpgradeExisting','-TestFailAfter','1')
+        Assert-InstallerTest ((Snapshot-Tree $external) -ceq $oldTree) 'Refused/injected structured transaction changed legacy payload'
+        $plan = Invoke-Structured Plan DX Install '' Ready
+        $applied = Invoke-Structured Apply DX Install $plan.token Completed @('-ConfirmSharedPath','-UpgradeExisting')
+        $backup = @($applied.items | Where-Object action -eq 'BackupUpgrade')[0].originalBackup
+        Assert-InstallerTest ((Get-Hash $backup) -eq $legacyHash) 'Completed structured upgrade omitted verified original backup'
+        $plan = Invoke-Structured Plan DX Uninstall '' Ready
+        $restored = Invoke-Structured Apply DX Uninstall $plan.token Completed
+        Assert-InstallerTest ((Snapshot-Tree $external) -ceq $oldTree -and -not (Test-Path -LiteralPath $backup)) 'Structured uninstall failed exact legacy restore or cleanup'
         $banned = Join-Path $game.dir 'cs2.exe'
         Copy-Item -LiteralPath $exeSource -Destination $banned
         $game.exe = $banned
         $blocked = Invoke-Structured Plan DX Install '' Conflict
         Assert-InstallerTest ($blocked.reason -match 'Banned=1') 'Upstream banned executable was accepted'
     }
-    Write-Host "PASS Vulkan installer: $script:passed assertions, $($results.Count) WinPS CLI invocations"
+    Write-Host "PASS Vulkan installer: $script:passed assertions, $($results.Count) CLI invocations"
     $outcome = 'Passed'
 } finally {
     if (Test-Path -LiteralPath $root) {

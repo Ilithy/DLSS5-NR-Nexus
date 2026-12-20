@@ -143,6 +143,38 @@ namespace NexusSetup
                 if(!known.Contains(g))known.Add(g);search.Clear();Filter();games.SelectedItem=g;SelectGame();
             }
         }
+        private string FileAction(string action) {
+            switch(action) {
+                case "Create": return T("Install","安装");
+                case "Reuse": return T("Keep existing file","沿用已有文件");
+                case "UpdateOwned": return T("Update Nexus file","更新 Nexus 文件");
+                case "BackupUpgrade": return T("Back up and upgrade","备份并升级");
+                case "Preserve": return T("Leave unchanged","原样保留");
+                case "Restore": return T("Restore original","恢复原件");
+                case "Remove": return T("Remove Nexus file","移除 Nexus 文件");
+                default: return action;
+            }
+        }
+        private string Describe(IDictionary<string,object> r, GameMode mode, bool completed) {
+            var lines=new List<string>{mode.Exe};
+            var host=r.Obj("host");
+            if(host!=null) {
+                lines.Add(T("ReShade host: ","ReShade 宿主：")+host.Str("path"));
+                lines.Add(host.Str("evidence"));
+                foreach(var file in host.Rows("protectedProxies"))
+                    lines.Add(T("Other plugin kept: ","原样保留其他插件：")+file.Str("product")+" "+file.Str("path"));
+            }
+            foreach(var field in new[]{"config","addonDir","reason"})
+                if(r.Str(field)!="")lines.Add(r.Str(field));
+            foreach(var path in r.Rows("blockedPaths").Concat(r.Rows("elevationPaths")))lines.Add(path.Str("path"));
+            foreach(var item in r.Rows("items")) {
+                lines.Add(FileAction(item.Str("action"))+" · "+item.Str("path"));
+                if(completed && item.Str("originalBackup")!="" &&
+                   (item.Str("action")=="BackupUpgrade" || item.Flag("backupRetained")))
+                    lines.Add(T("  Original retained at: ","  原件备份：")+item.Str("originalBackup"));
+            }
+            return String.Join(Environment.NewLine,lines.Where(line=>!String.IsNullOrWhiteSpace(line)));
+        }
         private async Task Preview(bool uninstall) {
             if(busy)return; int n=++edition; current=null;var m=Mode;opRemove=uninstall;
             install.Enabled=false;remove.Enabled=Owned(m)&&!uninstall; details.Clear();
@@ -153,14 +185,17 @@ namespace NexusSetup
             try {
                 var r=await Task.Run(()=>engine.Invoke("Plan",uninstall?"Uninstall":"Install",m));
                 if(IsDisposed||edition!=n)return; current=r; string status=r.Str("status");
-                if(status=="Missing"&&!uninstall){install.Text=T("Set up ReShade…","安装 ReShade…");install.Enabled=true; summary.Text=r.Str("reason"); return;}
-                if(status!="Ready"){summary.Text=r.Str("reason");return;}
-                var host=r.Obj("host");var rows=r.Rows("items").ToList();
+                details.Text=Describe(r,m,false);
+                if(status=="Missing"&&!uninstall){install.Text=T("Set up ReShade…","安装 ReShade…");install.Enabled=true; summary.Text=T("A compatible host is missing. Install full add-on ReShade first.","未找到兼容宿主。请先安装完整 Add-on 版 ReShade。"); return;}
+                if(status!="Ready"){
+                    summary.Text=(status=="Conflict"?T("Existing files kept. ","已原样保留现有文件。"):"")+r.Str("reason");return;
+                }
+                var host=r.Obj("host");
                 summary.Text=(uninstall?T("Uninstall Nexus; keep the ReShade host.","卸载 Nexus；保留 ReShade 宿主。"):
                     T("Reuse verified ReShade; install Nexus in ","沿用已核验的 ReShade，Nexus 安装位置：")+r.Str("addonDir"))+
                     Environment.NewLine+(r.Flag("requiresUpgrade")?T("Recognized older files will be backed up and restored on uninstall.","将备份已确认的旧版文件，卸载时恢复。"):"");
-                details.Text=String.Join(Environment.NewLine,new[]{m.Exe,host.Str("path"),host.Str("evidence"),r.Str("config"),r.Str("addonDir")}
-                    .Concat(rows.Select(x=>x.Str("action")+" · "+x.Str("path"))));
+                if(host.Rows("protectedProxies").Any())
+                    summary.Text+=Environment.NewLine+T("The other graphics plugin will keep its current name and location.","其他图形插件会保留原文件名和位置。");
                 install.Text=uninstall?T("Confirm uninstall…","确认卸载…"):r.Flag("requiresUpgrade")?T("Back up and upgrade…","备份并升级…"):T("Install Nexus","安装 Nexus");
                 install.Enabled=true;
             } catch(Exception ex){if(edition==n&&!IsDisposed)summary.Text=ex.Message;}
@@ -182,10 +217,12 @@ namespace NexusSetup
             string caption=uninstall?T("Uninstall Nexus","卸载 Nexus"):r.Flag("requiresUpgrade")?T("Back up and upgrade Nexus","备份并升级 Nexus"):T("Install Nexus","安装 Nexus");
             string notice=Game.Name+Environment.NewLine+m.Exe+Environment.NewLine+r.Str("addonDir")+Environment.NewLine+
                 (r.Flag("requiresSharedConfirmation")?T("This add-on directory is outside the selected game. It may be shared with other games. Continue?","插件目录位于所选游戏之外，其他游戏可能也使用它。继续？"):"");
+            if(r.Flag("requiresUpgrade"))notice+=Environment.NewLine+T("Original files to back up: ","将备份的原文件：")+String.Join(", ",r.Rows("items").Where(x=>x.Str("action")=="BackupUpgrade").Select(x=>Path.GetFileName(x.Str("path"))));
             if(MessageBox.Show(this,notice,caption,MessageBoxButtons.OKCancel,MessageBoxIcon.Information,MessageBoxDefaultButton.Button2)!=DialogResult.OK)return;
             LockUi(true);
             try {
                 var result=await Task.Run(()=>engine.Invoke("Apply",uninstall?"Uninstall":"Install",m,r.Str("token"),r.Flag("requiresUpgrade"),r.Flag("requiresSharedConfirmation")));
+                details.Text=Describe(result,m,result.Str("status")=="Completed");
                 if(result.Str("status")!="Completed"){summary.Text=result.Str("reason");return;}
                 var records=await Task.Run(()=>engine.Invoke("List",null,null));ledger=records.Rows("games").ToList();
                 summary.Text=uninstall?T("Nexus uninstalled. Player changes and the ReShade host were kept.","Nexus 已卸载；玩家改动和 ReShade 宿主已保留。"):

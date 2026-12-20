@@ -20,8 +20,8 @@
   要求 Steam 已运行。runner 从同一已核对的 Steam 安装直接创建游戏进程，固定传入 `-dx11` 或 `-dx12`，按子进程身份保护启动、窗口和退出。
   `-Preflight` 可先检查安装和候选；`-Scene continue -ReferenceDirectory <本地 D 盘参考图目录>`
   用同一 3840×2160 场景的 `content-screen.png`、`main-menu.png`、`checkpoint.png` 确认警告页、继续和进档。
-  检查点按门框、走廊壁灯和地砖匹配，避开光照变化明显的左柱和右下角图标。连续两帧相关度均须达到 0.90，且画面亮度、前台归属检查通过。
-  光标移到“继续”后，须在原启动时限内持续两秒确认主菜单才能点击，画面变化会重新确认。
+  普通进档也支持 1920×1080 客户区，使用同一套参考图，按客户区换算点击位置。检查点按门框、走廊壁灯和地砖匹配，避开左柱、近处反光和右下角图标。连续两帧相关度均须达到 0.90，且画面亮度、前台归属检查通过。
+  光标移到“继续”后，须在原启动时限内持续两秒确认主菜单才能点击，画面变化会重新确认。异尺寸显示可能只选中菜单项。点击后三秒仍连续确认主菜单且首行红色选中条始终可见时，才补一次 Enter。
   参考图与当前游戏语言和 HDR／SDR 模式对应。runner 仅在核对本次进程、可见对话框与已知存档保护警告的完整匹配条件后确认，
   跨进程子控件文字读取有超时上限。无法识别时保留现场并停止输入，配置和存档保护持续至退出恢复。
   可在 `-Scene continue` 追加 `-BridgeCurseFsr2`，同目录另需 `settings-menu.png`、`graphics-menu.png`、`fsr-on.png` 和 `resume-menu.png`。
@@ -29,7 +29,7 @@
   脚本只在识别到关闭且焦点在首行时下移六行，复核焦点与开关后才按一次 D。已开启时跳过调整，保留当前质量档，不改写 Engine.ini。
   进档后 `scene.json` 的 `fsr2` 记录菜单初态、终态和是否按键调整。`api` 取自本局 ReShade.log 已呈现帧的 NR-VERDICT，缺失或与请求不符时停止采集。
   超分实际调用、替换与交付需另查采集回执。进档和菜单截图仅作对应场景与选项的证据。
-  `python -B tools/game-test/test_bridge_curse_scene.py` 离线检查匹配和拒绝分支。DX12 实机已验证普通进档和未知弹窗停止，新增 DX11 入口、可选菜单流程及已知警告的自动确认待实机复核。
+  `python -B tools/game-test/test_bridge_curse_scene.py` 离线检查匹配和拒绝分支。DX11、DX12 均已验证 1080p → 4K 进档与恢复，DX12 也验证了原生 1080p 和未知弹窗停止。可选菜单流程及已知警告的自动确认待实机复核。
   进档后可传 `-CaptureScript` 和 `-CaptureSeconds` 启动采集。
 - **最终幻想 XV Steam**：`./tools/game-test/run-steam-game.ps1 -Game ffxv -Scene hammerhead-05 -Preflight`。
   复用已实机用过的游戏直启和手柄进 05 存档流程。需要通过本地存档、配置、参考图和手柄工具预检。`window` 仅检查窗口入口；迁入版尚待正式实机验证。

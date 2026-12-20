@@ -46,6 +46,8 @@ class BridgeCurseSceneTests(unittest.TestCase):
         pillar = (0, 0, 1152, checkpoint.height)
         relit = checkpoint.copy()
         relit.paste(checkpoint.crop(pillar).point(lambda value: 255 - value), pillar)
+        tiles = (0, 1920, checkpoint.width, checkpoint.height)
+        relit.paste(checkpoint.crop(tiles).point(lambda value: 255 - value), tiles)
         self.assertEqual(scene.classify(relit, self.references)[0], "checkpoint")
 
         # The same wall alone cannot identify a different view of the corridor.
@@ -96,7 +98,8 @@ class BridgeCurseSceneTests(unittest.TestCase):
                 frame = self.menu_frame(on=on, focused=focused)
                 self.assertEqual(scene._menu_stage(frame, references, step)[0], expected)
 
-    def run_route(self, captures, *, seconds=10, expect_timeout=False, continued=True, fsr2=False):
+    def run_route(self, captures, *, seconds=10, expect_timeout=False, continued=True, fsr2=False,
+                  point=scene.CONTINUE_POINT):
         out = self.root / self._testMethodName
         out.mkdir()
         frames = iter(captures)
@@ -133,9 +136,9 @@ class BridgeCurseSceneTests(unittest.TestCase):
             if fsr2:
                 return out, result, event, desktop, owner
             desktop.park_cursor.assert_called_once_with(
-                owner, client_point=scene.CONTINUE_POINT, activate=False)
+                owner, client_point=point, activate=False)
             if continued:
-                desktop.click.assert_called_once_with(owner, *scene.CONTINUE_POINT, activate=False)
+                desktop.click.assert_called_once_with(owner, *point, activate=False)
             else:
                 desktop.click.assert_not_called()
         return out, result, event, desktop, owner
@@ -186,6 +189,28 @@ class BridgeCurseSceneTests(unittest.TestCase):
         captures = itertools.chain([("main-menu", True)] * 3, itertools.repeat(("unknown", True)))
         _, _, event, _, _ = self.run_route(captures, seconds=3, expect_timeout=True, continued=False)
         event.assert_not_called()
+
+    def test_exclusive_1080p_maps_coordinates_but_preserves_the_original_capture(self):
+        small = {name: img.resize((1920, 1080), Image.Resampling.BOX) for name, img in self.frames.items()}
+        with patch.dict(self.frames, small):
+            out, result, _, _, _ = self.run_route(
+                [("main-menu", True)] * 14 + [("checkpoint", True)] * 2, point=(110, 510))
+        with Image.open(out / result["image"]) as frame:
+            self.assertEqual(frame.size, (1920, 1080))
+
+    def test_unresponsive_click_confirms_only_the_selected_continue_once(self):
+        menu = self.frames["main-menu"].convert("RGB")
+        menu.paste("red", (565, 1000, 655, 1036))
+        self.assertTrue(scene._continue_selected(menu))
+        other = menu.copy()
+        other.paste("red", (565, 1122, 655, 1158))
+        self.assertFalse(scene._continue_selected(other))
+        with patch.dict(self.frames, {"main-menu": menu}):
+            captures = [("main-menu", True)] * 32 + [("checkpoint", True)] * 2
+            _, _, event, desktop, owner = self.run_route(captures)
+        desktop.key.assert_called_once_with(owner, "ENTER", seconds=.20, activate=False)
+        self.assertEqual([entry.kwargs["state"] for entry in event.call_args_list],
+                         ["main-menu", "confirm-selected-continue", "checkpoint"])
 
     def test_unknown_post_continue_image_never_counts_as_gameplay(self):
         captures = itertools.chain(

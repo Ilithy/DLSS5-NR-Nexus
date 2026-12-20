@@ -1,4 +1,4 @@
-"""Visual Continue route for the reviewed 4K Bridge Curse checkpoint."""
+"""Visual Continue route for the reviewed Bridge Curse checkpoint."""
 import configparser
 import ctypes
 import math
@@ -19,8 +19,9 @@ REFERENCES = {
     "content-screen": ((30, 19, 130, 49), .80),
     "main-menu": ((7, 39, 21, 47), .88),
     # Match the doorway, corridor lamp and lit floor tiles. The near left
-    # pillar changes contrast as the light moves. Exclude the lower-right HUD.
-    "checkpoint": ((52, 17, 151, 88), .90),
+    # pillar and foreground tiles change contrast with relighting. Exclude
+    # both and the lower-right HUD, while retaining the lamp and its shadow.
+    "checkpoint": ((52, 19, 149, 78), .90),
 }
 FSR_REFERENCES = {
     # The help strip survives the transition into the first settings tab.
@@ -53,6 +54,13 @@ def present_api(owner):
 def _red(frame, region):
     red, green, _ = ImageStat.Stat(frame.crop(region).convert("RGB")).mean
     return red - green
+
+
+def _continue_selected(frame):
+    # To the right of the labels, only the selected row has a red band.
+    first = _red(frame, (565, 1000, 655, 1036))
+    second = _red(frame, (565, 1122, 655, 1158))
+    return first > 50 and first - second > 35
 
 
 def _fsr_state(frame):
@@ -187,6 +195,7 @@ def navigate(owner, output, references, deadline, event, *, fsr2=False, tick=tim
     probe = output / "latest.png"
     until = min(deadline, tick() + 31)
     content_sent = continued = False
+    confirm_at = None
     hovered_at = None
     last, consecutive = "unknown", 0
     scores = {}
@@ -194,6 +203,7 @@ def navigate(owner, output, references, deadline, event, *, fsr2=False, tick=tim
     scene_focus_restored = False
     step = None
     receipt = {}
+    client_size = None
     while tick() < until:
         foreground = desktop.u.GetForegroundWindow()
         active = _owned_foreground(owner, desktop, foreground)
@@ -216,8 +226,18 @@ def navigate(owner, output, references, deadline, event, *, fsr2=False, tick=tim
             sleep(min(POLL_SECONDS, max(0, until - tick())))
             continue
         stats = desktop.capture(owner, probe, activate=False)
-        with Image.open(probe) as frame:
+        with Image.open(probe) as capture:
+            # Exclusive 1080p without an upscaler changes the desktop mode.
+            # Match the same reference regions, but keep clicks in client pixels.
+            if client_size != capture.size:
+                client_size = capture.size
+                last, consecutive, hovered_at, confirm_at = "unknown", 0, None, None
+            small = client_size == (1920, 1080) and not fsr2
+            frame = capture.resize(CLIENT_SIZE, Image.Resampling.BILINEAR) if small else capture
+            continue_point = tuple(value // 2 for value in CONTINUE_POINT) if small else CONTINUE_POINT
             stage, scores = _menu_stage(frame, references, step) if step else classify(frame, references)
+            if confirm_at is not None and (stage != "main-menu" or not _continue_selected(frame)):
+                confirm_at = None
         if stage == "checkpoint" and (stats["dark_fraction"] >= .75 or stats["std_luma"] < 8):
             stage = "unknown"
         if stage != "main-menu":
@@ -267,7 +287,7 @@ def navigate(owner, output, references, deadline, event, *, fsr2=False, tick=tim
                 event("bridge_curse_navigation", state=stage, scores=scores)
             elif not continued and stage == "main-menu":
                 if hovered_at is None:
-                    desktop.park_cursor(owner, client_point=CONTINUE_POINT, activate=False)
+                    desktop.park_cursor(owner, client_point=continue_point, activate=False)
                     hovered_at = tick()
                 elif tick() - hovered_at >= CONTINUE_HOVER_SECONDS:
                     if fsr2 and not receipt:
@@ -277,10 +297,17 @@ def navigate(owner, output, references, deadline, event, *, fsr2=False, tick=tim
                         until = min(deadline, tick() + 26)
                         continue
                     probe.replace(output / "bridge-curse-main-menu.png")
-                    desktop.click(owner, *CONTINUE_POINT, activate=False)
+                    desktop.click(owner, *continue_point, activate=False)
                     continued = True
+                    confirm_at = tick() + 3
                     until = min(deadline, tick() + 27)
                     event("bridge_curse_navigation", state=stage, scores=scores)
+            elif continued and confirm_at is not None and tick() >= confirm_at:
+                # With a smaller exclusive backbuffer the pointer can miss
+                # the item. Only confirm a continuously selected Continue.
+                confirm_at = None
+                desktop.key(owner, "ENTER", seconds=.20, activate=False)
+                event("bridge_curse_navigation", state="confirm-selected-continue", scores=scores)
             elif continued and stage == "checkpoint":
                 desktop.require_foreground(owner, "Bridge Curse checkpoint confirmation")
                 image = output / "bridge-curse-checkpoint.png"

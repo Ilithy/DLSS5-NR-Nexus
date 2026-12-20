@@ -69,10 +69,10 @@ if ($Action -eq 'Install') {
         }
         if ($existing -and $existing -ine $item.hash) {
             if (-not $record.Count -or -not $record[0].owned -or $existing -ine $record[0].hash) {
-                $oldVersion = if (-not $record.Count) { Get-NexusLegacyAddon $item.path $item.source } else { $null }
+                $oldVersion = if (-not $record.Count -or (-not $record[0].owned -and $record[0].hash -eq $existing)) { Get-NexusKnownReleaseComponent $item.relative $existing } else { $null }
                 if (-not $oldVersion) { throw "Conflicting file, left unchanged: $($item.path)" }
                 $legacy[$item.path] = $existing
-                Write-Host "  Upgrade recognized NR Nexus $oldVersion at $($item.path); original SHA-256 $existing will be backed up and restored on uninstall."
+                Write-Host "  Upgrade recognized NR Nexus release component ($oldVersion) at $($item.path); original SHA-256 $existing will be backed up and restored on uninstall."
             }
         }
         if ($record.Count -and $record[0].hash -ine $item.hash -and
@@ -105,7 +105,7 @@ if ($Action -eq 'Install') {
 if ($WhatIf) { Write-Host 'Preview only; nothing changed.'; return }
 if ($legacy.Count -gt 0 -and -not $UpgradeExisting) {
     if ($Yes) { throw 'Legacy Nexus upgrade requires explicit -UpgradeExisting; no files changed.' }
-    if ((Read-Host 'Type UPGRADE to accept replacing the listed older Nexus add-on and retaining original backups') -cne 'UPGRADE') {
+    if ((Read-Host 'Type UPGRADE to accept replacing the listed known Nexus release files and retaining original backups') -cne 'UPGRADE') {
         Write-Host 'Cancelled; nothing changed.'; return
     }
     $UpgradeExisting = $true
@@ -151,6 +151,14 @@ try {
                 $record = @($state.files | Where-Object { $_.path -ieq $item.path })
                 if ($record.Count) {
                     if (-not $item.ini) { $record[0].hash = $item.hash }
+                    if ($legacy.ContainsKey($item.path)) {
+                        $replacement = @($journal.ops | Where-Object { $_.path -ieq $item.path -and $_.before -eq $legacy[$item.path] })
+                        if ($replacement.Count -ne 1 -or (Get-NexusHash $replacement[0].backup) -ne $replacement[0].before) { throw "Legacy backup was not verified: $($item.path)" }
+                        $record[0] | Add-Member -NotePropertyName originalHash -NotePropertyValue $replacement[0].before -Force
+                        $record[0] | Add-Member -NotePropertyName originalBackup -NotePropertyValue $replacement[0].backup -Force
+                        $record[0].owned = $true
+                        Write-Host "Original saved: $($record[0].originalBackup)"
+                    }
                 } else {
                     $created = @($journal.ops | Where-Object { $_.path -ieq $item.path -and -not $_.before }).Count -gt 0
                     $newRecord = [pscustomobject]@{path=$item.path; hash=$item.hash; owned=$created; originalHash=$null; originalBackup=$null}

@@ -41,28 +41,55 @@ function Assert-NexusGameExe([string]$Path) {
 }
 
 
-function Get-NexusLegacyAddon([string]$Path, [string]$Incoming) {
-    if ([IO.Path]::GetFileName($Path) -ine 'renodx-dlss5.addon64' -or -not [IO.File]::Exists($Path)) { return $null }
-    $info = [Diagnostics.FileVersionInfo]::GetVersionInfo($Path)
-    if ($info.ProductName -cne 'NR Nexus' -or $info.FileDescription -cne 'DLSS Neural Rendering Add-on for RenoDX' -or
-        $info.OriginalFilename -ine 'renodx-dlss5.addon64' -or $info.ProductVersion -notmatch '^(\d+\.\d+\.\d+)(?:-dev\.\d+)?$') { return $null }
-    $oldVersion = [version]$Matches[1]
-    $newInfo = [Diagnostics.FileVersionInfo]::GetVersionInfo($Incoming)
-    if ($newInfo.ProductName -cne 'NR Nexus' -or $newInfo.OriginalFilename -ine 'renodx-dlss5.addon64' -or
-        $newInfo.ProductVersion -notmatch '^(\d+\.\d+\.\d+)(?:-dev\.\d+)?$' -or $oldVersion -ge [version]$Matches[1]) { return $null }
-    $file = [IO.File]::OpenRead($Path)
-    $reader = New-Object IO.BinaryReader($file)
-    try {
-        if ($file.Length -lt 64 -or $reader.ReadUInt16() -ne 0x5a4d) { return $null }
-        $file.Position = 60
-        $offset = $reader.ReadInt32()
-        if ($offset -lt 0 -or $offset -gt ($file.Length - 24)) { return $null }
-        $file.Position = $offset
-        if ($reader.ReadUInt32() -ne 0x4550 -or $reader.ReadUInt16() -ne 0x8664) { return $null }
-        $file.Position = $offset + 22
-        if (-not ($reader.ReadUInt16() -band 0x2000)) { return $null }
-    } finally { $reader.Dispose() }
-    return $info.ProductVersion
+# Exact immutable component identities from independently SHA-256 verified
+# public GitHub release archives. No local installed metadata is trusted.
+# v0.9.0 NR-Nexus-v0.9.0-5c00a7a8-windows-x64.zip archive SHA-256 083099171D54E03153390B66F1166441C02355E4C7FC1C12373F9D7AB4B4D416
+# v1.7.0 NR-Nexus-v1.7.0-2dfb3d4a-windows-x64.zip archive SHA-256 175E86AB71B7D2F5C5DB6F15BDFAF9D9F8A95208ECEA163C6DE4CADFF9ECB1B6
+# v1.8.0 NR-Nexus-v1.8.0-f2ef2e4a-windows-x64.zip archive SHA-256 B64F1789CFC8D55877A27CB1FAC0F7C28EC6C2112F1169C8484173650D80974F
+function Get-NexusKnownReleaseComponent([string]$Relative, [string]$Hash) {
+    $index = @'
+NR-Nexus/DEPENDENCIES.json|3EDF1EE75EB9F7272582E36BB7CC9D6BB72CF9D8616FE265C364C39DEAD405BA|1.7.0
+NR-Nexus/DEPENDENCIES.json|CCDDDD085FCCB562715E379A94295CC509D149044601A1516E2BCB07894A4FA0|1.8.0
+NR-Nexus/VERSION.txt|ADDD6CF6CCC2718437B75264A50F4D87E7BB45BCD01E5F60E4B0DDCAFA9130C1|1.8.0
+NR-Nexus/VERSION.txt|B4E8A66AA40F10BB0138520BB7476B7508BE3F072D78EBB356907CF29A923269|1.7.0
+NR-Nexus/WinPixEventRuntime.dll|81ADCFD8253C3489BE720DA7E30F16004DC9A1F02A8B418C6C3AEF4993032E6D|1.7.0, 1.8.0
+NR-Nexus/libxell.dll|D2030DCD694FDA8F2EC7E044B13E6DB8F0B56D4BA9113A5EFAD334E3F3DED8C7|1.7.0, 1.8.0
+NR-Nexus/libxess_fg.dll|EC5E0C65E075570C6EDE72618BB666D0BE0C2E10B2EA9762C0FE8CB8E375AB27|1.7.0, 1.8.0
+NR-Nexus/msvcp140.dll|0F885B509A685D2BBFA652FED26B5FB31D88FBDAB0A978C641D1C7B8AA460AA9|1.7.0, 1.8.0
+NR-Nexus/msvcp140_1.dll|BFAD5AEF4C63A669E3C140655CDFDF395B6C979B400A447BD5DCB65ED8826C3D|1.7.0, 1.8.0
+NR-Nexus/nexus-ffx-dx12.dll|12A5081257EC95B0B53AD51B4A87FB3C03F97FE0BBB59F9496968F8D50EF93A6|1.7.0, 1.8.0
+NR-Nexus/nexus-temporal.dll|6B41CE2109370D7475F5D4F8F2389E5E93B62334D6DCAD0A4AA43A3CCCB2A6BB|1.7.0
+NR-Nexus/nexus-temporal.dll|DEC3E7B0F56608F111312283DFF64B396D3AA7C5892D25478D865DF6D1ABD876|1.8.0
+NR-Nexus/nvidia-vfg/nvvfx/libs/NVCVImage.dll|689A64586C804468127647B7ED24ACC36A9A9780502FFE95AD11AA4FE3286A39|1.7.0, 1.8.0
+NR-Nexus/nvidia-vfg/nvvfx/libs/NVVideoEffects.dll|C6B042FC57BDB6BEA88C9C52CB951582377D3F1643ACF52A52D197195A1EA8F4|1.7.0, 1.8.0
+NR-Nexus/nvidia-vfg/nvvfx/libs/cudart64_12.dll|663B5FE65AA6C654B8B085A879F49DEB19F2CB033B8F2FF8DFFD06CDEFE0D1DB|1.7.0, 1.8.0
+NR-Nexus/nvidia-vfg/nvvfx/libs/nvVFXVideoFrameGeneration.dll|270CF4FFF9329908F9770D306CB51B910EE04323AF5520CD02A98A2E22ABA795|1.7.0, 1.8.0
+NR-Nexus/nvidia-vfg/nvvfx/libs/nvngxruntime.dll|D2DBD1993000A2EED2C7AD8CD417FFC738EA180003DAACF190E737121869D637|1.7.0, 1.8.0
+NR-Nexus/nvngx_dlss.dll|D00B5B0AB29C3CA101B70C3A5ECB3A01B7EF33766A3383A28A18623083E6123E|1.7.0, 1.8.0
+NR-Nexus/nvngx_dlssnr.dll|CDFA6C1EC784867182164C7836F324F087B5C9F374D0C9FE46F54999FEABF3ED|1.7.0, 1.8.0
+NR-Nexus/nvngx_vsr.dll|0CC98643A76C05CA6D73EC81A898D545B18E5C080667D72854A1BFAEBD56E1ED|1.8.0
+NR-Nexus/streamline/3rd-party-licenses.md|CB251639994465F31D2178C16ACEDF1FF4F9CEF1C370A09782ED36D4C86C1DCA|1.7.0, 1.8.0
+NR-Nexus/streamline/license.txt|7B6F23E7D6F3AD6292F9308D2B42CDC3D82AE4E9B2ABB55F230279D83BEDD43D|1.7.0, 1.8.0
+NR-Nexus/streamline/nvngx_dlss.license.txt|3027F23CA5A46DD9CB8183FBD522983A86F64D7DAAC5982912BF9F214671F294|1.7.0, 1.8.0
+NR-Nexus/streamline/nvngx_dlssg.dll|8D59D49B36410DD6B62FEF2503A5871D347415BD85D943FA0848563A95DD50C7|1.7.0, 1.8.0
+NR-Nexus/streamline/reflex.license.txt|EBF83C07FB3B2939908C3795D887AFDE3161C89A28BA391724EFC784CE1BDABE|1.7.0, 1.8.0
+NR-Nexus/streamline/sl.common.dll|38EEA3B4209AFC455636EA372B5933D65FCC13BECEC6C84D101DCFC4D8648F75|1.7.0, 1.8.0
+NR-Nexus/streamline/sl.dlss_g.dll|3ED9538DF724993BEA8A050195A6A78B9C8C8A566D5B05ADE477AAB3C390E90F|1.7.0, 1.8.0
+NR-Nexus/streamline/sl.interposer.dll|B1D7395AEBD7B9722841D64DCF7433680020B6A8E421F851C16D5BA0C2182EDF|1.7.0, 1.8.0
+NR-Nexus/streamline/sl.pcl.dll|5698C38E722318681F215C9FE68E45B9BEDD51378ACC699D8EEE26E961E57770|1.7.0, 1.8.0
+NR-Nexus/streamline/sl.reflex.dll|443577E869352436FF7EC8F4D9C90418D3E95368436CE219261E0F4F07A38122|1.7.0, 1.8.0
+NR-Nexus/vcruntime140.dll|D5E4D9A3E835FA679450145D6A7D94E36573A509317111904D9B3712C30D9066|1.7.0, 1.8.0
+NR-Nexus/vcruntime140_1.dll|1F2D41C4AA5DB0BC33EBF7B66D72943A817D7CE6CBE880502A9403823633093F|1.7.0, 1.8.0
+NR-Nexus/xefg_cuda_layers.fatbin|F62B452413629C2C813E2107FA094A4540E900633B36D4BE083CADA691DFD351|1.7.0, 1.8.0
+renodx-dlss5.addon64|2145C2F3B8F863CD5CEC7ED118B16892C4F1795C0AE8F4160F2DBE758AA2DB03|0.9.0
+renodx-dlss5.addon64|593426BC68854C8F794E53E6C45623BD39F23D6D18F2FCE169EF033BBAE2F4E3|1.7.0
+renodx-dlss5.addon64|E45EB500D373E568AB131BD1BEBAAA275795F4F4B85C02954B0D24CC14EFC9E3|1.8.0
+'@
+    foreach ($line in $index -split '\r?\n') {
+        $fields = $line.Split('|')
+        if ($fields[0] -ceq $Relative -and $fields[1] -ieq $Hash) { return $fields[2] }
+    }
+    return $null
 }
 
 function Get-NexusIniValue([string]$Path, [string]$Section, [string]$Key) {
@@ -112,7 +139,7 @@ function Get-NexusGamePlan([string]$Exe, [string]$HostDll, [string]$PackageRoot)
         $source = Get-NexusFullPath (Join-Path $PackageRoot $relative)
         $destination = Get-NexusFullPath (Join-Path $addonDir $relative)
         if ($entry.sha256 -notmatch '^[0-9a-fA-F]{64}$' -or (Get-NexusHash $source) -ine $entry.sha256) { throw "Payload verification failed: $relative" }
-        $items += [pscustomobject]@{path=$destination; source=$source; hash=[string]$entry.sha256; ini=$false}
+        $items += [pscustomobject]@{path=$destination; source=$source; relative=$relative; hash=[string]$entry.sha256; ini=$false}
     }
     if (-not $seen.ContainsKey('renodx-dlss5.addon64') -or -not $seen.ContainsKey('NR-Nexus/VERSION.txt')) { throw 'Incomplete Nexus payload.' }
     if (-not [IO.File]::Exists($ini)) {

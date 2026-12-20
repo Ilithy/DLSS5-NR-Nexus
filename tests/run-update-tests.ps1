@@ -34,7 +34,7 @@ try {
     $source = Join-Path $PSScriptRoot 'update_tests.cpp'
     $serverScript = Join-Path $PSScriptRoot 'update_loopback.py'
     $compileInputs = @($source, $serverScript, $PSCommandPath,
-        (Join-Path $SourceRoot 'update.hpp'), (Join-Path $SourceRoot 'http_winhttp.hpp'))
+        (Join-Path $SourceRoot 'update.hpp'), (Join-Path $SourceRoot 'update_release.hpp'), (Join-Path $SourceRoot 'http_winhttp.hpp'))
     $inputHashes = @{}
     foreach ($file in $compileInputs) { $inputHashes[$file] = (Get-FileHash -LiteralPath $file).Hash }
     $argumentsBase = @('/nologo','/std:c++20','/EHsc','/W4','/WX','/MT','/O2','/utf-8','/DNOMINMAX',

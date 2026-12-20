@@ -69,7 +69,11 @@ namespace NexusSetup
             var footer=new FlowLayoutPanel{Dock=DockStyle.Fill,WrapContents=false,FlowDirection=FlowDirection.RightToLeft};
             SetButton(install,"InstallNexus",T("Install","安装"),async (s,e)=>await ConfirmApply());
             SetButton(remove,"UninstallNexus",T("Uninstall Nexus…","卸载 Nexus…"),async (s,e)=>await Preview(true));
-            footer.Controls.AddRange(new Control[]{install,remove});layout.Controls.Add(footer);
+            var versions=new Button();
+            SetButton(versions,"ManageVersions",T("Versions…","版本管理…"),(s,e)=>{
+                using(var view=new VersionWindow(ledger,known)){view.ShowDialog(this);}
+            });
+            footer.Controls.AddRange(new Control[]{install,remove,versions});layout.Controls.Add(footer);
             install.Enabled=remove.Enabled=false;search.TextChanged+=(s,e)=>Filter();
             games.SelectedIndexChanged+=(s,e)=>SelectGame();
             modes.SelectedIndexChanged+=async(s,e)=>{if(!rebuilding)await Preview(false);};

@@ -162,7 +162,7 @@ namespace NexusSetup
                 lines.Add(T("ReShade host: ","ReShade 宿主：")+host.Str("path"));
                 lines.Add(host.Str("evidence"));
                 foreach(var file in host.Rows("protectedProxies"))
-                    lines.Add(T("Other plugin kept: ","原样保留其他插件：")+file.Str("product")+" "+file.Str("path"));
+                    lines.Add(T("Other plugin kept: ","原样保留其他插件：")+file.Str("productName")+" "+file.Str("path"));
             }
             foreach(var field in new[]{"config","addonDir","reason"})
                 if(r.Str(field)!="")lines.Add(r.Str(field));

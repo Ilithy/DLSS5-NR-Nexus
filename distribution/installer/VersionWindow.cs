@@ -64,9 +64,13 @@ namespace NexusSetup
             finally{if(!IsDisposed)check.Enabled=browse.Enabled=true;}
         }
         private string GameName(InstalledVersion x) {
-            var g=catalog.FirstOrDefault(it=>!String.IsNullOrEmpty(it.Root)&&x.Exe.StartsWith(it.Root.TrimEnd('\\')+"\\",StringComparison.OrdinalIgnoreCase));
-            string name=g!=null?g.Name:String.IsNullOrEmpty(x.Exe)?x.AddonDir:Path.GetFileNameWithoutExtension(x.Exe);
-            return String.IsNullOrEmpty(x.Mode)?name:name+" · "+x.Mode;
+            bool manual=String.IsNullOrEmpty(x.Exe);
+            string where=manual ? x.AddonDir : x.Exe;
+            var g=catalog.Where(it=>!String.IsNullOrEmpty(it.Root) &&
+                (String.Equals(where,it.Root,StringComparison.OrdinalIgnoreCase) || where.StartsWith(it.Root.TrimEnd('\\')+"\\",StringComparison.OrdinalIgnoreCase)))
+                .OrderByDescending(it=>it.Root.Length).FirstOrDefault();
+            string name=g!=null?g.Name:manual?x.AddonDir:Path.GetFileNameWithoutExtension(x.Exe);
+            return manual&&g!=null?name+T(" · manual installation"," · 手动安装"):String.IsNullOrEmpty(x.Mode)?name:name+" · "+x.Mode;
         }
         private void Render() {
             var comparisons=release.Obj("comparisons");list.BeginUpdate();list.Items.Clear();

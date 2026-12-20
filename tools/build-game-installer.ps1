@@ -1,0 +1,75 @@
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][string]$OutputDirectory,
+    [ValidatePattern('^[a-f0-9]{40}$')][string]$SourceCommit
+)
+
+$ErrorActionPreference = 'Stop'
+$root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
+$source = Join-Path $root 'distribution/installer'
+$output = [IO.Path]::GetFullPath($OutputDirectory)
+$version = & (Join-Path $PSScriptRoot 'check-version.ps1')
+$revision = (& git --no-optional-locks -C $root rev-parse HEAD).Trim()
+if ($LASTEXITCODE -ne 0) { throw 'Cannot identify installer source commit.' }
+$sources = @(Get-ChildItem -LiteralPath $source -File -Filter '*.cs' | Sort-Object Name)
+if (-not $sources.Count) { throw 'No game installer C# sources found.' }
+$compatibility = Join-Path $source 'data/Compatibility.ini'
+if (-not (Test-Path -LiteralPath $compatibility -PathType Leaf)) { throw 'Missing installer compatibility facts.' }
+if ($SourceCommit) {
+    if ($revision -cne $SourceCommit) { throw 'Installer source commit differs from package source.' }
+    $changes = @(& git --no-optional-locks -C $root status --porcelain --untracked-files=all -- 'distribution/installer' 'version.h' 'brand.h')
+    if ($LASTEXITCODE -ne 0 -or $changes.Count) { throw 'Freeze installer source and compatibility facts before packaging.' }
+}
+$compiler = Join-Path $env:WINDIR 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
+if (-not (Test-Path -LiteralPath $compiler -PathType Leaf)) { throw 'The Windows .NET Framework x64 C# compiler is required.' }
+
+[void][IO.Directory]::CreateDirectory($output)
+$exe = Join-Path $output 'NR-Nexus-Setup.exe'
+if ([IO.File]::Exists($exe)) { throw "Installer build target already exists: $exe" }
+$metadata = Join-Path $output ("metadata-" + [guid]::NewGuid().ToString('N') + '.cs')
+$brand = Get-Content -LiteralPath (Join-Path $root 'brand.h') -Raw
+$name = [regex]::Match($brand, '(?m)^#define NR_NEXUS_NAME "([^"]+)"').Groups[1].Value
+if (-not $name) { throw 'Missing shared product name.' }
+$attributes = @"
+using System.Reflection;
+[assembly: AssemblyTitle("$name Setup")]
+[assembly: AssemblyProduct("$name")]
+[assembly: AssemblyDescription("$name game setup")]
+[assembly: AssemblyCompany("$name project")]
+[assembly: AssemblyVersion("$($version.NumericFileVersion)")]
+[assembly: AssemblyFileVersion("$($version.NumericFileVersion)")]
+[assembly: AssemblyInformationalVersion("$($version.Version)")]
+"@
+try {
+    [IO.File]::WriteAllText($metadata, $attributes, [Text.UTF8Encoding]::new($true))
+    $compilerArguments = @('/nologo', '/target:winexe', '/platform:x64', '/optimize+', '/langversion:5',
+        '/codepage:65001', ('/out:' + $exe),
+        '/reference:System.Windows.Forms.dll', '/reference:System.Drawing.dll',
+        '/reference:System.Web.Extensions.dll', '/reference:System.Xml.Linq.dll')
+    $messages = @(& $compiler @compilerArguments @($sources.FullName) $metadata 2>&1)
+    if ($LASTEXITCODE -ne 0) { throw ('Installer compilation failed: ' + ($messages -join [Environment]::NewLine)) }
+    $bytes = [IO.File]::ReadAllBytes($exe)
+    $offset = [BitConverter]::ToInt32($bytes, 0x3c)
+    $fileVersion = [Diagnostics.FileVersionInfo]::GetVersionInfo($exe)
+    if ([BitConverter]::ToUInt32($bytes, $offset) -ne 0x4550 -or
+        [BitConverter]::ToUInt16($bytes, $offset + 4) -ne 0x8664 -or
+        [BitConverter]::ToUInt16($bytes, $offset + 24) -ne 0x20b -or
+        [BitConverter]::ToUInt16($bytes, $offset + 92) -ne 2 -or
+        $fileVersion.FileVersion -cne $version.NumericFileVersion -or
+        $fileVersion.ProductVersion -cne $version.Version -or $fileVersion.ProductName -cne $name) {
+        throw 'Installer executable architecture, GUI subsystem or version metadata mismatch.'
+    }
+    [pscustomobject]@{
+        Path = $exe
+        Version = $version.Version
+        Source = $revision
+        Sha256 = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
+        CompatibilityPath = $compatibility
+        CompatibilitySha256 = (Get-FileHash -LiteralPath $compatibility -Algorithm SHA256).Hash
+    }
+} catch {
+    if ([IO.File]::Exists($exe)) { [IO.File]::Delete($exe) }
+    throw
+} finally {
+    if ([IO.File]::Exists($metadata)) { [IO.File]::Delete($metadata) }
+}

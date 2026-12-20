@@ -726,7 +726,7 @@ try {
         Copy-Item -LiteralPath $optiSource -Destination $dxgi -Force
         $baseline = Snapshot-Tree $game.dir
         $refusal = Invoke-Structured Plan DX Install '' Conflict
-        Assert-InstallerTest ($refusal.reason -match 'unverified' -and (Snapshot-Tree $game.dir) -ceq $baseline -and (Get-Hash $dxgi) -eq $optiHash) 'OptiScaler-only case overwrote or accepted unknown host'
+        Assert-InstallerTest ($refusal.reason -match 'unverified' -and $refusal.reason -match 'OptiScaler' -and (Snapshot-Tree $game.dir) -ceq $baseline -and (Get-Hash $dxgi) -eq $optiHash) 'OptiScaler-only case overwrote or accepted unknown host'
         # This is an existing, authentic ReShade binary and a synthetic prior
         # session log, not a claim that the test game actually loaded it.
         $independent = Join-Path $game.dir 'ReShade64.dll'
@@ -739,7 +739,7 @@ try {
         Write-Text $log $prior
         $baseline = Snapshot-Tree $game.dir
         $plan = Invoke-Structured Plan DX Install '' Ready
-        Assert-InstallerTest ($plan.host.path -eq $independent -and @($plan.host.protectedProxies | Where-Object { $_.path -eq $dxgi -and $_.sha256 -eq $optiHash }).Count -eq 1) 'Coexistence plan did not identify exact protected OptiScaler proxy'
+        Assert-InstallerTest ($plan.host.path -eq $independent -and @($plan.host.protectedProxies | Where-Object { $_.path -eq $dxgi -and $_.sha256 -eq $optiHash -and $_.productName -ceq 'OptiScaler' }).Count -eq 1) 'Coexistence plan did not identify exact protected OptiScaler proxy'
         Write-Text $log 'fixture record with no successful ReShade load'
         $before = Snapshot-Tree $game.dir
         $null = Invoke-Structured Apply DX Install $plan.token Conflict

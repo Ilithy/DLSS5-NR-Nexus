@@ -287,7 +287,12 @@ function Find-NexusDirectXHost([string]$GameExe, [string]$PackageVulkan) {
         if (($compatible -and (-not $nonProxy -or $loaded)) -or ($identity.Status -eq 'Unknown' -and $loaded)) {
             $found += [pscustomobject]@{Path=$identity.Path; Evidence=$identity.Reason; PreviouslyLoaded=$loaded}
         } else {
-            $other += [pscustomobject]@{path=$identity.Path;sha256=$identity.Sha256;reason=$identity.Reason}
+            # Product metadata is a display hint only, never compatibility evidence.
+            $productName = $null
+            try {
+                if ((Get-Item -LiteralPath $dll).VersionInfo.ProductName -ieq 'OptiScaler') { $productName = 'OptiScaler' }
+            } catch { }
+            $other += [pscustomobject]@{path=$identity.Path;sha256=$identity.Sha256;reason=$identity.Reason;productName=$productName}
         }
     }
     if ($found.Count -gt 1) { throw 'Multiple compatible graphics hosts found. Resolve the host conflict before continuing.' }
@@ -295,7 +300,8 @@ function Find-NexusDirectXHost([string]$GameExe, [string]$PackageVulkan) {
         throw [System.Management.Automation.ItemNotFoundException]::new('No compatible DirectX ReShade host found. Install full add-on ReShade using its official setup, then refresh.')
     }
     if ($found.Count -eq 0 -or ($other.Count -and -not $found[0].PreviouslyLoaded)) {
-        throw "Existing graphics proxy has unverified full add-on compatibility or no independently verified ReShade load: $($other.path -join ', '). Existing files left unchanged."
+        $labels = @($other | ForEach-Object { if ($_.productName) { "$($_.productName) ($($_.path))" } else { $_.path } })
+        throw "Existing graphics proxy has unverified full add-on compatibility or no independently verified ReShade load: $($labels -join ', '). Existing files left unchanged."
     }
     $selected = $found[0]
     if ($other.Count) { $selected.Evidence += '; independently loaded in the selected game; other existing proxies will be preserved.' }

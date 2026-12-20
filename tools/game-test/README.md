@@ -134,7 +134,8 @@ python -B tools/game-test/nvidia_pc_latency.py <运行目录> --ocr <本地 OCR.
 
 DEV 的 `NRNexusXeFGGpu` 提供者还可核对下列输入事件。采集方式与下文 Streamline 阶段计时相同。普通构建不需要开启这些事件。
 
-- `StreamlineWindowInput` 记录窗口线程已取走的消息。`Message=0` 时，非零 `Token` 标识调度唤醒，非零 `PingThread` 标识窗口已取走从私有 PCL 线程转来的通知。`PollBeginQpc` 是这次处理在锁内检查等待条件前的 QPC，事件时间是处理结束时刻，差值包含等待与少量记账开销。`SubmittedOnRemove` 和 `Submitted` 分别是进入和离开这次处理时已开始提交的最大源序号。255 和 256 分别是原始输入通知和按键按下消息，不记录键值或鼠标数据。直接由窗口接收时，`Message` 非零且等于 `PingId` 才是 PCL 探针。`Started / Completed / Submitted` 是生产者的源序号，分别对应提前开始等待、分离线程成功唤醒并标记、开始提交。`Trial` 是最近探测的源，`Lead` 为 0 未定、1 独立完成等待、2 独立提交、3 未见进展或 4 仅观察到下一次等待开始。`MotionVotes` 的 +2／−2 表示两次动作的运动矢量或 VFG 相邻颜色变化分别支持后一帧／首个可用帧，单次或无结论时沿用生产者的进度判断。
+- `StreamlineWindowInput` 记录窗口线程已取走的消息。`Message=0` 时，非零 `Token` 标识调度唤醒，非零 `PingThread` 标识窗口已取走从私有 PCL 线程转来的通知。`PollBeginQpc` 是这次处理在锁内检查等待条件前的 QPC，事件时间是处理结束时刻，差值包含等待与少量记账开销。`SubmittedOnRemove` 和 `Submitted` 分别是进入和离开这次处理时已开始提交的最大源序号。255 和 256 分别是原始输入通知和按键按下消息，不记录键值或鼠标数据。直接由窗口接收时，`Message` 非零且等于 `PingId` 才是 PCL 探针。`Started / Completed / Submitted` 是生产者的源序号，分别对应提前开始等待、分离线程成功唤醒并标记、开始提交。`Trial` 是最近探测的源，`Lead` 为 0 未定、1 独立完成等待、2 独立提交、3 未见进展或 4 仅观察到下一次等待开始。`MotionVotes` 的 +2／−2 表示两次动作的运动矢量或相邻基础画面的颜色变化分别支持后一帧／首个可用帧，单次或无结论时沿用生产者的进度判断。
+- `StreamlineInputMotion` 记录已完成回读的运动幅度，按 `Epoch`、输入源 `Pair` 和源序号 `Sequence` 区分两张候选画面。单次输入比较 `Pair`、`Pair+1`。连续输入结束后，以末次输入为 `Pair`，比较 `Pair+1`、`Pair+2`。`LastInput` 表示最近输入可对应的最早源，`Metric=0` 时 `Magnitude` 是半精度归一化运动幅度的原始位，`Metric=1` 时是统一到 10 位范围的 RGB 差值，均为采样区域的中位数。`GuideValid` 表示同一源是否另有可用的运动矢量，`GuideMagnitude` 使用与 `Metric=0` 相同的单位。直接模型在两次 RGB 差值均小于 16 且同源引导均有效时才改用这一对引导，`Metric` 仍描述主采样。`MotionVotes` 为处理该次回读后的值。该事件不包含原始图像或输入载荷。
 - 以相同 `Epoch` 及 `PingSource` 对应 `StreamlineLatencyPing.Sequence`，确认 `Result=0` 后，再按 `Token` 核对 PCL 的 Marker 8 和呈现批次。不要从窗口通知或运动采样推断哪些像素已经响应输入。
 
 ## 通用大转镜采集

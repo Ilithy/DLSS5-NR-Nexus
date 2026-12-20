@@ -338,6 +338,16 @@ class WindowInput {
     std::lock_guard lock(mutex_);
     if (active_ == this && state_.epoch == epoch && state_.lead != Lead::NEXT) {
       state_.motion.Sample(pair, sequence, magnitude, metric, guide);
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (xefg_stage_timing::Enabled()) {
+        TraceLoggingWrite(xefg_stage_timing::Provider(), "StreamlineInputMotion", TraceLoggingLevel(5),
+            TraceLoggingUInt64(epoch, "Epoch"), TraceLoggingUInt64(pair, "Pair"),
+            TraceLoggingUInt64(sequence, "Sequence"), TraceLoggingUInt64(state_.motion.last, "LastInput"),
+            TraceLoggingUInt32(static_cast<uint32_t>(metric), "Metric"), TraceLoggingUInt32(magnitude, "Magnitude"),
+            TraceLoggingBool(guide.has_value(), "GuideValid"), TraceLoggingUInt32(guide.value_or(0), "GuideMagnitude"),
+            TraceLoggingInt32(state_.motion.votes, "MotionVotes"));
+      }
+#endif
     }
   }
 

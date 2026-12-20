@@ -12,6 +12,9 @@ static_assert(!settings::ValidValue(settings::Kind::VSYNC, 1));
 static_assert(settings::ValidValue(settings::Kind::FPS_LIMIT, 0));
 static_assert(settings::ValidValue(settings::Kind::FPS_LIMIT, 116));
 static_assert(!settings::ValidValue(settings::Kind::FPS_LIMIT, 1024));
+static_assert(settings::ValidValue(settings::Kind::GSYNC, settings::kGsyncDisabled));
+static_assert(settings::ValidValue(settings::Kind::GSYNC, settings::kGsyncEnabled));
+static_assert(!settings::ValidValue(settings::Kind::GSYNC, 2));
 
 namespace renodx::addons::dlss5::driver_game_settings::internal {
 
@@ -44,9 +47,10 @@ bool Match(settings::Setting setting, uint32_t value, bool inherited) {
 }
 
 void Print(const char* name, settings::Snapshot snapshot) {
-  std::printf("%s: status=%d apps=%u vsync=(%d,0x%08x,inherited=%d) fps=(%d,%u,inherited=%d)\n",
+  std::printf("%s: status=%d apps=%u vsync=(%d,0x%08x,inherited=%d) fps=(%d,%u,inherited=%d) gsync=(%d,%u,inherited=%d)\n",
               name, snapshot.status, snapshot.app_count, snapshot.vsync.status, snapshot.vsync.value,
-              snapshot.vsync.inherited, snapshot.fps.status, snapshot.fps.value, snapshot.fps.inherited);
+              snapshot.vsync.inherited, snapshot.fps.status, snapshot.fps.value, snapshot.fps.inherited,
+              snapshot.gsync.status, snapshot.gsync.value, snapshot.gsync.inherited);
 }
 
 bool CheckWrite(settings::Kind kind, std::optional<uint32_t> value, const char* name) {
@@ -84,6 +88,17 @@ bool Exercise(settings::Snapshot baseline) {
   Print("137", custom);
   if (!Match(custom.fps, 137, false) || !Match(custom.vsync, settings::kVsyncOn, false)) return false;
 
+  if (!CheckWrite(settings::Kind::GSYNC, settings::kGsyncDisabled, "gsync-disabled")) return false;
+  const auto disabled = settings::Read();
+  Print("gsync-disabled", disabled);
+  if (!Match(disabled.gsync, settings::kGsyncDisabled, false) || !Match(disabled.fps, 137, false)
+      || !Match(disabled.vsync, settings::kVsyncOn, false)) return false;
+  if (!CheckWrite(settings::Kind::GSYNC, settings::kGsyncEnabled, "gsync-enabled")) return false;
+  const auto enabled = settings::Read();
+  Print("gsync-enabled", enabled);
+  if (!Match(enabled.gsync, settings::kGsyncEnabled, true) || !Match(enabled.fps, 137, false)
+      || !Match(enabled.vsync, settings::kVsyncOn, false)) return false;
+
   if (!CheckWrite(settings::Kind::VSYNC, std::nullopt, "restore-vsync")) return false;
   const auto inherited_vsync = settings::Read();
   Print("inherited-vsync", inherited_vsync);
@@ -98,7 +113,8 @@ bool Exercise(settings::Snapshot baseline) {
 
 int main(int argc, char**) {
   if (settings::Write(settings::Kind::VSYNC, 1) != -5
-      || settings::Write(settings::Kind::FPS_LIMIT, 1024) != -5) return 1;
+      || settings::Write(settings::Kind::FPS_LIMIT, 1024) != -5
+      || settings::Write(settings::Kind::GSYNC, 2) != -5) return 1;
   const auto baseline = settings::Read();
   Print("baseline", baseline);
   if (argc == 1) return 0;  // Default test is read-only on all CI hosts.
@@ -109,6 +125,14 @@ int main(int argc, char**) {
       || baseline.status != 0 || baseline.app_count != 0
       || baseline.vsync.status != 0 || baseline.fps.status != 0) return 2;
 
+  std::array<settings::Setting, settings::internal::kGsyncFields.size()> global_gsync{};
+  {
+    settings::internal::Session global;
+    if (global.status != 0 || global.Global() != 0) return 2;
+    for (size_t i = 0; i < global_gsync.size(); ++i) {
+      global_gsync[i] = global.ReadRaw(settings::internal::kGsyncFields[i].id);
+    }
+  }
   const bool passed = Exercise(baseline);
   const auto cleanup = settings::internal::TestAccess::RemoveTestProfile();
   settings::internal::Session final_session;
@@ -119,5 +143,15 @@ int main(int argc, char**) {
   if (cleanup != 0 || find != settings::internal::kNotFound
       || final.app_count != 0 || !Match(final.vsync, baseline.vsync.value, true)
       || !Match(final.fps, baseline.fps.value, true)) return 3;
+  settings::internal::Session global;
+  if (global.status != 0 || global.Global() != 0) return 3;
+  for (size_t i = 0; i < global_gsync.size(); ++i) {
+    const auto id = settings::internal::kGsyncFields[i].id;
+    const auto setting = global.ReadRaw(id);
+    const auto previous = global_gsync[i];
+    std::printf("global G-SYNC field %08x before=(%d,%u,%d) after=(%d,%u,%d)\n",
+                id, previous.status, previous.value, previous.inherited, setting.status, setting.value, setting.inherited);
+    if (setting.status != previous.status || setting.value != previous.value || setting.inherited != previous.inherited) return 3;
+  }
   return passed ? 0 : 4;
 }

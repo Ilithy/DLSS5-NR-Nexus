@@ -15,7 +15,9 @@
 
 namespace renodx::addons::dlss5::driver_game_settings {
 
-enum class Kind { VSYNC, FPS_LIMIT };
+enum class Kind { VSYNC, FPS_LIMIT, GSYNC };
+inline constexpr uint32_t kGsyncDisabled = 0;
+inline constexpr uint32_t kGsyncEnabled = 1;
 inline constexpr uint32_t kVsyncApp = 0x60925292;
 inline constexpr uint32_t kVsyncOff = 0x08416747;
 inline constexpr uint32_t kVsyncOn = 0x47814940;
@@ -34,9 +36,11 @@ struct Snapshot {
   Setting vsync;
   Setting fps;
   uint32_t app_count = 0;
+  Setting gsync;
 };
 
 constexpr bool ValidValue(Kind kind, uint32_t value) {
+  if (kind == Kind::GSYNC) return value <= kGsyncEnabled;
   return kind == Kind::FPS_LIMIT ? value <= kMaxFps
                                 : std::find(kVsyncValues.begin(), kVsyncValues.end(), value) != kVsyncValues.end();
 }
@@ -46,6 +50,14 @@ namespace internal {
 constexpr uint32_t SettingId(Kind kind) {
   return kind == Kind::VSYNC ? 0x00A879CF : 0x10835002;
 }
+
+struct GsyncField {
+  uint32_t id;
+  uint32_t disabled_value;
+};
+inline constexpr std::array kGsyncFields{
+    GsyncField{0x1094F157, 0}, GsyncField{0x10A879AC, 1},
+    GsyncField{0x10A879CF, 1}, GsyncField{0x1194F158, 0}, GsyncField{0x1094F1F7, 0}};
 
 constexpr int32_t kNotFound = -166;  // NVAPI_EXECUTABLE_NOT_FOUND
 constexpr int32_t kSettingNotFound = -160;
@@ -73,7 +85,12 @@ static_assert(sizeof(Application) == 20492 && sizeof(DrsSetting) == 12320 && siz
 class Session {
  public:
   Session() {
-    module_ = LoadLibraryExW(L"nvapi64.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    wchar_t system_path[MAX_PATH]{};
+    constexpr wchar_t dll_name[] = L"\\nvapi64.dll";
+    const auto size = GetSystemDirectoryW(system_path, MAX_PATH);
+    if (size == 0 || size > std::size(system_path) - std::size(dll_name)) return;
+    std::copy_n(dll_name, std::size(dll_name), system_path + size);
+    module_ = LoadLibraryExW(system_path, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!module_) return;
     query_ = std::bit_cast<Query>(GetProcAddress(module_, "nvapi_QueryInterface"));
     if (!query_) return;
@@ -152,16 +169,27 @@ class Session {
     return create_application(session_, profile_, &app);
   }
 
-  Setting Read(Kind kind, bool global = false) {
+  Setting ReadRaw(uint32_t id, bool global = false) {
     const auto read = Get<int32_t(__cdecl*)(void*, void*, uint32_t, DrsSetting*)>(0x73BF8338);
     if (!read) return {};
     DrsSetting setting{.version = sizeof(DrsSetting) | (1u << 16)};
-    const auto result = read(session_, profile_, SettingId(kind), &setting);
+    const auto result = read(session_, profile_, id, &setting);
     if (result != 0) return {.status = result};
     if (setting.type != 0) return {.status = -5};
     return {.value = setting.current[0],
             .inherited = global || setting.location != 0 || setting.current_predefined != 0,
             .status = 0};
+  }
+
+  Setting Read(Kind kind, bool global = false) {
+    if (kind != Kind::GSYNC) return ReadRaw(SettingId(kind), global);
+    const auto app_mode = ReadRaw(kGsyncFields[0].id, global);
+    const auto requested = ReadRaw(kGsyncFields[1].id, global);
+    if (app_mode.status != 0 && app_mode.status != kSettingNotFound) return app_mode;
+    if (requested.status != 0 && requested.status != kSettingNotFound) return requested;
+    const bool disabled = requested.status == 0 && requested.value == 1
+        && app_mode.status == 0 && !app_mode.inherited && app_mode.value == 0;
+    return {.value = disabled ? kGsyncDisabled : kGsyncEnabled, .inherited = !disabled, .status = 0};
   }
 
   int32_t Set(Kind kind, std::optional<uint32_t> value) {
@@ -176,18 +204,47 @@ class Session {
     result = base(session_, &base_profile);
     if (result != 0) return result;
     if (profile_ == global_profile || profile_ == base_profile) return -5;
+    if (kind == Kind::GSYNC) {
+      // RHI leaves global and monitor G-SYNC policy untouched. Only the
+      // current application's five correlated profile fields are updated.
+      for (const auto& field : kGsyncFields) {
+        const bool disable = value && *value == kGsyncDisabled;
+        const auto current = ReadRaw(field.id);
+        if (!disable && (current.status == kSettingNotFound || (current.status == 0 && current.inherited))) continue;
+        if (current.status != 0 && current.status != kSettingNotFound) return current.status;
+        result = SetRaw(field.id, disable ? std::optional<uint32_t>{field.disabled_value} : std::nullopt);
+        if (result != 0) return result;
+      }
+      return 0;
+    }
+    return SetRaw(SettingId(kind), value);
+  }
+
+  int32_t VerifyGsync(bool disable) {
+    for (const auto& field : kGsyncFields) {
+      const auto setting = ReadRaw(field.id);
+      if (!disable && setting.status == kSettingNotFound) continue;
+      if (setting.status != 0) return setting.status;
+      if (disable ? (setting.inherited || setting.value != field.disabled_value) : !setting.inherited) return -1;
+    }
+    return 0;
+  }
+
+ private:
+  int32_t SetRaw(uint32_t id, std::optional<uint32_t> value) {
     if (!value) {
       const auto restore = Get<int32_t(__cdecl*)(void*, void*, uint32_t)>(0x53F0381E);
       if (!restore) return -3;
-      return restore(session_, profile_, SettingId(kind));
+      return restore(session_, profile_, id);
     }
     const auto set = Get<int32_t(__cdecl*)(void*, void*, DrsSetting*)>(0x577DD202);
     if (!set) return -3;
-    DrsSetting setting{.version = sizeof(DrsSetting) | (1u << 16), .id = SettingId(kind)};
+    DrsSetting setting{.version = sizeof(DrsSetting) | (1u << 16), .id = id};
     setting.current[0] = *value;
     return set(session_, profile_, &setting);
   }
 
+ public:
   int32_t Save() {
     const auto save = Get<int32_t(__cdecl*)(void*)>(0xFCBC7E14);
     return save ? save(session_) : -3;
@@ -228,7 +285,8 @@ inline Snapshot Read() {
     if (result != 0) return {.status = result};
   }
   return {.status = 0, .vsync = session.Read(Kind::VSYNC, unregistered),
-          .fps = session.Read(Kind::FPS_LIMIT, unregistered), .app_count = profile.app_count};
+          .fps = session.Read(Kind::FPS_LIMIT, unregistered), .app_count = profile.app_count,
+          .gsync = session.Read(Kind::GSYNC, unregistered)};
 }
 
 inline int32_t Write(Kind kind, std::optional<uint32_t> value) {
@@ -238,11 +296,11 @@ inline int32_t Write(Kind kind, std::optional<uint32_t> value) {
     if (session.status != 0) return session.status;
     auto result = session.Find();
     if (result == internal::kNotFound) {
-      if (!value) return 0;  // No application override exists.
+      if (!value || (kind == Kind::GSYNC && *value == kGsyncEnabled)) return 0;  // No application override exists.
       result = session.Create();
     }
     if (result != 0) return result;
-    if (!value) {
+    if (!value && kind != Kind::GSYNC) {
       const auto current = session.Read(kind);
       if (current.status == internal::kSettingNotFound || (current.status == 0 && current.inherited)) return 0;
       if (current.status != 0) return current.status;
@@ -254,6 +312,13 @@ inline int32_t Write(Kind kind, std::optional<uint32_t> value) {
   }
 
   // A fresh session confirms the persisted setting, not the stale write buffer.
+  if (kind == Kind::GSYNC) {
+    internal::Session session;
+    if (session.status != 0) return session.status;
+    const auto result = session.Find();
+    if (result != 0) return result;
+    return session.VerifyGsync(value && *value == kGsyncDisabled);
+  }
   const auto snapshot = Read();
   if (snapshot.status != 0) return snapshot.status;
   const auto setting = (kind == Kind::VSYNC ? snapshot.vsync : snapshot.fps);

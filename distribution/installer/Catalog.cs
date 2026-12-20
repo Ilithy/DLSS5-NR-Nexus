@@ -14,6 +14,7 @@ namespace NexusSetup
 {
     public sealed class LaunchEntry
     {
+        // Relative storefront metadata for display; never a file operation target.
         public string Exe { get; set; }
         public string Label { get; set; }
         public string Mode { get; set; }
@@ -196,6 +197,31 @@ namespace NexusSetup
             return Distinct(records);
         }
 
+        // Show a store's own relative filename as a hint only. It is not an
+        // installation target and must not be passed to an automated write action.
+        private static void AddLaunchHint(GameEntry game, string declared, string label)
+        {
+            if (String.IsNullOrWhiteSpace(declared)) return;
+            try {
+                string relative = declared.Replace('/', '\\');
+                if (Path.IsPathRooted(relative) || relative.IndexOf(':') >= 0 ||
+                    !String.Equals(Path.GetExtension(relative), ".exe", StringComparison.OrdinalIgnoreCase) ||
+                    relative.Split('\\').Any(p => String.IsNullOrWhiteSpace(p) || p == "." || p == ".."))
+                    return;
+                string full = Path.GetFullPath(Path.Combine(game.Root, relative));
+                if (!full.StartsWith(game.Root + "\\", StringComparison.OrdinalIgnoreCase) || !File.Exists(full))
+                    return;
+                for (string part = full; !String.Equals(part, game.Root, StringComparison.OrdinalIgnoreCase);
+                    part = Path.GetDirectoryName(part)) {
+                    if (part == null || (File.GetAttributes(part) & FileAttributes.ReparsePoint) != 0) return;
+                }
+                if (!game.Launches.Any(e => String.Equals(e.Exe, relative, StringComparison.OrdinalIgnoreCase)))
+                    game.Launches.Add(new LaunchEntry { Exe = relative, Label = label, Mode = "" });
+            } catch (ArgumentException) { } catch (IOException) { }
+              catch (UnauthorizedAccessException) { } catch (SecurityException) { }
+              catch (NotSupportedException) { }
+        }
+
         private static string Field(IDictionary<string,object> data, string name)
         {
             object value;
@@ -218,7 +244,10 @@ namespace NexusSetup
                     string main = Field(data, "MainGameAppName");
                     if (!String.IsNullOrWhiteSpace(main) && !String.Equals(main, app, StringComparison.OrdinalIgnoreCase)) continue;
                     var game = Entry("Epic", app, Field(data, "DisplayName"), Field(data, "InstallLocation"));
-                    if (game != null) records.Add(game);
+                    if (game != null) {
+                        AddLaunchHint(game, Field(data, "LaunchExecutable"), "Epic launch record");
+                        records.Add(game);
+                    }
                 } catch (ArgumentException) { }
                   catch (InvalidOperationException) { }
             }
@@ -326,7 +355,12 @@ namespace NexusSetup
                         if (String.IsNullOrWhiteSpace(name) || name.StartsWith("ms-resource:", StringComparison.OrdinalIgnoreCase))
                             name = Path.GetFileName(outer);
                         var game = Entry("Xbox", package, name, content);
-                        if (game != null) result.Add(game);
+                        if (game != null) {
+                            foreach (var list in xml.Root.Elements().Where(e => e.Name.LocalName == "ExecutableList"))
+                                foreach (var item in list.Elements().Where(e => e.Name.LocalName == "Executable"))
+                                    AddLaunchHint(game, (string)item.Attribute("Name"), "Xbox launch record");
+                            result.Add(game);
+                        }
                     }
                 } catch (XmlException) { }
             }

@@ -47,17 +47,29 @@ The Witcher 3 — Velen · Crookback Bog
 | Feature | What you can use it for |
 | --- | --- |
 | **DLSS Neural Rendering (NR)** | Tune lighting, colour and detail in compatible games. Apply NR before upscaling (**Render**), after it (**Upscaled**) or to the final image (**Present**). Present can work in games without native temporal upscaling; when game motion is missing, optional NVIDIA or AMD optical flow can estimate it. [Processing options](docs/USER_GUIDE.md#en-present) · [Compatibility](#en-compatibility) |
+| **Frame generation: add it or replace the game's engine** | **Add frame generation with Nexus FG.** It can add frames to games without built-in frame generation, even with NR off. New profiles select NVIDIA DLSS MFG with the XeSS-FG model; frame generation still starts off. Choose a compatible engine for your system. Standalone Intel XeSS-FG and NVIDIA DLSS MFG offer up to 6×, with in-game rate switching on supported paths. On compatible RTX systems, DLSS MFG uses Streamline to pace DLSS-G or XeSS-FG on DX11 Bridge, DX12 and Vulkan. For games without native upscaling, **NVIDIA VFG** uses Nexus FG color frames without optical flow or depth estimation. This third DLSS MFG model runs on compatible DX11 Bridge, DX12 and Vulkan paths. **Replace built-in frame generation on DX12.** Keep the game's DLSS-G (Streamline 2), FSR FG, FSR 3.0 FG or XeSS-FG input and let Intel XeSS-FG or NVIDIA DLSS MFG generate the extra frames. The two multipliers do not stack, and you do not need optical flow estimation. [Inputs, engines and setup](docs/USER_GUIDE.md#en-frame-generation) · [v1.7.0 VFG game measurements](docs/releases/v1.7.0.md#validation) |
+| **DLSS Super Resolution** | Keep the original upscaler selected in the game and replace supported FSR or XeSS with DLSS, or adjust native DLSS. Choose a model preset, set a render ratio per game quality mode or use one ratio for all, and check the actual render size and DLSS version. [Supported inputs and settings](docs/USER_GUIDE.md#en-unified-sr) |
 | **Multi-pass NR and A/B models** | Set up to four passes on supported paths. Choose the model, look and result controls for each pass, or inherit settings from Pass 1. For example, use a Natural base and add a Cinematic second pass. A compatible NR runtime lets you mix A and B models. [Two-pass example](docs/USER_GUIDE.md#en-two-pass-example) |
 | **Local picture controls** | Use Foveated NR to preserve more detail in a chosen area. Region masks can soften the NR effect in distant or fast-moving areas. [Working resolution and Foveated NR](docs/USER_GUIDE.md#en-resolution) · [Region masks](docs/USER_GUIDE.md#en-region-mask) |
-| **DLSS Super Resolution** | Keep the original upscaler selected in the game and replace supported FSR or XeSS with DLSS, or adjust native DLSS. Choose a model preset, set a render ratio per game quality mode or use one ratio for all, and check the actual render size and DLSS version. [Supported inputs and settings](docs/USER_GUIDE.md#en-unified-sr) |
-| **NVIDIA RTX Video Super Resolution (VSR)** | **Unreleased.** On a compatible RTX system, upscale the finished game image to a larger window or screen, or reduce blur at the original resolution. Games need no built-in upscaler. Run VSR alone or between two Present NR passes. [Setup and output sizes](docs/USER_GUIDE.md#en-video-sr) |
+| **NVIDIA RTX Video Super Resolution (VSR)** | On a compatible RTX system, upscale the finished game image to a larger window or screen, or reduce blur at the original resolution. Games need no built-in upscaler. Run VSR alone or between two Present NR passes. [Setup and output sizes](docs/USER_GUIDE.md#en-video-sr) |
 | **Optical-flow DLAA** | Smooth edges at the game's output resolution without upscaling. On compatible paths, turn off other temporal upscalers or DLAA and let Nexus estimate motion. [How to enable it](docs/USER_GUIDE.md#en-estimated-guides-and-fg) |
-| **Frame generation: add it or replace the game's engine** | **Add frame generation with Nexus FG.** It can add frames to games without built-in frame generation, even with NR off. New profiles select NVIDIA DLSS MFG with the XeSS-FG model; frame generation still starts off. Choose a compatible engine for your system. Standalone Intel XeSS-FG and NVIDIA DLSS MFG offer up to 6×, with in-game rate switching on supported paths. On compatible RTX systems, DLSS MFG uses Streamline to pace DLSS-G or XeSS-FG on DX11 Bridge, DX12 and Vulkan. For games without native upscaling, **NVIDIA VFG** uses Nexus FG color frames without optical flow or depth estimation. This third DLSS MFG model runs on DX11 Bridge and DX12, with Vulkan support in the development build. **Replace built-in frame generation on DX12.** Keep the game's DLSS-G (Streamline 2), FSR FG, FSR 3.0 FG or XeSS-FG input and let Intel XeSS-FG or NVIDIA DLSS MFG generate the extra frames. The two multipliers do not stack, and you do not need optical flow estimation. [Inputs, engines and setup](docs/USER_GUIDE.md#en-frame-generation) · [v1.7.0 VFG game measurements](docs/releases/v1.7.0.md#validation) |
-| **Reflex with Nexus FG** | In development builds, DLSS MFG can use Reflex even if the game has no Reflex setting. In compatible games, sampling input later can make camera turns respond faster at the same frame rate. [Input latency and measurement](docs/USER_GUIDE.md#en-frame-generation) |
+| **Reflex with Nexus FG** | DLSS MFG can use Reflex even if the game has no Reflex setting. In compatible games, sampling input later can make camera turns respond faster at the same frame rate. [Input latency and measurement](docs/USER_GUIDE.md#en-frame-generation) |
 | **Working resolution per NR pass** | For example, run Pass 1 at 100% and Pass 2 at 67% to reduce the cost of the second pass without changing the game's render resolution. [Working resolution](docs/USER_GUIDE.md#en-resolution) · [x2 edit reuse (experimental, off by default)](docs/USER_GUIDE.md#en-edit-reuse) |
 | **Adaptive NR resolution and dynamic FG multiplier** | Set a target output FPS for compatible NR paths and let Nexus adjust working resolution. For independent Intel XeSS-FG or NVIDIA VFG, the dynamic multiplier can also use a target FPS to pick a multiplier. [Adaptive resolution](docs/USER_GUIDE.md#en-adaptive-resolution) · [Dynamic multiplier](docs/USER_GUIDE.md#en-frame-generation) |
 | **Performance monitor and GPU A/B** | Press **F11** to see FPS, NR GPU cost, per-pass information and frame generation status. Press **F8** to switch views. Use GPU A/B to compare the cost of the same pass at two different working resolutions. [Monitor](docs/USER_GUIDE.md#en-diagnostics) · [GPU A/B](docs/USER_GUIDE.md#en-gpu-ab) |
 | **Presets and a shared library** | Start with Lite, Balanced or Max. Save your setup in one of three custom slots per game, or use the shared library to apply it in other games and export it to share. [Profiles](docs/USER_GUIDE.md#en-presets) |
+
+**Recommended starting settings**
+
+On a G-SYNC display, enable G-SYNC and V-Sync in the NVIDIA driver and set a frame cap just below the display refresh rate (for example, 116 FPS at 120 Hz). Use one frame limiter. The Nexus **Frame generation** page can override these driver settings for the current game.
+
+| What the game has | Suggested Nexus setup |
+| --- | --- |
+| No built-in upscaling | Turn on **NVIDIA optical flow estimation** for **Present NR**. Enable **NVIDIA RTX VSR** to enlarge a lower-resolution game image, or choose **Deblur only** to keep its size. For frame generation, choose **Nexus FG → NVIDIA DLSS MFG → NVIDIA VFG**. VFG itself does not need optical flow. |
+| Built-in upscaling, no built-in frame generation | For supported FSR or XeSS, enable **DLSS Super Resolution** in Nexus while leaving that upscaler selected in the game. Enable **Present NR**, then choose **Nexus FG → NVIDIA DLSS MFG → XeSS-FG** to use the game's motion and depth. With native DLSS, use its existing input. |
+| Compatible built-in frame generation (DX12) | Enable the game's frame generation. Enable **Present NR** and choose the matching native input, such as **DLSS-G → NVIDIA DLSS MFG → XeSS-FG**. Use the game's motion and depth without optical flow estimation. |
+
+Restart after changing the FG engine, model or VSR output mode. Check **This window** and **F11** for the result.
 
 <a id="en-interface"></a>
 
@@ -76,13 +88,13 @@ The interface offers **15 languages and seven themes**, with automatic ReShade l
 
 Choose the Windows x64 installation ZIP under **Assets** on the release page.
 
-**Requirements.** Use Windows x64. The main ZIP includes `dxgi.dll`, a full Add-on build of ReShade compiled from upstream source, and `nvngx_dlss.dll` for DLSS Super Resolution and Nexus DLAA. The v1.7.0 ZIP ships ReShade 6.8.0. Packages built from this checkout include ReShade 6.9.1, compiled from upstream source and placed in the ZIP root as `dxgi.dll`. The source-built host may display `UNOFFICIAL`; this is normal. The companion folder includes AMD FidelityFX, Intel XeSS-FG/XeLL and the NVIDIA VFG runtime and model. The folder also includes the Tensor Core kernel and Streamline components. Tensor Core acceleration and the optional Streamline pacing mode for standalone XeSS-FG are off by default.
+**Requirements.** Use Windows x64. The main ZIP includes `dxgi.dll`, a full Add-on build of ReShade compiled from upstream source, and `nvngx_dlss.dll` for DLSS Super Resolution and Nexus DLAA. The v1.8.0 main ZIP includes source-built ReShade 6.9.1 in the ZIP root as `dxgi.dll`. The source-built host may display `UNOFFICIAL`; this is normal. The companion folder includes AMD FidelityFX, Intel XeSS-FG/XeLL and the NVIDIA VFG runtime and model. The folder also includes the Tensor Core kernel and Streamline components. Tensor Core acceleration and the optional Streamline pacing mode for standalone XeSS-FG are off by default.
 
 1. Close the game and find its actual EXE, which may be in a subfolder such as `Binaries/Win64`. Back up the existing installation and settings.
 2. For **DX11 or DX12**, put the included **`dxgi.dll`** beside the actual game EXE only on a first installation without ReShade, OptiScaler or an existing `dxgi.dll`. If you already use ReShade or OptiScaler, preserve the current installation, including any official ReShade host; do not overwrite it when extracting the ZIP. For a fresh installation you can also use the [official full Add-on installer](https://reshade.me/). For **Vulkan**, use the supported ReShade installation for that API. Renaming `dxgi.dll` does not install the Vulkan layer. [ReShade setup and naming](docs/USER_GUIDE.md#en-install)
 3. Copy **`renodx-dlss5.addon64`** and the entire **`NR-Nexus/`** folder to the active ReShade Add-on directory. Follow `AddonPath` if configured. The old `nexus-temporal/` folder is no longer used.
 4. **Neural Rendering.** The main ZIP includes the RTX 20–50 series community runtime as `NR-Nexus/nvngx_dlssnr.dll`. Keep it there; no separate download or replacement of game DLLs is needed.
-5. **Upscaling and DLAA.** Keep `NR-Nexus/nvngx_dlss.dll` for DLSS SR and Nexus DLAA. Leave the game's own DLLs in place. The NVIDIA driver may prioritize an over-the-air update. [Check the active version](docs/USER_GUIDE.md#en-unified-sr). **RTX VSR** uses a separate optional component, `NR-Nexus/nvngx_vsr.dll`. Standard builds from this checkout support VSR. The v1.7.0 ZIP does not.
+5. **Upscaling and DLAA.** Keep `NR-Nexus/nvngx_dlss.dll` for DLSS SR and Nexus DLAA. Leave the game's own DLLs in place. The NVIDIA driver may prioritize an over-the-air update. [Check the active version](docs/USER_GUIDE.md#en-unified-sr). **RTX VSR** uses a separate optional component, `NR-Nexus/nvngx_vsr.dll`. The official v1.8.0 ZIP includes it.
 6. Start the game and open ReShade, usually with **Home**. Under **Add-ons → NR Nexus**, enable **Optical flow estimation** only for features that need it; NVIDIA VFG works with it off. Press **F11** to check NR and frame-generation status. [Installation troubleshooting](docs/USER_GUIDE.md#en-status)
 
 Use full Add-on ReShade only in single-player environments that permit modifications. Install a single NR add-on for the game and keep the bundled license files.
@@ -335,17 +347,29 @@ NR Nexus 通过 [ReShade](https://reshade.me/) 为兼容游戏提供 NVIDIA DLSS
 | 能力 | 玩家用途 |
 | --- | --- |
 | **DLSS 神经渲染（NR）** | 在兼容游戏中调整光影、色彩和细节。可在超分前（**Render**）、超分后（**Upscaled**）或最终画面（**Present**）处理。没有原生时域超分的游戏也可尝试 Present；缺少游戏运动数据时，可用 NVIDIA 或 AMD 光流估算。[处理位置与设置](docs/USER_GUIDE.md#zh-present) · [兼容性](#zh-compatibility) |
+| **补帧：为游戏添加，或替换原有引擎** | **用 Nexus FG 添加补帧。** 游戏没有自带补帧也能用，且可以单独开启，不用开 NR。新配置默认选 NVIDIA DLSS MFG 的 XeSS-FG 模型，补帧仍默认关闭。可按硬件兼容性更换引擎。独立 Intel XeSS-FG 和 NVIDIA DLSS MFG 均可选最高 6×，兼容路径支持游戏内切换倍率。兼容 RTX 电脑上的 DLSS MFG 支持 DX11 Bridge、DX12 和 Vulkan，可选 DLSS-G 或 XeSS-FG 模型，均由 Streamline 排帧。第三种 DLSS MFG 模型 **NVIDIA VFG** 适合没有原生超分的兼容游戏，使用 Nexus FG 提供的颜色帧，无需估算光流或深度。此模型支持兼容的 DX11 Bridge、DX12 和 Vulkan 路径。 **替换 DX12 游戏的原生补帧。** 沿用游戏的 DLSS-G（Streamline 2）、FSR FG、FSR 3.0 FG 或 XeSS-FG 输入，改由 Intel XeSS-FG 或 NVIDIA DLSS MFG 插帧。两套补帧不会叠加，无需开启光流估算。[输入、引擎与设置](docs/USER_GUIDE.md#zh-frame-generation) · [v1.7.0 VFG 实测](docs/releases/v1.7.0.md#验证情况) |
+| **DLSS 超分** | 游戏内保留原超分选项，可将支持的 FSR 或 XeSS 超分换成 DLSS，也可调整原生 DLSS。可选模型预设，按游戏画质档位分别设置渲染比例，或让各档共用一个比例，并查看实际渲染分辨率与 DLSS 版本。[支持范围与操作](docs/USER_GUIDE.md#zh-unified-sr) |
 | **NR 叠层与 A／B 模型** | 兼容路径最多支持四层。每层可独立选择模型、外观和结果调整，也可沿用第 1 层设置。例如，先用自然风格打底，再叠一层电影风格。兼容的 NR 运行库可混用 A／B 模型。[两层示例](docs/USER_GUIDE.md#zh-two-pass-example) |
 | **局部画质控制** | 用「中心画质优先」在选定区域保留更多细节，也可用区域遮罩减弱远处或快速移动区域的 NR 效果。[工作分辨率与中心画质优先](docs/USER_GUIDE.md#zh-resolution) · [区域遮罩](docs/USER_GUIDE.md#zh-region-mask) |
-| **DLSS 超分** | 游戏内保留原超分选项，可将支持的 FSR 或 XeSS 超分换成 DLSS，也可调整原生 DLSS。可选模型预设，按游戏画质档位分别设置渲染比例，或让各档共用一个比例，并查看实际渲染分辨率与 DLSS 版本。[支持范围与操作](docs/USER_GUIDE.md#zh-unified-sr) |
-| **NVIDIA RTX 视频超分辨率（VSR）** | **尚未发布。** 在兼容的 RTX 显卡上，即使游戏没有自带超分，也能将最终画面放大到更大的窗口或全屏，或在原分辨率下去模糊。VSR 可单独使用，也可插在两层 Present NR 之间。[设置与输出尺寸](docs/USER_GUIDE.md#zh-video-sr) |
+| **NVIDIA RTX 视频超分辨率（VSR）** | 在兼容的 RTX 显卡上，即使游戏没有自带超分，也能将最终画面放大到更大的窗口或全屏，或在原分辨率下去模糊。VSR 可单独使用，也可插在两层 Present NR 之间。[设置与输出尺寸](docs/USER_GUIDE.md#zh-video-sr) |
 | **光流 DLAA** | 在游戏输出分辨率下平滑边缘，不做超分。在兼容路径上关闭其他时域超分或 DLAA，再由 Nexus 估算运动进行抗锯齿。[开启方法](docs/USER_GUIDE.md#zh-estimated-guides-and-fg) |
-| **补帧：为游戏添加，或替换原有引擎** | **用 Nexus FG 添加补帧。** 游戏没有自带补帧也能用，且可以单独开启，不用开 NR。新配置默认选 NVIDIA DLSS MFG 的 XeSS-FG 模型，补帧仍默认关闭。可按硬件兼容性更换引擎。独立 Intel XeSS-FG 和 NVIDIA DLSS MFG 均可选最高 6×，兼容路径支持游戏内切换倍率。兼容 RTX 电脑上的 DLSS MFG 支持 DX11 Bridge、DX12 和 Vulkan，可选 DLSS-G 或 XeSS-FG 模型，均由 Streamline 排帧。第三种 DLSS MFG 模型 **NVIDIA VFG** 适合没有原生超分的兼容游戏，使用 Nexus FG 提供的颜色帧，无需估算光流或深度。此模型支持 DX11 Bridge 和 DX12，开发版新增 Vulkan 支持。 **替换 DX12 游戏的原生补帧。** 沿用游戏的 DLSS-G（Streamline 2）、FSR FG、FSR 3.0 FG 或 XeSS-FG 输入，改由 Intel XeSS-FG 或 NVIDIA DLSS MFG 插帧。两套补帧不会叠加，无需开启光流估算。[输入、引擎与设置](docs/USER_GUIDE.md#zh-frame-generation) · [v1.7.0 VFG 实测](docs/releases/v1.7.0.md#验证情况) |
-| **Nexus FG 与 Reflex** | 开发版的 DLSS MFG 可以在游戏没有自带 Reflex 选项时使用 Reflex。对兼容的游戏，稍晚采样输入可以让转镜在相同帧率下响应更快。[输入延迟与测量](docs/USER_GUIDE.md#zh-frame-generation) |
+| **Nexus FG 与 Reflex** | DLSS MFG 可以在游戏没有自带 Reflex 选项时使用 Reflex。对兼容的游戏，稍晚采样输入可以让转镜在相同帧率下响应更快。[输入延迟与测量](docs/USER_GUIDE.md#zh-frame-generation) |
 | **逐层调整 NR 工作分辨率** | 例如第 1 层保持 100%，第 2 层设为 67%，减少第二层的开销，不改变游戏自身的渲染分辨率。[工作分辨率](docs/USER_GUIDE.md#zh-resolution) · [隔帧复用（实验，默认关）](docs/USER_GUIDE.md#zh-edit-reuse) |
 | **NR 自适应分辨率和补帧动态倍率** | 在兼容路径上，设定目标输出帧率后可自动调整 NR 工作分辨率。独立 Intel XeSS-FG 或 NVIDIA VFG 也可按目标帧率自动选择补帧倍率。[自适应分辨率](docs/USER_GUIDE.md#zh-adaptive-resolution) · [动态倍率](docs/USER_GUIDE.md#zh-frame-generation) |
 | **性能监视和 GPU A/B** | 按 **F11** 查看帧率、NR GPU 开销、逐层信息和补帧状态，按 **F8** 切换视图。用 GPU A/B 比较同一层在两种工作分辨率下的开销。[监视器](docs/USER_GUIDE.md#zh-diagnostics) · [GPU A/B](docs/USER_GUIDE.md#zh-gpu-ab) |
 | **预设与共享方案库** | 可从轻量、均衡或极致起步。每个游戏有三个自定义槽；也可将方案存入共享方案库，在其他游戏直接应用，或导出分享。[方案管理](docs/USER_GUIDE.md#zh-presets) |
+
+**开发者推荐设置**
+
+显示器支持 G-SYNC 时，在 NVIDIA 驱动中开启 G-SYNC 和垂直同步，并将帧率限制在略低于刷新率的位置（例如 120 Hz 屏幕可从 116 FPS 起试）。只用一处限帧。也可以在 Nexus「补帧」页为当前游戏单独调整这三项驱动设置。
+
+| 游戏自带功能 | 推荐的 Nexus 设置 |
+| --- | --- |
+| 无原生上采样 | 开启 **NVIDIA 光流估算**，开启 NR 并将介入点选为**呈现（Present）**。用 **NVIDIA RTX VSR** 放大较低分辨率的游戏画面，或选择**仅去模糊**保留原尺寸。补帧选择 **Nexus FG → NVIDIA DLSS MFG → NVIDIA VFG**。光流供 NR 使用，VFG 本身不需要。 |
+| 有原生上采样、无原生补帧 | 游戏若用支持的 FSR 或 XeSS，保留游戏里的选择，并在 Nexus 开启 **DLSS 超分**接管。开启**呈现 NR**，再选 **Nexus FG → NVIDIA DLSS MFG → XeSS-FG**，利用游戏的运动矢量和深度。游戏原生支持 DLSS 时可直接沿用其输入。 |
+| 有兼容的原生补帧（DX12） | 在游戏内开启补帧，在 Nexus 开启**呈现 NR**并选择对应的原生输入，例如 **DLSS-G → NVIDIA DLSS MFG → XeSS-FG**。直接用游戏的运动矢量和深度，无需光流估算。 |
+
+更换补帧引擎、模型或 VSR 输出模式后重启游戏。用「本局」和 **F11** 查看实际生效情况。
 
 <a id="zh-interface"></a>
 
@@ -364,13 +388,13 @@ NR Nexus 通过 [ReShade](https://reshade.me/) 为兼容游戏提供 NVIDIA DLSS
 
 在版本页面的 **Assets** 列表选择 Windows x64 安装 ZIP。
 
-**运行条件。** 需要 Windows x64。主包包含从上游源码构建的 ReShade 完整 Add-on 版 `dxgi.dll`，以及供 DLSS 超分和 Nexus DLAA 使用的 `nvngx_dlss.dll`。v1.7.0 主包随附 ReShade 6.8.0。用当前源码打包时，将从上游源码构建的 ReShade 6.9.1 以 `dxgi.dll` 放在 ZIP 根目录。自编版本可能显示 `UNOFFICIAL`，属正常现象。配套文件夹内含 AMD FidelityFX、Intel XeSS-FG／XeLL 及 NVIDIA VFG 运行库和模型。配套文件夹还包含 Tensor Core 内核和 Streamline 组件。Tensor Core 加速和独立 XeSS-FG 的可选 Streamline 排帧默认关闭。
+**运行条件。** 需要 Windows x64。主包包含从上游源码构建的 ReShade 完整 Add-on 版 `dxgi.dll`，以及供 DLSS 超分和 Nexus DLAA 使用的 `nvngx_dlss.dll`。v1.8.0 主包随附从上游源码构建的 ReShade 6.9.1，以 `dxgi.dll` 放在 ZIP 根目录。自编版本可能显示 `UNOFFICIAL`，属正常现象。配套文件夹内含 AMD FidelityFX、Intel XeSS-FG／XeLL 及 NVIDIA VFG 运行库和模型。配套文件夹还包含 Tensor Core 内核和 Streamline 组件。Tensor Core 加速和独立 XeSS-FG 的可选 Streamline 排帧默认关闭。
 
 1. 关闭游戏，找到实际游戏 EXE，可能在 `Binaries/Win64` 等子目录。备份已有安装及设置。
 2. **DX11 或 DX12** 首次安装、未安装 ReShade 或 OptiScaler，且 EXE 旁没有 `dxgi.dll` 时，将包内 **`dxgi.dll`** 放在实际游戏 EXE 旁，保留原文件名。已使用 ReShade 或 OptiScaler，或该位置已有同名 DLL 时，请保留原文件及原有装法，解压 ZIP 时不要覆盖已有官方 ReShade 宿主。首次安装也可使用 [ReShade 官方完整 Add-on 安装器](https://reshade.me/)。**Vulkan** 请沿用适用于该 API 的 ReShade 安装方式，改 `dxgi.dll` 文件名无法安装 Vulkan 层。[ReShade 安装及命名](docs/USER_GUIDE.md#zh-install)
 3. 将 **`renodx-dlss5.addon64`** 和整个 **`NR-Nexus/`** 文件夹放到 ReShade 实际加载的 Add-on 目录。已配置 `AddonPath` 时使用该路径。新版不再读取旧的 `nexus-temporal/` 文件夹。
 4. **神经渲染。** 主包已把面向 RTX 20–50 系列的社区运行库放在 `NR-Nexus/nvngx_dlssnr.dll`。保留其位置和原名，无需单独下载，也不用替换游戏 DLL。
-5. **超分和 DLAA。** 保留供 DLSS 超分和 Nexus 光流 DLAA 使用的 `NR-Nexus/nvngx_dlss.dll`，无需替换游戏自带的 DLL。NVIDIA 驱动可能优先使用在线更新的版本。[查看实际运行版本](docs/USER_GUIDE.md#zh-unified-sr)。**RTX VSR** 使用独立的可选组件 `NR-Nexus/nvngx_vsr.dll`。当前源码的普通构建已包含 VSR 功能，v1.7.0 主包尚未提供。
+5. **超分和 DLAA。** 保留供 DLSS 超分和 Nexus 光流 DLAA 使用的 `NR-Nexus/nvngx_dlss.dll`，无需替换游戏自带的 DLL。NVIDIA 驱动可能优先使用在线更新的版本。[查看实际运行版本](docs/USER_GUIDE.md#zh-unified-sr)。**RTX VSR** 使用独立的可选组件 `NR-Nexus/nvngx_vsr.dll`。v1.8.0 官方主包已附带。
 6. 启动游戏并打开 ReShade（通常按 **Home**），在 **Add-ons → NR Nexus** 只在功能需要估算运动时开启**光流估算**；NVIDIA VFG 可关闭光流使用。按 **F11** 查看 NR 与补帧状态。[安装排查](docs/USER_GUIDE.md#zh-status)
 
 完整 Add-on ReShade 仅用于允许修改的单机环境。同一游戏只保留一套生效的 NR 插件，并保留随包的 `licenses/` 文件夹。

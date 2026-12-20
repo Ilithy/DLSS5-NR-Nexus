@@ -71,7 +71,7 @@ namespace NexusSetup
             SetButton(remove,"UninstallNexus",T("Uninstall Nexus…","卸载 Nexus…"),async (s,e)=>await Preview(true));
             var versions=new Button();
             SetButton(versions,"ManageVersions",T("Versions…","版本管理…"),(s,e)=>{
-                using(var view=new VersionWindow(ledger,known)){view.ShowDialog(this);}
+                using(var view=new VersionWindow(()=>engine.Invoke("List",null,null).Rows("games").ToList(),known)){view.ShowDialog(this);}
             });
             footer.Controls.AddRange(new Control[]{install,remove,versions});layout.Controls.Add(footer);
             install.Enabled=remove.Enabled=false;search.TextChanged+=(s,e)=>Filter();

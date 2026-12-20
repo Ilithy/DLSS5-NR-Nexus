@@ -20,6 +20,8 @@ namespace NexusSetup
         private readonly Button check=new Button(), page=new Button(), browse=new Button();
         private readonly List<IDictionary<string,object>> entries;
         private readonly List<GameEntry> catalog;
+        private readonly Func<List<IDictionary<string,object>>> readLedger;
+        private string ledgerProblem="";
         private List<InstalledVersion> versions=new List<InstalledVersion>();
         private IDictionary<string,object> release;
         private bool checking;
@@ -28,8 +30,8 @@ namespace NexusSetup
         private const string LastReleaseBeforeManager="1.8.0";
         private readonly bool zh=CultureInfo.CurrentUICulture.TwoLetterISOLanguageName=="zh";
         private string T(string en,string cn){return zh?cn:en;}
-        internal VersionWindow(List<IDictionary<string,object>> records,List<GameEntry> games) {
-            entries=new List<IDictionary<string,object>>(records);catalog=games;
+        internal VersionWindow(Func<List<IDictionary<string,object>>> readRecords,List<GameEntry> games) {
+            entries=new List<IDictionary<string,object>>();catalog=games;readLedger=readRecords;
             Text=T("NR Nexus Manager · Versions","NR Nexus 管理器 · 版本管理");
             StartPosition=FormStartPosition.CenterParent;MinimumSize=new Size(700,490);Size=new Size(870,620);
             Font=new Font("Segoe UI",10);AutoScaleMode=AutoScaleMode.Dpi;
@@ -47,12 +49,17 @@ namespace NexusSetup
             page.Name="OpenOfficialRelease";page.Text=T("Open official release page","打开官方发布页");page.AutoSize=true;page.Enabled=false;page.Click+=(s,e)=>OpenPage();
             browse.Name="CompareManualAddon";browse.Text=T("Compare manual installation…","对比手动安装…");browse.AutoSize=true;browse.Click+=async(s,e)=>await AddManual();
             actions.Controls.AddRange(new Control[]{check,page,browse});
-            Shown+=async(s,e)=>await ReadLocal();
+            Shown+=async(s,e)=>{
+                check.Enabled=browse.Enabled=false;
+                try { var rows=await Task.Run(readLedger);if(IsDisposed)return;entries.AddRange(rows); }
+                catch(Exception ex){ledgerProblem=ex.Message;}
+                if(!IsDisposed)await ReadLocal();
+            };
         }
         private async Task ReadLocal() {
             check.Enabled=browse.Enabled=false;state.Text=T("Reading registered game versions…","正在读取已登记的本机版本…");
             try { versions=await Task.Run(()=>InstalledVersions.Read(entries));if(IsDisposed)return;
-                Render();state.Text=versions.Count==0?T("No registered installs. You can compare a manual installation or check the latest release.","尚无已登记的安装。可选择手动安装进行对比，也可查询最新正式版。"):T("Local versions read. The online check is optional.","已读取本机版本。点“检查最新正式版”才会联网。");
+                Render();state.Text=ledgerProblem!=""?T("Could not read the installation record; manual comparison is available. ","无法读取安装记录，仍可手选插件对比。")+ledgerProblem:versions.Count==0?T("No registered installs. You can compare a manual installation or check the latest release.","尚无已登记的安装。可选择手动安装进行对比，也可查询最新正式版。"):T("Local versions read. The online check is optional.","已读取本机版本。点“检查最新正式版”才会联网。");
             }catch(Exception ex){if(!IsDisposed)state.Text=ex.Message;}
             finally{if(!IsDisposed)check.Enabled=browse.Enabled=true;}
         }
@@ -105,11 +112,11 @@ namespace NexusSetup
                 release=data;notes.Text=release.Str("notes").Replace("\r\n","\n").Replace("\n",Environment.NewLine);
                 state.Text=T("Latest official release: ","最新正式版：")+release.Str("tag")+"  ·  "+release.Str("published");
                 page.Enabled=OfficialPage(release)!=null;
-                if(comparisonsIndicateNewManager(release))notes.Text=T("To update Manager: download the full package from the official release page, close this Manager and open the new one. Your game records stay in place.","更新管理器：从官方发布页下载完整包，关闭当前管理器，再打开新包中的管理器。已管理游戏的记录会沿用。")+Environment.NewLine+Environment.NewLine+notes.Text;
+                if(HasNewManagerPackage(release))notes.Text=T("To update Manager: download the full package from the official release page, close this Manager and open the new one. Your game records stay in place.","更新管理器：从官方发布页下载完整包，关闭当前管理器，再打开新包中的管理器。已管理游戏的记录会沿用。")+Environment.NewLine+Environment.NewLine+notes.Text;
             } catch(Exception ex){if(IsDisposed)return;release=null;notes.Clear();state.Text=T("Online check unavailable. Local installations are unchanged. ","在线查询不可用，本机安装保持不变。")+ex.Message;}
             finally{if(!IsDisposed){Render();checking=false;check.Enabled=browse.Enabled=true;}}
         }
-        private bool comparisonsIndicateNewManager(IDictionary<string,object> data) {
+        private bool HasNewManagerPackage(IDictionary<string,object> data) {
             var c=data.Obj("comparisons");return c.Str(managerVersion)=="Update" && c.Str(LastReleaseBeforeManager)=="Update";
         }
         internal static IDictionary<string,object> Fetch(string[] localVersions) {

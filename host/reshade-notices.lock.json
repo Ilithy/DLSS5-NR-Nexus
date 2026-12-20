@@ -1,6 +1,10 @@
 {
   "schema": "nr-nexus-reshade-notice-lock/1",
   "sourceRevision": "564c6c1b0c5fe5861ce3adc3ce8573ef9ecd492a",
+  "vulkanManifest": {
+    "file": "setup/ReShade64.json",
+    "sha256": "41AF1085F03F36AADFB0ACC3552633BF27A8B8C8F7EF6F9330E49DCB49DC0A02"
+  },
   "notices": [
     {
       "name": "ReShade-LICENSE.md",

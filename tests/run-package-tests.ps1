@@ -146,6 +146,8 @@ try {
         'licenses/nlohmann-json/NOTICE.txt', 'licenses/Streamline/license.txt', 'licenses/Streamline/NOTICE.txt',
         'licenses/NVIDIA-DLSS/LICENSE.txt')
     $taskExpected += @($taskCompanionName, 'NR-Nexus/DEPENDENCIES.json', 'dxgi.dll', 'licenses/ReShade/SOURCE.json')
+    $taskVulkanEntries = @('Install.cmd','Uninstall.cmd','Manage.ps1','GameFiles.ps1','Layer.ps1','FindLayer.ps1')
+    $taskExpected += @('Vulkan/ReShade64.dll','Vulkan/ReShade64.json','Vulkan/PAYLOAD.json') + @($taskVulkanEntries | ForEach-Object { "Vulkan/$_" })
     $taskExpected += @($taskReShadeNotices.notices | ForEach-Object { "licenses/ReShade/Runtime/$($_.name)" })
     $taskExpected += @($taskTemporalLock.redistributables | ForEach-Object package)
     $taskExpected += @($taskTemporalLock.licenses | ForEach-Object package)
@@ -158,7 +160,7 @@ try {
     Assert-Test ($taskNames.Count -eq $taskExpected.Count -and
         -not (Compare-Object $taskExpected $taskNames -CaseSensitive)) 'Complete ZIP whitelist mismatch.'
     $taskBinaries = @($taskNames | Where-Object { $_ -match '(?i)\.(addon64|dll|exe|pdb|lib|exp|ini|bin|fatbin|onnx|safetensors)$' })
-    $taskExpectedBinaries = @('renodx-dlss5.addon64', 'dxgi.dll', 'NR-Nexus/nvngx_dlssnr.dll', $taskCompanionName) + @($taskTemporalLock.redistributables | ForEach-Object package)
+    $taskExpectedBinaries = @('renodx-dlss5.addon64', 'dxgi.dll', 'Vulkan/ReShade64.dll', 'NR-Nexus/nvngx_dlssnr.dll', $taskCompanionName) + @($taskTemporalLock.redistributables | ForEach-Object package)
     $taskExpectedBinaries += @($taskXeFgExpected.Keys | Where-Object { $_ -cmatch '\.(dll|fatbin)$' })
     $taskExpectedBinaries += @($taskVfgExpected.Keys | Where-Object { $_ -clike '*.dll' })
     Assert-Test ($taskBinaries.Count -eq $taskExpectedBinaries.Count -and
@@ -170,6 +172,32 @@ try {
     Assert-Test ($taskReShadeHash -ceq $taskReShadeReceipt.dllSha256 -and
         $taskReShadeHash -ceq (Get-FileHash -LiteralPath (Join-Path $ReShadePackageDirectory 'dxgi.dll')).Hash -and
         $taskReShadeReceipt.fullAddonLevel -eq 2) 'Archived ReShade differs from the verified full add-on source build.'
+    foreach ($taskVulkanName in @('ReShade64.dll','ReShade64.json') + $taskVulkanEntries) {
+        $taskStream = $taskZip.GetEntry("Vulkan/$taskVulkanName").Open()
+        try { $taskHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($taskStream)) }
+        finally { $taskStream.Dispose() }
+        $taskExpectedHash = switch ($taskVulkanName) {
+            'ReShade64.dll' { $taskReShadeHash }
+            'ReShade64.json' { $taskReShadeNotices.vulkanManifest.sha256 }
+            default { (Get-FileHash -LiteralPath (Join-Path $taskRoot "distribution/vulkan/$taskVulkanName")).Hash }
+        }
+        Assert-Test ($taskHash -ceq $taskExpectedHash) "Unexpected Vulkan payload: $taskVulkanName"
+    }
+    $taskPayload = @(Read-ZipText 'Vulkan/PAYLOAD.json' | ConvertFrom-Json)
+    $taskGamePayloadNames = @($taskNames | Where-Object { $_ -ceq 'renodx-dlss5.addon64' -or $_ -clike 'NR-Nexus/*' })
+    Assert-Test ($taskPayload.Count -eq $taskGamePayloadNames.Count -and
+        -not (Compare-Object $taskGamePayloadNames @($taskPayload.path) -CaseSensitive)) 'Vulkan game payload whitelist mismatch.'
+    foreach ($entry in $taskPayload) {
+        $stream = $taskZip.GetEntry($entry.path).Open()
+        try { $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($stream)) }
+        finally { $stream.Dispose() }
+        Assert-Test ($hash -ceq $entry.sha256) "Wrong Vulkan game payload hash: $($entry.path)"
+    }
+    $taskManifest = Read-ZipText 'Vulkan/ReShade64.json' | ConvertFrom-Json
+    Assert-Test ($taskReShadeReceipt.vulkanManifest.sha256 -ceq $taskReShadeNotices.vulkanManifest.sha256 -and
+        $taskReShadeReceipt.vulkanManifest.path -ceq 'Vulkan/ReShade64.json' -and
+        $taskManifest.layer.name -ceq 'VK_LAYER_reshade' -and
+        $taskManifest.layer.library_path -ceq '.\ReShade64.dll') 'Invalid Vulkan layer provenance or relative DLL path.'
     $taskDa2Files = @($taskNames | Where-Object { $_ -match '(?i)\.onnx$|(^|/)(DirectML|onnxruntime(?:_providers_shared)?)\.dll$' })
     Assert-Test ($taskDa2Files.Count -eq 0) 'The ZIP contains a DA2 graph or runtime.'
     foreach ($taskPrivateDll in @('nvngx_dlss.dll', 'nvngx_dlssnr.dll', 'msvcp140.dll', 'msvcp140_1.dll', 'vcruntime140.dll', 'vcruntime140_1.dll', 'WinPixEventRuntime.dll')) {

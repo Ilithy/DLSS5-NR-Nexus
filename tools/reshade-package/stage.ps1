@@ -89,6 +89,12 @@ try {
             source=$notice.url; sourceSha256=$sourceHash}
     }
 
+    $manifestPath = Join-Path $source $noticeLock.vulkanManifest.file
+    $manifestBytes = [IO.File]::ReadAllBytes($manifestPath)
+    $manifestHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($manifestBytes))
+    if ($manifestHash -cne $noticeLock.vulkanManifest.sha256) { throw 'Vulkan manifest differs from locked ReShade source.' }
+    [void][IO.Directory]::CreateDirectory((Join-Path $stage 'Vulkan'))
+    [IO.File]::WriteAllBytes((Join-Path $stage 'Vulkan/ReShade64.json'), $manifestBytes)
     [void][IO.Directory]::CreateDirectory((Join-Path $stage 'licenses/ReShade/Runtime'))
     foreach ($notice in $noticePayloads) { [IO.File]::WriteAllBytes((Join-Path $stage $notice.path), $notice.bytes) }
     Copy-Item -LiteralPath $dll -Destination (Join-Path $stage 'dxgi.dll')
@@ -105,6 +111,7 @@ try {
             msbuild=$build.msbuildFileVersion};
         inputs=$inputs; khronos=$build.khronos; verifiedExports=$exports;
         generatedGuiShader=@{name=$shader.Name; bytes=$shader.Length; sha256=(Get-FileHash -LiteralPath $shader.FullName).Hash};
+        vulkanManifest=@{path='Vulkan/ReShade64.json'; sourcePath=$noticeLock.vulkanManifest.file; sha256=$manifestHash};
         notices=@($noticePayloads | ForEach-Object { @{path=$_.path; sha256=$_.sha256; source=$_.source; sourceSha256=$_.sourceSha256} })
     } | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $stage 'SOURCE.json') -Encoding utf8NoBOM
     Write-Output "Verified stage: $stage"

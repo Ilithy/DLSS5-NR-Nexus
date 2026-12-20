@@ -242,6 +242,19 @@ if ($taskReShadeDll.Length -ne $taskReShadeReceipt.dllBytes -or
     throw 'The ReShade DLL differs from its source build receipt.'
 }
 $taskFiles['dxgi.dll'] = $taskReShadeDll
+$taskVulkanManifest = [IO.File]::ReadAllBytes((Join-Path $taskReShadeRoot 'Vulkan/ReShade64.json'))
+$taskVulkanManifestHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($taskVulkanManifest))
+if ($taskVulkanManifestHash -cne $taskReShadeNoticeLock.vulkanManifest.sha256 -or
+    $taskVulkanManifestHash -cne $taskReShadeReceipt.vulkanManifest.sha256 -or
+    $taskReShadeReceipt.vulkanManifest.path -cne 'Vulkan/ReShade64.json' -or
+    $taskReShadeReceipt.vulkanManifest.sourcePath -cne $taskReShadeNoticeLock.vulkanManifest.file) {
+    throw 'Vulkan manifest differs from its pinned ReShade source receipt.'
+}
+$taskFiles['Vulkan/ReShade64.dll'] = $taskReShadeDll
+$taskFiles['Vulkan/ReShade64.json'] = $taskVulkanManifest
+foreach ($taskVulkanEntry in @('Install.cmd','Uninstall.cmd','Manage.ps1','GameFiles.ps1','Layer.ps1','FindLayer.ps1')) {
+    $taskFiles["Vulkan/$taskVulkanEntry"] = [IO.File]::ReadAllBytes((Join-Path $taskRoot "distribution/vulkan/$taskVulkanEntry"))
+}
 $taskFiles['licenses/ReShade/SOURCE.json'] = [IO.File]::ReadAllBytes($taskReShadeSource)
 foreach ($taskNotice in $taskReShadeNoticeLock.notices) {
     if ($taskNotice.name -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]+$') { throw 'Invalid ReShade notice name.' }
@@ -360,6 +373,11 @@ $taskTemporalSummary['DlssNR'] = [ordered]@{
 }
 $taskFiles['NR-Nexus/DEPENDENCIES.json'] = [Text.Encoding]::UTF8.GetBytes(($taskTemporalSummary | ConvertTo-Json -Depth 8) + "`n")
 
+# Install only the exact game payload recorded by this package, not unrelated root files.
+$taskVulkanPayload = @($taskFiles.Keys | Where-Object { $_ -ceq 'renodx-dlss5.addon64' -or $_ -clike 'NR-Nexus/*' } | Sort-Object | ForEach-Object {
+    [ordered]@{path=$_; sha256=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($taskFiles[$_]))}
+})
+$taskFiles['Vulkan/PAYLOAD.json'] = [Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $taskVulkanPayload -Depth 4) + "`n")
 [IO.Directory]::CreateDirectory($taskOutput) | Out-Null
 $taskCreatedArchive = $false
 $taskCreatedChecksum = $false

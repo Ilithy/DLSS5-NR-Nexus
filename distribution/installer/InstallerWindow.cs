@@ -46,7 +46,7 @@ namespace NexusSetup
         private void SetButton(Button b,string name,string text,EventHandler click) { b.Name=name;b.AutoSize=true;b.Text=text;b.Click+=click; }
         internal InstallerWindow(string testStore) {
             engine=new GameManager(testStore);
-            Text="NR Nexus · "+T("Game setup","游戏安装"); Name="NexusSetup";
+            Text=T("NR Nexus Manager","NR Nexus 管理器"); Name="NexusSetup";
             StartPosition=FormStartPosition.CenterScreen; MinimumSize=new Size(740,550);Size=new Size(900,690);
             Font=new Font("Segoe UI",10f);AutoScaleMode=AutoScaleMode.Dpi;
             var layout=new TableLayoutPanel {Dock=DockStyle.Fill,ColumnCount=1,RowCount=9,Padding=new Padding(18)};

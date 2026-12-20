@@ -384,9 +384,9 @@ $taskFiles['Vulkan/PAYLOAD.json'] = [Text.Encoding]::UTF8.GetBytes((ConvertTo-Js
 $taskSetupBuild = Join-Path $taskOutput ('.setup-' + [guid]::NewGuid().ToString('N'))
 try {
     $taskSetup = & (Join-Path $PSScriptRoot 'build-game-installer.ps1') -OutputDirectory $taskSetupBuild -SourceCommit $taskCommit
-    $taskFiles['NR-Nexus-Setup.exe'] = [IO.File]::ReadAllBytes($taskSetup.Path)
+    $taskFiles['NR-Nexus-Manager.exe'] = [IO.File]::ReadAllBytes($taskSetup.Path)
     $taskFiles['Installer/Compatibility.ini'] = [IO.File]::ReadAllBytes($taskSetup.CompatibilityPath)
-    if ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($taskFiles['NR-Nexus-Setup.exe'])) -cne $taskSetup.Sha256 -or
+    if ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($taskFiles['NR-Nexus-Manager.exe'])) -cne $taskSetup.Sha256 -or
         [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($taskFiles['Installer/Compatibility.ini'])) -cne $taskSetup.CompatibilitySha256) {
         throw 'Installer inputs changed during packaging.'
     }
@@ -403,7 +403,7 @@ try {
     }
     $taskFiles['Installer/SOURCE.json'] = [Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $taskSetupReceipt) + [Environment]::NewLine)
 } finally {
-    $taskSetupExe = Join-Path $taskSetupBuild 'NR-Nexus-Setup.exe'
+    $taskSetupExe = Join-Path $taskSetupBuild 'NR-Nexus-Manager.exe'
     if ([IO.File]::Exists($taskSetupExe)) { [IO.File]::Delete($taskSetupExe) }
     if ([IO.Directory]::Exists($taskSetupBuild)) { [IO.Directory]::Delete($taskSetupBuild, $false) }
 }

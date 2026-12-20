@@ -38,7 +38,7 @@ $compiler = Join-Path $env:WINDIR 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
 if (-not (Test-Path -LiteralPath $compiler -PathType Leaf)) { throw 'The Windows .NET Framework x64 C# compiler is required.' }
 
 [void][IO.Directory]::CreateDirectory($output)
-$exe = Join-Path $output 'NR-Nexus-Setup.exe'
+$exe = Join-Path $output 'NR-Nexus-Manager.exe'
 if ([IO.File]::Exists($exe)) { throw "Installer build target already exists: $exe" }
 $metadata = Join-Path $output ("metadata-" + [guid]::NewGuid().ToString('N') + '.cs')
 $brand = Get-Content -LiteralPath (Join-Path $root 'brand.h') -Raw
@@ -46,9 +46,9 @@ $name = [regex]::Match($brand, '(?m)^#define NR_NEXUS_NAME "([^"]+)"').Groups[1]
 if (-not $name) { throw 'Missing shared product name.' }
 $attributes = @"
 using System.Reflection;
-[assembly: AssemblyTitle("$name Setup")]
-[assembly: AssemblyProduct("$name")]
-[assembly: AssemblyDescription("$name game setup")]
+[assembly: AssemblyTitle("$name Manager")]
+[assembly: AssemblyProduct("$name Manager")]
+[assembly: AssemblyDescription("$name Manager")]
 [assembly: AssemblyCompany("$name project")]
 [assembly: AssemblyVersion("$($version.NumericFileVersion)")]
 [assembly: AssemblyFileVersion("$($version.NumericFileVersion)")]
@@ -73,7 +73,7 @@ try {
         [BitConverter]::ToUInt16($bytes, $offset + 24) -ne 0x20b -or
         [BitConverter]::ToUInt16($bytes, $offset + 92) -ne 2 -or
         $fileVersion.FileVersion -cne $version.NumericFileVersion -or
-        $fileVersion.ProductVersion -cne $version.Version -or $fileVersion.ProductName -cne $name) {
+        $fileVersion.ProductVersion -cne $version.Version -or $fileVersion.ProductName -cne "$name Manager") {
         throw 'Installer executable architecture, GUI subsystem or version metadata mismatch.'
     }
     [pscustomobject]@{

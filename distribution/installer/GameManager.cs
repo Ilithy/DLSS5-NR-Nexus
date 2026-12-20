@@ -46,7 +46,7 @@ namespace NexusSetup
         }
         internal IDictionary<string,object> Invoke(string action, string operation, GameMode mode,
                                                  string token=null,bool upgrade=false,bool shared=false) {
-            if(!File.Exists(script))throw new FileNotFoundException("Extract the entire NR Nexus ZIP before starting Setup.",script);
+            if(!File.Exists(script))throw new FileNotFoundException("Extract the entire NR Nexus ZIP before starting NR Nexus Manager.",script);
             var args=new List<string>{"-NoLogo","-NoProfile","-NonInteractive","-File",Quote(script),"-Action",action,"-Json"};
             if(mode!=null)args.AddRange(new[]{"-Operation",operation,"-Mode",mode.Api,"-GameExe",Quote(mode.Exe)});
             if(token!=null)args.AddRange(new[]{"-ExpectedPlan",Quote(token)});

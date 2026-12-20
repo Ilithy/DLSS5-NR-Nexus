@@ -342,3 +342,19 @@ function Get-NexusPlanToken($Data) {
     $sha = [Security.Cryptography.SHA256]::Create()
     try { return ([BitConverter]::ToString($sha.ComputeHash($bytes))).Replace('-', '') } finally { $sha.Dispose() }
 }
+
+# New journals identify the selected game and mode. A legacy uncommitted
+# journal is only recoverable here if its exact paths belong to this plan.
+function Test-NexusPendingScope($Pending,[string]$Exe,[string]$Mode,[string[]]$AllowedPaths) {
+    if ($Pending.PSObject.Properties['exe']) {
+        return $Pending.exe -ieq $Exe -and (Get-NexusLedgerMode $Pending) -eq $Mode
+    }
+    foreach ($op in @($Pending.ops)) {
+        if ($op.path -notin $AllowedPaths) { return $false }
+    }
+    foreach ($dir in @($Pending.dirs)) {
+        $prefix = $dir.TrimEnd('\') + '\'
+        if (-not @($AllowedPaths | Where-Object { $_.StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase) }).Count) { return $false }
+    }
+    return $true
+}

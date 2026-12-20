@@ -22,12 +22,14 @@ if ($TestFailAfter -and -not $TestStoreRoot) { throw 'Failure injection requires
 $packageRoot = Split-Path -Parent $PSScriptRoot
 $request = $Action
 $structured = $Json -or $request -in 'Plan','Apply','List'
+function Invoke-NexusManagement {
 if ($request -in 'Plan','Apply') {
     if (-not $Operation) { throw 'Specify -Operation Install or Uninstall.' }
-    if ($request -eq 'Apply' -and -not $ExpectedPlan) { throw 'Apply requires the confirmed plan token.' }
+    if ($request -eq 'Apply' -and -not $ExpectedPlan -and -not $WhatIf) { throw 'Apply requires the confirmed plan token.' }
     $Action = $Operation
+} elseif ($structured -and $request -ne 'List' -and -not $WhatIf) {
+    throw 'Structured execution requires -Action Apply, explicit operation and confirmed plan token.'
 }
-function Invoke-NexusManagement {
 if ($request -ne "List" -and -not $GameExe) {
     if ($structured) { throw "Select the actual game EXE." }
     Add-Type -AssemblyName System.Windows.Forms
@@ -49,6 +51,7 @@ $stateRoot = Get-NexusFullPath $stateRoot
 $ledgerPath = Join-Path $stateRoot 'ledger.json'
 $journalPath = Join-Path $stateRoot 'journal.json'
 $initialLedgerHash = Get-NexusHash $ledgerPath
+$initialJournalHash = Get-NexusHash $journalPath
 $state = [pscustomobject]@{schema=1; lastTransaction=''; games=@(); files=@(); dirs=@()}
 if ($initialLedgerHash) {
     $state = Get-Content -Raw -LiteralPath $ledgerPath | ConvertFrom-Json
@@ -150,6 +153,14 @@ if ($Action -eq 'Install') {
         }
     }
 }
+$allowedRecoveryPaths = @($details | ForEach-Object path)
+if ($previous.Count) { $allowedRecoveryPaths = @($allowedRecoveryPaths + @($previous[0].paths) | Select-Object -Unique) }
+if ($initialJournalHash) {
+    $pending = Get-Content -Raw -LiteralPath $journalPath | ConvertFrom-Json
+    if ($state.lastTransaction -ne $pending.id -and -not (Test-NexusPendingScope $pending $exe $Mode $allowedRecoveryPaths)) {
+        throw 'An interrupted transaction belongs to a different game or mode. Select its original game and mode for recovery.'
+    }
+}
 if ($structured) {
     $access = @()
     foreach ($item in $changes) {
@@ -163,8 +174,8 @@ if ($structured) {
     $shared = $Action -eq 'Install' -and (-not ($plan.addonDir.TrimEnd('\') + '\').StartsWith($gameDir,[StringComparison]::OrdinalIgnoreCase) -or -not $plan.config.StartsWith($gameDir,[StringComparison]::OrdinalIgnoreCase))
     $running = @(Get-CimInstance Win32_Process -Filter ("Name='" + [IO.Path]::GetFileName($exe).Replace("'","''") + "'") | Where-Object { $_.ExecutablePath -ieq $exe }).Count -gt 0
     $protectedProxies = @(if ($layer.PSObject.Properties["ProtectedProxies"]) { $layer.ProtectedProxies })
-    $tokenData = [ordered]@{operation=$Action;mode=$Mode;exe=$exe;exeHash=(Get-NexusHash $exe);ledgerHash=$initialLedgerHash;host=$layer.Path;hostHash=(Get-NexusHash $layer.Path);config=$plan.config;configHash=(Get-NexusHash $plan.config);addonDir=$plan.addonDir;items=$details;shared=$shared;access=$access;protectedProxies=$protectedProxies}
-    $result = [pscustomobject]@{status=if ($running -or $blockedPaths.Count) {'Conflict'} else {'Ready'};reason=if ($running) {'Close the selected game before installing or uninstalling.'} elseif ($blockedPaths.Count) {'One or more destinations are read-only or cannot be inspected.'} else {''};operation=$Action;mode=$Mode;exe=$exe;host=[pscustomobject]@{path=$layer.Path;action='Reuse';evidence=$layer.Evidence;protectedProxies=@($protectedProxies)};config=$plan.config;addonDir=$plan.addonDir;requiresElevation=($elevationPaths.Count -gt 0);elevationPaths=$elevationPaths;blockedPaths=$blockedPaths;requiresUpgrade=($legacy.Count -gt 0);requiresSharedConfirmation=$shared;items=$details;token=(Get-NexusPlanToken $tokenData)}
+    $tokenData = [ordered]@{operation=$Action;mode=$Mode;exe=$exe;exeHash=(Get-NexusHash $exe);ledgerHash=$initialLedgerHash;journalHash=$initialJournalHash;host=$layer.Path;hostHash=(Get-NexusHash $layer.Path);config=$plan.config;configHash=(Get-NexusHash $plan.config);addonDir=$plan.addonDir;items=$details;shared=$shared;access=$access;protectedProxies=$protectedProxies}
+    $result = [pscustomobject]@{status=if ($running -or $blockedPaths.Count) {'Conflict'} else {'Ready'};reason=if ($running) {'Close the selected game before installing or uninstalling.'} elseif ($blockedPaths.Count) {'One or more destinations are read-only or cannot be inspected.'} elseif ($initialJournalHash) {'An interrupted transaction must be recovered before this action. Refresh after recovery.'} else {''};operation=$Action;mode=$Mode;exe=$exe;host=[pscustomobject]@{path=$layer.Path;action='Reuse';evidence=$layer.Evidence;protectedProxies=@($protectedProxies)};config=$plan.config;addonDir=$plan.addonDir;requiresElevation=($elevationPaths.Count -gt 0);elevationPaths=$elevationPaths;blockedPaths=$blockedPaths;requiresUpgrade=($legacy.Count -gt 0);requiresSharedConfirmation=$shared;recoveryPending=[bool]$initialJournalHash;items=$details;token=(Get-NexusPlanToken $tokenData)}
     if ($request -eq 'Plan' -or $WhatIf) { return $result }
     if ($result.status -ne 'Ready') { return $result }
     if ($request -eq 'Apply' -and $ExpectedPlan -ne $result.token) { throw 'Plan changed. Refresh the preview before continuing.' }
@@ -172,7 +183,7 @@ if ($structured) {
     if ($elevationPaths.Count) { $result.status = "Conflict"; $result.reason = "Current account cannot establish write access to all game-file destinations. Review the paths and filesystem permissions."; return $result }
     $Yes = $true
 } elseif ($WhatIf) { Write-Host 'Preview only; nothing changed.'; return }
-if ($legacy.Count -gt 0 -and -not $UpgradeExisting) {
+if (-not $initialJournalHash -and $legacy.Count -gt 0 -and -not $UpgradeExisting) {
     if ($Yes) { throw 'Legacy Nexus upgrade requires explicit -UpgradeExisting; no files changed.' }
     if ((Read-Host 'Type UPGRADE to accept replacing the listed known Nexus release files and retaining original backups') -cne 'UPGRADE') {
         Write-Host 'Cancelled; nothing changed.'; return
@@ -187,14 +198,19 @@ if ($processes.Count) { throw 'Close this game before installing or uninstalling
 [void][IO.Directory]::CreateDirectory($stateRoot)
 $lock = [IO.File]::Open((Join-Path $stateRoot 'transaction.lock'),'OpenOrCreate','ReadWrite','None')
 try {
+    if ((Get-NexusHash $ledgerPath) -ne $initialLedgerHash) { throw "Installation ledger changed concurrently. Rerun to refresh preview." }
+    if ((Get-NexusHash $journalPath) -ne $initialJournalHash) { throw 'Interrupted transaction state changed. Refresh the preview.' }
     if ([IO.File]::Exists($journalPath)) {
         $pending = Get-Content -Raw -LiteralPath $journalPath | ConvertFrom-Json
         $committed = if ([IO.File]::Exists($ledgerPath)) { (Get-Content -Raw -LiteralPath $ledgerPath | ConvertFrom-Json).lastTransaction } else { '' }
-        if ($committed -ne $pending.id) { Undo-NexusFiles $pending; Remove-NexusRollbackBackups $stateRoot $pending }
+        if ($committed -ne $pending.id) {
+            if (-not (Test-NexusPendingScope $pending $exe $Mode $allowedRecoveryPaths)) { throw 'Interrupted transaction belongs to a different game or mode.' }
+            Undo-NexusFiles $pending
+            Remove-NexusRollbackBackups $stateRoot $pending
+        }
         [IO.File]::Delete($journalPath)
         throw 'Recovered an interrupted transaction. Run this action again to refresh the preview.'
     }
-    if ((Get-NexusHash $ledgerPath) -ne $initialLedgerHash) { throw 'Installation ledger changed concurrently. Rerun to refresh preview.' }
     if ($structured) {
         if ((Get-NexusHash $exe) -ne $tokenData.exeHash -or (Get-NexusHash $layer.Path) -ne $tokenData.hostHash -or
             (Get-NexusHash $plan.config) -ne $tokenData.configHash) { throw 'Game, host, or configuration changed since preview.' }
@@ -332,6 +348,6 @@ if ($structured) {
         $result | ConvertTo-Json -Depth 16 -Compress
     } catch {
         $status = if ($_.Exception -is [System.Management.Automation.ItemNotFoundException]) { 'Missing' } else { 'Conflict' }
-        [pscustomobject]@{status=$status;reason=$_.Exception.Message;operation=$Action;mode=$Mode;exe=$GameExe;host=$null;config=$null;addonDir=$null;requiresElevation=$false;elevationPaths=@();blockedPaths=@();requiresUpgrade=$false;requiresSharedConfirmation=$false;items=@();token=$null;games=@()} | ConvertTo-Json -Compress -Depth 16
+        [pscustomobject]@{status=$status;reason=$_.Exception.Message;operation=if ($Operation) {$Operation} else {$Action};mode=$Mode;exe=$GameExe;host=$null;config=$null;addonDir=$null;requiresElevation=$false;elevationPaths=@();blockedPaths=@();requiresUpgrade=$false;requiresSharedConfirmation=$false;items=@();token=$null;games=@()} | ConvertTo-Json -Compress -Depth 16
     }
 } else { Invoke-NexusManagement }

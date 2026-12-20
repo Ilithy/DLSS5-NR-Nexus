@@ -590,6 +590,12 @@ try {
         $baseline = Snapshot-Tree $game.dir
         $plan = Invoke-Structured Plan DX Install '' Ready
         Assert-InstallerTest ($plan.host.action -eq 'Reuse' -and -not $plan.requiresElevation -and (Snapshot-Tree $game.dir) -ceq $baseline -and -not (Test-Path (Join-Path $scenario.store 'state'))) 'DX preview changed files or classified permissions incorrectly'
+        $noToken = Invoke-Structured Apply DX Install '' Conflict
+        Assert-InstallerTest ($noToken.reason -match 'confirmed plan token') 'Missing plan token accepted'
+        $jsonNoConfirm = Invoke-Structured Install DX '' '' Conflict @('-Json')
+        Assert-InstallerTest ($jsonNoConfirm.reason -match 'requires -Action Apply') 'JSON output flag implicitly authorized mutation'
+        $null = Invoke-Structured Install DX '' '' Ready @('-Json','-WhatIf')
+        Assert-InstallerTest ((Snapshot-Tree $game.dir) -ceq $baseline -and -not (Test-Path (Join-Path $scenario.store 'state'))) 'Unconfirmed/preview call wrote state'
         $stale = Invoke-Structured Apply DX Install ('0' * 64) Conflict
         Assert-InstallerTest ($stale.reason -match 'Plan changed' -and (Snapshot-Tree $game.dir) -ceq $baseline) 'Stale token accepted'
         $null = Invoke-Structured Apply DX Install $plan.token Completed
@@ -669,6 +675,34 @@ try {
         $game.exe = $banned
         $blocked = Invoke-Structured Plan DX Install '' Conflict
         Assert-InstallerTest ($blocked.reason -match 'Banned=1') 'Upstream banned executable was accepted'
+    }
+    if ($WorkingEngine) {
+        $scenario = New-Scenario 'scoped-interrupted-recovery'
+        $game = New-Game $scenario 'original'
+        $originalGame = $game
+        Set-TestLayers $scenario @((Layer $scenario))
+        $baseline = Snapshot-Tree $game.dir
+        $payload = Join-Path $game.dir 'renodx-dlss5.addon64'
+        Copy-Item -LiteralPath (Join-Path $script:fixturePackage 'renodx-dlss5.addon64') -Destination $payload
+        $pendingHash = Get-Hash $payload
+        $journal = Join-Path $scenario.store 'state/journal.json'
+        $txId = [guid]::NewGuid().ToString('N')
+        $pending = [pscustomobject]@{id=$txId;exe=$game.exe;mode='Vulkan';ops=@([pscustomobject]@{path=$payload;before=$null;after=$pendingHash;backup=$null});dirs=@()}
+        Write-Text $journal ($pending | ConvertTo-Json -Depth 8)
+        $game = New-Game $scenario 'other'
+        $otherBaseline = Snapshot-Tree $game.dir
+        $conflict = Invoke-Structured Plan Vulkan Install '' Conflict
+        Assert-InstallerTest ($conflict.reason -match 'different game or mode' -and (Get-Hash $payload) -eq $pendingHash -and (Snapshot-Tree $game.dir) -ceq $otherBaseline) 'Other game was allowed to recover unrelated pending transaction'
+        $pending.PSObject.Properties.Remove('exe')
+        $pending.PSObject.Properties.Remove('mode')
+        Write-Text $journal ($pending | ConvertTo-Json -Depth 8)
+        $conflict = Invoke-Structured Plan Vulkan Install '' Conflict
+        Assert-InstallerTest ($conflict.reason -match 'different game or mode' -and (Get-Hash $payload) -eq $pendingHash) 'Legacy journal recovered through unrelated game'
+        $game = $originalGame
+        $recovery = Invoke-Structured Plan Vulkan Install '' Ready
+        Assert-InstallerTest ($recovery.recoveryPending -and (Get-Hash $payload) -eq $pendingHash) 'Preview did not expose pending recovery without changing files'
+        $recovered = Invoke-Structured Apply Vulkan Install $recovery.token Conflict
+        Assert-InstallerTest ($recovered.reason -match 'Recovered an interrupted transaction' -and (Snapshot-Tree $game.dir) -ceq $baseline -and -not (Test-Path $journal)) 'Scoped recovery did not restore original interrupted state'
     }
     if ($WorkingEngine -and $Official690FixtureDll) {
         $oldHostSource = (Resolve-Path -LiteralPath $Official690FixtureDll).Path

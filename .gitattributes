@@ -3,3 +3,6 @@ host/*.patch text eol=lf whitespace=-blank-at-eol
 
 # Keep pinned third-party license bytes and upstream whitespace intact.
 third_party/temporal/** -text whitespace=cr-at-eol,-blank-at-eol,-blank-at-eof
+
+# The installer checks these exact bytes against its compiled SHA-256 pin.
+distribution/installer/data/Compatibility.ini -text

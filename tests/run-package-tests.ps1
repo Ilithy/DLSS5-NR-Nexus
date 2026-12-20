@@ -178,6 +178,10 @@ try {
         Assert-Test ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($compatibilityStream)) -ceq $taskSetupReceipt.compatibilitySha256 -and
             $taskSetupReceipt.compatibilitySha256 -ceq (Get-FileHash -LiteralPath (Join-Path $taskRoot 'distribution/installer/data/Compatibility.ini')).Hash) 'Installer compatibility facts hash mismatch.'
     } finally { $compatibilityStream.Dispose() }
+    $taskHostTag = (Get-Content -LiteralPath (Join-Path $taskRoot 'host/reshade-build.lock.json') -Raw | ConvertFrom-Json).source.tag
+    Assert-Test ("v$($taskSetupReceipt.officialSetup.version)" -ceq $taskHostTag -and
+        $taskSetupReceipt.officialSetup.sha256 -cmatch '^[A-F0-9]{64}$' -and
+        $taskSetupReceipt.officialSetup.url -ceq "https://reshade.me/downloads/ReShade_Setup_$($taskSetupReceipt.officialSetup.version)_Addon.exe") 'Official Setup pin is inconsistent with the locked ReShade version.'
     $taskReShadeReceipt = Read-ZipText 'licenses/ReShade/SOURCE.json' | ConvertFrom-Json
     $taskReShadeStream = $taskZip.GetEntry('dxgi.dll').Open()
     try { $taskReShadeHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($taskReShadeStream)) }

@@ -217,8 +217,79 @@ __declspec(noinline) void RunOrdinaryMonitorDeliveryCases(const Check& check,
   r::configuration_generation.store(configuration + 1);
   check(read(output_a).consumer == r::MonitorConsumer::NONE, "ordinary evidence cannot cross NR configuration");
   r::configuration_generation.store(configuration);
+  constexpr uintptr_t video_frontend = 0xFA801, video_buffer = 0xFA901;
   {
     const addon::RuntimeLock lock(r::runtime_mutex);
+    auto& scene = r::present_streams.at(key);
+    scene.application_output = output_a;
+    scene.ordinary_monitor_delivery = {};
+    auto& owner = r::ordinary_present_attempts.at(key);
+    ++owner.attempt.serial;
+    r::ordinary_present_event_attempts.back() = owner.attempt;
+    owner.swapchain = video_frontend;
+    owner.backbuffer = video_buffer;
+    using Color = r::video::MonitorColor;
+    check(!Color::Match(video_frontend + 1, video_buffer, configuration).output
+              && !Color::Match(video_frontend, video_buffer + 1, configuration).output
+              && !Color::Match(video_frontend, video_buffer, configuration + 1).output,
+          "a video pass cannot guess display ownership from the buffer, frontend or settings alone");
+    owner.pre_effects_full_color = false;
+    check(!Color::Match(video_frontend, video_buffer, configuration).output,
+          "a partial application Present cannot supply a complete video receipt");
+    owner.pre_effects_full_color = true;
+    scene.application_output = output_b;
+    check(!Color::Match(video_frontend, video_buffer, configuration).output,
+          "a replaced application output cannot inherit a video receipt");
+    scene.application_output = output_a;
+  }
+  const auto video_color = [&](const r::PresentNrColorWrite& written = {}) {
+    const addon::RuntimeLock lock(r::runtime_mutex);
+    auto color = r::video::MonitorColor::Match(video_frontend, video_buffer, configuration);
+    color.Submitted(written);
+    return color;
+  };
+  {
+    auto pending = video_color();
+    check(pending.output == output_a, "the current video frame selects its application output");
+    pending.Presented(S_OK);
+    pending = video_color({.pass_begin = group.begin, .pass_count = 1});
+    pending.Presented(S_OK);
+    for (const auto result : std::array<HRESULT, 2>{DXGI_STATUS_OCCLUDED, E_FAIL}) {
+      pending = video_color(completed);
+      pending.Presented(result);
+      pending.Presented(S_OK);
+    }
+    pending = video_color(completed);
+    ++r::history_reset_epoch;
+    pending.Presented(S_OK);
+    --r::history_reset_epoch;
+    pending = video_color(completed);
+    pending.Presented(DXGI_ERROR_WAS_STILL_DRAWING);
+    r::present_streams.at(key).application_output = output_b;
+    pending.Presented(S_OK);
+    r::present_streams.at(key).application_output = output_a;
+    check(read(output_a).consumer == r::MonitorConsumer::NONE,
+          "video bypass, partial write, non-acceptance, output replacement and reset cannot confirm NR");
+    auto written = completed;
+    written.motion_source = backend::MotionSourceDx12::NV_ESTIMATED;
+    pending = video_color(written);
+    pending.Presented(DXGI_ERROR_WAS_STILL_DRAWING);
+    check(read(output_a).consumer == r::MonitorConsumer::NONE, "a busy video image is not yet accepted");
+    auto prior = r::ordinary_present_attempts.extract(key);
+    pending.Presented(S_OK);
+    pending.Presented(S_OK);
+    r::ordinary_present_attempts.insert(std::move(prior));
+    const auto accepted = read(output_a);
+    const auto card = r::ProjectSelectedCardInputs({}, true, nullptr, accepted);
+    check(accepted.consumer == r::MonitorConsumer::DXGI && accepted.accepted_outputs == 1
+              && accepted.motion_source == backend::MotionSourceDx12::NV_ESTIMATED
+              && read(output_b).consumer == r::MonitorConsumer::NONE && card.verdict.state == addon::NrState::kEngaged
+              && !card.fg_submitted_frames && !card.present_before_fg,
+          "a retained video retry outlives its event, counts only once and supplies no generated or displayed frames");
+  }
+  {
+    addon::RuntimeTryLock lock(r::runtime_mutex);
+    lock.lock();
     constexpr auto stage_id = addon::stage_plan::Stage::PRESENT;
     constexpr uint32_t stage_index = static_cast<uint32_t>(stage_id);
     auto& telemetry = r::stage_telemetry[stage_index];
@@ -245,8 +316,9 @@ __declspec(noinline) void RunOrdinaryMonitorDeliveryCases(const Check& check,
     segment.comparison.identity.device_session = timers::device_session;
     const auto plan = r::RequestedStagePlan();
     const r::FeatureState feature{};
-    auto target = r::PresentTarget{.adaptive_output = output_a, .domain = addon::present_restore_scope::Domain::FINAL_PRESENT,
-        .diagnostic_source_generation = 17, .ordinary_optional_guides = true};
+    const auto video = r::video::MonitorColor::Match(video_frontend, video_buffer, configuration);
+    auto target = r::PresentTarget{.adaptive_output = video.output, .stage_execution_plan = &plan, .video_group = group,
+        .domain = addon::present_restore_scope::Domain::FINAL_PRESENT, .diagnostic_source_generation = 17};
     const auto make_proof = [&] {
       r::BindComparisonContext(feature, feature, 0, 3840, 2160, DXGI_FORMAT_R10G10B10A2_UNORM, plan, &target);
       segment.sequence = ++timers::internal::next_sequence;
@@ -260,6 +332,85 @@ __declspec(noinline) void RunOrdinaryMonitorDeliveryCases(const Check& check,
       }
       return sample;
     };
+    auto completion = make_proof();
+    completion.total_us = 0;
+    const auto completed_ns = r::SteadyNowNs();
+    check(!completion.ordinary_present_reset_epoch
+              && r::CurrentSelectedMonitorSample(completion, group, output_a, completed_ns, completion.identity)
+              && !r::CurrentSelectedMonitorSample(completion, group, output_b, completed_ns, completion.identity),
+          "both video passes can be confirmed without a duration or the ordinary Optional guide exception");
+    {
+      namespace vsr = addon::sr::video;
+      const auto mode = vsr::mode.exchange(static_cast<uint32_t>(vsr::Mode::FIT));
+      const auto split_at = vsr::passes_before.exchange(1);
+      const auto saved_adaptive = r::nr_adaptive_enabled.exchange(true);
+      auto& owner = r::ordinary_present_attempts.at(key);
+      ++owner.attempt.serial;
+      r::ordinary_present_event_attempts.back() = owner.attempt;
+      auto color = r::video::MonitorColor::Match(video_frontend, video_buffer, configuration);
+      color.Submitted(completed);
+      auto split = std::make_shared<r::PresentStream::VideoCompletion>();
+      const int before = 1, after = 2;
+      auto recording = std::make_shared<addon::submission::RecordingStatus>();
+      recording->list = 0xFCB17;
+      recording->generation = 7;
+      recording->closed = recording->submitted = true;
+      recording->close_reason = addon::submission::CloseReason::kOwnerDiscarded;
+      timers::Stats observed;
+      auto identity = completion.identity;
+      r::comparison_ui::CaptureSettings(&identity);
+      *split = {.output = output_a, .reset_epoch = saved_history, .source_generation = identity.source_generation,
+          .attempt = color.attempt.serial, .split = 1, .count = 2, .recording = recording, .colors = {&before, &after},
+          .pending = {.path = "present", .sequence = completion.sequence, .identity = identity, .recorded_ns = completed_ns}};
+      split->pending.passes[0] = {.id = 0, .width = 1920, .height = 1080};
+      split->pending.passes[1] = {.id = 1, .width = 3840, .height = 2160};
+      const auto read_split = [&] {
+        return r::ReadVideoCompletion(group, output_a, r::SteadyNowNs(), identity, &observed);
+      };
+      color.Presented(DXGI_ERROR_WAS_STILL_DRAWING, split);
+      check(!read_split(), "a busy video Present cannot confirm the split recording");
+      color.Presented(S_OK, split);
+      check(!read_split(), "video acceptance cannot establish GPU completion");
+      recording->completed_healthy = true;
+      recording->completed_submission_count = 1;
+      recording->completed_uses = {&before};
+      check(!read_split(), "a missing post-filter write cannot be taken from another recording");
+      recording->completed_uses.push_back(&after);
+      recording->completed_submission_count = 2;
+      check(!read_split(), "a replayed video recording cannot confirm a split stack");
+      recording->completed_submission_count = 1;
+      check(read_split() && observed.passes[0].width == 1920 && observed.passes[0].height == 1080
+                && observed.passes[1].width == 3840 && observed.passes[1].height == 2160
+                && observed.width == 0 && observed.total_us == 0 && !observed.passes[0].total_us && !observed.passes[1].total_us,
+            "one completed recording proves two distinct NR working sizes without charging the intervening filter");
+      const auto saved_snapshot = std::make_unique<r::MonitorSnapshot>(r::monitor_snapshot);
+      const auto saved_cadence = std::make_unique<r::MonitorCadence>(r::monitor_cadence);
+      r::monitor_cadence.owner = r::monitor_runtime.load();
+      r::monitor_cadence.output = output_a;
+      r::monitor_cadence.epoch = r::monitor_history_epoch.load();
+      r::monitor_snapshot.attempted_ns = 0;
+      lock.unlock();
+      const auto& rows = r::RefreshMonitorSnapshot(true).monitor.passes;
+      check(rows[0].execution_confirmed && rows[0].actual_size == "1920 x 1080"
+                && rows[1].execution_confirmed && rows[1].actual_size == "3840 x 2160",
+            "adaptive sizing does not replace completed video passes with an incomplete per-stage observation");
+      lock.lock();
+      r::monitor_cadence = std::move(*saved_cadence);
+      r::monitor_snapshot = std::move(*saved_snapshot);
+      ++identity.settings_hash;
+      check(!read_split(), "changed settings invalidate split execution evidence");
+      --identity.settings_hash;
+      ++r::history_reset_epoch;
+      check(!read_split(), "a history reset invalidates both sides of a video recording");
+      r::history_reset_epoch.store(saved_history);
+      split.reset();
+      check(!read_split(), "a retired video owner cannot leave a completed split sample behind");
+      r::nr_adaptive_enabled.store(saved_adaptive);
+      vsr::passes_before.store(split_at);
+      vsr::mode.store(mode);
+    }
+    target = {.adaptive_output = output_a, .domain = addon::present_restore_scope::Domain::FINAL_PRESENT,
+        .diagnostic_source_generation = 17, .ordinary_optional_guides = true};
     r::NrFeatureSlot reset_slot{};
     reset_slot.model_reset = true;
     reset_slot.model_reset_reasons = r::kResetSourceChange;
@@ -428,7 +579,10 @@ __declspec(noinline) void RunOrdinaryMonitorDeliveryCases(const Check& check,
 
   namespace rate = addon::output_framerate;
   namespace frame = addon::ui::frame_metrics;
-  r::MonitorCadence cadence;
+  // Two fixed frame histories per cadence share the menu fixture's stack
+  // with the entire production snapshot builder when testing an F11 refresh.
+  const auto cadence_storage = std::make_unique<r::MonitorCadence>();
+  auto& cadence = *cadence_storage;
   const rate::Snapshot estimate{.available = true, .source = rate::Source::XEFG_STATUS, .fps = 89.};
   cadence.FormatRate({.available = true, .source = rate::Source::PRESENT, .fps = 45.}, {});
   check(cadence.text == "45" && std::string_view(cadence.fps_label) == "Game FPS",
@@ -1272,8 +1426,8 @@ void RunMonitorSessionCases(const Check& check, const Frame& frame) {
 
   {
     namespace backend = addon::temporal_backend;
-    const auto saved_cadence = r::monitor_cadence;
-    const auto saved_snapshot = r::monitor_snapshot;
+    const auto saved_cadence = std::make_unique<r::MonitorCadence>(r::monitor_cadence);
+    const auto saved_snapshot = std::make_unique<r::MonitorSnapshot>(r::monitor_snapshot);
     const auto saved_fg = r::independent_fg_enabled.exchange(1);
     const auto saved_guides = r::temporal_guide_estimation_enabled.exchange(true);
     const auto key = reinterpret_cast<const void*>(output_a.swapchain);
@@ -1311,8 +1465,8 @@ void RunMonitorSessionCases(const Check& check, const Frame& frame) {
     }
     r::independent_fg_enabled.store(saved_fg);
     r::temporal_guide_estimation_enabled.store(saved_guides);
-    r::monitor_cadence = saved_cadence;
-    r::monitor_snapshot = saved_snapshot;
+    r::monitor_cadence = std::move(*saved_cadence);
+    r::monitor_snapshot = std::move(*saved_snapshot);
     check(active_owner == backend::PacingOwner::NVIDIA_DRIVER && !other_owner
           && restored_owner == backend::PacingOwner::NVIDIA_DRIVER && !external_owner && !stopped_owner,
           "live F11 drops attribution on another output, external FG ownership and FG shutdown");
@@ -1322,8 +1476,8 @@ void RunMonitorSessionCases(const Check& check, const Frame& frame) {
   {
     namespace backend = addon::temporal_backend;
     namespace panel = ui::independent_fg_panel;
-    const auto saved_cadence = r::monitor_cadence;
-    const auto saved_snapshot = r::monitor_snapshot;
+    const auto saved_cadence = std::make_unique<r::MonitorCadence>(r::monitor_cadence);
+    const auto saved_snapshot = std::make_unique<r::MonitorSnapshot>(r::monitor_snapshot);
     const auto saved_fg = r::independent_fg_enabled.exchange(1);
     const auto key = reinterpret_cast<const void*>(output_a.swapchain);
     {
@@ -1400,8 +1554,8 @@ void RunMonitorSessionCases(const Check& check, const Frame& frame) {
       r::present_streams.erase(key);
     }
     r::independent_fg_enabled.store(saved_fg);
-    r::monitor_cadence = saved_cadence;
-    r::monitor_snapshot = saved_snapshot;
+    r::monitor_cadence = std::move(*saved_cadence);
+    r::monitor_snapshot = std::move(*saved_snapshot);
   }
 
   {

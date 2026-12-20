@@ -109,6 +109,61 @@ class D3DGuides {
   bool awaiting_queue_tail_ = false;
 };
 
+// The filter's private RT and buffer generation are not a display identity.
+// Bind only to the application Present which supplied this exact base.
+struct MonitorColor {
+  fg::xefg::OrdinaryPresentAttempt attempt;
+  output_framerate::OutputIdentity output;
+  uint64_t reset_epoch = 0;
+  MonitorDelivery receipt;
+  temporal_backend::AmdAnalysisUse amd_analysis;
+
+  // Caller holds runtime_mutex. An aliased backbuffer cannot select an owner.
+  static MonitorColor Match(uintptr_t frontend, uintptr_t backbuffer, uint64_t configuration) {
+    if (!frontend || !backbuffer) return {};
+    MonitorColor result;
+    for (const auto& [key, owner] : ordinary_present_attempts) {
+      if (owner.backbuffer != backbuffer) continue;
+      if (result.attempt || owner.swapchain != frontend || !owner.attempt
+          || owner.attempt != CurrentOrdinaryPresentAttempt(key) || !owner.pre_effects_full_color
+          || owner.monitor_configuration != configuration || owner.producer_conflict
+          || !owner.output || owner.output.view != 0 || owner.output.swapchain != owner.attempt.owner
+          || !output_framerate::IsCurrentOutput(owner.output)) return {};
+      const auto stream = present_streams.find(key);
+      if (stream == present_streams.end() || stream->second.application_output != owner.output) return {};
+      result = {.attempt = owner.attempt, .output = owner.output, .reset_epoch = history_reset_epoch.load()};
+    }
+    return result;
+  }
+
+  void Submitted(const PresentNrColorWrite& written) {
+    if (!attempt) return;
+    const auto owner = ordinary_present_attempts.find(reinterpret_cast<const void*>(attempt.owner));
+    if (owner == ordinary_present_attempts.end() || owner->second.attempt != attempt
+        || owner->second.output != output || owner->second.producer_conflict) return;
+    receipt = MakeOrdinaryMonitorColor(owner->second, written, reset_epoch);
+  }
+
+  void Presented(HRESULT result, const std::shared_ptr<PresentStream::VideoCompletion>& split = {}) noexcept {
+    // A busy retry keeps this exact image beyond the ReShade Present event.
+    // The FG owner counts physical and generated presentations separately.
+    if (result == DXGI_ERROR_WAS_STILL_DRAWING) return;
+    const auto pending = std::exchange(receipt, {});
+    if (result != S_OK || pending.consumer == MonitorConsumer::NONE) return;
+    std::optional<RuntimeLock> lock;
+    if (!HoldingRuntimeLock()) lock.emplace(runtime_mutex);
+    const auto stream = present_streams.find(reinterpret_cast<const void*>(pending.output.swapchain));
+    if (stream == present_streams.end() || stream->second.application_output != pending.output) return;
+    if (!AcceptOrdinaryMonitorColor(stream->second, pending, amd_analysis)) return;
+    if (split && split->recording && split->colors[1] && split->attempt == pending.frame.sequence
+        && split->output == pending.output && split->reset_epoch == pending.reset_epoch
+        && split->count == pending.frame.pass_count && split->pending.identity.configuration_generation == pending.configuration) {
+      split->accepted = true;
+      stream->second.video_completion = split;
+    }
+  }
+};
+
 // One independent output owns both sides of the filter. The frontend owns
 // the list, its slot colours and the queue, and serializes Record/Submitted.
 class NrStages {
@@ -146,6 +201,8 @@ class NrStages {
   // Called by the frontend between submissions, including on an in-place
   // switch back to ordinary Present. No further video callback is required.
   void Reset() noexcept {
+    monitor_ = {};
+    split_.reset();
     if (!before_ && !after_ && !neutral_motion_ && !neutral_depth_) return;
     std::optional<RuntimeLock> lock;
     if (!HoldingRuntimeLock()) lock.emplace(runtime_mutex);
@@ -169,6 +226,7 @@ class NrStages {
     GuardHook([&] {
       if (commands_ == nullptr) {
         if (!callback_.emplace()) return;
+        monitor_ = {};
         commands_ = frame.commands;
         configuration_ = configuration_generation.load();
         plan_ = stage_plan::Build({.pass_count = stack_passes.load(), .hook_point = kHookPresent});
@@ -199,8 +257,16 @@ class NrStages {
   const PresentNrColorWrite& Written() const noexcept { return written_; }
   temporal_backend::VideoExtent GuideSize() const noexcept { return guide_size_; }
 
+  void DiscardWrite() noexcept {
+    written_ = {};
+    guide_size_ = {};
+  }
+
   void Submitted(ID3D12Fence* fence, uint64_t value) noexcept {
-    if (commands_ == nullptr) return;
+    if (commands_ == nullptr) {
+      monitor_ = {};
+      return;
+    }
     const bool submitted = fence != nullptr && value != 0 && value != UINT64_MAX;
     GuardHook([&] {
       std::optional<RuntimeLock> lock;
@@ -217,10 +283,12 @@ class NrStages {
         }
         submission::DiscardOwnedRecording(commands_, submission::RecordingOwner::kOrdinaryPresent);
       }
+      bool complete_color = written_.pass_count == plan_.pass_count && written_.pass_begin == 0;
       for (auto* stage : {before_.get(), after_.get()}) {
         if (stage == nullptr || !stage->recorded) continue;
         auto& recording = stage->recording;
         const bool complete = submitted && recording.output_ready && recording.group_complete;
+        complete_color &= complete;
         if (recording.look_delivery) recording.look_delivery->Resolve(complete);
         ResolveAdaptiveDelivery(recording.adaptive_delivery, complete);
         if (!submitted) {
@@ -234,6 +302,7 @@ class NrStages {
         stage->recorded = false;
       }
       if (submitted && status_ && status_->submitted.load()) {
+        if (complete_color) monitor_.Submitted(written_);
         auto& count = estimated_ ? present_guides_estimated : native_ ? present_guides_real : present_guides_neutral;
         count.fetch_add(1, std::memory_order_relaxed);
       }
@@ -242,13 +311,13 @@ class NrStages {
     });
     commands_ = nullptr;
     status_.reset();
-    written_ = {};
-    guide_size_ = {};
+    DiscardWrite();
     estimated_ = native_ = false;
     callback_.reset();
   }
 
   void Presented(HRESULT result) noexcept {
+    monitor_.Presented(result, split_);
     // A nonblocking retry reuses the already recorded colour.
     if (result != S_OK && result != DXGI_ERROR_WAS_STILL_DRAWING) {
       if (before_) before_->source.sequence = 0;
@@ -334,6 +403,11 @@ class NrStages {
       return false;
     }
     if (!status_) PrimeNgxLoaderSymbols(device.Get());
+    uintptr_t frontend = 0, backbuffer = 0;
+    if (!status_ && frame.buffer_generation && frame.application_attempt && !ordinary_present_event_attempts.empty()) {
+      frontend = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(frame.application));
+      backbuffer = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(frame.application_color));
+    }
     const BridgeDeviceLock device_lock;
     const ngx_serial::PresentTurn turn(true);
     if (!turn.owns()) {
@@ -345,7 +419,12 @@ class NrStages {
       CountNrDecline(NrDeclineReason::kStagePlanUnavailable);
       return false;
     }
+    if (!status_) {
+      monitor_ = MonitorColor::Match(frontend, backbuffer, configuration_);
+    }
+    target.adaptive_output = monitor_.output;
     if (group.count == plan_.pass_count) {
+      split_.reset();
       auto& inactive = after ? before_ : after_;
       if (inactive) {
         inactive->Retire();
@@ -414,6 +493,9 @@ class NrStages {
     target.temporal_visible = {.width = width, .height = height};
     target.nr_motion_source = motion_ready ? delivery->motion_source : Motion::UNAVAILABLE;
     if (guides != nullptr) {
+      if (motion_ready && delivery->motion_source == Motion::AMD_ESTIMATED) {
+        monitor_.amd_analysis = delivery->amd_analysis;
+      }
       target.temporal_source_generation = guides->source_generation;
       target.temporal_source_sequence = guides->source_sequence;
       using Binding = temporal_backend::client::DepthBindingDx12;
@@ -443,12 +525,54 @@ class NrStages {
       native_ = native_motion;
       estimated_ = (motion_ready && !native_motion) || (depth_ready && !delivery->native_depth);
     }
+    if (!after && group.count < plan_.pass_count && monitor_.output) {
+      if (!split_) {
+        // Geometry reporting is optional even when the tracker is available.
+        try {
+          split_ = std::make_shared<PresentStream::VideoCompletion>();
+        } catch (const std::bad_alloc&) {
+          // Leave this frame uninstrumented.
+        }
+      }
+      if (split_) {
+        if (split_->output != monitor_.output || split_->reset_epoch != monitor_.reset_epoch
+            || split_->source_generation != frame.buffer_generation || split_->split != group.count
+            || split_->count != plan_.pass_count) {
+          *split_ = {.output = monitor_.output, .reset_epoch = monitor_.reset_epoch,
+              .source_generation = frame.buffer_generation, .split = group.count, .count = plan_.pass_count};
+        }
+        split_->Poll(target.temporal_source_time_ns);
+        if (!split_->recording || !split_->accepted) {
+          split_->recording.reset();
+          split_->accepted = false;
+          split_->pending.sequence = 0;
+          target.video_completion = &split_->pending;
+        }
+      }
+    } else if (after && split_ && split_->recording == status_ && !split_->accepted
+               && split_->attempt == monitor_.attempt.serial && split_->split == group.begin
+               && before_ && before_->recorded && before_->source.sequence == frame.application_attempt
+               && before_->source.generation == frame.buffer_generation) {
+      target.video_completion = &split_->pending;
+    }
     target.game_frame_observed = true;
     gate_ever_opened.store(true, std::memory_order_relaxed);
     const EvaluateInFlightScope attempt(true);
     stage.recorded = true;
     bool touched = false;
     const bool accepted = ProcessInline(commands_, stream.Handle(), &block, &touched, &target, &stage.recording);
+    if (target.video_completion && target.video_completion->sequence && accepted
+        && stage.recording.output_ready && stage.recording.group_complete
+        && stage.recording.model_pass_mask == (1u << group.count) - 1u) {
+      // RecordInline already tracks each output as kOutputColor at copyback.
+      if (after) {
+        split_->colors[1] = color;
+      } else {
+        split_->recording = status_;
+        split_->attempt = monitor_.attempt.serial;
+        split_->colors = {color, nullptr};
+      }
+    }
     if (accepted && stage.recording.output_ready && write->motion_source) guide_size_ = {width, height};
     if (touched) {
       submission::TrackUse(commands_, motion);
@@ -464,6 +588,8 @@ class NrStages {
   std::optional<CallbackScope> callback_;
   ID3D12GraphicsCommandList* commands_ = nullptr;
   std::shared_ptr<submission::RecordingStatus> status_;
+  MonitorColor monitor_;
+  std::shared_ptr<PresentStream::VideoCompletion> split_;
   PresentNrColorWrite written_;
   temporal_backend::VideoExtent guide_size_{};
   stage_plan::Plan plan_;

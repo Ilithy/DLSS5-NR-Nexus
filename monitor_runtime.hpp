@@ -501,6 +501,21 @@ inline bool CurrentSelectedMonitorSample(const gpu_timers::Stats& sample, const 
       && CurrentCompletedGroup(sample, group, now, &settings);
 }
 
+inline bool ReadVideoCompletion(const stage_plan::Group& group, const output_framerate::OutputIdentity& output,
+    int64_t now, const gpu_comparison::Identity& settings, gpu_timers::Stats* proof) {
+  if (!output || group.stage != stage_plan::Stage::PRESENT || group.count < 2 || !video::OwnsNr()) return false;
+  const auto owner = present_streams.find(reinterpret_cast<const void*>(output.swapchain));
+  if (owner == present_streams.end() || owner->second.application_output != output) return false;
+  const auto split = owner->second.video_completion.lock();
+  if (!split || split->output != output || split->reset_epoch != history_reset_epoch.load()
+      || split->split != sr::video::passes_before.load() || split->count != group.count
+      || !output_framerate::IsCurrentOutput(output)) return false;
+  split->Poll(now);
+  if (!CurrentSelectedMonitorSample(split->completed, group, output, now, settings)) return false;
+  *proof = split->completed;
+  return true;
+}
+
 inline void InvalidateMonitorDisplay(const std::optional<fg::xefg::StatusSnapshot>& xefg) {
   auto& cached = monitor_snapshot;
   auto pending = ProjectSelectedCardInputs(
@@ -908,11 +923,16 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
     }
   }
   std::array<bool, 3> timing_current{}, proof_current{}, completion_fallback{};
+  bool video_completion = false;
   std::array<const gpu_timers::Stats*, 3> adaptive_completions{};
   for (size_t stage = 0; stage < timings.size(); ++stage) {
     const auto group = plan.At(static_cast<stage_plan::Stage>(stage));
     timing_current[stage] = CurrentSelectedMonitorSample(timings[stage], group, output, now, current_identity);
     proof_current[stage] = CurrentSelectedMonitorSample(proofs[stage], group, output, now, current_identity);
+    if (!proof_current[stage] && group.stage == stage_plan::Stage::PRESENT) {
+      video_completion = ReadVideoCompletion(group, output, now, current_identity, &proofs[stage]);
+      proof_current[stage] = video_completion;
+    }
     if (vulkan_sr_owner && group.stage == stage_plan::Stage::UPSCALED) {
       // Vulkan has a proved NR device/stage, not a DXGI output generation.
       proof_current[stage] = vulkan_spatial_current;
@@ -1302,7 +1322,10 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
       if (completed == nullptr && completion_fallback[stage]) {
         completed = &completions[stage];
       }
-      if (adaptive_sizing && !(vulkan_sr_owner && plan.effective[pass] == stage_plan::Stage::UPSCALED)) {
+      // A split recording proves the two work grids together. A single
+      // adaptive stage sample cannot replace it or attest a common cap.
+      const bool split_video = video_completion && plan.effective[pass] == stage_plan::Stage::PRESENT;
+      if (adaptive_sizing && !split_video && !(vulkan_sr_owner && plan.effective[pass] == stage_plan::Stage::UPSCALED)) {
         completed = adaptive_completions[stage];
       }
       const gpu_timers::PassStats* observed_pass = nullptr;
@@ -1337,7 +1360,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
                   + ui::Tr(reference) + ": " + std::to_string(completed->width) + " x "
                   + std::to_string(completed->height);
             }
-            if (adaptive_sizing) {
+            if (adaptive_sizing && !split_video) {
               // The adaptive controller owns the uniform cap; NR consumes the
               // compact grid. These are distinct measurements of this receipt.
               if (sample.spatial.global_width != 0) {

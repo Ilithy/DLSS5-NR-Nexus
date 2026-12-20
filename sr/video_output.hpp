@@ -188,6 +188,9 @@ class Output final : public temporal_backend::VideoOutputDx12 {
     try {
       hr = Resolve(frame);
     } catch (...) {
+      // The fallback overwrites any earlier NR write with the untouched base.
+      nr_.DiscardWrite();
+      latest_.before = latest_.after = signature_ = 0;
       latest_.state = State::FAILED;
       hr = colors_.Fallback(frame, frame.input);
     }
@@ -206,6 +209,7 @@ class Output final : public temporal_backend::VideoOutputDx12 {
   DirectSubmission* Direct() noexcept { return &direct_.emplace(); }
 
   void RetireBuffers() noexcept override {
+    // A busy resize can still retry the closed image retained by the frontend.
     pre_color_.Reset();
     colors_.RetireBuffers();
   }
@@ -228,7 +232,7 @@ class Output final : public temporal_backend::VideoOutputDx12 {
 #if defined(NR_NEXUS_DEV_CONTROL)
     video_capture::Presented(this, result);
 #endif
-    nr_.Presented(result);
+    if (submitted_) nr_.Presented(result);
     if (result == DXGI_ERROR_WAS_STILL_DRAWING || !std::exchange(submitted_, false)) return;
     if (SUCCEEDED(result) && result != S_OK) return;
     if (result == S_OK) {

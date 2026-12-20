@@ -1898,9 +1898,10 @@ class Frontend final : public IDXGISwapChain4 {
         }
       }
       if (video != nullptr) {
-        // Source metadata and motion still refer to the application grid.
-        // No unfiltered scene or layer can replace the finished base.
-        if (host_gui_draw_attempt == application_attempt || input.ui != nullptr || input.media.interpolation_ui != nullptr) {
+        // The full image already includes the host GUI. A partial redraw or a
+        // separate application layer cannot describe the filtered output.
+        if ((!full_source && host_gui_draw_attempt == application_attempt)
+            || input.ui != nullptr || input.media.interpolation_ui != nullptr) {
           prepared = false;
           input.enabled = false;
           input.ui = nullptr;
@@ -1928,7 +1929,7 @@ class Frontend final : public IDXGISwapChain4 {
         }
         if (!input.enabled) {
           input.ui = nullptr;
-        } else if (!input.media.identified) {
+        } else if (video == nullptr && !input.media.identified) {
           // Source-matched media timing and midpoint layers are independent of the host GUI on B.
           if (full_source && host_gui_attempt == pending_source.application_attempt && input.ui == nullptr) {
             input.final_color = host_clean_capture->image12.Get();
@@ -1961,7 +1962,9 @@ class Frontend final : public IDXGISwapChain4 {
         if ((flags & DXGI_PRESENT_RESTART) != 0) {
           input.discontinuity = true;
         }
-        if (host_gui_attempt == pending_source.application_attempt && full_source) {
+        if (video != nullptr) {
+          prepare_window();
+        } else if (host_gui_attempt == pending_source.application_attempt && full_source) {
           if (window_functions.prepare == &NexusTemporalPrepareWindowDx12) {
             PrepareWindowWithHostGuiDx12(window_owner, &input, &pending_receipt,
                                           host_gui_scene.image12.Get(), host_gui_layer.image12.Get());

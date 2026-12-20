@@ -139,6 +139,8 @@ You can adjust these controls while playing.
 
 **VSR output** shows the passes that ran on either side of VSR. Hover over the result for the number of base frames accepted for this output. The count excludes generated frames and does not measure physical display refreshes. Switch VSR off to compare with ordinary scaling. Restart with VSR off to return to the game's original output path.
 
+With NVIDIA frame generation on DX11 or DX12, you can keep the **F11** monitor and ReShade FPS counter visible. Check the active multiplier in **F11**. These overlays are processed with the game image, so small text may shimmer during camera movement.
+
 In some exclusive fullscreen games, menu clicks can land away from the cursor after upscaling. Use the keyboard or a controller to navigate, or select **Deblur only** and restart to keep the original dimensions.
 
 **Compatibility.** VSR uses DX11 Bridge, DX12 or Vulkan through DXGI. Game and frame generation combinations are still being tested. On Vulkan, the native AMD FSR frame generation path owns the output and cannot run VSR. If VSR stays unattached after a restart, try with frame generation off. Check the companion files if the component is unavailable. During warm-up or when VSR is busy, fails or cannot use the current format, Nexus tries ordinary scaling.
@@ -955,6 +957,8 @@ Nexus 适配了 DX11 下特定的 FSR 3.1.2 和 3.1.4 SDK 接口。Vulkan 下的
 | **VSR 前的 NR 次数** | 将所有 NR 层设为 **Present**。默认 **0** 表示先执行 VSR。以两层为例，选 **1** 时依次运行 NR → VSR → NR，选 **2** 时最后执行 VSR。最多可设为 **4**，保存的值超过实际层数时按当前层数执行。 |
 
 **VSR 输出**会显示 VSR 前后实际执行的 NR 次数。将鼠标悬停在结果上，可查看当前输出已接收的基础帧数。该计数不含生成帧，也不衡量屏幕实际刷新次数。关闭 VSR 可与普通缩放对比。保持关闭并重启游戏，可恢复游戏原有的输出路径。
+
+在 DX11 或 DX12 游戏中使用 NVIDIA 补帧时，可以保留 **F11** 监控和 ReShade 帧率计数器，在 **F11** 中查看实际补帧倍率。这些叠层会与游戏画面一起处理，转动镜头时小字可能闪烁。
 
 部分游戏在独占全屏下放大画面后，菜单点击位置可能与光标错开。可用键盘或手柄操作，或选择**仅去模糊**并重启游戏，保留原始尺寸。
 

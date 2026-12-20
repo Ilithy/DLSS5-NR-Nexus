@@ -78,6 +78,7 @@ enum class VideoOwner { NONE, DIRECT, MANAGED, VFG };
 struct Case {
   d3d12_test::Gpu* gpu = nullptr;
   VideoOwner video_owner = VideoOwner::NONE;
+  bool supply_ui = false;
   ComPtr<IDXGISwapChain4> physical;
   HRESULT physical_creation = E_PENDING;
   backend::Dx11SourceFrame source;
@@ -243,10 +244,20 @@ inline void RunVideoCase(Case* test, backend::CreateFrontendDx11 create, const b
   const DXGI_PRESENT_PARAMETERS parameters{.DirtyRectsCount = 1, .pDirtyRects = &dirty};
   Check(frontend->Present1(0, 0, &parameters) == S_OK && video.recordings == 3, "DX11 video partial frame");
   check_output(true);
-  if (!direct) {
+  const auto check_composited_gui = [&] {
+    const auto prepares = test->owner_prepares;
     Check(!NexusTemporalObserveHostGuiFrontendDx11(frontend.Get(), nullptr) && frontend->Present(0, 0) == S_OK
-              && !test->prepared.enabled && test->prepared.ui == nullptr && test->prepared.complete_base == video.last.output
-              && test->prepared.final_color == video.last.output, "DX11 video GUI frame presents only its complete filtered base");
+              && test->owner_prepares == prepares + 1 && test->prepared.enabled
+              && test->prepared.ui == nullptr && test->prepared.complete_base == video.last.output
+              && test->prepared.final_color == video.last.output && test->prepared.producer_fence == video.submitted_fence
+              && test->prepared.producer_value == video.submitted_value,
+          "DX11 FG interpolates the composited video output with its own fence and no unfiltered layer");
+  };
+  if (!direct) {
+    Check(!NexusTemporalObserveHostGuiFrontendDx11(frontend.Get(), nullptr) && frontend->Present1(0, 0, &parameters) == S_OK
+              && !test->prepared.enabled && test->prepared.complete_base == video.last.output,
+          "DX11 partial GUI redraws still bypass interpolation");
+    check_composited_gui();
   }
   const auto generation = video.last.buffer_generation;
   const auto retired = video.retirements;
@@ -257,6 +268,14 @@ inline void RunVideoCase(Case* test, backend::CreateFrontendDx11 create, const b
             && frontend->Present(0, 0) == S_OK && video.last.buffer_generation != generation
             && video.last.input->GetDesc().Width == 16 && video.last.output->GetDesc().Width == 16,
         "DX11 video reallocates the input for same-resolution enhancement at unchanged physical size");
+  if (!direct) {
+    check_composited_gui();
+    test->supply_ui = true;
+    Check(frontend->Present(0, 0) == S_OK && !test->prepared.enabled && test->prepared.ui == nullptr
+              && test->prepared.final_color == video.last.output && test->prepared.complete_base == video.last.output,
+          "DX11 video still rejects a separate unfiltered source layer");
+    test->supply_ui = false;
+  }
   if (direct) {
     // Reproduce a synchronous WM_SIZE handler without changing the desktop mode.
     using Target = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain4*, const DXGI_MODE_DESC*);
@@ -454,6 +473,7 @@ inline void RunCase(d3d12_test::Gpu* gpu, bool metadata_prepare, bool borrow_cle
     ++state.source_prepares;
     state.source = *source;
     frame->enabled = true;
+    if (state.supply_ui) frame->ui = source->shared_color;
     receipt->pre_effects_not_read = true;
     return true;
   };

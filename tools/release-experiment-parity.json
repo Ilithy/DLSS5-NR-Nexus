@@ -234,7 +234,7 @@
       "intent": ["NRVideoSRMode", "NRVideoSRQuality", "NRVideoSRStrength", "NRVideoSRPassesBefore", "NRVideoSRVulkanInput"],
       "commands": [],
       "producer": "The application supplies a composited base frame through DX12, the DX11 bridge or Vulkan interop. Swap-chain creation selects the output mode independently of the game's upscaler.",
-      "consumer": "The video output owner selects upscaling or same-size deblurring from the actual extents. It records the requested quality and strength and divides eligible Present NR passes around the filter.",
+      "consumer": "The video output owner selects upscaling or same-size deblurring from the actual extents. It records the requested quality and strength and divides eligible Present NR passes around the filter. Frame generation uses the filtered frame and its producer fence when the host GUI is already composited.",
       "success": "Only a submitted VSR frame accepted by Present counts toward the current output. The receipt separates the selected mode, actual dimensions and completed NR passes on either side.",
       "refusal": "A setting, a warm-up evaluation, unsupported input, busy runtime or unaccepted presentation cannot establish successful VSR delivery.",
       "fallback": "An attached output preserves ordinary scaling when VSR is disabled or cannot process the frame. The game keeps its original output when the video path is not attached.",
@@ -262,7 +262,9 @@
         ["temporal_dxgi.hpp", "video->Record({"],
         ["temporal_dxgi.hpp", "video->Submitted(fence.Get(), slot.value);"],
         ["temporal_dxgi.hpp", "video->Presented(result);"],
+        ["temporal_dxgi.hpp", "if (video != nullptr || !gui_drawn || vfg_media)"],
         ["temporal/dx11_frontend.hpp", "video->Record({"],
+        ["temporal/dx11_frontend.hpp", "if ((!full_source && host_gui_draw_attempt == application_attempt)"],
         ["temporal/dx11_frontend.hpp", "video->Submitted(completed12.Get(), copy.completed);"],
         ["temporal/dx11_frontend.hpp", "video->Presented(result);"],
         ["sr/video_output.hpp", "VideoExtent Destination("],
@@ -277,6 +279,7 @@
         ["sr/video_output.hpp", "nr_.Record(frame, frame.output,"],
         ["sr/video_output.hpp", "++latest_.accepted"],
         ["sr/video_nr.hpp", "target.video_group = group;"],
+        ["sr/video_nr.hpp", "if (complete_color) monitor_.Submitted(written_);"],
         ["sr/video_nr.hpp", "frame.prefix->Submit(frame.queue, frame.commands)"],
         ["sr/video_nr.hpp", "producer.SubmitStaged(&delivery)"],
         ["temporal_client.hpp", "bool TryStage(ID3D12CommandQueue* owner,"],
@@ -306,6 +309,14 @@
           "scenarios": ["video-sr-color-and-delivery"],
           "expect": {
             "video-sr-color-and-delivery": "^PASS NVIDIA VSR color and delivery evidence=WARP\\+MOCK$"
+          }
+        },
+        {
+          "suite": "standalone-vfg", "name": "test", "log": "test", "existingTrace": true,
+          "receipt": "^PASS standalone NVIDIA VFG DX11 Bridge source contract evidence=WARP\\+MOCK$",
+          "scenarios": ["video-sr-composited-gui"],
+          "expect": {
+            "video-sr-composited-gui": "^PASS standalone NVIDIA VFG DX11 Bridge source contract evidence=WARP\\+MOCK$"
           }
         }
       ]

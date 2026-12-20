@@ -1374,6 +1374,7 @@ struct PresentTarget {
   // recording. Video divides one Present group around its spatial filter.
   const stage_plan::Plan* stage_execution_plan = nullptr;
   std::optional<stage_plan::Group> video_group;
+  gpu_timers::Stats* video_completion = nullptr;  // Borrowed across one split colour recording.
   D3D12_RESOURCE_STATES output_state = D3D12_RESOURCE_STATE_PRESENT;
   const ID3D12Resource* workset_key = nullptr;
   uint8_t hdr_mode = 0;
@@ -18472,6 +18473,22 @@ inline bool RecordInline(
   const bool timers_active = BeginChainTimers(
       command_list, device, present != nullptr ? "present" : "after", width, height, group);
   if (timers_active) BindComparisonContext(feature, current, hdr_mode, width, height, output_format, plan, present);
+  // The first group owns the sampling cadence. Capture execution geometry
+  // across the filter, never a timestamp interval spanning the filter.
+  auto* video_completion = (present != nullptr && !adaptive.preparing ? present->video_completion : nullptr);
+  if (video_completion != nullptr && group.begin == 0) {
+    if (timers_active) {
+      const auto& segment = gpu_timers::internal::segments[gpu_timers::internal::current.idx];
+      *video_completion = {.path = "present", .width = width, .height = height, .sequence = segment.sequence,
+          .identity = segment.comparison.identity, .recorded_ns = static_cast<int64_t>(segment.comparison.recorded_ns),
+          .ordinary_present_reset_epoch = segment.ordinary_present_reset_epoch};
+    } else {
+      video_completion = nullptr;
+    }
+  } else if (video_completion != nullptr && (video_completion->width != width || video_completion->height != height)) {
+    // There is no common reference size for a percentage across a real upscale.
+    video_completion->width = video_completion->height = 0;
+  }
 #if defined(NR_NEXUS_DEV_CONTROL)
   if (timers_active && present != nullptr && present->native_prefg_gpu_trace
       && temporal_backend::xefg_stage_timing::Enabled()) {
@@ -19231,15 +19248,21 @@ inline bool RecordInline(
       benchmark_frame->passes_recorded = pass + 1;
     }
 #endif
-    if (timers_active) {
+    if (timers_active || video_completion != nullptr) {
       const auto spatial = (group.begin == 0 && spatial_requested && (pass == 0 || spatial_active)
           ? gpu_timers::SpatialWork{.layout = spatial_layout,
                 .global_width = global_size.width, .global_height = global_size.height}
           : gpu_timers::SpatialWork{});
-      gpu_timers::SetPass(pass, group.begin + pass, feature.slots[pass].nr_preset,
-                         nr_input_width, nr_input_height, feature_out_width, feature_out_height, spatial);
-      gpu_timers::Mark(
-          command_list, gpu_timers::PassEncodeStart(pass));
+      if (video_completion != nullptr) {
+        video_completion->passes[group.begin + pass] = {.id = group.begin + pass, .model = feature.slots[pass].nr_preset,
+            .width = nr_input_width, .height = nr_input_height, .output_width = feature_out_width,
+            .output_height = feature_out_height, .spatial = spatial};
+      }
+      if (timers_active) {
+        gpu_timers::SetPass(pass, group.begin + pass, feature.slots[pass].nr_preset,
+                           nr_input_width, nr_input_height, feature_out_width, feature_out_height, spatial);
+        gpu_timers::Mark(command_list, gpu_timers::PassEncodeStart(pass));
+      }
     }
     command_list->Dispatch((nr_input_width + 15) / 16, (nr_input_height + 15) / 16, 1);
     UavBarrier(command_list, res.proxy);

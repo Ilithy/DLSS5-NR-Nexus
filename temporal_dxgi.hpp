@@ -1203,7 +1203,15 @@ class FrontendDx12 final : public IDXGISwapChain4 {
       const bool gui_drawn = gui.source.buffer_generation == pending_source.buffer_generation
           && gui.source.application_attempt == pending_source.application_attempt
           && gui.buffer_index == application_index;
-      if (video != nullptr && (gui_drawn || frame.ui != nullptr || frame.media.interpolation_ui != nullptr)) {
+      const bool full_source = parameters == nullptr
+          || (parameters->pScrollRect == nullptr && (parameters->DirtyRectsCount == 0
+              || (parameters->DirtyRectsCount == 1 && parameters->pDirtyRects[0].left == 0
+                  && parameters->pDirtyRects[0].top == 0
+                  && parameters->pDirtyRects[0].right == static_cast<LONG>(description.Width)
+                  && parameters->pDirtyRects[0].bottom == static_cast<LONG>(description.Height))));
+      // Video already filtered the composited GUI. A separate layer still
+      // refers to the application grid, as does a partial GUI redraw.
+      if (video != nullptr && ((!full_source && gui_drawn) || frame.ui != nullptr || frame.media.interpolation_ui != nullptr)) {
         frame.ui = nullptr;
         frame.media = {};
         frame.enabled = false;
@@ -1234,15 +1242,9 @@ class FrontendDx12 final : public IDXGISwapChain4 {
       } else if (ready && frame.enabled) {
         // Restart discards queued presentations; never interpolate across it.
         if ((flags & DXGI_PRESENT_RESTART) != 0) frame.discontinuity = true;
-        const bool full_source = parameters == nullptr
-            || (parameters->pScrollRect == nullptr && (parameters->DirtyRectsCount == 0
-                || (parameters->DirtyRectsCount == 1 && parameters->pDirtyRects[0].left == 0
-                    && parameters->pDirtyRects[0].top == 0
-                    && parameters->pDirtyRects[0].right == static_cast<LONG>(description.Width)
-                    && parameters->pDirtyRects[0].bottom == static_cast<LONG>(description.Height))));
         const bool vfg_media = nvidia_vfg_output && frame.media.identified;
         // The host GUI observation describes this B. The source callback owns media timing and midpoint layers.
-        if (!gui_drawn || vfg_media) {
+        if (video != nullptr || !gui_drawn || vfg_media) {
           functions.prepare(window_owner, &frame, &pending_receipt);
         } else if (gui.ticket != 0 && host_gui_capture.ticket == gui.ticket && slot.host_gui.reader == nullptr
                    && gui.application_color == reinterpret_cast<uintptr_t>(application.Get()) && full_source

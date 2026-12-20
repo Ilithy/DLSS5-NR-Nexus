@@ -90,7 +90,7 @@ struct Delivery {
   uint64_t attempt = 0;
   HRESULT present_result = S_OK;
   TestVideoOutput* video = nullptr;
-  bool vfg = false, enabled = false;
+  bool vfg = false, enabled = false, offer_midpoint = false;
 };
 
 void CheckVideoFrontendDelivery(d3d12_test::Gpu& gpu, dxgi::CreateFrontendDx12 create, Delivery* delivery) {
@@ -135,27 +135,28 @@ void CheckVideoFrontendDelivery(d3d12_test::Gpu& gpu, dxgi::CreateFrontendDx12 c
   gpu.Submit();
   Check(frontend->Present(0, DXGI_PRESENT_TEST) == S_OK && video.records == 0 && video.presentations == 0,
         "a TEST present does not process video");
+  const backend::HostGuiDrawDx12 draw{.frontend = frontend.Get(), .queue = gpu.queue.Get(),
+      .complete_base = application.Get(), .buffer_index = index};
+  Check(dxgi::ObserveHostGuiDx12(&draw) == 0, "a video frame cannot publish low-resolution GUI layers");
   delivery->present_result = DXGI_ERROR_WAS_STILL_DRAWING;
   Check(frontend->Present(0, DXGI_PRESENT_DO_NOT_WAIT) == DXGI_ERROR_WAS_STILL_DRAWING
             && video.last_present == DXGI_ERROR_WAS_STILL_DRAWING && video.presentations == 1
             && video.records == 1 && video.submissions == 1 && video.fence != nullptr && video.value != 0
             && video.last.application == frontend.Get() && video.last.queue == gpu.queue.Get()
-            && video.last.application_attempt == delivery->attempt && delivery->result == backend::WindowResult::READY,
-        "the FG owner receives the resolved B and its producer fence");
+            && video.last.application_attempt == delivery->attempt && delivery->result == backend::WindowResult::READY
+            && delivery->enabled, "the FG owner interpolates the composited video frame with its producer fence");
   delivery->present_result = S_OK;
   Check(frontend->Present(0, DXGI_PRESENT_DO_NOT_WAIT) == S_OK && video.records == 1 && video.submissions == 1
             && video.presentations == 2 && video.last_present == S_OK, "a retry only repeats presentation");
   const auto first = video.last;
   gpu.Write(application.Get(), 0x42);
   gpu.Submit();
-  const backend::HostGuiDrawDx12 draw{.frontend = frontend.Get(), .queue = gpu.queue.Get(),
-      .complete_base = application.Get(), .buffer_index = index};
-  Check(dxgi::ObserveHostGuiDx12(&draw) == 0, "a video frame cannot publish low-resolution GUI layers");
+  Check(dxgi::ObserveHostGuiDx12(&draw) == 0, "a second GUI draw stays on the application image");
   RECT dirty{0, 0, 4, 8};
   const DXGI_PRESENT_PARAMETERS parameters{.DirtyRectsCount = 1, .pDirtyRects = &dirty};
   Check(frontend->Present1(0, 0, &parameters) == S_OK && delivery->result == backend::WindowResult::DISABLED
             && video.last.slot != first.slot && video.last.output != first.output && video.records == 2,
-        "a GUI frame delivers the complete B from a separate video slot without interpolation");
+        "a partial GUI redraw delivers the complete B from a separate video slot without interpolation");
   const auto readback = gpu.CreateTextureTransfer(physical.Get());
   gpu.Transition(physical.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE);
   gpu.RecordTextureReadback(physical.Get(), readback);
@@ -220,9 +221,13 @@ void CheckVideoFrontendDelivery(d3d12_test::Gpu& gpu, dxgi::CreateFrontendDx12 c
   const backend::HostGuiDrawDx12 vfg_draw{.frontend = frontend.Get(), .queue = gpu.queue.Get(),
       .complete_base = application.Get(), .buffer_index = frontend->GetCurrentBackBufferIndex()};
   Check(dxgi::ObserveHostGuiDx12(&vfg_draw) == 0 && frontend->Present(0, 0) == S_OK
-            && delivery->result == backend::WindowResult::READY && !delivery->enabled,
-        "VFG receives only the resolved B when the GUI is drawn");
+            && delivery->result == backend::WindowResult::READY && delivery->enabled,
+        "VFG interpolates the filtered base when the GUI is already composited");
   gpu.ExpectPixels(video.last.output, 0x78);
+  delivery->offer_midpoint = true;
+  Check(frontend->Present(0, 0) == S_OK && delivery->result == backend::WindowResult::READY && !delivery->enabled,
+        "video still refuses an unfiltered midpoint layer from the source");
+  delivery->offer_midpoint = false;
   frontend.Reset();
   delivery->video = nullptr;
 }
@@ -264,6 +269,7 @@ void CheckBgraFrontendDelivery() {
             if (state.video != nullptr) {
               auto* base = state.vfg ? state.video->last.output : back.Get();
               valid = valid && frame->complete_base == base && frame->final_color == base && frame->ui == nullptr
+                      && frame->media.interpolation_ui == nullptr
                       && frame->producer_fence == state.video->fence.Get() && frame->producer_value == state.video->value;
             } else {
               valid = valid && frame->complete_base == back.Get() && frame->final_color == state.clean
@@ -283,12 +289,16 @@ void CheckBgraFrontendDelivery() {
           }},
       .callbacks = {
           .prepare = +[](const dxgi::Dx12SourceFrame* source, backend::WindowFrameDx12* frame, void* context) noexcept {
-            if (static_cast<Delivery*>(context)->video != nullptr) {
+            auto& state = *static_cast<Delivery*>(context);
+            if (state.video != nullptr) {
               // Even a source callback that offers its unfiltered color must
               // not replace the high-resolution image consumed by the owner.
               frame->final_color = source->closed_color;
               frame->producer_fence = nullptr;
               frame->producer_value = 0;
+              if (state.offer_midpoint) {
+                frame->media = {.identified = true, .interpolation_ui_known = true, .interpolation_ui = state.layer};
+              }
             }
             frame->enabled = true;
             return true;

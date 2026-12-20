@@ -903,6 +903,38 @@ struct PresentStream {
   int64_t temporal_fg_status_ns = 0;
   uint64_t temporal_fg_pacing_reset = 0;
   MonitorDelivery ordinary_monitor_delivery;
+  // Both sides of a video filter write their own colour on one private
+  // recording. Its owner retains one sampled frame and the last completion.
+  struct VideoCompletion {
+    output_framerate::OutputIdentity output;
+    uint64_t reset_epoch = 0, source_generation = 0, attempt = 0;
+    uint32_t split = 0, count = 0;
+    std::shared_ptr<submission::RecordingStatus> recording;
+    std::array<const void*, 2> colors{};
+    bool accepted = false;
+    gpu_timers::Stats pending, completed;
+
+    void Poll(int64_t now) {
+      if (!recording || !accepted) return;
+      if (now - pending.recorded_ns > gpu_timers::internal::kSampleAgeNs) {
+        recording.reset();
+        return;
+      }
+      if (!submission::ExactOwnedRecordingCompleted(*recording, colors)) return;
+      recording.reset();
+      if (colors[0] == colors[1] || split == 0 || split >= count || count > pending.passes.size()) return;
+      for (uint32_t i = 0; i < count; ++i) {
+        auto& pass = pending.passes[i];
+        if (pass.id != i || !pass.width || !pass.height) return;
+        pass.state = gpu_timers::SampleState::VALID;
+      }
+      pending.valid = true;
+      pending.state = gpu_timers::SampleState::VALID;
+      pending.measured_ns = now;
+      completed = pending;
+    }
+  };
+  std::weak_ptr<VideoCompletion> video_completion;
   temporal_backend::AmdAnalysisUse ordinary_nr_amd_analysis;
   temporal_backend::AmdAnalysisUse prepared_dlaa_amd_analysis;
   temporal_backend::AmdAnalysisUse dlaa_amd_analysis;
@@ -1323,26 +1355,31 @@ inline fg::xefg::OrdinaryPresentAttempt BeginOrdinaryPresentAttempt(
 }
 
 // Called after the final NR write was submitted to this application's buffer.
+inline MonitorDelivery MakeOrdinaryMonitorColor(const OrdinaryPresentOwnerState& owner,
+                                               const PresentNrColorWrite& written, uint64_t reset_epoch) {
+  const auto& output = owner.output;
+  if (!owner.attempt || !output || output.view != 0 || !owner.pre_effects_full_color || written.pass_count == 0) return {};
+  const auto configuration = owner.monitor_configuration;
+  if (configuration != configuration_generation.load()) return {};
+  const auto group = RequestedStagePlan().At(stage_plan::Stage::PRESENT);
+  if (written.pass_begin != group.begin || written.pass_count != group.count) return {};
+  return {.output = output, .configuration = configuration, .reset_epoch = reset_epoch,
+      .frame = {.kind = present_frame_policy::SourceKind::APPLICATION, .source = output.swapchain,
+          .generation = output.generation, .sequence = owner.attempt.serial, .output_epoch = output.generation,
+          .pass_begin = written.pass_begin, .pass_count = written.pass_count},
+      .consumer = MonitorConsumer::DXGI, .motion_source = written.motion_source};
+}
+
 inline void RememberOrdinaryMonitorColor(fg::xefg::OrdinaryPresentAttempt attempt,
                                         const output_framerate::OutputIdentity& output,
                                         const PresentNrColorWrite& written,
                                         const temporal_backend::AmdAnalysisUse& amd_analysis = {}) {
-  if (!attempt || !output || output.view != 0 || written.pass_count == 0) return;
   const auto owner = ordinary_present_attempts.find(reinterpret_cast<const void*>(attempt.owner));
-  if (owner == ordinary_present_attempts.end() || owner->second.attempt != attempt
-      || owner->second.output != output || !owner->second.pre_effects_full_color) return;
-  const auto configuration = configuration_generation.load();
-  if (owner->second.monitor_configuration != configuration) return;
-  const auto group = RequestedStagePlan().At(stage_plan::Stage::PRESENT);
-  if (written.pass_begin != group.begin || written.pass_count != group.count) return;
-  owner->second.monitor_color = {.output = output, .configuration = configuration,
-      .reset_epoch = history_reset_epoch.load(),
-      .frame = {.kind = present_frame_policy::SourceKind::APPLICATION, .source = output.swapchain,
-          .generation = output.generation, .sequence = attempt.serial, .output_epoch = output.generation,
-          .pass_begin = written.pass_begin, .pass_count = written.pass_count},
-      .consumer = MonitorConsumer::DXGI, .motion_source = written.motion_source};
-  owner->second.monitor_amd_analysis = (written.motion_source == temporal_backend::MotionSourceDx12::AMD_ESTIMATED
-      ? amd_analysis : temporal_backend::AmdAnalysisUse{});
+  if (owner == ordinary_present_attempts.end() || owner->second.attempt != attempt || owner->second.output != output) return;
+  const auto receipt = MakeOrdinaryMonitorColor(owner->second, written, history_reset_epoch.load());
+  if (receipt.consumer == MonitorConsumer::NONE) return;
+  owner->second.monitor_color = receipt;
+  owner->second.monitor_amd_analysis = amd_analysis;
 }
 
 inline void ObserveOrdinaryPresentEffects(reshade::api::effect_runtime* runtime, bool started) {
@@ -1397,6 +1434,17 @@ inline fg::xefg::OrdinaryPresentAttempt CurrentOrdinaryPresentAttempt(const void
   return found != ordinary_present_event_attempts.rend() ? *found : fg::xefg::OrdinaryPresentAttempt{};
 }
 
+inline bool AcceptOrdinaryMonitorColor(PresentStream& stream, const MonitorDelivery& receipt,
+                                      const temporal_backend::AmdAnalysisUse& amd_analysis) {
+  if (receipt.consumer == MonitorConsumer::NONE || !output_framerate::IsCurrentOutput(receipt.output)
+      || receipt.configuration != configuration_generation.load() || receipt.reset_epoch != history_reset_epoch.load()
+      || output_framerate::NativeMode(receipt.output).value_or(0) != 0) return false;
+  AcceptMonitorDelivery(&stream.ordinary_monitor_delivery, receipt, SteadyNowNs());
+  stream.ordinary_nr_amd_analysis = (receipt.motion_source == temporal_backend::MotionSourceDx12::AMD_ESTIMATED
+      ? amd_analysis : temporal_backend::AmdAnalysisUse{});
+  return true;
+}
+
 // ReShade finish_present does not expose HRESULT. This callback is the known
 // application chain's real Present return, not the internal generated Present.
 inline void ResolveOrdinaryMonitorColor(fg::xefg::OrdinaryPresentAttempt attempt, HRESULT result) noexcept {
@@ -1417,13 +1465,7 @@ inline void ResolveOrdinaryMonitorColor(fg::xefg::OrdinaryPresentAttempt attempt
   }
   auto receipt = std::exchange(owner->second.monitor_color, {});
   const auto amd_analysis = std::exchange(owner->second.monitor_amd_analysis, {});
-  if (receipt.consumer == MonitorConsumer::NONE || !output_framerate::IsCurrentOutput(receipt.output)
-      || receipt.configuration != configuration_generation.load() || receipt.reset_epoch != history_reset_epoch.load()
-      || output_framerate::NativeMode(receipt.output).value_or(0) != 0) return;
-  if (stream != present_streams.end()) {
-    AcceptMonitorDelivery(&stream->second.ordinary_monitor_delivery, receipt, SteadyNowNs());
-    stream->second.ordinary_nr_amd_analysis = amd_analysis;
-  }
+  if (stream != present_streams.end()) AcceptOrdinaryMonitorColor(stream->second, receipt, amd_analysis);
 }
 
 inline fg::xefg::OrdinaryPresentAttempt FindOrdinaryPresentAttempt(uintptr_t swapchain, uintptr_t backbuffer) noexcept {

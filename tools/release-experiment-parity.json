@@ -1307,8 +1307,9 @@
         {
           "suite": "bridge-motion", "name": "ordinary-present-watchdog", "log": "warp-ordinary-present-watchdog", "existingTrace": true,
           "receipt": "^PASS case=ordinary-present-watchdog evidence=WARP\\+MOCK dev={dev} contract=strict_pair async_pending_next_frame=NOT_APPLICABLE$",
-          "scenarios": ["native-dx11-inline"],
+          "scenarios": ["native-dx11-inline", "pre-effects-motion"],
           "expect": {
+            "pre-effects-motion": "^PASS standalone DX11 pre-effects motion with composed NR color$",
             "native-dx11-inline": "^PASS standalone DX11 native pair Upscaled, Render, NR off, stale rejection and SR recreation$"
           }
         },
@@ -1554,10 +1555,10 @@
       "state": "ready",
       "intent": [],
       "commands": [],
-      "producer": "Ordinary D3D11 Present with Optional guides records the sole matched runtime, current backbuffer and guide serial, where SDK ownership is absent or authoritatively Off.",
-      "consumer": "OnLateBridgeOverlay consumes the same Present ticket after public color producers and effects, before drawing the overlay. A manual effects call cannot consume it.",
+      "producer": "Ordinary D3D11 Present with Optional guides and full HDR Present with or without a standalone frontend record the matched runtime, Present attempt, backbuffer and guide selection. Standalone guide capture stays before effects.",
+      "consumer": "OnHostOverlayWithPresentColor consumes the same ticket via OnLateBridgeOverlay after public color producers and effects, before host UI capture and drawing. A manual effects call cannot consume it.",
       "success": "Current composed color and the same actual native or neutral guides reach the complete NR group; the one copyback survives to the original Present.",
-      "refusal": "Required guides, guided indirect backbuffers, FG On/unknown, other runtimes/outputs and revoked guide or configuration generations retain their established paths.",
+      "refusal": "Missing required guides, guided indirect backbuffers, active or unverified external SDK ownership, ambiguous runtimes and revoked Present, guide or configuration generations cannot authorize a late edit.",
       "fallback": "A revoked late ticket is cancelled once; it is never replayed on a later Present.",
       "sources": [
         [
@@ -1570,7 +1571,7 @@
         ],
         [
           "dlssnr.hpp",
-          "effect_runtime_generations"
+          "if (!late_bridge_presents.empty()) OnLateBridgeOverlay(runtime);"
         ],
         [
           "fg_xefg.hpp",
@@ -1893,9 +1894,10 @@
         { "suite": "bridge-motion", "name": "ordinary-present-prequeue", "log": "warp-ordinary-present-prequeue",
           "receipt": "^PASS case=ordinary-present-prequeue evidence=WARP\\+MOCK dev={dev} two_actual_first_readers=1 adjacent_pending=1 real_ngx=NOT_TESTED$",
           "existingTrace": true,
-          "scenarios": ["held-two-frames", "actual-first-readers", "late-owner-rejected", "wait-failed", "cold-original-provider", "same-provider", "guided-final-present"],
+          "scenarios": ["held-two-frames", "actual-first-readers", "late-owner-rejected", "wait-failed", "cold-original-provider", "same-provider", "guided-final-present", "standalone-hdr-present"],
           "expect": {
             "guided-final-present": "^BRIDGE_GUIDED_LATE_PRESENT guides=native owner=off external_fx=before_producer ordinary_writes=0 overlay_writes=1 final_color=nr passes=2$",
+            "standalone-hdr-present": "^BRIDGE_STANDALONE_HDR_PRESENT encoding=scrgb before_effects_writes=0 overlay_writes=1 passes=2 same_pixels=1$",
             "held-two-frames": "^BRIDGE_ORDINARY_PREQUEUE_HELD first=[0-9]+ second=[0-9]+ out=[0-9]+ done=[0-9]+ consumers_done=[0-9]+ (?<trace>passes=2,2 copies=1,1 cpu_waits=0 distinct_slots=1)$",
             "actual-first-readers": "^BRIDGE_ORDINARY_PREQUEUE_READERS frames=2 passes=2,2 gpu_pass_signatures=4 first_current=1 second_current=1 old_frame=0 originals=0$",
             "late-owner-rejected": "^BRIDGE_ORDINARY_PREQUEUE_REJECT kind=owner_epoch wait_calls=0 rejected_copies=0 committed=0 original_reader=1 first_reset=1,1 next_reset=0,0 recovered_copies=1,1$",

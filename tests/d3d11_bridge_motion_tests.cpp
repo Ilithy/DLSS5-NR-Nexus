@@ -1626,6 +1626,8 @@ int main(int argc, char** argv) {
           native::present_frames = 0;
           native::independent_fg_enabled = 0;
           native::OnInitEffectRuntime(&runtime);
+          OutputRuntimeFixture other_runtime(false);
+          native::OnInitEffectRuntime(&other_runtime);
 
           // Match an actual on-this-output disabled consumer, rather than
           // accidentally passing a case with no SDK owner at all.
@@ -1649,8 +1651,12 @@ int main(int argc, char** argv) {
             return std::vector<uint8_t>(first, first + late.size() * sizeof(uint16_t));
           }();
           const auto* guide_source = reinterpret_cast<const NVSDK_NGX_Handle*>(&runtime);
-          bool complete = false;
-          for (unsigned attempt = 0; !complete && attempt < 8; ++attempt) {
+          std::vector<uint8_t> ordinary_color;
+          unsigned completed = 0;
+          for (unsigned attempt = 0; completed < 2 && attempt < 16; ++attempt) {
+            const bool frontend = completed == 1;
+            stream.temporal_fg_owner = frontend;
+            native::independent_fg_enabled = frontend ? renodx::addons::dlss5::ui::independent_fg_panel::kNativeFgRequest : 0;
             const auto model_count = model_observations.size();
             const auto copies = copy_backs;
             const auto guided = native::present_guides_real.load();
@@ -1662,30 +1668,46 @@ int main(int argc, char** argv) {
             game.Set(NVSDK_NGX_Parameter_MotionVectors, present_motion.Get());
             game.Set(NVSDK_NGX_Parameter_Depth, present_depth.Get());
             native::CapturePresentGuides11(context.Get(), guide_source, &game);
-            native::RunPresentPath(&application.queue, &application);
+            const auto present = native::BeginOrdinaryPresentAttempt(&application.queue, &application);
+            Check(present.serial != 0, "the full scRGB frame has a Present attempt");
+            native::RunPresentPath(&application.queue, &application, false,
+                frontend ? native::OrdinaryPresentColorTurn::AFTER_PRODUCERS : native::OrdinaryPresentColorTurn::PRESENT);
             Check(native::late_bridge_presents.size() == 1 && native::late_bridge_presents.back().guide_serial != 0
                       && model_observations.size() == model_count && copies == copy_backs,
-                  "guided ordinary Present must leave the sole color write to the late turn");
+                  frontend ? "standalone FG must leave HDR color untouched until after effects"
+                           : "guided ordinary Present must leave the sole color write to the late turn");
             native::OnOrdinaryBeginEffects(&runtime, nullptr, {reinterpret_cast<uintptr_t>(backbuffer)}, {});
+            native::OnHostOverlayWithPresentColor(&other_runtime);
             Check(native::late_bridge_presents.size() == 1 && model_observations.size() == model_count,
-                  "a same-backbuffer manual FX callback cannot consume the late turn");
+                  "neither a manual FX callback nor another window can consume the late turn");
             raw_context->UpdateSubresource(backbuffer, 0, nullptr, late.data(), adaptive_output_width * 8, 0);
-            native::OnLateBridgeOverlay(&runtime);
+            native::OnHostOverlayWithPresentColor(&runtime);
             Check(native::late_bridge_presents.empty(), "runtime overlay consumes the guided ticket once");
-            native::OnLateBridgeOverlay(&runtime);
+            native::OnHostOverlayWithPresentColor(&runtime);
             if (native::present_guides_real.load() == guided + 1) {
               const auto edited = consume();
               Check(copy_backs == copies + 1 && model_observations.size() == model_count + 2
                         && edited != raw_late,
                     "the actual final consumer reads the whole two-Pass guided edit, not the late producer's RAW");
-              complete = true;
+              if (frontend) {
+                Check(edited == ordinary_color, "standalone FG and ordinary Present deliver identical two-Pass HDR pixels");
+              } else {
+                ordinary_color = edited;
+              }
+              ++completed;
             }
+            native::EndOrdinaryPresentAttempt(present);
           }
-          Check(complete, "guided late WARP Present reaches a real edited backbuffer");
+          Check(completed == 2, "both guided HDR turns reach a real edited backbuffer");
+          stream.temporal_fg_owner = false;
+          native::independent_fg_enabled = 0;
           xefg::internal::state.contexts.erase(off_handle);
+          native::OnDestroyEffectRuntime(&other_runtime);
           native::OnDestroyEffectRuntime(&runtime);
           std::cout << "BRIDGE_GUIDED_LATE_PRESENT guides=native owner=off external_fx=before_producer "
                        "ordinary_writes=0 overlay_writes=1 final_color=nr passes=2\n";
+          std::cout << "BRIDGE_STANDALONE_HDR_PRESENT encoding=scrgb before_effects_writes=0 "
+                       "overlay_writes=1 passes=2 same_pixels=1\n";
         }
         native::RetirePresentStream(&application);
         host::Dispatch<reshade::addon_event::destroy_swapchain>(&application, false);
@@ -1934,6 +1956,42 @@ int main(int argc, char** argv) {
                   && guided.source_epoch == base.source_epoch && guided.source_sequence == base.source_sequence + 1
                   && guided.color_version == base.color_version + 1 && trial.temporal_color_version == 2,
             "the first guided frame follows the warming B on one clock with one color version per source");
+
+        // Distinguish the scene estimate from the one NR computed after FX.
+        // The application identity, color version and fence still belong to B.
+        native::temporal_guide_estimation_enabled.store(true);
+        trial.standalone_source.application_attempt = ++source.application_attempt;
+        trial.standalone_source.source_sequence = ++sequence;
+        source.pre_effects_color = twins.color12;
+        source.pre_effects_fence = source.producer_fence;
+        source.pre_effects_value = source.producer_value;
+        trial.standalone_dx11_early = {.source_epoch = 1, .source_sequence = sequence,
+            .buffer_generation = source.buffer_generation, .application_attempt = source.application_attempt,
+            .application_color = buffer, .color = source.pre_effects_color,
+            .producer_fence = source.pre_effects_fence, .producer_value = source.pre_effects_value};
+        delivery = {};
+        delivery.fence = source.producer_fence;
+        delivery.value = source.producer_value;
+        delivery.guides = {.motion = twins.motion12, .depth = twins.depth12, .source_generation = 1,
+            .source_sequence = sequence, .motion_ready = true, .depth_ready = true};
+        delivery.edited = true;
+        delivery.motion_source = backend::MotionSourceDx12::AMD_ESTIMATED;
+        trial.standalone_guides = delivery;
+        trial.standalone_guides.edited = false;
+        ComPtr<ID3D12Resource> scene_motion;
+        const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
+        const auto desc = twins.motion12->GetDesc();
+        Check(SUCCEEDED(native::bridge.device12->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                  D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&scene_motion))), "distinct scene motion texture");
+        trial.standalone_guides.guides.motion = scene_motion.Get();
+        auto estimated = close_base();
+        Check(source.pre_effects_color != nullptr && native::PrepareIndependentWindow(frontend.Get(), &source, &estimated)
+                  && estimated.enabled && estimated.nr_edited && estimated.final_color == source.shared_color
+                  && estimated.motion != nullptr && estimated.motion != delivery.guides.motion
+                  && estimated.motion == trial.standalone_guides.guides.motion,
+            "standalone FG receives the pre-effects motion estimate and the edited scene color");
+        native::temporal_guide_estimation_enabled.store(false);
+        std::cout << "PASS standalone DX11 pre-effects motion with composed NR color\n";
         native::present_streams.erase(frontend.Get());
         native::standalone_xefg_frontend.store(previous_frontend);
       }

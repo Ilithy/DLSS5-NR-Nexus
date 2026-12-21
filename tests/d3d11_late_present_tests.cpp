@@ -365,6 +365,8 @@ technique Witness {
   addon::output_framerate::RegisterPresentOutput(reinterpret_cast<uintptr_t>(owner), Identity(device.Get()), Identity(chain.Get()), bbs);
   reshade::register_event<reshade::addon_event::reshade_begin_effects>(nx::OnOrdinaryBeginEffects);
   reshade::register_event<reshade::addon_event::reshade_finish_effects>(ObserveFinishedEffects);
+  reshade::register_event<reshade::addon_event::reshade_overlay>(nx::OnHostOverlayWithPresentColor);
+  reshade::register_event<reshade::addon_event::reshade_overlay>(ObserveOverlay);
   ComPtr<ID3D11Texture2D> guide_motion, guide_depth;
   // CapturePresentGuides11 only uses this application feature as an opaque identity.
   const auto* const guide_source = reinterpret_cast<const NVSDK_NGX_Handle*>(&selected);
@@ -380,7 +382,6 @@ technique Witness {
       ctx->ClearRenderTargetView(view.Get(), value);
     }
   }
-  bool observer_registered = false;
   unsigned qualified = 0;
   int failed = 0;
   const auto end = GetTickCount64() + 45000;
@@ -415,13 +416,19 @@ technique Witness {
     if (guided) capture_guides();
     const auto before_calls = total_calls;
     const auto before_nr = nx::present_streams.contains(owner) ? nx::present_streams.at(owner).nr_presents : 0;
-    nx::OnPresent(runtime->get_command_queue(), owner, nullptr, nullptr, 0, nullptr);
+    // Exercise the standalone frontend's public Present callback on the
+    // same PQ backbuffer after two successful ordinary frames.
+    const bool frontend = qualified == 2;
+    if (frontend) {
+      nx::present_guides = guided ? nx::kPresentGuidesRequired : nx::kPresentGuidesNever;
+      nx::BeginOrdinaryPresentAttempt(runtime->get_command_queue(), owner);
+      nx::dx11_present_color_turns.push_back({.queue = runtime->get_command_queue(), .swapchain = owner});
+      nx::OnDx11PresentColor(runtime->get_command_queue(), owner, nullptr, nullptr, 0, nullptr);
+    } else {
+      nx::OnPresent(runtime->get_command_queue(), owner, nullptr, nullptr, 0, nullptr);
+    }
     const bool deferred = nx::late_bridge_presents.size() == 1 && total_calls == before_calls
         && (nx::late_bridge_presents.back().guide_serial != 0) == guided;
-    if (!observer_registered) {
-      reshade::register_event<reshade::addon_event::reshade_overlay>(ObserveOverlay);
-      observer_registered = true;
-    }
     const bool manual_effects = guided && id == 4;
     if (manual_effects) {
       const reshade::api::resource_view view{reinterpret_cast<uint64_t>(rtv.Get())};
@@ -518,9 +525,9 @@ technique Witness {
       }
     } else if (success)
       ++qualified;
-    std::printf("frame=%u deferred=%d wrong_runtime_rejected=%d revoked=%d manual_fx=%u runtime_fx=%u "
+    std::printf("frame=%u frontend=%d deferred=%d wrong_runtime_rejected=%d revoked=%d manual_fx=%u runtime_fx=%u "
                 "calls=%u nr=%llu fresh_rgb=%d changed=%u propagated=%u overlay_unmodified=%d result=%d\n",
-                id, deferred, wrong_runtime_rejected, revoked, frame.manual_fx, frame.runtime_fx,
+                id, frontend, deferred, wrong_runtime_rejected, revoked, frame.manual_fx, frame.runtime_fx,
                 frame.ngxcalls, (unsigned long long)actual_nr, fresh_rgb, changed, preserved, overlay_clean, success);
     if (FAILED(chain->Present(0, 0))) {
       failed = 24;
@@ -528,8 +535,8 @@ technique Witness {
     }
   }
   nx::CancelLateBridgePresent(owner);
-  if (nx::overlay_listeners.late_bridge) reshade::unregister_event<reshade::addon_event::reshade_overlay>(nx::OnLateBridgeOverlay);
-  if (observer_registered) reshade::unregister_event<reshade::addon_event::reshade_overlay>(ObserveOverlay);
+  reshade::unregister_event<reshade::addon_event::reshade_overlay>(ObserveOverlay);
+  reshade::unregister_event<reshade::addon_event::reshade_overlay>(nx::OnHostOverlayWithPresentColor);
   reshade::unregister_event<reshade::addon_event::reshade_begin_effects>(nx::OnOrdinaryBeginEffects);
   reshade::unregister_event<reshade::addon_event::reshade_finish_effects>(ObserveFinishedEffects);
   nx::OnDestroyEffectRuntime(runtime);

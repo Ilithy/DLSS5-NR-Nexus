@@ -2279,9 +2279,13 @@ inline bool RunBridge(ID3D11DeviceContext* context,
           recorded_depth_policy = candidate->depth_policy;
         }
       }
+      // An FG-only estimate must use the frontend's pre-effects scene. The
+      // composed twin may still supply NR or normalize current game guides.
+      const bool analyze_for_fg = present != nullptr && present->temporal_fg_consumer
+          && (!late_composed || native_motion || native_depth);
       if ((estimation || native_only) && early_guides == nullptr && present != nullptr && present->temporal_source_generation != 0
           && present->temporal_source_sequence != 0
-          && (present->temporal_fg_consumer || needs_motion || needs_depth)) {
+          && (analyze_for_fg || needs_motion || needs_depth)) {
         const auto color = nr_twin->GetDesc();
         const auto amd_settings = RequestedAmdAnalysisSettings();
         const auto analysis_source = temporal_backend::AnalysisSourceExtent(

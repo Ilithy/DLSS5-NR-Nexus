@@ -3031,8 +3031,6 @@ struct OverlayListeners {
   bool hud = false;
   bool hotkeys = false;
   bool dock = false;
-  bool late_bridge = false;
-
 };
 inline OverlayListeners overlay_listeners;
 struct MonitorStatusOutput {
@@ -33229,6 +33227,9 @@ inline bool ResolveDx12HostColorTurn(reshade::api::command_queue* queue, reshade
 inline void OnHostOverlayWithPresentColor(reshade::api::effect_runtime* runtime) {
   GuardHook([&] {
     if (runtime == nullptr || shutting_down.load(std::memory_order_acquire)) return;
+    // Both APIs finish the scene before the standalone frontend takes its
+    // clean base for host UI composition.
+    if (!late_bridge_presents.empty()) OnLateBridgeOverlay(runtime);
     const auto found = std::find_if(dx12_host_color_turns.rbegin(), dx12_host_color_turns.rend(),
         [runtime](const auto& turn) { return turn.runtime == runtime; });
     if (found == dx12_host_color_turns.rend()) return;
@@ -33604,12 +33605,9 @@ inline void OnPresent(
   // path while that stream is absent, and return to inline on its next
   // successful evaluate. The setting can retain the old inline-only policy.
   const bool fg_fallback = UpdateAutoFgFallback(queue, swapchain);
-  // The Present hook point (NRHookPoint=2): NR on this present's back
-  // buffer, here - after the queue detour's install above, before ReShade's
-  // effects and overlay, which run after this event returns.  Every present
-  // arms or disarms the NGX serialization first (ngx_serial.hpp): stored
-  // before RunPresentPath's turn reads unlocked_in_flight, so a game call
-  // either saw it armed and locked, or is counted and drained.
+  // Arm NGX serialization before selecting the color turn for this Present.
+  // A game call either saw it armed and locked, or is counted and drained
+  // when RunPresentPath reads unlocked_in_flight (ngx_serial.hpp).
   ngx_serial::armed.store(PresentHookServes() || experimental_present_chain.load()
                           || EffectiveNativeDlaaEnabled());
   bool after_producers = false;
@@ -33648,26 +33646,6 @@ inline void OnPresent(
       });
     }
     GuardHook([&] { RunHostPresentColor(queue, swapchain, fg_fallback); });
-  }
-  {
-    std::scoped_lock lock(overlay_listener_mutex);
-    // The event vector can only be changed before its sole runtime starts
-    // walking it. Multiple runtimes retain the existing registration.
-    if (queue != nullptr && swapchain != nullptr && live_effect_runtimes.size() == 1
-        && live_effect_runtimes.front()->get_command_queue() == queue
-        && live_effect_runtimes.front()->get_hwnd() == swapchain->get_hwnd()) {
-      const bool due = std::ranges::any_of(late_bridge_presents, [&](const auto& pending) {
-        return pending.swapchain == swapchain;
-      });
-      if (overlay_listeners.late_bridge != due) {
-        overlay_listeners.late_bridge = due;
-        if (due) {
-          reshade::register_event<reshade::addon_event::reshade_overlay>(OnLateBridgeOverlay);
-        } else {
-          reshade::unregister_event<reshade::addon_event::reshade_overlay>(OnLateBridgeOverlay);
-        }
-      }
-    }
   }
   // And the present ends here: its own NR work (an NR feature create runs
   // 250-600 ms) is not a gap in presents.  Stamped at entry only, the first

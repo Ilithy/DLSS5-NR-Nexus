@@ -7524,12 +7524,14 @@ struct LateBridgePresent {
   reshade::api::command_queue* queue = nullptr;
   reshade::api::swapchain* swapchain = nullptr;
   reshade::api::effect_runtime* runtime = nullptr;
+  fg::xefg::OrdinaryPresentAttempt attempt;
   uint64_t runtime_generation = 0;
   uint64_t configuration = 0;
   uint64_t native_swapchain = 0;
   reshade::api::resource backbuffer;
   uint32_t buffer_index = 0;
   uint64_t guide_serial = 0;
+  uint32_t guide_mode = kPresentGuidesOptional;
   reshade::api::color_space color_space = reshade::api::color_space::unknown;
   output_framerate::OutputIdentity output;
   fg::xefg::OrdinaryPresentAccess access;
@@ -7564,7 +7566,7 @@ inline void RunPresentPath(
     reshade::api::command_queue* queue, reshade::api::swapchain* swapchain,
     bool auto_fallback = false, OrdinaryPresentColorTurn color_turn = OrdinaryPresentColorTurn::PRESENT,
     bool* late_gap_named = nullptr, Dx11PreEffectsFallback* dx11_pre_effects = nullptr,
-    uint64_t late_bridge_guide_serial = 0) {
+    const LateBridgePresent* pending_bridge = nullptr) {
   const bool late_bridge = (color_turn == OrdinaryPresentColorTurn::PRE_OVERLAY);
   const bool deferred = late_bridge || color_turn == OrdinaryPresentColorTurn::SDK_FORWARD;
   const auto monitor_attempt = CurrentOrdinaryPresentAttempt(swapchain);
@@ -8704,34 +8706,49 @@ inline void RunPresentPath(
   }
 
   const auto guide_serial = (guides != nullptr ? guides->serial : 0);
-  if (late_bridge && (!d3d11 || guide_serial != late_bridge_guide_serial
-      || guides_mode != kPresentGuidesOptional || !fg::xefg::OrdinarySdkInactive(ordinary_access) || auto_fallback)) {
+  if (late_bridge && (!d3d11 || pending_bridge == nullptr || guide_serial != pending_bridge->guide_serial
+      || guides_mode != pending_bridge->guide_mode || !fg::xefg::OrdinarySdkInactive(ordinary_access) || auto_fallback)) {
     CountNrDecline(NrDeclineReason::kPresentBusy);
     return;
   }
   const bool direct_host_color = back_format != DXGI_FORMAT_B8G8R8X8_UNORM
       && back_format != DXGI_FORMAT_B8G8R8X8_UNORM_SRGB && back_format != DXGI_FORMAT_B8G8R8X8_TYPELESS;
-  if (!stream.temporal_fg_owner && color_turn == OrdinaryPresentColorTurn::PRESENT && d3d11
-      && (guide_serial == 0 || direct_host_color) && guides_mode == kPresentGuidesOptional && !auto_fallback
+  const bool ordinary_turn = color_turn == OrdinaryPresentColorTurn::PRESENT && !stream.temporal_fg_owner;
+  if (d3d11 && (ordinary_turn || color_turn == OrdinaryPresentColorTurn::AFTER_PRODUCERS)
+      && (guide_serial == 0 || direct_host_color) && !auto_fallback
       && hook_point.load(std::memory_order_relaxed) == kHookPresent
       && fg::xefg::OrdinarySdkInactive(ordinary_access) && output && !screenshot::HasPending()) {
+    // The standalone frontend needs guides before effects, but HDR effects
+    // must see the same application color with or without frame generation.
+    const auto owner = ordinary_present_attempts.find(swapchain);
+    const bool full_hdr = target.hdr_mode != 0 && monitor_attempt && owner != ordinary_present_attempts.end()
+        && owner->second.attempt == monitor_attempt && owner->second.output == output
+        && owner->second.pre_effects_full_color;
     std::scoped_lock phase_lock(overlay_listener_mutex);
-    // Only the actual outer runtime can promise a pre-Overlay turn. A
-    // control/hidden swapchain on the same device does not establish it.
-    if (live_effect_runtimes.size() == 1) {
-      auto* runtime = live_effect_runtimes.front();
+    if (full_hdr || (ordinary_turn && guides_mode == kPresentGuidesOptional && live_effect_runtimes.size() == 1)) {
+      // An unrelated window can have its own runtime on the same device.
+      // Only a unique match for this exact application buffer can own it.
+      const auto native = swapchain->get_native();
+      const auto index = swapchain->get_current_back_buffer_index();
+      reshade::api::effect_runtime* runtime = nullptr;
+      for (auto* candidate : live_effect_runtimes) {
+        if (candidate->get_device() != api_device || candidate->get_command_queue() != queue
+            || candidate->get_native() != native || candidate->get_current_back_buffer_index() != index
+            || candidate->get_current_back_buffer() != backbuffer) continue;
+        if (runtime != nullptr) {
+          runtime = nullptr;
+          break;
+        }
+        runtime = candidate;
+      }
       const auto generation = effect_runtime_generations.find(runtime);
-      if (generation != effect_runtime_generations.end()
-          && runtime->get_device() == api_device && runtime->get_command_queue() == queue
-          && runtime->get_native() == swapchain->get_native()
-          && runtime->get_current_back_buffer_index() == swapchain->get_current_back_buffer_index()
-          && runtime->get_current_back_buffer() == backbuffer
-          && output_framerate::IsCurrentOutput(output)) {
+      if (runtime != nullptr && generation != effect_runtime_generations.end() && output_framerate::IsCurrentOutput(output)) {
         late_bridge_presents.push_back({.queue = queue, .swapchain = swapchain, .runtime = runtime,
-            .runtime_generation = generation->second, .configuration = configuration_generation.load(),
-            .native_swapchain = swapchain->get_native(), .backbuffer = backbuffer,
-            .buffer_index = swapchain->get_current_back_buffer_index(), .guide_serial = guide_serial,
-            .color_space = color_space, .output = output, .access = ordinary_access, .had_nr = stream.nr_presents != 0});
+            .attempt = monitor_attempt, .runtime_generation = generation->second,
+            .configuration = configuration_generation.load(), .native_swapchain = native,
+            .backbuffer = backbuffer, .buffer_index = index, .guide_serial = guide_serial,
+            .guide_mode = guides_mode, .color_space = color_space, .output = output,
+            .access = ordinary_access, .had_nr = stream.nr_presents != 0});
         gap.ran = true;
         return;
       }
@@ -9102,6 +9119,7 @@ inline void OnLateBridgeOverlay(reshade::api::effect_runtime* runtime) {
   const auto pending = *found;
   late_bridge_presents.erase(std::next(found).base());
   bool valid = !shutting_down.load(std::memory_order_acquire)
+               && CurrentOrdinaryPresentAttempt(pending.swapchain) == pending.attempt
                && configuration_generation.load() == pending.configuration
                && output_framerate::IsCurrentOutput(pending.output);
   {
@@ -9127,10 +9145,8 @@ inline void OnLateBridgeOverlay(reshade::api::effect_runtime* runtime) {
   bool gap_named = false;
   if (valid) {
     // ReShade's overlay is after public Present callbacks and effects, before UI drawing.
-    GuardHook([&] {
-      RunPresentPath(pending.queue, pending.swapchain, false, OrdinaryPresentColorTurn::PRE_OVERLAY,
-                     &gap_named, nullptr, pending.guide_serial);
-    });
+    RunPresentPath(pending.queue, pending.swapchain, false, OrdinaryPresentColorTurn::PRE_OVERLAY,
+                   &gap_named, nullptr, &pending);
   }
   if (!gap_named && pending.had_nr) present_gaps.fetch_add(1, std::memory_order_relaxed);
 }

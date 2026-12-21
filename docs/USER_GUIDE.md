@@ -185,6 +185,8 @@ Use **Frame generation** as its own tab. It separates saved settings from the en
 
 **Menus and pre-rendered cutscenes.** Nexus independent frame generation can also work in these scenes when estimated optical flow can use the frames the game presents. This was observed in Mafia: Definitive Edition. Press **F11** to check whether frame generation is active in your scene.
 
+**Checking HDR brightness (development builds).** On compatible DX11 HDR10 and scRGB outputs, ReShade effects run before Present NR with independent frame generation on or off. You can compare the same scene in Lilium HDR Analysis without enabling VSR. The meter shows the image entering NR. NR can still change the brightness of highlights in the final image.
+
 New profiles select **NVIDIA DLSS MFG** with the **XeSS-FG** model. Existing saved choices stay in effect. Choose another supported engine if DLSS MFG is unavailable; on Vulkan, the alternative is **AMD FSR**, which needs optical flow estimation. The **DLSS-G** and **XeSS-FG** models in NVIDIA DLSS MFG can use matching motion and depth from the game’s upscaler or let Nexus estimate them when needed. Independent frame generation starts off.
 
 **NVIDIA DLSS MFG.** Select it under **FG engine**, then choose **DLSS-G** or **XeSS-FG** as the model. Both models support 2×–6× where the GPU, driver and DLSS-G runtime allow it; the default is 3× (two extra frames per rendered frame). Restart after selecting the engine or model. Once the output is active, compatible DX11 Bridge, DX12 and Vulkan paths can change **FG multiplier** during play. DX11 Bridge and Vulkan use **Nexus FG**; DX12 also supports the game inputs below. **This window** shows the last confirmed model and rate. It may show a pending change or briefly display only base frames during the switch.
@@ -1020,6 +1022,8 @@ Nexus 适配了 DX11 下特定的 FSR 3.1.2 和 3.1.4 SDK 接口。Vulkan 下的
 **驱动 G-SYNC、驱动垂直同步和驱动帧率限制。** NVIDIA 显卡上，所有补帧后端均可在补帧页调整这三项设置，写入当前游戏的 NVIDIA 驱动配置，不修改驱动全局设置。若配置包含多个可执行文件，这些文件共享这三项设置。G-SYNC 可选开启和关闭；开启允许游戏在显示器已启用 G-SYNC 时使用该功能，不会为系统全局启用 G-SYNC。垂直同步可选继承全局、由应用程序控制、强制关闭、强制开启或快速同步。驱动帧率限制可选继承全局、关闭、VRR 上限或自定义（20–1000 FPS）。选择继承全局会移除游戏专用的覆盖值，恢复驱动默认值：通常继承全局设置；若 NVIDIA 已为此游戏预设了默认值，则恢复该默认值。使用 DLSS MFG 时，建议在兼容显示器上开启 G-SYNC 和驱动垂直同步，并根据显示器设置合适的驱动帧率上限。如设置未生效，请重启游戏。独立 XeSS-FG 和独立 VFG 原有的 Nexus 帧率限制保持独立，不会被驱动限帧替代。
 
 **菜单和预渲染过场。** 在兼容的呈现路径中，独立补帧可用估算光流处理菜单和预渲染过场。《Mafia: Definitive Edition》的菜单和预渲染过场已实测可补帧；可按 **F11** 查看当前场景的补帧状态。
+
+**核对 HDR 亮度（开发版）。** 在兼容的 DX11 HDR10 和 scRGB 输出上，无论独立补帧开关如何，ReShade 特效都在 Present NR 之前运行。用 Lilium HDR Analysis 对比同一场景时，无需开启 VSR。仪表显示的是进入 NR 前的亮度，NR 仍可能改变最终画面的高光亮度。
 
 新配置默认选 **NVIDIA DLSS MFG** 的 **XeSS-FG** 模型，已保存的选择不变。DLSS MFG 不可用时请选择其他兼容引擎；Vulkan 下可选择 **AMD FSR**，需要开启光流估算。NVIDIA DLSS MFG 的 **DLSS-G** 和 **XeSS-FG** 模型可以使用游戏超分提供的同帧运动矢量和深度，缺少输入时可开启估算。独立补帧默认关闭。
 

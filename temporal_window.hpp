@@ -2062,8 +2062,8 @@ inline void OnDx11PresentColor(
           || !fallback.Needed(&frame.temporal_delivery)
           || frame.standalone_guides.HasGuides(fallback.generation, fallback.sequence)) return;
     }
-    // When NR leaves the app color alone, the original is still available
-    // until this callback returns to ReShade's effects and overlay.
+    // A deferred HDR color turn still needs its original guide source now.
+    // This is the last point before ReShade effects can change the image.
     const InjectedCommandScope injected;
     fallback.Capture();
   });
@@ -2311,7 +2311,11 @@ inline bool PrepareIndependentWindow(
   const bool game_input = fg::input::route.Selected() != fg::input::Source::NEXUS;
   if (game_input && (!matches(source_frame)
       || !stream.native_input.Matches(stream.temporal_frontend, stream.temporal_epoch, sequence))) return false;
-  if (game_input || prefer_early_native || equivalent_early_native || !delivery->HasGuides(stream.temporal_epoch, sequence)
+  // Reuse the original scene's estimate, or let the existing snapshot reader
+  // produce it. NR may have estimated from color that already includes effects.
+  const bool use_scene_estimate = bridge_frame != nullptr && bridge_frame->pre_effects_color != nullptr
+      && video_edit == nullptr && !delivery->native_depth && delivery->motion_source != temporal_backend::MotionSourceDx12::NATIVE;
+  if (game_input || use_scene_estimate || prefer_early_native || equivalent_early_native || !delivery->HasGuides(stream.temporal_epoch, sequence)
       || (standalone_xefg && stream.standalone_guides.standalone_estimate_requested
           && stream.standalone_guides.HasGuides(stream.temporal_epoch, sequence))) {
     delivery = &stream.standalone_guides;

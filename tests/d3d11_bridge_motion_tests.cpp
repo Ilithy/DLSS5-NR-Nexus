@@ -1891,6 +1891,11 @@ int main(int argc, char** argv) {
       Check(present_ready, "the production ordinary Present route reaches real single-Pass copy-back");
       const auto current = consume();
       Check(current != original, "the consumer reads the current edit with accumulation disabled");
+      // Cold PSO creation can exceed the maximum interval for two consecutive
+      // Look samples. Keep that setup outside the measured application pair.
+      const auto warm_begin = native::SteadyNowNs();
+      Check(native::EnsureLookPipeline(native::bridge.device12), "prepare Look before the consecutive Present pair");
+      std::cout << "OBS Present Look warm_ms=" << (native::SteadyNowNs() - warm_begin) / 1'000'000. << '\n';
       native::look_accumulation_mode.store(1);
       (*model_rgba)[0] = 0x3acd;
       const auto observe_present_history = [&](float jitter_x, bool reads_prior) {

@@ -1086,6 +1086,7 @@ struct FinalResources {
   // references; this owned child has its own immutable descriptor heap.
   FinalResources* resolution_tail = nullptr;
   bool shared_stage_surfaces = false;
+  bool uses_bridge_hdr_twin = false;
   ID3D12Resource* original = nullptr;
   ID3D12Resource* proxy = nullptr;
   ID3D12Resource* nr_output = nullptr;
@@ -1101,7 +1102,7 @@ struct FinalResources {
   std::shared_ptr<fg_output_marker::State> fg_output_marker;
   std::array<std::shared_ptr<fg_output_marker::State>, 2> sr_output_markers;
 #endif
-  // HDR worksets (rc5): `decoded` IS `original` (one reference each), one
+  // Ordinary HDR worksets alias `decoded` and `original` (one reference each), one
   // output-size surface less (31.6-63.3 MiB at 4K).  Safe because nothing
   // reads `original` after the linearize dispatch: the passes, pedestal and
   // commit read work0/work_a/work_b (their SRV sets, below), the linearize
@@ -1456,6 +1457,8 @@ struct PresentTarget {
   DXGI_FORMAT swapchain_format = DXGI_FORMAT_UNKNOWN;
   bool d3d11_bridge = false;
   bool late_composed_bridge = false;
+  // Private to the bridge until ordinary Present accepts the completed frame.
+  ID3D12Resource* bridge_hdr_twin = nullptr;
 #if defined(NR_NEXUS_DEV_CONTROL)
   gpu_timers::BridgeSource bridge_timing_source;
   const NVSDK_NGX_Handle* marker_source = nullptr;
@@ -6651,7 +6654,7 @@ inline const std::vector<const void*>& CollectWorksetGpuObjects(const FinalResou
     // here would let ongoing parent recordings pin every retired child forever.
     if (!res.shared_stage_surfaces) {
       if (res.original != nullptr) objects.push_back(res.original);
-      if (res.decoded != nullptr && res.decoded != res.original) objects.push_back(res.decoded);
+      if (res.decoded != nullptr && res.decoded != res.original && !res.uses_bridge_hdr_twin) objects.push_back(res.decoded);
       if (res.decoded_alt != nullptr) objects.push_back(res.decoded_alt);
       if (res.pre_sr_color != nullptr) objects.push_back(res.pre_sr_color);
       if (res.block_mean != nullptr) objects.push_back(res.block_mean);
@@ -9295,7 +9298,8 @@ inline FinalResources* EnsureWorkset(
     const codec::SourceUnits* units_override = nullptr,
     FinalResources* stage_resources = nullptr,
     bool create_control_mask = false,
-    const char** rejection_reason = nullptr) {
+    const char** rejection_reason = nullptr,
+    ID3D12Resource* bridge_hdr_twin = nullptr) {
 #if defined(NR_NEXUS_TEST_NATIVE_NGX) && defined(NR_NEXUS_TEST_COLD_CPU_TRACE)
   const ColdCpuTraceScope cold_trace("EnsureWorkset");
 #endif
@@ -9359,6 +9363,7 @@ inline FinalResources* EnsureWorkset(
         && resources.with_pre_sr_color == create_pre_sr_color
         && resources.stack_passes == requested_stack
         && resources.hdr_mode == hdr_mode
+        && (resources.uses_bridge_hdr_twin ? resources.decoded : nullptr) == bridge_hdr_twin
         && resources.units.encoding == current_units.encoding
         && resources.units.absolute == current_units.absolute
         && resources.units.unit_nits == current_units.unit_nits
@@ -9663,7 +9668,8 @@ inline FinalResources* EnsureWorkset(
   // norm_scale is the single divisor texel produced from work0 and consumed
   // in the same command list before NR evaluates.
   if (hdr_mode != 0) {
-    resources.decoded = resources.original;
+    resources.uses_bridge_hdr_twin = bridge_hdr_twin != nullptr;
+    resources.decoded = resources.uses_bridge_hdr_twin ? bridge_hdr_twin : resources.original;
     resources.decoded->AddRef();
     const DXGI_FORMAT work_format =
         concrete_format == DXGI_FORMAT_R32G32B32A32_FLOAT
@@ -10155,7 +10161,7 @@ inline FinalResources* EnsureWorkset(
   resources.id = next_workset_id++;
   for (ID3D12Resource* surface :
        {resources.original, resources.proxy, resources.nr_output,
-        resources.decoded != resources.original ? resources.decoded : nullptr,
+        resources.decoded != resources.original && !resources.uses_bridge_hdr_twin ? resources.decoded : nullptr,
         resources.decoded_alt, resources.pre_sr_color, resources.control_mask, resources.control_mask_depth_range,
         resources.block_mean, resources.work0, resources.work_a,
         resources.work_b, resources.norm_scale, resources.norm_commit,
@@ -18192,10 +18198,18 @@ inline bool RecordInline(
                 spatial || allocating_optional_spatial_workset)) {}
       ~OptionalSpatialWorksetAllocation() { allocating_optional_spatial_workset = previous; }
     } allocation(spatial_active);
+    // Only the full-frame HDR commit may replace the private twin. Edit
+    // selection and chain composition still need the encoded input after it.
+    const bool direct_hdr = present != nullptr && present->bridge_hdr_twin == output
+        && hdr_mode != 0 && !output_partial && !edit_reuse_route_eligible
+        && (first_look_surfaces & kLookSurfaceChainExit) == 0
+        && (output_desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0
+        && CodecViewFormat(output_format) == output_format;
     return EnsureWorkset(device, handle, present != nullptr ? present->workset_key : output,
         nr_input_width, nr_input_height, width, height, output_desc.Format, hdr_mode, requested_stack,
         first_look_surfaces, false,
-        present != nullptr ? &present->units : nullptr, nullptr, control_mask_eligible, &workset_rejection);
+        present != nullptr ? &present->units : nullptr, nullptr, control_mask_eligible, &workset_rejection,
+        direct_hdr ? output : nullptr);
   }();
   // The NR features themselves are ensured per stack pass inside the chain
   // below; this gate covers the codec pipeline and the scratch surfaces only.
@@ -19880,7 +19894,8 @@ inline bool RecordInline(
   const bool write_stack = executed >= 0 && !spatial_group_incomplete && !NVSDK_NGX_FAILED(stack_failure)
       && !adaptive.preparing && !edit_reuse_delivery_failed;
   if (write_stack) {
-    const auto copy_output = [&](ID3D12Resource* source, uint32_t x = 0, uint32_t y = 0) {
+    const auto deliver_output = [&](ID3D12Resource* source, uint32_t x = 0, uint32_t y = 0,
+                                    bool capture_receiver = false) {
       submission::TrackUse(command_list, output, submission::UseKind::kOutputColor,
           {.resource = renodx::utils::directx::NativeIdentity(output), .subresource = 0,
            .version = (present != nullptr ? present->base_frame.sequence : feature.sr_sequence)});
@@ -19896,11 +19911,17 @@ inline bool RecordInline(
         ++sr_output_marker.copies;
       }
 #endif
+      // The bridge can commit into its own output. Keep the same submission
+      // identity and capture point without copying a resource onto itself.
+      if (source == output && !capture_receiver) return;
       if (present && present->native_layers && !x && !y) {
         native_fg_input::TransferEdit(present->native_layers, device, command_list, source, output, output_rest);
       }
-      Transition(command_list, output, output_rest, D3D12_RESOURCE_STATE_COPY_DEST, 0u);
-      CopyMip0(command_list, output, source, nullptr, x, y);
+      const auto previous = source == output ? D3D12_RESOURCE_STATE_COPY_SOURCE : output_rest;
+      Transition(command_list, output, previous, D3D12_RESOURCE_STATE_COPY_DEST, 0u);
+      if (source != output) CopyMip0(command_list, output, source, nullptr, x, y);
+      if (capture_receiver) screenshot::RecordHdrReceiverCopy(device, command_list, output, x, y);
+      Transition(command_list, output, D3D12_RESOURCE_STATE_COPY_DEST, previous, 0u);
     };
     if (executed + 1 == static_cast<int32_t>(requested_stack) && last_model_pass >= 0) {
       const auto& model_resources = (last_model_pass == 1 && second_workset != nullptr ? *second_workset : res);
@@ -19944,8 +19965,7 @@ inline bool RecordInline(
     }
     if (terminal_reuse) {
       Transition(command_list, res.decoded, *res.DecodedState(), D3D12_RESOURCE_STATE_COPY_SOURCE);
-      copy_output(res.decoded);
-      Transition(command_list, output, D3D12_RESOURCE_STATE_COPY_DEST, output_rest, 0u);
+      deliver_output(res.decoded);
       Transition(command_list, res.decoded, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
       *res.DecodedState() = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
       if (timers_active) {
@@ -19955,7 +19975,7 @@ inline bool RecordInline(
       // v6 single encode-back: estimate the model's dark pedestal per block
       // against the untouched work0, then commit - bounded, dark-gated
       // pedestal removal and the one transfer into the destination encoding
-      // - into `decoded`, which is the surface copied over the game output.
+      // - into `decoded`, which may already be the bridge output.
       ID3D12Resource* const work_final = work_out_surfaces[executed & 1];
       D3D12_RESOURCE_STATES* const work_final_state =
           work_out_states[executed & 1];
@@ -20367,8 +20387,7 @@ inline bool RecordInline(
             && !NativeOwnsExecutionOutput(adaptive_output_owner) && !auto_fg_fallback_active.load()) {
           fg::xefg::WithHostWritePermission(adaptive_output_owner, edit_off.available ? &edit_off : nullptr, [&] {
             copied = output_framerate::WithCurrentOutput(adaptive_output_owner, !edit_off.available, [&] {
-              copy_output(final_encoded, output_rect.x, output_rect.y);
-              Transition(command_list, output, D3D12_RESOURCE_STATE_COPY_DEST, output_rest, 0u);
+              deliver_output(final_encoded, output_rect.x, output_rect.y);
             });
           });
         }
@@ -20382,11 +20401,7 @@ inline bool RecordInline(
           ++edit_reuse_fallbacks;
         }
       } else {
-        copy_output(final_encoded, output_rect.x, output_rect.y);
-        if (hdr_capture_plan) {
-          screenshot::RecordHdrReceiverCopy(device, command_list, output, output_rect.x, output_rect.y);
-        }
-        Transition(command_list, output, D3D12_RESOURCE_STATE_COPY_DEST, output_rest, 0u);
+        deliver_output(final_encoded, output_rect.x, output_rect.y, hdr_capture_plan.has_value());
       }
       if (timers_active) {
         gpu_timers::Mark(command_list, gpu_timers::kSlotCopyBackEnd);
@@ -20424,15 +20439,7 @@ inline bool RecordInline(
       if (capture_this_eval || capture_service_role) {
         capture_stage("packed_final", final_surface, D3D12_RESOURCE_STATE_COPY_SOURCE, width, height);
       }
-      copy_output(final_surface, output_rect.x, output_rect.y);
-      if (capture_service_role) {
-        screenshot::RecordHdrReceiverCopy(device, command_list, output, output_rect.x, output_rect.y);
-      }
-      Transition(
-          command_list, output,
-          D3D12_RESOURCE_STATE_COPY_DEST,
-          output_rest,
-          0u);
+      deliver_output(final_surface, output_rect.x, output_rect.y, capture_service_role);
       if (timers_active) {
         gpu_timers::Mark(command_list, gpu_timers::kSlotCopyBackEnd);
       }

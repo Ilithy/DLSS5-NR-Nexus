@@ -123,7 +123,8 @@ struct VideoPass final : backend::VideoOutputDx12 {
     const auto flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
     if (target.Width != 16 || target.Height != 16 || source.Width != source.Height
         || (source.Width != 8 && source.Width != 16)
-        || (source.Format != DXGI_FORMAT_R8G8B8A8_UNORM && source.Format != DXGI_FORMAT_R16G16B16A16_FLOAT)
+        || (source.Format != DXGI_FORMAT_R8G8B8A8_UNORM && source.Format != DXGI_FORMAT_R16G16B16A16_FLOAT
+            && source.Format != FORMAT)
         || target.Format != source.Format || (target.Flags & flags) != flags) return E_INVALIDARG;
     D3D12_RESOURCE_BARRIER barriers[]{
         {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
@@ -355,6 +356,76 @@ inline void RunVideoCase(Case* test, backend::CreateFrontendDx11 create, const b
               && test->prepared.final_color == video.last.output && test->prepared.complete_base == video.last.output,
           "DX11 video still rejects a separate unfiltered source layer");
     test->supply_ui = false;
+  }
+  if (test->video_owner == VideoOwner::VFG) {
+    Check(frontend->ResizeBuffers(0, 16, 16, FORMAT, description.Flags) == S_OK
+              && frontend->GetBuffer(0, IID_PPV_ARGS(&application)) == S_OK
+              && create.application_device->CreateRenderTargetView(application.Get(), nullptr, &view) == S_OK,
+          "DX11 same-size R10 application image");
+    D3D11_TEXTURE2D_DESC desc{};
+    application->GetDesc(&desc);
+    Check(desc.Format == FORMAT, "DX11 R10 application format");
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.BindFlags = desc.MiscFlags = 0;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    ComPtr<ID3D11Texture2D> readback;
+    Check(create.application_device->CreateTexture2D(&desc, nullptr, &readback) == S_OK, "DX11 R10 staging texture");
+    auto edit = test->gpu->Texture(16, 16, FORMAT);
+    video.host_edit = edit.Get();
+    const auto first = identity();
+    constexpr std::array white{1.f, 1.f, 1.f, 1.f};
+    RECT full{0, 0, 16, 16};
+    const DXGI_PRESENT_PARAMETERS full_update{.DirtyRectsCount = 1, .pDirtyRects = &full};
+    create.application_context->ClearRenderTargetView(view.Get(), blue.data());
+    ID3D12Resource* first_slot = nullptr;
+    for (uint8_t value : {uint8_t{0x24}, uint8_t{0x75}, uint8_t{0x51}}) {
+      test->gpu->Write(edit.Get(), value);
+      test->gpu->Submit();
+      const auto before = video.recordings;
+      if (value == 0x51) create.application_context->ClearRenderTargetView(view.Get(), white.data());
+      Check(route.run(frontend.Get(), identity(), application.Get()) == S_OK, "DX11 R10 host video edit");
+      create.application_context->CopyResource(readback.Get(), application.Get());
+      const float level = (value == 0x24 ? 1.f : 0.f);
+      const std::array fx{level, level, level, level};
+      create.application_context->ClearRenderTargetView(view.Get(), fx.data());
+      if (!first_slot) first_slot = video.last.output;
+      if (value == 0x51) {
+        test->retry_host = true;
+        Check(video.last.output == first_slot
+                  && frontend->Present(0, DXGI_PRESENT_DO_NOT_WAIT) == DXGI_ERROR_WAS_STILL_DRAWING
+                  && !test->retry_host && route.run(frontend.Get(), identity(), application.Get()) == S_FALSE,
+              "DX11 R10 retry retains the reused slot without a second host edit");
+      }
+      const HRESULT delivered = value == 0x75 ? frontend->Present1(0, 0, &full_update) : frontend->Present(0, 0);
+      Check(delivered == S_OK && video.recordings == before + 1 && test->prepared.enabled
+                && test->prepared.complete_base == video.last.output && test->prepared.final_color == video.last.output
+                && test->prepared.producer_fence == test->source.producer_fence
+                && test->prepared.producer_fence != video.submitted_fence
+                && test->prepared.producer_value == test->source.producer_value,
+            "DX11 R10 FG receives the later FX submission exactly once");
+
+      // The game can start its next frame before any CPU readback drains the queues.
+      create.application_context->ClearRenderTargetView(view.Get(), blue.data());
+      create.application_context->Flush();
+      D3D11_MAPPED_SUBRESOURCE mapped{};
+      Check(create.application_context->Map(readback.Get(), 0, D3D11_MAP_READ, 0, &mapped) == S_OK, "DX11 R10 FX input");
+      const auto pixel = *static_cast<const uint32_t*>(mapped.pData);
+      create.application_context->Unmap(readback.Get(), 0);
+      Check(pixel == value * 0x01010101u, "DX11 R10 FX reads this frame's NR output");
+      test->gpu->ExpectPixels(test->prepared.complete_base, value == 0x24 ? 0xff : 0);
+    }
+    video.host_edit = nullptr;
+    create.application_context->ClearRenderTargetView(view.Get(), white.data());
+    Check(frontend->Present1(0, 0, &parameters) == S_OK && test->prepared.producer_fence == video.submitted_fence
+              && test->prepared.producer_value == video.submitted_value,
+          "DX11 R10 partial redraw reconstructs the original image through the normal video pass");
+    test->gpu->ExpectPixels(test->prepared.complete_base, 0xff);
+    view.Reset();
+    application.Reset();
+    const auto prior_retirements = video.retirements;
+    Check(frontend->ResizeBuffers(0, 16, 16, description.Format, description.Flags) == S_OK
+              && video.retirements == prior_retirements + 1 && identity().buffer_generation != first.buffer_generation,
+          "DX11 R10 resize retires the shared video output after delivery");
   }
   if (direct) {
     // Reproduce a synchronous WM_SIZE handler without changing the desktop mode.

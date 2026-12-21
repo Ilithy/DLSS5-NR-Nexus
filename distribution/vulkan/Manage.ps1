@@ -85,6 +85,7 @@ if ($Action -eq 'Install') {
     Write-Host "Compatibility evidence: $($layer.Evidence)"
     Write-Host "Config: $($plan.config)"
     Write-Host "Add-on destination: $($plan.addonDir)"
+    if ($plan.effectNotice) { Write-Warning $plan.effectNotice }
     foreach ($item in $plan.items) {
         $existing = Get-NexusHash $item.path
         $record = @($state.files | Where-Object { $_.path -ieq $item.path })
@@ -176,6 +177,7 @@ if ($structured) {
     $protectedProxies = @(if ($layer.PSObject.Properties["ProtectedProxies"]) { $layer.ProtectedProxies })
     $tokenData = [ordered]@{operation=$Action;mode=$Mode;exe=$exe;exeHash=(Get-NexusHash $exe);ledgerHash=$initialLedgerHash;journalHash=$initialJournalHash;host=$layer.Path;hostHash=(Get-NexusHash $layer.Path);config=$plan.config;configHash=(Get-NexusHash $plan.config);addonDir=$plan.addonDir;items=$details;shared=$shared;access=$access;protectedProxies=$protectedProxies}
     $result = [pscustomobject]@{status=if ($running -or $blockedPaths.Count) {'Conflict'} else {'Ready'};reason=if ($running) {'Close the selected game before installing or uninstalling.'} elseif ($blockedPaths.Count) {'One or more destinations are read-only or cannot be inspected.'} elseif ($initialJournalHash) {'An interrupted transaction must be recovered before this action. Refresh after recovery.'} else {''};operation=$Action;mode=$Mode;exe=$exe;host=[pscustomobject]@{path=$layer.Path;sha256=$tokenData.hostHash;action='Reuse';evidence=$layer.Evidence;protectedProxies=@($protectedProxies)};config=$plan.config;addonDir=$plan.addonDir;requiresElevation=($elevationPaths.Count -gt 0);elevationPaths=$elevationPaths;blockedPaths=$blockedPaths;requiresUpgrade=($legacy.Count -gt 0);requiresSharedConfirmation=$shared;recoveryPending=[bool]$initialJournalHash;items=$details;token=(Get-NexusPlanToken $tokenData)}
+    if ($Action -eq 'Install' -and $plan.effectNotice -and -not $result.reason) { $result.reason = $plan.effectNotice }
     if ($request -eq 'Plan' -or $WhatIf) { return $result }
     if ($result.status -ne 'Ready') { return $result }
     if ($request -eq 'Apply' -and $ExpectedPlan -ne $result.token) { throw 'Plan changed. Refresh the preview before continuing.' }

@@ -5469,6 +5469,8 @@ inline void OnInitDevice(reshade::api::device* device) {
   SetTemporalVulkanServices(&PRESENT_SERVICES);
   if (!present_queue_events.exchange(true)) {
     reshade::register_event<reshade::addon_event::present>(OnPresentBeforeEffects);
+    reshade::register_event<reshade::addon_event::reshade_begin_effects>(OnPresentBeginEffects);
+    reshade::register_event<reshade::addon_event::reshade_render_technique>(OnPresentTechnique);
     host_present_source.store(AroundHostPresent, std::memory_order_release);
     reshade::register_event<reshade::addon_event::init_command_queue>(OnInitPresentQueue);
     reshade::register_event<reshade::addon_event::destroy_command_queue>(OnDestroyPresentQueue);
@@ -5509,6 +5511,8 @@ inline void UnregisterDeviceEvents() {
   if (present_queue_events.exchange(false)) {
     host_present_source.store(nullptr, std::memory_order_release);
     reshade::unregister_event<reshade::addon_event::present>(OnPresentBeforeEffects);
+    reshade::unregister_event<reshade::addon_event::reshade_begin_effects>(OnPresentBeginEffects);
+    reshade::unregister_event<reshade::addon_event::reshade_render_technique>(OnPresentTechnique);
     reshade::unregister_event<reshade::addon_event::init_command_queue>(OnInitPresentQueue);
     reshade::unregister_event<reshade::addon_event::destroy_command_queue>(OnDestroyPresentQueue);
   }

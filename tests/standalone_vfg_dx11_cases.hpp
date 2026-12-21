@@ -78,7 +78,7 @@ enum class VideoOwner { NONE, DIRECT, MANAGED, VFG };
 struct Case {
   d3d12_test::Gpu* gpu = nullptr;
   VideoOwner video_owner = VideoOwner::NONE;
-  bool supply_ui = false;
+  bool supply_ui = false, retry_host = false;
   ComPtr<IDXGISwapChain4> physical;
   HRESULT physical_creation = E_PENDING;
   backend::Dx11SourceFrame source;
@@ -99,6 +99,7 @@ struct VideoPass final : backend::VideoOutputDx12 {
   ULONG references = 1;
   uint32_t recordings = 0, submissions = 0, presents = 0, retirements = 0;
   bool submit_prefix = false;
+  ID3D12Resource* host_edit = nullptr;
   backend::VideoFrameDx12 last;
   ID3D12Fence* submitted_fence = nullptr;
   uint64_t submitted_value = 0;
@@ -139,6 +140,10 @@ struct VideoPass final : backend::VideoOutputDx12 {
     }
     for (auto& barrier : barriers) std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
     frame.commands->ResourceBarrier(2, barriers);
+    if (host_edit) {
+      backend::CopyVideoColor(frame.commands, host_edit, frame.output);
+      *frame.edit = {.nr_edited = true, .reset = true, .nr_workload = 51};
+    }
     if (submit_prefix && (!frame.prefix || FAILED(frame.prefix->Submit(frame.queue, frame.commands)))) return E_FAIL;
     return recordings == 1 ? E_ABORT : S_FALSE;
   }
@@ -193,6 +198,19 @@ inline void RunVideoCase(Case* test, backend::CreateFrontendDx11 create, const b
   Check(frontend->GetBuffer(0, IID_PPV_ARGS(&application)) == S_OK
             && create.application_device->CreateRenderTargetView(application.Get(), nullptr, &view) == S_OK,
         "DX11 video application drawable");
+  backend::VideoHostColorDxgi route;
+  bytes = sizeof(route);
+  Check(frontend->GetPrivateData(backend::VIDEO_HOST_COLOR_DXGI, &bytes, &route) == S_OK && bytes == sizeof(route)
+            && route.queue == create.application_context && route.run, "DX11 video host route names the application context");
+  const auto identity = [&] {
+    backend::ApplicationFrameIdentityDxgi frame;
+    UINT size = sizeof(frame);
+    Check(frontend->GetPrivateData(backend::APPLICATION_FRAME_IDENTITY_DXGI, &size, &frame) == S_OK, "DX11 frame identity");
+    return frame;
+  };
+  const auto scaled = identity();
+  Check(route.run(frontend.Get(), scaled, application.Get()) == S_FALSE && video.recordings == 0,
+        "DX11 upscaling retains the final-resolution video pass");
   constexpr std::array red{1.f, 0.f, 0.f, 1.f}, blue{0.f, 0.f, 1.f, 1.f};
   create.application_context->ClearRenderTargetView(view.Get(), blue.data());
   Check(frontend->Present(0, DXGI_PRESENT_TEST) == S_OK && video.recordings == 0 && video.presents == 0
@@ -216,7 +234,7 @@ inline void RunVideoCase(Case* test, backend::CreateFrontendDx11 create, const b
               && test->prepared.producer_fence != test->source.producer_fence,
           "DX11 FG receives the filtered base with its own producer and original guide identity");
   }
-  const auto check_output = [&](bool partial) {
+  const auto check_output = [&](bool partial, bool after_host = false) {
     ComPtr<ID3D12Resource> color;
     if (direct) {
       Check(test->physical->GetBuffer(test->physical->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&color)) == S_OK,
@@ -234,8 +252,8 @@ inline void RunVideoCase(Case* test, backend::CreateFrontendDx11 create, const b
     Check(pixels.size() == 16 * 16 * 4 && video.submitted_fence->GetCompletedValue() >= video.submitted_value,
           "DX11 video readback covers the complete physical grid");
     for (size_t pixel = 0; pixel < 16 * 16; ++pixel) {
-      const bool changed = partial && pixel % 8 == 0 && (pixel / 16) % 8 == 0;
-      Check(pixels[4 * pixel] == (changed ? 0 : 255) && pixels[4 * pixel + 2] == (changed ? 255 : 0),
+      const bool expect_blue = after_host ? pixel != 0 : partial && pixel % 8 == 0 && (pixel / 16) % 8 == 0;
+      Check(pixels[4 * pixel] == (expect_blue ? 0 : 255) && pixels[4 * pixel + 2] == (expect_blue ? 255 : 0),
             "DX11 video filters the reconstructed application color with correct BGRA channels");
     }
   };
@@ -268,6 +286,68 @@ inline void RunVideoCase(Case* test, backend::CreateFrontendDx11 create, const b
             && frontend->Present(0, 0) == S_OK && video.last.buffer_generation != generation
             && video.last.input->GetDesc().Width == 16 && video.last.output->GetDesc().Width == 16,
         "DX11 video reallocates the input for same-resolution enhancement at unchanged physical size");
+  {
+    Check(SUCCEEDED(frontend->GetBuffer(0, IID_PPV_ARGS(&application)))
+              && SUCCEEDED(create.application_device->CreateRenderTargetView(application.Get(), nullptr, &view)),
+          "DX11 same-size video application image");
+    auto edit = test->gpu->Texture(16, 16);
+    test->gpu->Write(edit.Get(), 0x75);
+    test->gpu->Submit();
+    video.host_edit = edit.Get();
+    const auto source = identity();
+    const auto before = video.recordings;
+    create.application_context->ClearRenderTargetView(view.Get(), blue.data());
+    Check(NexusTemporalCapturePreEffectsFrontendDx11(frontend.Get())
+              && route.run(frontend.Get(), scaled, application.Get()) == S_FALSE
+              && route.run(frontend.Get(), source, nullptr) == S_FALSE
+              && route.run(frontend.Get(), source, application.Get()) == S_OK
+              && route.run(frontend.Get(), source, application.Get()) == S_FALSE && video.recordings == before + 1,
+          "DX11 video at the host position rejects stale and duplicate dispatch");
+    D3D11_TEXTURE2D_DESC desc{};
+    application->GetDesc(&desc);
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.BindFlags = desc.MiscFlags = 0;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    ComPtr<ID3D11Texture2D> readback;
+    Check(SUCCEEDED(create.application_device->CreateTexture2D(&desc, nullptr, &readback)), "DX11 video readback");
+    create.application_context->CopyResource(readback.Get(), application.Get());
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    Check(SUCCEEDED(create.application_context->Map(readback.Get(), 0, D3D11_MAP_READ, 0, &mapped)),
+          "DX11 later FX can read the returned image");
+    const auto pixel = *static_cast<const uint32_t*>(mapped.pData);
+    create.application_context->Unmap(readback.Get(), 0);
+    Check(pixel == 0x75757575u, "DX11 video reaches the next FX before GUI composition");
+    create.application_context->ClearRenderTargetView(view.Get(), red.data());
+    const auto submitted = video.submissions;
+    test->retry_host = true;
+    Check(!NexusTemporalObserveHostGuiFrontendDx11(frontend.Get(), nullptr)
+              && frontend->Present(0, DXGI_PRESENT_DO_NOT_WAIT) == DXGI_ERROR_WAS_STILL_DRAWING
+              && !NexusTemporalCapturePreEffectsFrontendDx11(frontend.Get())
+              && route.run(frontend.Get(), source, application.Get()) == S_FALSE
+              && !NexusTemporalObserveHostGuiFrontendDx11(frontend.Get(), nullptr)
+              && frontend->Present(1, 0) == S_OK
+              && video.recordings == before + 1 && video.submissions == submitted && video.presented == S_OK
+              && route.run(frontend.Get(), source, application.Get()) == S_FALSE,
+          "DX11 video preserves later FX and GUI with a single submission");
+    if (!direct) {
+      Check(test->source.video_edit.nr_edited && test->source.video_edit.reset && test->source.video_edit.nr_workload == 51
+                && test->source.pre_effects_color && test->prepared.enabled && !test->prepared.ui
+                && test->prepared.producer_fence == video.submitted_fence && test->prepared.producer_value > video.submitted_value,
+            "DX11 FG consumes the final host image with its own later fence and the same NR edit");
+    }
+    check_output(false);
+    video.host_edit = nullptr;
+    create.application_context->ClearRenderTargetView(view.Get(), red.data());
+    RECT scroll{0, 0, 15, 16};
+    POINT offset{1, 0};
+    const DXGI_PRESENT_PARAMETERS update{.DirtyRectsCount = 1, .pDirtyRects = &dirty,
+                                         .pScrollRect = &scroll, .pScrollOffset = &offset};
+    Check(frontend->Present1(0, 0, &update) == S_OK && video.recordings == before + 2,
+          "DX11 a later partial update runs once against the unedited base");
+    check_output(true, true);
+    view.Reset();
+    application.Reset();
+  }
   if (!direct) {
     check_composited_gui();
     test->supply_ui = true;
@@ -449,7 +529,7 @@ inline void RunCase(d3d12_test::Gpu* gpu, bool metadata_prepare, bool borrow_cle
           const auto result = state.gpu->queue->Signal(state.base_read.Get(), 1);
           if (FAILED(result)) return result;
         }
-        return (state.presents == 1 ? DXGI_ERROR_WAS_STILL_DRAWING : S_OK);
+        return (state.presents == 1 || std::exchange(state.retry_host, false) ? DXGI_ERROR_WAS_STILL_DRAWING : S_OK);
       }};
   const DXGI_SWAP_CHAIN_DESC1 description{
       .Width = 8, .Height = 8, .Format = FORMAT, .SampleDesc = {1, 0},
@@ -820,6 +900,7 @@ inline void Run(d3d12_test::Gpu* gpu, bool metadata_prepare = false) {
   if (metadata_prepare) {
     RunCase(gpu, true, true);
     for (auto owner : {VideoOwner::DIRECT, VideoOwner::MANAGED, VideoOwner::VFG}) RunCase(gpu, true, false, owner);
+    std::cout << "PASS VIDEO_HOST_FX paths=direct,managed,vfg once=1 dirty=1 retry=1 evidence=WARP+MOCK\n";
   }
 }
 }  // namespace standalone_vfg_dx11_cases

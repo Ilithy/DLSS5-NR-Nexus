@@ -179,6 +179,15 @@ foreach ($taskDocument in @('README.md', 'docs/USER_GUIDE.md')) {
     if ([string]::IsNullOrWhiteSpace($taskDocumentText)) { throw "Empty package input: $taskDocument" }
 }
 
+$taskEffect = 'NR Nexus.fx'
+$taskEffectBytes = [IO.File]::ReadAllBytes((Join-Path $taskBinaryDirectory $taskEffect))
+if (-not $taskEffectBytes.Length -or
+    [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($taskEffectBytes)) -cne
+        (Get-FileHash -LiteralPath (Join-Path $taskRoot "distribution/$taskEffect")).Hash) {
+    throw 'Candidate NR Nexus.fx differs from the distribution source.'
+}
+$taskFiles[$taskEffect] = $taskEffectBytes
+
 # Read only the pinned production files, not the candidate or game directory.
 # Setup can compile/extract into an isolated job directory; packaging never downloads or
 # includes compiler/SDK/debug inputs or arbitrary files found alongside the runtime.
@@ -374,7 +383,7 @@ $taskTemporalSummary['DlssNR'] = [ordered]@{
 $taskFiles['NR-Nexus/DEPENDENCIES.json'] = [Text.Encoding]::UTF8.GetBytes(($taskTemporalSummary | ConvertTo-Json -Depth 8) + "`n")
 
 # Install only the exact game payload recorded by this package, not unrelated root files.
-$taskVulkanPayload = @($taskFiles.Keys | Where-Object { $_ -ceq 'renodx-dlss5.addon64' -or $_ -clike 'NR-Nexus/*' } | Sort-Object | ForEach-Object {
+$taskVulkanPayload = @($taskFiles.Keys | Where-Object { $_ -cin 'renodx-dlss5.addon64', $taskEffect -or $_ -clike 'NR-Nexus/*' } | Sort-Object | ForEach-Object {
     [ordered]@{path=$_; sha256=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($taskFiles[$_]))}
 })
 $taskFiles['Vulkan/PAYLOAD.json'] = [Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $taskVulkanPayload -Depth 4) + "`n")

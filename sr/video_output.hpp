@@ -12,6 +12,48 @@ namespace video {
 using temporal_backend::VideoExtent;
 using temporal_backend::VideoFrameDx12;
 
+// Called at the same validated full-frame boundary as ordinary Present NR.
+// Older companions and scaled outputs retain their existing final-color turn.
+inline bool RunHostColor(reshade::api::command_queue* queue, reshade::api::swapchain* swapchain) noexcept {
+  if (!OwnsNr() || queue == nullptr || swapchain == nullptr || queue->get_device() == nullptr
+      || queue->get_device() != swapchain->get_device()) return false;
+  const auto api = queue->get_device()->get_api();
+  if (api != reshade::api::device_api::d3d11 && api != reshade::api::device_api::d3d12) return false;
+  auto* frontend = reinterpret_cast<IDXGISwapChain4*>(swapchain->get_native());
+  if (!Attached(frontend)) return false;
+  if (HoldingRuntimeLock() || !temporal_callbacks_active.load(std::memory_order_acquire)
+      || shutting_down.load(std::memory_order_acquire) || !hooks_enabled.load() || NrYieldsToForeign()
+      || teardown_pending.load() || !CurrentOrdinaryPresentAttempt(swapchain)) return true;
+  std::shared_ptr<temporal_backend::client::Module> module;
+  {
+    std::shared_lock lock(temporal_backend::client::modules.mutex);
+    module = temporal_backend::client::modules.current;
+  }
+  if (!module) return true;
+  const bool dx12 = api == reshade::api::device_api::d3d12;
+  const auto owns = (dx12 ? module->owns_frontend12 : module->owns_frontend11);
+  if (!owns || !owns(frontend)) return true;
+  temporal_backend::VideoHostColorDxgi route;
+  UINT size = sizeof(route);
+  if (FAILED(frontend->GetPrivateData(temporal_backend::VIDEO_HOST_COLOR_DXGI, &size, &route))
+      || size != sizeof(route) || !route.run
+      || !renodx::utils::directx::SameNativeObject(route.queue, reinterpret_cast<IUnknown*>(queue->get_native()))) return true;
+  temporal_backend::ApplicationFrameIdentityDxgi source;
+  size = sizeof(source);
+  if (FAILED(frontend->GetPrivateData(temporal_backend::APPLICATION_FRAME_IDENTITY_DXGI, &size, &source))
+      || size != sizeof(source) || !source.buffer_generation || !source.application_attempt) return true;
+  const auto buffer = swapchain->get_current_back_buffer();
+  Microsoft::WRL::ComPtr<IUnknown> application;
+  if (FAILED(frontend->GetBuffer(swapchain->get_current_back_buffer_index(),
+          dx12 ? __uuidof(ID3D12Resource) : __uuidof(ID3D11Texture2D),
+          reinterpret_cast<void**>(application.GetAddressOf())))
+      || !renodx::utils::directx::SameNativeObject(application.Get(), reinterpret_cast<IUnknown*>(buffer.handle))) return true;
+  const InjectedCommandScope injected;
+  if (dx12) queue->flush_immediate_command_list();
+  route.run(frontend, source, application.Get());
+  return true;
+}
+
 // Only the plain DXGI output borrows this from the frontend's video
 // stage. Submitted and Present are serialized on that frontend.
 struct DirectSubmission {

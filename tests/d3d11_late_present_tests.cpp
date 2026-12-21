@@ -10,7 +10,13 @@
 #include <wrl/client.h>
 #include <DirectXPackedVector.h>
 
+#include <algorithm>
+#include <array>
+#include <filesystem>
+#include <fstream>
 #include <memory>
+#include <string>
+#include <string_view>
 #include "dlssnr.hpp"
 #include "d3d11_late_present_readback.hpp"
 
@@ -52,6 +58,7 @@ struct Owner final : reshade::api::swapchain {
 
 struct Frame {
   unsigned id = 0, menu = 0, ngxcalls = 0, manual_fx = 0, runtime_fx = 0;
+  std::string trace;
   int effect = -1;
   bool gui = false;
   uintptr_t expected = 0;
@@ -114,6 +121,7 @@ NVSDK_NGX_Result NVSDK_CONV Evaluate(ID3D12GraphicsCommandList* list, const NVSD
         }
     nx::Transition(list, color, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
   }
+  frame.trace += 'N';
   ++frame.ngxcalls;
   ++total_calls;
   const auto result = NVSDK_NGX_D3D12_EvaluateFeature(list, handle, parameters, progress);
@@ -201,12 +209,33 @@ bool Provision(ID3D11Device* d11, ID3D11DeviceContext* c11,
   return true;
 }
 
-bool capture_after_nr = false;
+bool runtime_present = false;
+void ObserveTechnique(reshade::api::effect_runtime* runtime, reshade::api::effect_technique technique,
+                      reshade::api::command_list*, reshade::api::resource_view view, reshade::api::resource_view) {
+  if (owner == nullptr || owner->runtime != runtime
+      || runtime->get_device()->get_resource_from_view(view) != runtime->get_current_back_buffer()) return;
+  char name[64]{};
+  runtime->get_technique_name(technique, name);
+  const std::string_view label(name);
+  if (label == "FirstWitness") {
+    frame.trace += 'A';
+  } else if (label == "LastWitness") {
+    frame.trace += 'B';
+  } else if (label == "NRNexus_Present") {
+    frame.trace += 'M';
+  } else {
+    frame.trace += '?';
+  }
+}
+
 void ObserveFinishedEffects(reshade::api::effect_runtime* runtime, reshade::api::command_list*,
                             reshade::api::resource_view view, reshade::api::resource_view) {
   if (owner == nullptr || owner->runtime != runtime
       || runtime->get_device()->get_resource_from_view(view) != runtime->get_current_back_buffer()) return;
-  if (capture_after_nr) {
+  // A last-position marker must execute before this point. An overlay
+  // fallback would otherwise produce the same final image and model input.
+  frame.trace += 'F';
+  if (runtime_present) {
     ++frame.runtime_fx;
   } else {
     ++frame.manual_fx;
@@ -217,7 +246,7 @@ void ObserveOverlay(reshade::api::effect_runtime* runtime) {
   auto* context = reinterpret_cast<ID3D11DeviceContext*>(runtime->get_command_queue()->get_native());
   auto* bb = reinterpret_cast<ID3D11Texture2D*>(runtime->get_current_back_buffer().handle);
   frame.gui = true;
-  if (capture_after_nr) frame.r.emplace().Record(context, bb, 0, kRegion);
+  frame.r.emplace().Record(context, bb, 0, kRegion);
   ImGui::GetForegroundDrawList()->AddRectFilled(ImVec2(24.f, 136.f), ImVec2(110.f, 200.f), IM_COL32(255, 0, 0, 255));
 }
 uint32_t Pixel(const std::vector<uint8_t>& px, unsigned x, unsigned y) {
@@ -240,7 +269,8 @@ bool Read(marker::Dx11ColorSample* sample, ID3D11DeviceContext* context, std::ve
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
-  const bool guided = argc == 5 && std::wstring_view(argv[4]) == L"--guided";
+  const bool guided = (argc == 5 || argc == 6) && std::wstring_view(argv[4]) == L"--guided";
+  const bool with_marker = argc == 6;
   if (argc != 4 && !guided) return 2;
   const auto fixture_root = std::filesystem::current_path();
   if (!SetEnvironmentVariableW(L"RESHADE_BASE_PATH_OVERRIDE", fixture_root.c_str())) return 2;
@@ -271,13 +301,26 @@ int wmain(int argc, wchar_t** argv) {
   {
     std::ofstream config("ReShade.ini", std::ios::binary);
     std::ofstream preset("Preset.ini", std::ios::binary);
-    config << "[GENERAL]\nEffectSearchPaths=.\nIntermediateCachePath=.\nPresetPath=./Preset.ini\n"
+    config << "[GENERAL]\nEffectSearchPaths=.";
+    if (with_marker) {
+      // Read the shipping effect in place. Only preset and witnesses are local.
+      const auto source = std::filesystem::relative(argv[5], fixture_root).generic_u8string();
+      config << ',';
+      config.write(reinterpret_cast<const char*>(source.data()), static_cast<std::streamsize>(source.size()));
+    }
+    config << "\nIntermediateCachePath=.\nNoEffectCache=1\nPresetPath=./Preset.ini\n"
               "PerformanceMode=0\nSkipLoadingDisabledEffects=1\n";
-    const auto* technique = (guided ? "Witness@Witness.fx" : "");
-    preset << "Techniques=" << technique << "\nTechniqueSorting=" << technique << '\n';
+    std::string techniques;
     if (guided) {
-      // The real stock effect inverts the distant code, never the ROI used
-      // for comparison and GUI pixels. Inspect that code in NGX's actual input.
+      techniques = "FirstWitness@Witness.fx,LastWitness@Witness.fx";
+      if (with_marker) {
+        techniques += ",NRNexus_Present@NR Nexus.fx";
+      }
+    }
+    preset << "Techniques=" << techniques << "\nTechniqueSorting=" << techniques << '\n';
+    if (guided) {
+      // Each witness inverts two bits in the code read from the NGX input.
+      // It also mirrors the object to prove which image downstream effects see.
       std::ofstream effect("Witness.fx", std::ios::binary);
       effect << R"fx(
 texture2D Prior : COLOR;
@@ -286,16 +329,34 @@ void DrawTriangle(uint id : SV_VertexID, out float4 pos : SV_Position, out float
   uv = float2((id << 1) & 2, id & 2);
   pos = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
 }
-float4 InvertWitness(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target0 {
-  float4 color = tex2D(PriorColor, uv);
-  if (uv.x > 0.81 && uv.y > 0.70)
+float4 FirstPS(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target0 {
+  int2 pixel = int2(pos.xy);
+  if (pixel.x >= 600 && pixel.x < 740 && pixel.y >= 154 && pixel.y < 350)
+    return tex2Dfetch(PriorColor, pixel + int2(160, 0));
+  float4 color = tex2Dfetch(PriorColor, pixel);
+  if (uv.x > 0.81 && uv.x < 0.88 && uv.y > 0.70)
     color.rgb = 1.0 - color.rgb;
   return color;
 }
-technique Witness {
+float4 LastPS(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target0 {
+  int2 pixel = int2(pos.xy);
+  if (pixel.x >= 920 && pixel.x < 1060 && pixel.y >= 154 && pixel.y < 350)
+    return tex2Dfetch(PriorColor, pixel - int2(160, 0));
+  float4 color = tex2Dfetch(PriorColor, pixel);
+  if (uv.x >= 0.88 && uv.y > 0.70)
+    color.rgb = 1.0 - color.rgb;
+  return color;
+}
+technique FirstWitness {
   pass {
     VertexShader = DrawTriangle;
-    PixelShader = InvertWitness;
+    PixelShader = FirstPS;
+  }
+}
+technique LastWitness {
+  pass {
+    VertexShader = DrawTriangle;
+    PixelShader = LastPS;
   }
 }
 )fx";
@@ -344,13 +405,16 @@ technique Witness {
     bool loaded = false;
     do {
       reshade::update_and_present_effect_runtime(runtime);
-      runtime->enumerate_techniques("Witness.fx", [&](auto* active, auto technique) {
-        loaded |= active->get_technique_state(technique);
-      });
+      const auto first = runtime->find_technique("Witness.fx", "FirstWitness");
+      const auto last = runtime->find_technique("Witness.fx", "LastWitness");
+      const auto anchor = runtime->find_technique("NR Nexus.fx", "NRNexus_Present");
+      loaded = first.handle != 0 && last.handle != 0 && runtime->get_technique_state(first)
+          && runtime->get_technique_state(last) && (anchor.handle != 0) == with_marker
+          && (!with_marker || runtime->get_technique_state(anchor));
       if (!loaded) Sleep(10);
     } while (!loaded && GetTickCount64() < shader_timeout);
     if (!loaded) {
-      std::fprintf(stderr, "stock ReShade did not load and enable Witness.fx\n");
+      std::fprintf(stderr, "stock ReShade did not load expected techniques (marker=%d)\n", with_marker);
       return 8;
     }
   }
@@ -364,10 +428,15 @@ technique Witness {
   for (uint32_t i = 0; i < selected.get_back_buffer_count(); ++i) bbs.push_back(selected.get_back_buffer(i).handle);
   addon::output_framerate::RegisterPresentOutput(reinterpret_cast<uintptr_t>(owner), Identity(device.Get()), Identity(chain.Get()), bbs);
   reshade::register_event<reshade::addon_event::reshade_begin_effects>(nx::OnOrdinaryBeginEffects);
+  reshade::register_event<reshade::addon_event::reshade_render_technique>(ObserveTechnique);
+  reshade::register_event<reshade::addon_event::reshade_render_technique>(nx::OnOrdinaryRenderTechnique);
   reshade::register_event<reshade::addon_event::reshade_finish_effects>(ObserveFinishedEffects);
   reshade::register_event<reshade::addon_event::reshade_overlay>(nx::OnHostOverlayWithPresentColor);
   reshade::register_event<reshade::addon_event::reshade_overlay>(ObserveOverlay);
+  // This host drives both public Present callbacks explicitly.
+  nx::present_fx::tail_registered = true;
   ComPtr<ID3D11Texture2D> guide_motion, guide_depth;
+  ComPtr<ID3D11RenderTargetView> unrelated_target;
   // CapturePresentGuides11 only uses this application feature as an opaque identity.
   const auto* const guide_source = reinterpret_cast<const NVSDK_NGX_Handle*>(&selected);
   if (guided) {
@@ -380,12 +449,33 @@ technique Witness {
           || !Require(device->CreateRenderTargetView(texture->Get(), nullptr, &view), "guide target")) return 9;
       const float value[]{format == DXGI_FORMAT_R32_FLOAT ? .75f : 0.f, 0.f, 0.f, 0.f};
       ctx->ClearRenderTargetView(view.Get(), value);
+      if (format == DXGI_FORMAT_R32_FLOAT) {
+        unrelated_target = view;
+      }
     }
   }
+  // A/B = witnesses, M = marker, N = one real NGX pass, F = end of FX.
+  // T separates any early manual pass from the final producer and Present tail.
+  // With the marker installed, switch positions live and require both the
+  // ordinary Present and the standalone frontend callback to agree each time.
+  enum Position : unsigned { DISABLED, FIRST, BETWEEN, LAST, FX_OFF };
+  enum class EarlyFx { NONE, WITNESS, MARKER, ALL };
+  struct Trial {
+    Position position;
+    std::string_view expected;
+    EarlyFx early = EarlyFx::NONE;
+  };
+  constexpr std::array<Trial, 8> TRIALS{{
+      {DISABLED, "NNABF"}, {FIRST, "MNNABF"}, {BETWEEN, "AMNNBF"}, {LAST, "ABMNNF"}, {FX_OFF, "NN"},
+      {DISABLED, "AFTNNABF", EarlyFx::WITNESS},
+      {BETWEEN, "MFTAMNNBF", EarlyFx::MARKER},
+      {BETWEEN, "AMBFTNN", EarlyFx::ALL},
+  }};
+  const unsigned required = (with_marker ? 2u * static_cast<unsigned>(TRIALS.size()) : 3u);
   unsigned qualified = 0;
   int failed = 0;
   const auto end = GetTickCount64() + 45000;
-  for (unsigned id = 1; id <= 18 && GetTickCount64() < end && qualified < 3; ++id) {
+  for (unsigned id = 1; id <= 15 + required && GetTickCount64() < end && qualified < required; ++id) {
     MSG msg;
     while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
       TranslateMessage(&msg);
@@ -393,7 +483,32 @@ technique Witness {
     }
     frame = {};
     frame.id = id;
-    capture_after_nr = false;
+    runtime_present = false;
+    const bool configuration_changed = id == 3;
+    const bool guide_changed = guided && id == 4;
+    const bool revoked = configuration_changed || guide_changed;
+    const bool frontend = (with_marker ? qualified % 2 == 1 : qualified == 2);
+    const auto& trial = TRIALS[with_marker ? (revoked ? static_cast<unsigned>(BETWEEN) : qualified / 2) : 0u];
+    const auto phase = trial.position;
+    const bool early_effects = trial.early != EarlyFx::NONE;
+    const bool final_fx = guided && phase != FX_OFF && trial.early != EarlyFx::ALL;
+    const bool manual_effects = guide_changed || (phase == BETWEEN && frontend && !early_effects);
+    const auto anchor = runtime->find_technique("NR Nexus.fx", "NRNexus_Present");
+    const auto first = runtime->find_technique("Witness.fx", "FirstWitness");
+    if (with_marker) {
+      const auto last = runtime->find_technique("Witness.fx", "LastWitness");
+      if (anchor.handle == 0 || first.handle == 0 || last.handle == 0) {
+        failed = 26;
+        break;
+      }
+      runtime->set_effects_state(phase != FX_OFF);
+      runtime->set_technique_state(anchor, phase != DISABLED);
+      std::array order{first, last, anchor};
+      if (phase == FIRST || phase == BETWEEN) {
+        std::rotate(order.begin() + (phase - FIRST), order.begin() + 2, order.end());
+      }
+      runtime->reorder_techniques(order.size(), order.data());
+    }
     ++nx::present_generation;
     ComPtr<ID3D11Texture2D> bb;
     ComPtr<ID3D11RenderTargetView> rtv;
@@ -416,29 +531,32 @@ technique Witness {
     if (guided) capture_guides();
     const auto before_calls = total_calls;
     const auto before_nr = nx::present_streams.contains(owner) ? nx::present_streams.at(owner).nr_presents : 0;
-    // Exercise the standalone frontend's public Present callback on the
-    // same PQ backbuffer after two successful ordinary frames.
-    const bool frontend = qualified == 2;
     if (frontend) {
       nx::present_guides = guided ? nx::kPresentGuidesRequired : nx::kPresentGuidesNever;
       nx::BeginOrdinaryPresentAttempt(runtime->get_command_queue(), owner);
       nx::dx11_present_color_turns.push_back({.queue = runtime->get_command_queue(), .swapchain = owner});
-      nx::OnDx11PresentColor(runtime->get_command_queue(), owner, nullptr, nullptr, 0, nullptr);
     } else {
+      nx::present_guides = nx::kPresentGuidesOptional;
       nx::OnPresent(runtime->get_command_queue(), owner, nullptr, nullptr, 0, nullptr);
     }
-    const bool deferred = nx::late_bridge_presents.size() == 1 && total_calls == before_calls
-        && (nx::late_bridge_presents.back().guide_serial != 0) == guided;
-    const bool manual_effects = guided && id == 4;
-    if (manual_effects) {
-      const reshade::api::resource_view view{reinterpret_cast<uint64_t>(rtv.Get())};
-      // A different add-on may render real effects into this exact backbuffer
-      // before the remaining public Present producers from this frame run.
-      runtime->render_effects(runtime->get_command_queue()->get_immediate_command_list(), view, view);
-      if (frame.manual_fx != 1 || total_calls != before_calls || nx::late_bridge_presents.size() != 1) {
-        failed = 26;
+    auto* immediate = runtime->get_command_queue()->get_immediate_command_list();
+    const reshade::api::resource_view view{reinterpret_cast<uint64_t>(rtv.Get())};
+    if (early_effects) {
+      // Matching native buffer, immediate context and runtime are insufficient
+      // while another Present producer can still replace every pixel.
+      if (trial.early == EarlyFx::ALL) {
+        runtime->render_effects(immediate, view, view);
+      } else {
+        runtime->render_technique(trial.early == EarlyFx::WITNESS ? first : anchor, immediate, view, view);
+      }
+      if (total_calls != before_calls || frame.manual_fx != 1
+          || (frontend ? nx::dx11_present_color_turns.size() : nx::late_bridge_presents.size()) != 1) {
+        std::fprintf(stderr, "early FX consumed the pending scene: id=%u frontend=%d trace=%s\n",
+                     id, frontend, frame.trace.c_str());
+        failed = 28;
         break;
       }
+      frame.trace += 'T';
     }
     const float final_color[]{.36f + .015f * (id % 3), .43f, .26f, 1.f / 3.f};
     ctx->ClearRenderTargetView(rtv.Get(), final_color);
@@ -457,23 +575,41 @@ technique Witness {
         clear->ClearView(rtv.Get(), rgb, &cell, 1);
       }
     frame.f.emplace().Record(ctx.Get(), bb.Get(), 0, kRegion);
+    nx::OnHostPresentTail(runtime->get_command_queue(), owner, nullptr, nullptr, 0, nullptr);
+    const bool deferred = nx::dx11_present_color_turns.empty() && nx::late_bridge_presents.size() == 1
+        && total_calls == before_calls && (nx::late_bridge_presents.back().guide_serial != 0) == guided;
+    if (guided) {
+      const reshade::api::resource_view other{reinterpret_cast<uint64_t>(unrelated_target.Get())};
+      nx::OnOrdinaryBeginEffects(runtime, immediate, other, other);
+      if (with_marker) {
+        nx::OnOrdinaryRenderTechnique(runtime, anchor, immediate, other, other);
+      }
+    }
     // Wrong runtime cannot consume the outer turn.
     nx::OnLateBridgeOverlay(nullptr);
-    const bool wrong_runtime_rejected = nx::late_bridge_presents.size() == 1;
-    const bool configuration_changed = id == 3;
-    const bool guide_changed = guided && id == 4;
-    const bool revoked = configuration_changed || guide_changed;
+    const bool wrong_runtime_rejected = nx::late_bridge_presents.size() == 1 && total_calls == before_calls;
     const auto gaps_before = nx::present_gaps.load();
     if (configuration_changed) ++nx::configuration_generation;
     if (guide_changed) capture_guides();
-    capture_after_nr = true;
+    if (manual_effects) {
+      runtime->render_effects(immediate, view, view);
+      if (!revoked) {
+        // A second manual marker is an actual ReShade callback on this target,
+        // but must not schedule a second NR edit for the same Present.
+        runtime->render_technique(anchor, immediate, view, view);
+      }
+    }
+    runtime_present = true;
     runtime->open_overlay(false, reshade::api::input_source::none);
     reshade::update_and_present_effect_runtime(runtime);
     frame.p.emplace().Record(ctx.Get(), bb.Get(), 0, kRegion);
     const auto actual_nr = nx::present_streams.at(owner).nr_presents - before_nr;
     nx::OnFinishPresent(runtime->get_command_queue(), owner);
-    if (!deferred || !wrong_runtime_rejected || !frame.gui || !nx::late_bridge_presents.empty()
-        || frame.runtime_fx != (guided && !manual_effects ? 1u : 0u)) {
+    if (!deferred || !wrong_runtime_rejected || !frame.gui || !frame.r || !nx::late_bridge_presents.empty()
+        || frame.manual_fx != (manual_effects ? (revoked ? 1u : 2u) : static_cast<unsigned>(early_effects))
+        || frame.runtime_fx != (final_fx && !manual_effects ? 1u : 0u)) {
+      std::fprintf(stderr, "id=%u deferred=%d rejected=%d gui=%d manual=%u runtime=%u trace=%s\n",
+                   id, deferred, wrong_runtime_rejected, frame.gui, frame.manual_fx, frame.runtime_fx, frame.trace.c_str());
       failed = 21;
       break;
     }
@@ -482,12 +618,14 @@ technique Witness {
       failed = 22;
       break;
     }
-    unsigned changed = 0, preserved = 0;
+    unsigned changed = 0, preserved = 0, first_reads = 0, last_reads = 0;
     for (unsigned i = 0; i < 16; ++i) {
       const unsigned x = 765 + i * 5, y = 160 + i * 5;
       const auto a = Pixel(f, x, y), b = Pixel(r, x, y), c = Pixel(p, x, y);
-      changed += a != b;
+      changed += ((a ^ b) & 0x3FFFFFFFu) != 0;
       preserved += b == c;
+      first_reads += Pixel(r, x - 160, y) == b;
+      last_reads += Pixel(r, x + 160, y) == b;
     }
     const auto overlay_before = Pixel(r, 50, 150), overlay_after = Pixel(p, 50, 150);
     const bool overlay_clean = (overlay_after & 1023u) == 1023u && ((overlay_after >> 10) & 1023u) == 0
@@ -513,30 +651,54 @@ technique Witness {
         }
         const D3D12_RANGE no_write{};
         frame.input->Unmap(0, &no_write);
-        fresh_rgb = model_code == (guided ? frame.effect ^ 15 : frame.effect);
+        const int inverted = (final_fx && phase == BETWEEN ? 3 : (phase == LAST ? 15 : 0));
+        fresh_rgb = model_code == (frame.effect ^ inverted);
       }
     }
-    const bool success = actual_nr == 1 && frame.ngxcalls == 2 && fresh_rgb && changed != 0 && preserved == 16
+    std::string expected(guided ? trial.expected : "NN");
+    if (revoked) {
+      std::erase(expected, 'N');
+    }
+    if (manual_effects && !revoked) {
+      expected += "MF";
+    }
+    const bool downstream = !final_fx || phase == LAST || (last_reads == 16 && (phase == BETWEEN || first_reads == 16));
+    const bool success = actual_nr == 1 && frame.trace == expected && downstream
+        && frame.ngxcalls == 2 && fresh_rgb && changed != 0 && preserved == 16
         && overlay_clean && nx::present_guides_real.load() == before_native + (guided ? 1u : 0u);
     if (revoked) {
-      if (actual_nr != 0 || frame.ngxcalls != 0 || changed != 0 || nx::present_gaps.load() != gaps_before + (before_nr != 0)) {
+      if (frame.trace != expected || actual_nr != 0 || frame.ngxcalls != 0 || changed != 0
+          || nx::present_gaps.load() != gaps_before + (before_nr != 0)) {
+        std::fprintf(stderr, "revoked frame=%u trace=%s expected=%s calls=%u changed=%u\n",
+                     id, frame.trace.c_str(), expected.c_str(), frame.ngxcalls, changed);
         failed = 23;
         break;
       }
-    } else if (success)
+    } else if (success) {
       ++qualified;
+    } else if (qualified != 0 || actual_nr != 0 || frame.ngxcalls >= 2) {
+      // Feature creation can span several initial frames. Never drop a
+      // completed edit with bad evidence and retry until a later frame passes.
+      failed = 27;
+    }
     std::printf("frame=%u frontend=%d deferred=%d wrong_runtime_rejected=%d revoked=%d manual_fx=%u runtime_fx=%u "
+                "trace=%s expected=%s first_reads=%u last_reads=%u "
                 "calls=%u nr=%llu fresh_rgb=%d changed=%u propagated=%u overlay_unmodified=%d result=%d\n",
                 id, frontend, deferred, wrong_runtime_rejected, revoked, frame.manual_fx, frame.runtime_fx,
+                frame.trace.c_str(), expected.c_str(), first_reads, last_reads,
                 frame.ngxcalls, (unsigned long long)actual_nr, fresh_rgb, changed, preserved, overlay_clean, success);
+    if (failed != 0) break;
     if (FAILED(chain->Present(0, 0))) {
       failed = 24;
       break;
     }
   }
   nx::CancelLateBridgePresent(owner);
+  nx::present_fx::tail_registered = false;
   reshade::unregister_event<reshade::addon_event::reshade_overlay>(ObserveOverlay);
   reshade::unregister_event<reshade::addon_event::reshade_overlay>(nx::OnHostOverlayWithPresentColor);
+  reshade::unregister_event<reshade::addon_event::reshade_render_technique>(nx::OnOrdinaryRenderTechnique);
+  reshade::unregister_event<reshade::addon_event::reshade_render_technique>(ObserveTechnique);
   reshade::unregister_event<reshade::addon_event::reshade_begin_effects>(nx::OnOrdinaryBeginEffects);
   reshade::unregister_event<reshade::addon_event::reshade_finish_effects>(ObserveFinishedEffects);
   nx::OnDestroyEffectRuntime(runtime);
@@ -570,6 +732,6 @@ technique Witness {
               "normal",
 #endif
               guided, guided, W, H);
-  return failed != 0 ? failed : qualified == 3 ? 0
-                                               : 25;
+  if (failed != 0) return failed;
+  return qualified == required ? 0 : 25;
 }

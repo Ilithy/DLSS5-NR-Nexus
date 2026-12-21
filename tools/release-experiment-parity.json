@@ -1552,15 +1552,15 @@
       ]
     },
     {
-      "id": "d3d11-late-neutral-present",
+      "id": "present-fx-order",
       "state": "ready",
       "intent": [],
       "commands": [],
-      "producer": "Ordinary D3D11 Present with Optional guides and full HDR Present with or without a standalone frontend record the matched runtime, Present attempt, backbuffer and guide selection. Standalone guide capture stays before effects, retaining the native input and capture serial when only motion or depth is supplied.",
-      "consumer": "OnHostOverlayWithPresentColor consumes the same ticket via OnLateBridgeOverlay after public color producers and effects, before host UI capture and drawing. A manual effects call cannot consume it.",
-      "success": "Current composed color and the same actual native or neutral guides reach the complete NR group; the one copyback survives to the original Present.",
-      "refusal": "Missing required guides, guided indirect backbuffers, active or unverified external SDK ownership, ambiguous runtimes and revoked Present, guide or configuration generations cannot authorize a late edit.",
-      "fallback": "A revoked late ticket is cancelled once; it is never replayed on a later Present.",
+      "producer": "A direct full-frame Present binds its runtime, current output and guide selection. Standalone guides keep their original scene source with either independent FG setting.",
+      "consumer": "The matching effects begin or the selected marker consumes the current color once. Subsequent effects can read both passes before host UI capture. Same-size DXGI video keeps its split and owns its only edit.",
+      "success": "Independent FG leaves the selected NR position unchanged. The marker moves actual color evaluation while the original guide capture remains bound.",
+      "refusal": "An unrelated window, list, target, revoked owner or another SDK's generated frame cannot consume the selected color.",
+      "fallback": "Missing or disabled markers select the beginning. A DXGI runtime without effects can still consume its one outstanding turn before overlay drawing. A revoked turn never moves to a later Present.",
       "sources": [
         [
           "present_path.hpp",
@@ -1572,8 +1572,15 @@
         ],
         [
           "dlssnr.hpp",
-          "if (!late_bridge_presents.empty()) OnLateBridgeOverlay(runtime);"
+          "inline void OnOrdinaryBeginEffects("
         ],
+        ["dlssnr.hpp", "inline void OnOrdinaryRenderTechnique("],
+        ["dlssnr.hpp", "inline void OnHostPresentTail("],
+        ["dlssnr.hpp", "inline void RunHostEffectsColor("],
+        ["present_fx.hpp", "inline reshade::api::effect_technique EnabledMarker("],
+        ["temporal_window.hpp", "inline void RecordStandaloneD3DSource("],
+        ["temporal/vk_window.hpp", "inline void OnPresentEffects("],
+        ["sr/video_output.hpp", "inline bool RunHostColor("],
         [
           "fg_xefg.hpp",
           "inline bool OrdinarySdkInactive("
@@ -1599,6 +1606,31 @@
             "sdk-ownership": "^LATE_BRIDGE_CONTRACT sdk=no-context\\+matched-off unrelated=not-off inflight=revoked stale-epoch=revoked enabled=revoked final-commit=revalidated$",
             "no-source-off": "^LATE_BRIDGE_NO_SOURCE actual-disable=success adaptive-source=absent unknown=rejected failed-disable=rejected resize=rejected unrelated-ordinary=preserved$",
             "ticket-lifecycle": "^LATE_BRIDGE_CONTRACT lifecycle=wrong-runtime\\+generation\\+finish\\+destroy duplicate=once owners=isolated evidence=CPU$"
+          }
+        },
+        {
+          "suite": "fg-native", "name": "nr-edit-reuse-present-contracts", "log": "nr-edit-reuse-present-contracts",
+          "existingTrace": true, "receipt": "^PASS case=nr-edit-reuse-present-contracts evidence=WARP\\+MOCK dev={dev}$",
+          "scenarios": ["dx12-order"],
+          "expect": {
+            "dx12-order": "^PRESENT_FX_ORDER evidence=WARP\\+MOCK positions=default,first,middle,last handoffs=4 writes=4 readers=12 invalid_events=held sdk_output=held nr_off=overlay$"
+          }
+        },
+        {
+          "suite": "fg-native", "name": "present-guide-models", "log": "present-guide-models",
+          "existingTrace": true,
+          "receipt": "^PASS present-guide-models evidence=WARP\\+MOCK real_neutral=warm slots=3 model_recording=actual_warp real_Service_submission=actual_warp original_provider=mock$",
+          "scenarios": ["dx12-partial-guides"],
+          "expect": {
+            "dx12-partial-guides": "^PASS DX12 partial native XeFG estimation precedes FX while the native pair stays deferred$"
+          }
+        },
+        {
+          "suite": "standalone-vfg", "name": "test", "log": "test", "existingTrace": true,
+          "receipt": "^PASS standalone NVIDIA VFG Streamline evidence=WARP\\+MOCK color-only complete-group base-only retirement$",
+          "scenarios": ["dx11-video"],
+          "expect": {
+            "dx11-video": "^PASS VIDEO_HOST_FX paths=direct,managed,vfg once=1 dirty=1 retry=1 evidence=WARP\\+MOCK$"
           }
         }
       ]
@@ -1897,8 +1929,8 @@
           "existingTrace": true,
           "scenarios": ["held-two-frames", "actual-first-readers", "late-owner-rejected", "wait-failed", "cold-original-provider", "same-provider", "guided-final-present", "standalone-hdr-present"],
           "expect": {
-            "guided-final-present": "^BRIDGE_GUIDED_LATE_PRESENT guides=native owner=off external_fx=before_producer ordinary_writes=0 overlay_writes=1 final_color=nr passes=2$",
-            "standalone-hdr-present": "^BRIDGE_STANDALONE_HDR_PRESENT encoding=scrgb before_effects_writes=0 overlay_writes=1 passes=2 same_pixels=1$",
+            "guided-final-present": "^BRIDGE_GUIDED_LATE_PRESENT guides=native owner=off wrong_list=blocked wrong_rtv=blocked default=before_fx marker=at_technique overlay_writes=0 passes=2$",
+            "standalone-hdr-present": "^BRIDGE_STANDALONE_HDR_PRESENT encoding=scrgb positions=2 writes_per_frame=1 passes=2 same_pixels=1$",
             "held-two-frames": "^BRIDGE_ORDINARY_PREQUEUE_HELD first=[0-9]+ second=[0-9]+ out=[0-9]+ done=[0-9]+ consumers_done=[0-9]+ (?<trace>passes=2,2 copies=1,1 cpu_waits=0 distinct_slots=1)$",
             "actual-first-readers": "^BRIDGE_ORDINARY_PREQUEUE_READERS frames=2 passes=2,2 gpu_pass_signatures=4 first_current=1 second_current=1 old_frame=0 originals=0$",
             "late-owner-rejected": "^BRIDGE_ORDINARY_PREQUEUE_REJECT kind=owner_epoch wait_calls=0 rejected_copies=0 committed=0 original_reader=1 first_reset=1,1 next_reset=0,0 recovered_copies=1,1$",

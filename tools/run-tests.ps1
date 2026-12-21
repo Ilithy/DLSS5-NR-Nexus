@@ -19,7 +19,7 @@ param(
     [string]$LookChainReplayInput,
     [string]$LookChainReplayRois,
     [ValidateSet('Images','Timing')][string]$LookChainReplayMode = 'Images',
-    [ValidateSet('foveated-upscaled','foveated-upscaled-monitor','sr-runtime-vk','sr-provider-vk','sr-xess-provider-vk')][string]$VulkanCase,
+    [ValidateSet('foveated-upscaled','foveated-upscaled-monitor','present-fx','sr-runtime-vk','sr-provider-vk','sr-xess-provider-vk')][string]$VulkanCase,
     [switch]$VulkanNativeNgx,
     [string]$VulkanFfxDirectory,
     [string]$NativeNgxProjectIdPath,
@@ -613,6 +613,10 @@ foreach ($item in $Suite) {
         $inputPaths += $policyChecker
         & $policyChecker -DependencyFile $dependencyFile -SourceRoot $SourceRoot -Suite $item
     }
+    if ($item -eq 'dx11-present-native') {
+        $markerPath = Join-Path $SourceRoot 'distribution/NR Nexus.fx'
+        $inputPaths += $markerPath
+    }
     $dependencies = (Get-Content -LiteralPath $dependencyFile -Raw | ConvertFrom-Json).Data.Includes
     $hashes = @($inputPaths + $dependencies | Sort-Object -Unique | ForEach-Object {
         @{path=$_; sha256=(Get-FileHash -LiteralPath $_).Hash}
@@ -623,6 +627,7 @@ foreach ($item in $Suite) {
         Write-Host "$item compiled; execution skipped under -SoftwareOnly because it requires a native Vulkan GPU and loader."
     }
     if ($item -eq 'dx11-present-native') {
+        $dx11Cases = @('neutral', 'missing-marker', 'guided')
         @($NativeReShadeHostPath, $NativeNgxRuntimePath) | ForEach-Object {
             @{path=$_; sha256=(Get-FileHash -LiteralPath $_).Hash}
         } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $directory 'native-runtime-inputs.json') -Encoding utf8
@@ -682,7 +687,7 @@ foreach ($item in $Suite) {
                 Invoke-TestProcess $exe $directory "warp$suffix" (@('--warp') + $bridgeArguments)
             }
         } elseif ($item -eq 'dx11-present-native') {
-            foreach ($case in @('neutral','guided')) {
+            foreach ($case in $dx11Cases) {
                 $runDirectory = Initialize-TestOutput (Join-Path $directory $case)
                 try {
                     $hostLink = Join-Path $runDirectory 'ReShade64.dll'
@@ -697,7 +702,8 @@ foreach ($item in $Suite) {
                         Register-TestDisposable -Directory $runDirectory -Path (Join-Path $runDirectory $generated) -Kind 'fixture-source'
                     }
                     $fixtureArguments = @($hostLink, $NativeNgxProjectIdPath, $runDirectory) | ForEach-Object { '"' + $_ + '"' }
-                    if ($case -eq 'guided') { $fixtureArguments += '--guided' }
+                    if ($case -ne 'neutral') { $fixtureArguments += '--guided' }
+                    if ($case -eq 'guided') { $fixtureArguments += '"' + (Split-Path $markerPath -Parent) + '"' }
                     Invoke-TestProcess $exe $runDirectory 'same-buffer' $fixtureArguments -TimeoutMilliseconds 65000
                 } catch {
                     Complete-TestOutput $runDirectory -Outcome Failed
@@ -1063,7 +1069,7 @@ foreach ($item in $Suite) {
                 else { 'test', 'f5-mixed', 'control-mask', 'adaptive-fg-service', 'adaptive-inline', 'present-guide-models', 'late-bridge-ownership' }
             }
             'bridge-motion' { $bridgeCases }
-            'dx11-present-native' { 'neutral', 'guided' }
+            'dx11-present-native' { $dx11Cases }
             default { 'test' }
         }
         $result['buildIdentity'] = [ordered]@{

@@ -26,6 +26,7 @@ struct TestVideoOutput final : backend::VideoOutputDx12 {
   UINT scale = 2, records = 0, submissions = 0, presentations = 0, retirements = 0;
   HRESULT record_result = S_OK, last_present = E_FAIL;
   bool submit_prefix = false;
+  ID3D12Resource* host_edit = nullptr;
   backend::VideoFrameDx12 last;
   ComPtr<ID3D12Fence> fence;
   uint64_t value = 0;
@@ -68,6 +69,10 @@ struct TestVideoOutput final : backend::VideoOutputDx12 {
       std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
     }
     frame.commands->ResourceBarrier(2, barriers);
+    if (host_edit) {
+      backend::CopyVideoColor(frame.commands, host_edit, frame.output);
+      *frame.edit = {.nr_edited = true, .nr_workload = 72};
+    }
     if (submit_prefix && (!frame.prefix || FAILED(frame.prefix->Submit(frame.queue, frame.commands)))) return E_FAIL;
     return record_result;
   }
@@ -90,6 +95,7 @@ struct Delivery {
   uint64_t attempt = 0;
   HRESULT present_result = S_OK;
   TestVideoOutput* video = nullptr;
+  backend::VideoEdit edit;
   bool vfg = false, enabled = false, offer_midpoint = false;
 };
 
@@ -127,6 +133,19 @@ void CheckVideoFrontendDelivery(d3d12_test::Gpu& gpu, dxgi::CreateFrontendDx12 c
             && SUCCEEDED(delivery->physical->GetBuffer(index, IID_PPV_ARGS(&physical))) && physical->GetDesc().Width == 16,
         "distinct video input and presentation buffers");
   auto upload = gpu.CreateTextureTransfer(application.Get());
+  backend::VideoHostColorDxgi route;
+  size = sizeof(route);
+  Check(frontend->GetPrivateData(backend::VIDEO_HOST_COLOR_DXGI, &size, &route) == S_OK && size == sizeof(route)
+            && route.queue == gpu.queue.Get() && route.run, "DX12 video host route uses the application queue");
+  const auto identity = [&] {
+    backend::ApplicationFrameIdentityDxgi frame;
+    UINT bytes = sizeof(frame);
+    Check(frontend->GetPrivateData(backend::APPLICATION_FRAME_IDENTITY_DXGI, &bytes, &frame) == S_OK, "DX12 frame identity");
+    return frame;
+  };
+  const auto scaled = identity();
+  Check(route.run(frontend.Get(), scaled, application.Get()) == S_FALSE && video.records == 0,
+        "DX12 upscaling retains the final-resolution video pass");
   std::array<uint32_t, 64> pixels;
   pixels.fill(0xff112233u);
   gpu.Transition(application.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -195,6 +214,39 @@ void CheckVideoFrontendDelivery(d3d12_test::Gpu& gpu, dxgi::CreateFrontendDx12 c
   Check(frontend->Present(0, 0) == S_OK && video.submissions == 3 && video.presentations == 4
             && video.last.buffer_generation > first.buffer_generation, "native fallback is presented without FG");
   gpu.ExpectPixels(physical.Get(), 0x64);
+  const auto edited = gpu.Texture(12, 6);
+  gpu.Write(edited.Get(), 0x57);
+  gpu.Submit();
+  video.host_edit = edited.Get();
+  const auto source = identity();
+  const auto prior = video.records;
+  Check(route.run(frontend.Get(), scaled, application.Get()) == S_FALSE
+            && route.run(frontend.Get(), source, physical.Get()) == S_FALSE
+            && route.run(frontend.Get(), source, application.Get()) == S_OK
+            && route.run(frontend.Get(), source, application.Get()) == S_FALSE
+            && video.records == prior + 1 && video.submissions == 4 && video.presentations == 4,
+        "DX12 same-size video reaches the host once before presentation");
+  gpu.ExpectPixels(application.Get(), 0x57);
+  gpu.Write(application.Get(), 0x43);
+  gpu.Submit();
+  delivery->present_result = DXGI_ERROR_WAS_STILL_DRAWING;
+  Check(frontend->Present(0, DXGI_PRESENT_DO_NOT_WAIT) == DXGI_ERROR_WAS_STILL_DRAWING
+            && video.last_present == DXGI_ERROR_WAS_STILL_DRAWING && video.presentations == 5
+            && route.run(frontend.Get(), source, application.Get()) == S_FALSE, "DX12 retains the composited video retry");
+  delivery->present_result = S_OK;
+  const backend::HostGuiDrawDx12 retry_draw{.frontend = frontend.Get(), .queue = gpu.queue.Get(),
+      .complete_base = application.Get(), .buffer_index = frontend->GetCurrentBackBufferIndex()};
+  Check(dxgi::ObserveHostGuiDx12(&retry_draw) == 0 && frontend->Present(1, 0) == S_OK && video.records == prior + 1
+            && video.submissions == 4 && video.presentations == 6 && video.last_present == S_OK,
+        "DX12 video retry only repeats the final presentation");
+  gpu.ExpectPixels(physical.Get(), 0x43);
+  video.record_result = E_ABORT;
+  Check(route.run(frontend.Get(), identity(), application.Get()) == E_ABORT
+            && frontend->Present(0, 0) == S_OK && video.records == prior + 2
+            && video.submissions == 4 && video.presentations == 6,
+        "DX12 abandons a failed video prefix without a second evaluation or publication");
+  gpu.ExpectPixels(physical.Get(), 0x43);
+  video.host_edit = nullptr;
   application.Reset();
   physical.Reset();
   frontend.Reset();
@@ -228,6 +280,66 @@ void CheckVideoFrontendDelivery(d3d12_test::Gpu& gpu, dxgi::CreateFrontendDx12 c
   Check(frontend->Present(0, 0) == S_OK && delivery->result == backend::WindowResult::READY && !delivery->enabled,
         "video still refuses an unfiltered midpoint layer from the source");
   delivery->offer_midpoint = false;
+  application.Reset();
+  video.scale = 1;
+  video.submit_prefix = true;
+  size = sizeof(route);
+  Check(SUCCEEDED(frontend->ResizeBuffers(2, 8, 8, DXGI_FORMAT_UNKNOWN, 0))
+            && SUCCEEDED(frontend->GetBuffer(frontend->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&application)))
+            && application->GetDesc().Format == DXGI_FORMAT_B8G8R8A8_UNORM
+            && frontend->GetPrivateData(backend::VIDEO_HOST_COLOR_DXGI, &size, &route) == S_OK,
+        "native-scale VFG retains the BGRA application buffer");
+  const auto rgba_edit = gpu.Texture(8, 8);
+  auto rgba_upload = gpu.CreateTextureTransfer(rgba_edit.Get());
+  gpu.Write(application.Get(), 0x51);
+  gpu.Transition(rgba_edit.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+  gpu.UploadTexture(rgba_edit.Get(), rgba_upload, reinterpret_cast<const uint8_t*>(pixels.data()), sizeof(pixels), 8 * 4);
+  gpu.Transition(rgba_edit.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+  gpu.Submit();
+  const auto previous = video.records;
+  video.host_edit = rgba_edit.Get();
+  Check(route.run(frontend.Get(), identity(), application.Get()) == S_OK, "BGRA video reaches the host before FX");
+  const auto bgra_readback = gpu.CreateTextureTransfer(application.Get());
+  gpu.Transition(application.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE);
+  gpu.RecordTextureReadback(application.Get(), bgra_readback);
+  gpu.Transition(application.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT);
+  gpu.Submit();
+  const auto bgra_pixels = gpu.ReadTexture(bgra_readback);
+  for (size_t pixel = 0; pixel < 8 * 8; ++pixel) {
+    uint32_t actual = 0;
+    std::memcpy(&actual, bgra_pixels.data() + pixel * 4, sizeof(actual));
+    Check(actual == 0xff332211u, "the host sees the edited image with red and blue in BGRA order");
+  }
+  gpu.Write(application.Get(), 0x39);
+  gpu.Submit();
+  const backend::HostGuiDrawDx12 gui_after_fx{.frontend = frontend.Get(), .queue = gpu.queue.Get(),
+      .complete_base = application.Get(), .buffer_index = frontend->GetCurrentBackBufferIndex()};
+  Check(dxgi::ObserveHostGuiDx12(&gui_after_fx) == 0 && frontend->Present(0, 0) == S_OK
+            && delivery->result == backend::WindowResult::READY && delivery->enabled
+            && delivery->edit.nr_edited && delivery->edit.nr_workload == 72 && video.records == previous + 1,
+        "VFG receives the video edit with the later FX and composited GUI fence");
+  gpu.ExpectPixels(video.last.output, 0x39);
+  video.host_edit = nullptr;
+  application.Reset();
+  Check(SUCCEEDED(frontend->GetBuffer(frontend->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&application))),
+        "next native VFG input");
+  gpu.Write(application.Get(), 0x67);
+  gpu.Submit();
+  RECT scroll{0, 0, 4, 8};
+  POINT offset{4, 0};
+  const DXGI_PRESENT_PARAMETERS update{.DirtyRectsCount = 1, .pDirtyRects = &dirty,
+                                       .pScrollRect = &scroll, .pScrollOffset = &offset};
+  Check(frontend->Present1(0, 0, &update) == S_OK && video.records == previous + 2,
+        "the next partial update closes the unedited image");
+  const auto restored = gpu.CreateTextureTransfer(video.last.output);
+  gpu.Transition(video.last.output, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+  gpu.RecordTextureReadback(video.last.output, restored);
+  gpu.Transition(video.last.output, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+  gpu.Submit();
+  const auto partial = gpu.ReadTexture(restored);
+  for (size_t byte = 0; byte < partial.size(); ++byte) {
+    Check(partial[byte] == (byte % 32 < 16 ? 0x67 : 0x51), "unchanged BGRA pixels come from the pre-video image");
+  }
   frontend.Reset();
   delivery->video = nullptr;
 }
@@ -270,7 +382,9 @@ void CheckBgraFrontendDelivery() {
               auto* base = state.vfg ? state.video->last.output : back.Get();
               valid = valid && frame->complete_base == base && frame->final_color == base && frame->ui == nullptr
                       && frame->media.interpolation_ui == nullptr
-                      && frame->producer_fence == state.video->fence.Get() && frame->producer_value == state.video->value;
+                      && frame->producer_fence == state.video->fence.Get()
+                      && (state.video->host_edit ? frame->producer_value > state.video->value
+                                                 : frame->producer_value == state.video->value);
             } else {
               valid = valid && frame->complete_base == back.Get() && frame->final_color == state.clean
                       && frame->ui == state.layer && frame->premultiplied_ui;
@@ -291,6 +405,7 @@ void CheckBgraFrontendDelivery() {
           .prepare = +[](const dxgi::Dx12SourceFrame* source, backend::WindowFrameDx12* frame, void* context) noexcept {
             auto& state = *static_cast<Delivery*>(context);
             if (state.video != nullptr) {
+              state.edit = source->video_edit;
               // Even a source callback that offers its unfiltered color must
               // not replace the high-resolution image consumed by the owner.
               frame->final_color = source->closed_color;

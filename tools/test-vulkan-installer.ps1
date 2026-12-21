@@ -199,14 +199,20 @@ function New-ReducedPackage([string]$Name,[bool]$Upgrade=$false) {
     [void](New-Directory (Join-Path $dir 'NR-Nexus'))
     Write-Text (Join-Path $dir 'NR-Nexus/VERSION.txt') $(if ($Upgrade) {'fixture version 2'} else {'fixture version 1'})
     Write-Text (Join-Path $dir 'NR-Nexus/fixture-payload.dat') $(if ($Upgrade) {'new fixture payload'} else {'fixture payload'})
-    $manifest = @('renodx-dlss5.addon64','NR-Nexus/VERSION.txt','NR-Nexus/fixture-payload.dat' |
+    $files = @('renodx-dlss5.addon64','NR-Nexus/VERSION.txt','NR-Nexus/fixture-payload.dat')
+    if ($WorkingEngine -or (Test-Path -LiteralPath (Join-Path $package 'NR Nexus.fx') -PathType Leaf)) {
+        Write-Text (Join-Path $dir 'NR Nexus.fx') 'fixture effect'
+        $files += 'NR Nexus.fx'
+    }
+    $manifest = @($files |
         ForEach-Object { [pscustomobject]@{path=$_;sha256=(Get-Hash (Join-Path $dir $_))} })
     Write-Text (Join-Path $vulkan 'PAYLOAD.json') (ConvertTo-Json -InputObject $manifest)
     return $dir
 }
 function Assert-Installed($Game,[string]$AddonDirectory=$Game.dir,[string]$PackageRoot=$script:fixturePackage) {
     foreach ($entry in @(Get-Content -LiteralPath (Join-Path $PackageRoot 'Vulkan/PAYLOAD.json') -Raw | ConvertFrom-Json)) {
-        Assert-InstallerTest ((Get-Hash (Join-Path $AddonDirectory $entry.path)) -ieq $entry.sha256) "Installed file hash differs: $($entry.path)"
+        $destination = if ($entry.path -ceq 'NR Nexus.fx') { $Game.dir } else { $AddonDirectory }
+        Assert-InstallerTest ((Get-Hash (Join-Path $destination $entry.path)) -ieq $entry.sha256) "Installed file hash differs: $($entry.path)"
     }
     Assert-InstallerTest ([IO.File]::Exists((Join-Path $Game.dir 'ReShade.ini'))) 'ReShade.ini absent after install'
 }
@@ -469,6 +475,10 @@ try {
     $ini = "[ADDON]" + [Environment]::NewLine + "AddonPath=$shared" + [Environment]::NewLine + "[GENERAL]" + [Environment]::NewLine + "PresetPath=original.ini"
     $a = New-Game $scenario 'one' $ini
     $b = New-Game $scenario 'two' $ini
+    if (Test-Path -LiteralPath (Join-Path $script:fixturePackage 'NR Nexus.fx') -PathType Leaf) {
+        # Matching effects already in each game's base directory are borrowed.
+        foreach ($game in $a, $b) { Write-Text (Join-Path $game.dir 'NR Nexus.fx') 'fixture effect' }
+    }
     $aBefore = Snapshot-Tree $a.dir
     $bBefore = Snapshot-Tree $b.dir
     Set-TestLayers $scenario @((Layer $scenario))
@@ -482,7 +492,8 @@ try {
     Invoke-Installer $scenario $a 'Uninstall' $true 'shared-uninstall-one'
     Assert-Installed $b $shared
     Invoke-Installer $scenario $b 'Uninstall' $true 'shared-uninstall-last'
-    Assert-InstallerTest ((Snapshot-Tree $shared) -ceq $sharedBefore -and (Read-GameCount $scenario.store) -eq 0) 'Shared payload or borrowed file ownership incorrect'
+    Assert-InstallerTest ((Snapshot-Tree $shared) -ceq $sharedBefore -and (Read-GameCount $scenario.store) -eq 0 -and
+        (Snapshot-Tree $a.dir) -ceq $aBefore -and (Snapshot-Tree $b.dir) -ceq $bBefore) 'Shared payload or borrowed file ownership incorrect'
 
     $scenario = New-Scenario 'conflict'
     $game = New-Game $scenario 'fixture'
@@ -629,7 +640,11 @@ try {
         # existing directory, whose relative AddonPath is resolved from there.
         $external = New-Directory (Join-Path $scenario.root 'external-base')
         Write-Text (Join-Path $game.dir 'ReShade.ini') "[INSTALL]`r`nBasePath=$external"
-        Write-Text (Join-Path $external 'ReShade.ini') "[ADDON]`r`nAddonPath=Shared"
+        Write-Text (Join-Path $external 'ReShade.ini') "[GENERAL]`r`nEffectSearchPaths=.\custom,,."
+        $custom = Invoke-Structured Plan DX Install '' Ready
+        Assert-InstallerTest ($custom.reason -match 'NR Nexus\.fx.*search path' -and
+            -not @($custom.items | Where-Object path -like '*\NR Nexus.fx').Count) 'Custom effect paths must be left for manual placement'
+        Write-Text (Join-Path $external 'ReShade.ini') "[ADDON]`r`nAddonPath=Shared`r`n[GENERAL]`r`nEffectSearchPaths=.\reshade-shaders\Shaders\**"
         $originalAcl = Get-Acl -LiteralPath $external
         $deniedAcl = Get-Acl -LiteralPath $external
         $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
@@ -650,6 +665,10 @@ try {
         $refusal = Invoke-Structured Apply DX Install $plan.token Conflict
         Assert-InstallerTest ($refusal.reason -match 'Confirm the shared' -and (Snapshot-Tree $game.dir) -ceq $initialGame -and (Snapshot-Tree $external) -ceq $initialExternal) 'Shared confirmation refusal changed files'
         $null = Invoke-Structured Apply DX Install $plan.token Completed @('-ConfirmSharedPath')
+        Assert-InstallerTest ((Get-Hash (Join-Path $external 'reshade-shaders/Shaders/NR Nexus.fx')) -eq
+            (Get-Hash (Join-Path $script:fixturePackage 'NR Nexus.fx')) -and
+            -not (Test-Path -LiteralPath (Join-Path $external 'NR Nexus.fx')) -and
+            -not (Test-Path -LiteralPath (Join-Path $external 'Shared/NR Nexus.fx'))) 'Effect must follow the active ReShade search path exactly once'
         $plan = Invoke-Structured Plan DX Uninstall '' Ready
         $null = Invoke-Structured Apply DX Uninstall $plan.token Completed
         Assert-InstallerTest ((Snapshot-Tree $game.dir) -ceq $initialGame -and (Snapshot-Tree $external) -ceq $initialExternal) 'External path uninstall failed exact restoration'

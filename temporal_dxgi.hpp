@@ -332,6 +332,13 @@ struct FrontendSlot {
   ComPtr<ID3D12Fence> reader_fence;
   uint64_t value = 0, reader_value = 0;
   HostGuiLeaseDx12 host_gui;
+
+  void Transition(ID3D12Resource* image, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) const noexcept {
+    if (before == after) return;
+    const D3D12_RESOURCE_BARRIER barrier{.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                                         .Transition = {image, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before, after}};
+    commands->ResourceBarrier(1, &barrier);
+  }
 };
 
 class FrontendDx12 final : public IDXGISwapChain4 {
@@ -345,6 +352,7 @@ class FrontendDx12 final : public IDXGISwapChain4 {
   ComPtr<ID3D12CommandQueue> queue;
   ComPtr<ID3D12Device> device;
   ComPtr<backend::VideoOutputDx12> video;
+  backend::VideoHostRecording host_video;
   HWND video_window = nullptr;
   backend::VideoExtent video_input, video_output;
   ComPtr<IDXGISwapChain4> swapchain;
@@ -361,6 +369,8 @@ class FrontendDx12 final : public IDXGISwapChain4 {
   ComPtr<ID3D12Resource> accepted_color;
   ComPtr<ID3D12RootSignature> conversion_root;
   ComPtr<ID3D12PipelineState> conversion_pipeline;
+  ComPtr<ID3D12PipelineState> video_bgra_pipeline;
+  ComPtr<ID3D12DescriptorHeap> video_bgra_target;
   std::vector<ComPtr<ID3D12Resource>> application_buffers;
   DXGI_FORMAT application_format = DXGI_FORMAT_UNKNOWN;
   std::vector<FrontendSlot> slots;
@@ -527,10 +537,14 @@ class FrontendDx12 final : public IDXGISwapChain4 {
       host_gui_capture.layer.Detach();
       host_gui_capture.producer.Detach();
       host_gui_capture.reader.Detach();
+      if (video) {
+        for (auto& buffer : application_buffers) buffer.Detach();
+      }
       unfenced_application.Detach();
       unfenced_physical.Detach();
       conversion_root.Detach();
       conversion_pipeline.Detach();
+      video_bgra_pipeline.Detach();
       video.Detach();
     }
     pending_application_color.Reset();
@@ -632,9 +646,9 @@ class FrontendDx12 final : public IDXGISwapChain4 {
     if (draw.frontend != this || !initialized || (exclusive && !nvidia_vfg_output) || begin_resize_failed || end_resize_pending
         || draw.buffer_index != GetCurrentBackBufferIndex()) return 0;
     if (pending) {
-      if (nvidia_vfg_output && draw.buffer_index == pending_buffer_index) {
+      if ((nvidia_vfg_output || host_video.source.application_attempt) && draw.buffer_index == pending_buffer_index) {
         // ReShade can draw again before a blocking retry or after an intervening
-        // TEST. The VFG owner already has the closed B for this attempt.
+        // TEST. The owner already has the closed B for this attempt.
         return 0;
       }
       // A new actual draw changes B even if this retry reuses the same index.
@@ -702,6 +716,7 @@ class FrontendDx12 final : public IDXGISwapChain4 {
 
   void ClearPending() noexcept {
     nvidia_vfg_retry.store(false, std::memory_order_release);
+    host_video = {};
     if (pending) {
       CompleteHostGui(&slots[next_slot].host_gui, true);
       std::unique_lock lock(identity_mutex);
@@ -822,6 +837,9 @@ class FrontendDx12 final : public IDXGISwapChain4 {
                                                    D3D12_RESOURCE_STATE_PRESENT, nullptr, IID_PPV_ARGS(&buffer)))) return false;
       }
     }
+    constexpr auto bgra_access = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
+    const bool write_bgra = convert && video && video_input == video_output
+                            && (application_buffers.front()->GetDesc().Flags & bgra_access) == D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
     if (convert) {
       if (conversion_pipeline == nullptr) {
         const char source[] =
@@ -846,6 +864,36 @@ class FrontendDx12 final : public IDXGISwapChain4 {
                                                          .CS = {code->GetBufferPointer(), code->GetBufferSize()}};
         if (FAILED(device->CreateComputePipelineState(&pipeline, IID_PPV_ARGS(&conversion_pipeline)))) return false;
       }
+      // BGRA UAV stores are optional. Reuse the conversion root and write
+      // through the application's native RTV without blending or gamma conversion.
+      if (write_bgra && !video_bgra_pipeline) {
+        constexpr char source[] = R"(
+Texture2D<float4> input_color : register(t0);
+float4 VS(uint index : SV_VertexID) : SV_Position {
+  return float4(float2((index << 1) & 2, index & 2) * float2(2, -2) + float2(-1, 1), 0, 1);
+}
+float4 PS(float4 pos : SV_Position) : SV_Target {
+  return input_color.Load(int3(int2(pos.xy), 0));
+}
+)";
+        ComPtr<ID3DBlob> vertex, pixel;
+        const D3D12_DESCRIPTOR_HEAP_DESC target{.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV, .NumDescriptors = 1};
+        if (SUCCEEDED(D3DCompile(source, sizeof(source) - 1, nullptr, nullptr, nullptr, "VS", "vs_5_0",
+                                 D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &vertex, nullptr))
+            && SUCCEEDED(D3DCompile(source, sizeof(source) - 1, nullptr, nullptr, nullptr, "PS", "ps_5_0",
+                                    D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &pixel, nullptr))
+            && SUCCEEDED(device->CreateDescriptorHeap(&target, IID_PPV_ARGS(&video_bgra_target)))) {
+          D3D12_GRAPHICS_PIPELINE_STATE_DESC pipeline{.pRootSignature = conversion_root.Get(),
+              .VS = {vertex->GetBufferPointer(), vertex->GetBufferSize()},
+              .PS = {pixel->GetBufferPointer(), pixel->GetBufferSize()},
+              .SampleMask = UINT_MAX,
+              .RasterizerState = {.FillMode = D3D12_FILL_MODE_SOLID, .CullMode = D3D12_CULL_MODE_NONE, .DepthClipEnable = TRUE},
+              .PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+              .NumRenderTargets = 1, .RTVFormats = {application_format}, .SampleDesc = {1, 0}};
+          pipeline.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+          if (FAILED(device->CreateGraphicsPipelineState(&pipeline, IID_PPV_ARGS(&video_bgra_pipeline)))) video_bgra_target.Reset();
+        }
+      }
     }
     for (auto& slot : slots) {
       if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&slot.allocator)))
@@ -862,7 +910,7 @@ class FrontendDx12 final : public IDXGISwapChain4 {
         converted.Format = description.Format;
         converted.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
         const D3D12_DESCRIPTOR_HEAP_DESC descriptors{.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                                                     .NumDescriptors = 2,
+                                                     .NumDescriptors = write_bgra ? 3u + description.BufferCount : 2u,
                                                      .Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
         if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &converted,
                                                    D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&slot.converted_color)))
@@ -876,12 +924,136 @@ class FrontendDx12 final : public IDXGISwapChain4 {
         device->CreateShaderResourceView(slot.closed_color.Get(), &source_view, cpu);
         cpu.ptr += device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         device->CreateUnorderedAccessView(slot.converted_color.Get(), nullptr, &target_view, cpu);
+        if (write_bgra) {
+          cpu.ptr += device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+          device->CreateShaderResourceView(slot.video_color.Get(), nullptr, cpu);
+          for (const auto& buffer : application_buffers) {
+            cpu.ptr += device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            device->CreateShaderResourceView(buffer.Get(), &source_view, cpu);
+          }
+        }
       }
     }
     next_slot = 0;
     return true;
   } catch (const std::bad_alloc&) {
     return false;
+  }
+
+  ID3D12Resource* PresentationColor(const FrontendSlot& slot, D3D12_RESOURCE_STATES input_state,
+                                    UINT host_index = UINT_MAX) const noexcept {
+    const bool from_host = host_index != UINT_MAX;
+    auto* source = from_host ? application_buffers[host_index].Get() : slot.closed_color.Get();
+    if (!slot.converted_color) {
+      if (!from_host) slot.Transition(source, D3D12_RESOURCE_STATE_COPY_DEST, input_state);
+      return source;
+    }
+    slot.Transition(source, from_host ? D3D12_RESOURCE_STATE_PRESENT : D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    slot.Transition(slot.converted_color.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    ID3D12DescriptorHeap* heaps[]{slot.conversion_descriptors.Get()};
+    slot.commands->SetDescriptorHeaps(1, heaps);
+    slot.commands->SetComputeRootSignature(conversion_root.Get());
+    slot.commands->SetPipelineState(conversion_pipeline.Get());
+    auto handle = slot.conversion_descriptors->GetGPUDescriptorHandleForHeapStart();
+    const auto stride = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    slot.commands->SetComputeRootDescriptorTable(0, {handle.ptr + (from_host ? (3u + host_index) * stride : 0u)});
+    slot.commands->SetComputeRootDescriptorTable(1, {handle.ptr + stride});
+    slot.commands->Dispatch((description.Width + 7u) / 8u, (description.Height + 7u) / 8u, 1);
+    slot.Transition(source, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+    slot.Transition(slot.converted_color.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, input_state);
+    return slot.converted_color.Get();
+  }
+
+  HRESULT RunHostVideo(backend::ApplicationFrameIdentityDxgi source, IUnknown* application) noexcept {
+    std::unique_lock lock(present_mutex, std::try_to_lock);
+    if (!lock.owns_lock() || !initialized || pending || begin_resize_failed || end_resize_pending
+        || !video || video_input != video_output
+        || source != backend::ApplicationFrameIdentityDxgi{generation.load(std::memory_order_relaxed), application_attempt}
+        || source == host_video.source || source == host_gui_observation.source) return S_FALSE;
+    const auto index = GetCurrentBackBufferIndex();
+    if (index >= application_buffers.size() || application_buffers[index].Get() != application) return S_FALSE;
+    auto* color = application_buffers[index].Get();
+    if (application_format != description.Format
+        && (!video_bgra_pipeline || !(color->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+            || (color->GetDesc().Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE))) return S_FALSE;
+    // A busy same-size turn must not run after the remaining effects.
+    host_video.source = source;
+    if (const auto result = SealCopy(); FAILED(result)) return result;
+    const auto completed = fence->GetCompletedValue();
+    if (completed == UINT64_MAX) return DXGI_ERROR_DEVICE_REMOVED;
+    // The host does not select FG vs base. Borrow only a free slot and
+    // leave that decision and the last accepted dirty-update base intact.
+    const auto available = [&](const FrontendSlot& slot) {
+      return slot.closed_color != accepted_color && slot.value <= completed
+          && (!slot.reader_fence || slot.reader_fence->GetCompletedValue() >= slot.reader_value);
+    };
+    auto selected = next_slot;
+    if (!available(slots[selected])) {
+      const auto found = std::find_if(slots.begin(), slots.end(), available);
+      if (found == slots.end()) return DXGI_ERROR_WAS_STILL_DRAWING;
+      selected = static_cast<uint32_t>(found - slots.begin());
+    }
+    auto& slot = slots[selected];
+    if (const auto result = slot.allocator->Reset(); FAILED(result)) return result;
+    if (slot.commands) {
+      if (const auto result = slot.commands->Reset(slot.allocator.Get(), nullptr); FAILED(result)) return result;
+    } else {
+      const auto result = device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, slot.allocator.Get(), nullptr,
+                                                     IID_PPV_ARGS(&slot.commands));
+      if (FAILED(result)) return result;
+      backend::MarkFrontendTransferDx12(slot.commands.Get());
+    }
+    slot.Transition(color, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    slot.Transition(slot.closed_color.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+    slot.commands->CopyResource(slot.closed_color.Get(), color);
+    slot.Transition(color, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT);
+    auto* input = PresentationColor(slot, D3D12_RESOURCE_STATE_COMMON);
+    backend::VideoPrefixDx12 prefix{.allocator = slot.allocator.Get()};
+    bool executed = false;
+    const auto result = host_video.Execute(video.Get(), {
+        .application = this, .application_color = application, .queue = queue.Get(), .commands = slot.commands.Get(),
+        .input = input, .output = slot.video_color.Get(), .color_space = color_space,
+        .buffer_generation = source.buffer_generation, .application_attempt = source.application_attempt,
+        .slot = selected, .prefix = &prefix}, &executed, [&](const backend::VideoFrameDx12& frame) {
+      if (!slot.converted_color) {
+        backend::CopyVideoColor(frame.commands, frame.output, color);
+        return;
+      }
+      slot.Transition(frame.output, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+      slot.Transition(color, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
+      ID3D12DescriptorHeap* heaps[]{slot.conversion_descriptors.Get()};
+      frame.commands->SetDescriptorHeaps(1, heaps);
+      frame.commands->SetGraphicsRootSignature(conversion_root.Get());
+      frame.commands->SetPipelineState(video_bgra_pipeline.Get());
+      auto srv = slot.conversion_descriptors->GetGPUDescriptorHandleForHeapStart();
+      srv.ptr += 2u * device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+      frame.commands->SetGraphicsRootDescriptorTable(0, srv);
+      const D3D12_VIEWPORT viewport{0, 0, static_cast<float>(description.Width), static_cast<float>(description.Height), 0, 1};
+      const D3D12_RECT area{0, 0, static_cast<LONG>(description.Width), static_cast<LONG>(description.Height)};
+      frame.commands->RSSetViewports(1, &viewport);
+      frame.commands->RSSetScissorRects(1, &area);
+      frame.commands->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+      const auto rtv = video_bgra_target->GetCPUDescriptorHandleForHeapStart();
+      device->CreateRenderTargetView(color, nullptr, rtv);
+      frame.commands->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+      frame.commands->DrawInstanced(3, 1, 0, 0);
+      slot.Transition(color, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
+      slot.Transition(frame.output, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+    });
+    if (executed) unfenced_slot = &slot;
+    if (FAILED(result)) {
+      slot.commands.Reset();
+      return result;
+    }
+    if (const auto sealed = SealCopy(); FAILED(sealed)) {
+      unfenced_application = application_buffers[index];
+      video->Submitted(nullptr, UINT64_MAX);
+      return sealed;
+    }
+    host_video.signal = slot.value;
+    video->Submitted(fence.Get(), slot.value);
+    return S_OK;
   }
 
   HRESULT PresentFrame(UINT sync, UINT flags, const DXGI_PRESENT_PARAMETERS* parameters) {
@@ -957,15 +1129,16 @@ class FrontendDx12 final : public IDXGISwapChain4 {
       const auto changed_flags = flags ^ pending_flags;
       // A VFG retry can change its wait and sync options while reusing the
       // same closed B, even if the host's callback registration has changed.
-      const bool same_present = nvidia_vfg_output
+      const bool closed_retry = nvidia_vfg_output || host_video.source.application_attempt != 0;
+      const bool same_present = closed_retry
           ? (changed_flags & ~backend::NVIDIA_VFG_RETRY_PACING_FLAGS) == 0
           : changed_flags == 0 && same_callbacks;
-      const bool same_source = same_present && same_regions && (nvidia_vfg_output || sync == pending_sync);
+      const bool same_source = same_present && same_regions && (closed_retry || sync == pending_sync);
       if (!same_source || application_index != pending_buffer_index) {
         functions.disable(window_owner);
         ClearPending();
         consume_attempt = true;
-      } else if (nvidia_vfg_output) {
+      } else if (closed_retry) {
         pending_sync = sync;
         pending_flags = flags;
       }
@@ -1006,13 +1179,18 @@ class FrontendDx12 final : public IDXGISwapChain4 {
         next_slot = first_slot + (next_slot - first_slot + 1u) % fg_slot_count;
       }
       auto& slot = slots[next_slot];
+      const bool host_recorded = host_video.source == backend::ApplicationFrameIdentityDxgi{
+          generation.load(std::memory_order_relaxed), application_attempt};
+      const bool reopen = host_recorded && host_video.slot == next_slot && host_video.signal != 0
+          && host_video.signal == slot.value;
 #if defined(NR_NEXUS_DEV_CONTROL)
       if (trace_entry != 0) {
         trace_slot_begin = trace::Qpc();
       }
 #endif
       CompleteHostGui(&slot.host_gui, true);
-      for (const auto& wait : std::array{std::pair{fence.Get(), slot.value}, std::pair{slot.reader_fence.Get(), slot.reader_value}}) {
+      for (const auto& wait : std::array{std::pair{fence.Get(), reopen ? uint64_t{0} : slot.value},
+                                         std::pair{slot.reader_fence.Get(), slot.reader_value}}) {
         if (wait.first == nullptr || wait.first->GetCompletedValue() >= wait.second) continue;
         if ((flags & DXGI_PRESENT_DO_NOT_WAIT) != 0) {
           consume_attempt = false;
@@ -1056,7 +1234,9 @@ class FrontendDx12 final : public IDXGISwapChain4 {
         if (FAILED(buffer_result)) return buffer_result;
       }
       ComPtr<ID3D12Resource> application = (application_buffers.empty() ? physical_buffer : application_buffers[application_index]);
-      if (const auto result = slot.allocator->Reset(); FAILED(result)) return result;
+      if (!reopen) {
+        if (const auto result = slot.allocator->Reset(); FAILED(result)) return result;
+      }
       const bool create_list = slot.commands == nullptr;
       const auto open = (create_list
                              ? device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, slot.allocator.Get(), nullptr,
@@ -1066,18 +1246,17 @@ class FrontendDx12 final : public IDXGISwapChain4 {
       if (create_list) {
         backend::MarkFrontendTransferDx12(slot.commands.Get());
       }
-      auto transition = [&](ID3D12Resource* image, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
-        if (before == after) return;
-        const D3D12_RESOURCE_BARRIER barrier{.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
-                                             .Transition = {.pResource = image, .Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, .StateBefore = before, .StateAfter = after}};
-        slot.commands->ResourceBarrier(1, &barrier);
-      };
-      transition(application.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE);
-      transition(slot.closed_color.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+      // The early pass already closed the unedited application base. Keep it
+      // for future dirty/scroll reconstruction and read the later FX directly.
+      const bool host_returned = host_recorded && host_video.signal;
+      if (!host_returned) {
+        slot.Transition(application.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        slot.Transition(slot.closed_color.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+      }
       const bool partial = accepted_color != nullptr && parameters != nullptr
                            && (parameters->DirtyRectsCount != 0 || parameters->pScrollRect != nullptr);
-      if (partial) {
-        transition(accepted_color.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+      if (!host_returned && partial) {
+        slot.Transition(accepted_color.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
         slot.commands->CopyResource(slot.closed_color.Get(), accepted_color.Get());
         const D3D12_TEXTURE_COPY_LOCATION destination{.pResource = slot.closed_color.Get(), .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, .SubresourceIndex = 0};
         if (parameters->pScrollRect != nullptr) {
@@ -1094,7 +1273,7 @@ class FrontendDx12 final : public IDXGISwapChain4 {
             slot.commands->CopyTextureRegion(&destination, static_cast<UINT>(left), static_cast<UINT>(top), 0, &source, &source_box);
           }
         }
-        transition(accepted_color.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+        slot.Transition(accepted_color.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
         const D3D12_TEXTURE_COPY_LOCATION source{.pResource = application.Get(), .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, .SubresourceIndex = 0};
         for (UINT index = 0; index < parameters->DirtyRectsCount; ++index) {
           const auto& rectangle = parameters->pDirtyRects[index];
@@ -1102,32 +1281,17 @@ class FrontendDx12 final : public IDXGISwapChain4 {
                               static_cast<UINT>(rectangle.right), static_cast<UINT>(rectangle.bottom), 1};
           slot.commands->CopyTextureRegion(&destination, rectangle.left, rectangle.top, 0, &source, &box);
         }
-      } else {
+      } else if (!host_returned) {
         slot.commands->CopyResource(slot.closed_color.Get(), application.Get());
       }
-      transition(application.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT);
-      ID3D12Resource* presentation_color = slot.closed_color.Get();
+      if (!host_returned) slot.Transition(application.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT);
       const auto input_state = (video != nullptr ? D3D12_RESOURCE_STATE_COMMON : D3D12_RESOURCE_STATE_COPY_SOURCE);
-      if (slot.converted_color != nullptr) {
-        transition(slot.closed_color.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        transition(slot.converted_color.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        ID3D12DescriptorHeap* heaps[]{slot.conversion_descriptors.Get()};
-        slot.commands->SetDescriptorHeaps(1, heaps);
-        slot.commands->SetComputeRootSignature(conversion_root.Get());
-        slot.commands->SetPipelineState(conversion_pipeline.Get());
-        auto handle = slot.conversion_descriptors->GetGPUDescriptorHandleForHeapStart();
-        slot.commands->SetComputeRootDescriptorTable(0, handle);
-        handle.ptr += device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-        slot.commands->SetComputeRootDescriptorTable(1, handle);
-        slot.commands->Dispatch((description.Width + 7u) / 8u, (description.Height + 7u) / 8u, 1);
-        transition(slot.closed_color.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
-        transition(slot.converted_color.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, input_state);
-        presentation_color = slot.converted_color.Get();
-      } else {
-        transition(slot.closed_color.Get(), D3D12_RESOURCE_STATE_COPY_DEST, input_state);
-      }
+      auto* presentation_color = PresentationColor(slot, input_state, host_returned ? application_index : UINT_MAX);
       backend::VideoEdit video_edit;
-      if (video != nullptr) {
+      if (host_recorded) {
+        if (host_video.signal != 0) video_edit = host_video.edit;
+        backend::CopyVideoColor(slot.commands.Get(), presentation_color, slot.video_color.Get());
+      } else if (video != nullptr) {
         backend::VideoPrefixDx12 prefix{.allocator = slot.allocator.Get()};
         const auto recorded = video->Record({
             .application = this, .application_color = application.Get(),
@@ -1142,21 +1306,23 @@ class FrontendDx12 final : public IDXGISwapChain4 {
           if (FAILED(prefix.result) || FAILED(slot.commands->Close())) slot.commands.Reset();
           return recorded;
         }
+      }
+      if (video != nullptr) {
         presentation_color = slot.video_color.Get();
         if (physical_buffer != nullptr) {
-          transition(presentation_color, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+          slot.Transition(presentation_color, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
         }
       }
       if (physical_buffer != nullptr) {
-        transition(physical_buffer.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST);
+        slot.Transition(physical_buffer.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST);
         slot.commands->CopyResource(physical_buffer.Get(), presentation_color);
-        transition(physical_buffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT);
+        slot.Transition(physical_buffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT);
       }
       if (physical_buffer != nullptr || video == nullptr) {
-        transition(presentation_color, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+        slot.Transition(presentation_color, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
       }
       if (const auto result = slot.commands->Close(); FAILED(result)) {
-        if (video != nullptr) video->Submitted(nullptr, 0);
+        if (video != nullptr && !host_recorded) video->Submitted(nullptr, 0);
         slot.commands.Reset();
         return result;
       }
@@ -1165,15 +1331,16 @@ class FrontendDx12 final : public IDXGISwapChain4 {
       unfenced_slot = &slot;
       const auto signal_result = SealCopy();
       if (FAILED(signal_result)) {
-        if (video != nullptr) video->Submitted(nullptr, UINT64_MAX);
+        if (video != nullptr && !host_recorded) video->Submitted(nullptr, UINT64_MAX);
         unfenced_application = application;
         unfenced_physical = physical_buffer;
         return signal_result;
       }
-      if (video != nullptr) video->Submitted(fence.Get(), slot.value);
+      if (video != nullptr && !host_recorded) video->Submitted(fence.Get(), slot.value);
       if (const auto removed = device->GetDeviceRemovedReason(); FAILED(removed)) return removed;
       pending_application_color = application;
-      pending_source = {.application = this, .application_color = application.Get(), .closed_color = slot.closed_color.Get(), .producer_fence = fence.Get(), .producer_value = slot.value, .buffer_generation = generation.load(std::memory_order_relaxed), .application_attempt = application_attempt, .color_space = color_space, .presentation_parameters = (parameters_supplied ? &pending_parameters : nullptr)};
+      auto* closed_color = host_returned ? slots[host_video.slot].closed_color.Get() : slot.closed_color.Get();
+      pending_source = {.application = this, .application_color = application.Get(), .closed_color = closed_color, .producer_fence = fence.Get(), .producer_value = slot.value, .buffer_generation = generation.load(std::memory_order_relaxed), .application_attempt = application_attempt, .color_space = color_space, .presentation_parameters = (parameters_supplied ? &pending_parameters : nullptr)};
       pending_source.video_edit = video_edit;
       // An independently paced owner borrows a stable B across physical flips.
       // SDK paths that received a physical copy keep their existing input.
@@ -1335,7 +1502,7 @@ class FrontendDx12 final : public IDXGISwapChain4 {
       pending_receipt.result = backend::WindowResult::HOST_GUI_FAILED;
     }
     functions.observe_present(window_owner, result);
-    if (video != nullptr) video->Presented(result);
+    if (video != nullptr && (host_video.source.application_attempt == 0 || host_video.signal != 0)) video->Presented(result);
     {
       uint64_t revision = 0;
       auto lease = lease_callbacks(&revision);
@@ -1347,7 +1514,7 @@ class FrontendDx12 final : public IDXGISwapChain4 {
       // An occluded or rejected Present did not accept this B. Keep the
       // earlier base for reconstruction of the next dirty/scrolled frame.
       if (result == S_OK) {
-        accepted_color = slots[next_slot].closed_color;
+        accepted_color = pending_source.closed_color;
       }
       ClearPending();
       if (result == S_OK) {
@@ -1555,7 +1722,13 @@ class FrontendDx12 final : public IDXGISwapChain4 {
   HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID name, UINT size, const void* data) override { return swapchain->SetPrivateData(name, size, data); }
   HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID name, const IUnknown* value) override { return swapchain->SetPrivateDataInterface(name, value); }
   HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID name, UINT* size, void* data) override {
-    if (name == backend::VIDEO_OUTPUT_DXGI && video != nullptr) return backend::ReadVideoOutputMarker(size, data);
+    if (name == backend::VIDEO_OUTPUT_DXGI && video != nullptr) return backend::ReadVideoProperty(size, data, 1u);
+    if (name == backend::VIDEO_HOST_COLOR_DXGI && video != nullptr) {
+      return backend::ReadVideoProperty(size, data, backend::VideoHostColorDxgi{.queue = queue.Get(),
+          .run = +[](IDXGISwapChain4* owner, backend::ApplicationFrameIdentityDxgi frame, IUnknown* color) noexcept {
+            return static_cast<FrontendDx12*>(owner)->RunHostVideo(frame, color);
+          }});
+    }
     if (name == backend::NVIDIA_VFG_RETRY_DXGI) {
       if (!nvidia_vfg_retry.load(std::memory_order_acquire)) return DXGI_ERROR_NOT_FOUND;
     } else if (name != backend::APPLICATION_FRAME_IDENTITY_DXGI) {

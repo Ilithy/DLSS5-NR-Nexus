@@ -1618,10 +1618,22 @@ int main(int argc, char** argv) {
             reshade::api::command_queue* get_command_queue() override { return &owner->queue; }
             uint32_t get_back_buffer_count() const override { return owner->get_back_buffer_count(); }
             reshade::api::resource get_back_buffer(uint32_t index) override { return owner->get_back_buffer(index); }
+            bool get_effects_state() const override { return true; }
+            reshade::api::effect_technique find_technique(const char* file, const char* name) override {
+              Check(std::string_view(file) == "NR Nexus.fx" && std::string_view(name) == "NRNexus_Present",
+                    "select only the shipped marker");
+              return {42};
+            }
+            bool get_technique_state(reshade::api::effect_technique technique) const override {
+              return marker && technique.handle == 42;
+            }
 
+            bool marker = false;
             host::Swapchain* const owner;
           } runtime(&application);
           application.queue.native = context.Get();
+          nr::test::vk::CommandListApiStubs commands, other_commands;
+          application.queue.immediate = &commands;
           native::present_guides = native::kPresentGuidesOptional;
           native::present_frames = 0;
           native::independent_fg_enabled = 0;
@@ -1652,9 +1664,11 @@ int main(int argc, char** argv) {
           }();
           const auto* guide_source = reinterpret_cast<const NVSDK_NGX_Handle*>(&runtime);
           std::vector<uint8_t> ordinary_color;
+          const bool tail_registered = native::present_fx::tail_registered.exchange(true);
           unsigned completed = 0;
-          for (unsigned attempt = 0; completed < 2 && attempt < 16; ++attempt) {
-            const bool frontend = completed == 1;
+          for (unsigned attempt = 0; completed < 4 && attempt < 24; ++attempt) {
+            const bool frontend = (completed % 2) == 1;
+            runtime.marker = completed >= 2;
             stream.temporal_fg_owner = frontend;
             native::independent_fg_enabled = frontend ? renodx::addons::dlss5::ui::independent_fg_panel::kNativeFgRequest : 0;
             const auto model_count = model_observations.size();
@@ -1674,15 +1688,31 @@ int main(int argc, char** argv) {
                 frontend ? native::OrdinaryPresentColorTurn::AFTER_PRODUCERS : native::OrdinaryPresentColorTurn::PRESENT);
             Check(native::late_bridge_presents.size() == 1 && native::late_bridge_presents.back().guide_serial != 0
                       && model_observations.size() == model_count && copies == copy_backs,
-                  frontend ? "standalone FG must leave HDR color untouched until after effects"
-                           : "guided ordinary Present must leave the sole color write to the late turn");
-            native::OnOrdinaryBeginEffects(&runtime, nullptr, {reinterpret_cast<uintptr_t>(backbuffer)}, {});
+                  "both routes leave the single HDR write to the actual effects boundary");
+            const reshade::api::resource_view rtv{reinterpret_cast<uintptr_t>(backbuffer)};
+            native::OnOrdinaryBeginEffects(&runtime, &commands, rtv, {});
+            native::OnOrdinaryRenderTechnique(&runtime, {42}, &commands, rtv, {});
+            Check(native::late_bridge_presents.size() == 1 && model_observations.size() == model_count,
+                  "same-target manual effects before the final producer cannot trigger NR");
+            native::OnHostPresentTail(&application.queue, &application, nullptr, nullptr, 0, nullptr);
+            native::OnOrdinaryBeginEffects(&runtime, &other_commands, rtv, {});
+            native::OnOrdinaryBeginEffects(&runtime, &commands, {rtv.handle + 1}, {});
+            native::OnOrdinaryRenderTechnique(&runtime, {42}, &commands, rtv, {});
             native::OnHostOverlayWithPresentColor(&other_runtime);
             Check(native::late_bridge_presents.size() == 1 && model_observations.size() == model_count,
-                  "neither a manual FX callback nor another window can consume the late turn");
+                  "a different list, view, out-of-scope technique or window cannot take the color turn");
+            if (runtime.marker) {
+              native::OnOrdinaryBeginEffects(&runtime, &commands, rtv, {});
+              native::OnOrdinaryRenderTechnique(&runtime, {41}, &commands, rtv, {});
+              native::OnOrdinaryRenderTechnique(&runtime, {42}, &commands, {rtv.handle + 1}, {});
+              Check(native::late_bridge_presents.size() == 1 && model_observations.size() == model_count,
+                    "enabled marker waits through unrelated techniques and render targets");
+            }
             raw_context->UpdateSubresource(backbuffer, 0, nullptr, late.data(), adaptive_output_width * 8, 0);
-            native::OnHostOverlayWithPresentColor(&runtime);
-            Check(native::late_bridge_presents.empty(), "runtime overlay consumes the guided ticket once");
+            if (runtime.marker) native::OnOrdinaryRenderTechnique(&runtime, {42}, &commands, rtv, {});
+            else native::OnOrdinaryBeginEffects(&runtime, &commands, rtv, {});
+            Check(native::late_bridge_presents.empty(), "the selected position consumes the guided ticket");
+            native::OnOrdinaryRenderTechnique(&runtime, {42}, &commands, rtv, {});
             native::OnHostOverlayWithPresentColor(&runtime);
             if (native::present_guides_real.load() == guided + 1) {
               const auto edited = consume();
@@ -1698,16 +1728,18 @@ int main(int argc, char** argv) {
             }
             native::EndOrdinaryPresentAttempt(present);
           }
-          Check(completed == 2, "both guided HDR turns reach a real edited backbuffer");
+          Check(completed == 4, "both guided HDR routes reach the edited buffer at both positions");
+          native::present_fx::tail_registered = tail_registered;
+          application.queue.immediate = nullptr;
           stream.temporal_fg_owner = false;
           native::independent_fg_enabled = 0;
           xefg::internal::state.contexts.erase(off_handle);
           native::OnDestroyEffectRuntime(&other_runtime);
           native::OnDestroyEffectRuntime(&runtime);
-          std::cout << "BRIDGE_GUIDED_LATE_PRESENT guides=native owner=off external_fx=before_producer "
-                       "ordinary_writes=0 overlay_writes=1 final_color=nr passes=2\n";
-          std::cout << "BRIDGE_STANDALONE_HDR_PRESENT encoding=scrgb before_effects_writes=0 "
-                       "overlay_writes=1 passes=2 same_pixels=1\n";
+          std::cout << "BRIDGE_GUIDED_LATE_PRESENT guides=native owner=off wrong_list=blocked wrong_rtv=blocked "
+                       "default=before_fx marker=at_technique overlay_writes=0 passes=2\n";
+          std::cout << "BRIDGE_STANDALONE_HDR_PRESENT encoding=scrgb positions=2 "
+                       "writes_per_frame=1 passes=2 same_pixels=1\n";
         }
         native::RetirePresentStream(&application);
         host::Dispatch<reshade::addon_event::destroy_swapchain>(&application, false);
@@ -2050,7 +2082,8 @@ int main(int argc, char** argv) {
           const auto& early = stream.standalone_dx11_early;
           const auto& mixed = stream.standalone_guides;
           Check(capture && early.shared_with_nr && early.partial_capture == capture->serial
-                    && native::SharedPartialDx11Capture(capture, reshade::api::color_space::srgb) == 0
+                    && native::SharedPartialDx11Capture(capture, reshade::api::color_space::srgb) == capture->serial
+                    && native::SharedPartialDx11Capture(capture, reshade::api::color_space::unknown) == 0
                     && mixed.HasGuides(fallback.generation, fallback.sequence) && mixed.guides.motion_ready
                     && mixed.guides.depth_ready && mixed.guides.source_color == scene.color
                     && mixed.guides.source_color != source.shared_color && mixed.native_pair_capture == 0,

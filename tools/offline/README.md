@@ -65,6 +65,14 @@ HostRoot、ShaderIncludeDirectory、Fxc、EmbedFile 参数可显式指定已有�
 - `SR proxy native_first=passed proxy_first=passed guides=MOCK` 覆盖同一设备上光流估算用的 DLAA 和译入的 DLSS SR 分别先启动。二者共用一个运行时，使用不同的 Feature 句柄。引导输入使用替身。
 - `SR proxy_image` 的 `session=owned|borrowed` 表示会话由谁初始化。`source=private|game|driver|unknown` 按公开回调所在模块区分插件目录、调用方目录、驱动模型缓存或未知来源。`version` 汇总可用的运行时版本证据。分别查看 `sr_callback`、`dlaa_callback` 和 `capability_callback`，只有会话能力回调时，无法逐个确认两个 Feature 的版本。证据冲突时 `conflict=1`，来源与版本均为 `unknown`。
 
+### Present NR 与 ReShade 特效顺序
+
+普通版与 DEV 版分别传 `-DevControlMode Off` 和 `-DevControlMode On`。按需选择以下入口。
+
+- `./tools/run-tests.ps1 -Suite bridge-motion -BridgeCase ordinary-present-prequeue -SoftwareOnly` 在 DX11 核对独立补帧开关、默认与指定位置、错误目标和双 Pass 回写。DX12 用 `-Suite fg-native -NativeCase nr-edit-reuse-present-contracts`，查看 `PRESENT_FX_ORDER`。两项均为 WARP 与模型替身。
+- `./tools/run-tests.ps1 -Suite dx11-present-native -NativeReShadeHostPath $hostDll -NativeNgxProjectIdPath $projectId -NativeNgxSdkLibraryDirectory $ngxLib -NativeNgxRuntimePath $nrDll` 使用真实完整 Add-on 宿主及 NR 运行库。只读加载 `distribution/NR Nexus.fx`，核对缺文件、禁用、首位、两项特效之间、末位、重复回调，以及生产者提前调用单项或整组特效后覆盖画面的情况。每组的 `same-buffer.stdout.log` 记录双 Pass 的执行顺序和图像读回。前端回调不能代替独立补帧实机验证。
+- `./tools/run-tests.ps1 -Suite vulkan-control-mask -VulkanCase present-fx` 需要原生 Vulkan GPU，使用模拟宿主回调和模型，核对图像布局、排序、重载、过期帧及重复回调。
+
 ### DX11 FSR 3 尺寸查询和接管
 
 `sr-runtime-dx11` 在支持 DLSS 的设备上检查 DX11 超分与 NR 桥接。可加 `-NativeFsr3Dx11SdkDirectory` 运行真实的 `ffxFsr3ContextDispatchUpscale` 导出。此模式使用 FSR 3.1.2 搭配 SDK 1.0.1 短接口的 DX11 移植版，要求 D3D 功能级别 11.1。以下命令使用已有的 DEV 构建输入，便于核对每次调用的转发计数。

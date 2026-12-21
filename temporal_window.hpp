@@ -11,8 +11,6 @@ struct Dx11PresentColorTurn {
   bool auto_fallback = false;
 };
 
-static std::shared_mutex dx11_present_color_registration_mutex;
-static std::atomic_bool dx11_present_color_registered{false};
 // Both callbacks run inside the same application Present event.
 static thread_local std::vector<Dx11PresentColorTurn> dx11_present_color_turns;
 
@@ -321,10 +319,11 @@ inline void RememberOrderedDx11GuideSource(PresentStream& stream, const PresentG
 }
 
 // A direct SR capture can supply just motion or just depth. Complete it
-// from the same scene before the HDR effects change the application color.
+// from the same scene before effects change the application color.
 inline uint64_t SharedPartialDx11Capture(const PresentGuideSet* guides, reshade::api::color_space space) {
   if (guides == nullptr || guides->standalone_only || !guides->dx11_full_sr_output || guides->dx11_ordered_sr_output
-      || (space != reshade::api::color_space::hdr10_pq && space != reshade::api::color_space::scrgb)
+      || (space != reshade::api::color_space::hdr10_pq && space != reshade::api::color_space::scrgb
+          && space != reshade::api::color_space::srgb)
       || (guides->motion11 == nullptr) == (guides->depth11 == nullptr)) return 0;
   return guides->serial;
 }
@@ -1634,21 +1633,27 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
   // untouched. Start estimation only at an entry that owns the unedited S.
   const bool virtual_view = xefg && !bridged && (early_guides || before_nr) && native_guides == nullptr
       && CanEstimateStandaloneFrame(stream, NativeIdentity(reinterpret_cast<IUnknown*>(queue->get_device()->get_native())), false);
-  if (early_guides && !video_guides && !native_only && xefg && !virtual_view && enabled.load(std::memory_order_relaxed)
-      && hook_point.load(std::memory_order_relaxed) == kHookPresent) return;
-  const auto explicit_camera = StandaloneStreamlineCamera(stream, native_guides, color);
   const auto* private_guides = (native_guides != nullptr ? native_guides->dx12_guide_read.get() : nullptr);
   if (native_guides != nullptr) {
+    frame.native_motion = (private_guides != nullptr ? private_guides->motion.Get() : native_guides->motion);
+    frame.native_depth = (private_guides != nullptr ? private_guides->depth.Get() : native_guides->depth);
+  }
+  // A private reader can preserve just one SR component. Estimate the missing
+  // one before earlier effects in the user's list can change the source color.
+  if (turn == StandaloneSourceTurn::NORMAL && owner != ordinary_present_attempts.end()
+      && owner->second.attempt == application_attempt && !owner->second.AllowsGuideSource(frame)) return;
+  const bool partial_native = (frame.native_motion != nullptr) != (frame.native_depth != nullptr);
+  if (early_guides && !video_guides && !native_only && xefg && !virtual_view && !partial_native
+      && enabled.load(std::memory_order_relaxed) && hook_point.load(std::memory_order_relaxed) == kHookPresent) return;
+  const auto explicit_camera = StandaloneStreamlineCamera(stream, native_guides, color);
+  if (native_guides != nullptr) {
     const auto& contract = native_guides->contract;
-    auto* native_motion = (private_guides != nullptr ? private_guides->motion.Get() : native_guides->motion);
-    auto* native_depth = (private_guides != nullptr ? private_guides->depth.Get() : native_guides->depth);
-    if (native_motion != nullptr) {
-      const auto size = native_motion->GetDesc();
+    if (frame.native_motion != nullptr) {
+      const auto size = frame.native_motion->GetDesc();
       const auto color_size = color->GetDesc();
       const bool low_resolution = (contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_MVLowRes) != 0;
       const float width = static_cast<float>(low_resolution ? contract.input_width : color_size.Width);
       const float height = static_cast<float>(low_resolution ? contract.input_height : color_size.Height);
-      frame.native_motion = native_motion;
       frame.motion_view_scale_x = width / static_cast<float>(size.Width);
       frame.motion_view_scale_y = height / size.Height;
       frame.motion_view_offset_x = static_cast<float>(contract.motion_x) / static_cast<float>(size.Width);
@@ -1657,9 +1662,8 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
       frame.motion_to_uv_y = contract.motion_scale_y / height;
       frame.motion_includes_jitter = (contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_MVJittered) != 0;
     }
-    if (native_depth != nullptr) {
-      const auto size = native_depth->GetDesc();
-      frame.native_depth = native_depth;
+    if (frame.native_depth != nullptr) {
+      const auto size = frame.native_depth->GetDesc();
       frame.native_depth_inverted = (contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_DepthInverted) != 0;
       frame.depth_view_scale_x = static_cast<float>(contract.input_width) / static_cast<float>(size.Width);
       frame.depth_view_scale_y = static_cast<float>(contract.input_height) / size.Height;
@@ -2078,7 +2082,7 @@ inline void OnDx11PresentColor(
           || !fallback.Needed(&frame.temporal_delivery)
           || frame.standalone_guides.HasGuides(fallback.generation, fallback.sequence)) return;
     }
-    // A deferred HDR color turn still needs its original guide source now.
+    // A deferred color turn still needs its original guide source now.
     // This is the last point before ReShade effects can change the image.
     const InjectedCommandScope injected;
     fallback.Capture();
@@ -4724,9 +4728,9 @@ inline void OnTemporalHostUnload() {
   standalone_camera_queue_order.store({}, std::memory_order_release);
   host_gui_dx12::UninstallPipelineCapture();
   {
-    std::scoped_lock lock(dx11_present_color_registration_mutex);
+    std::scoped_lock lock(present_fx::tail_registration_mutex);
     temporal_callbacks_active.store(false, std::memory_order_release);
-    dx11_present_color_registered.store(false, std::memory_order_release);
+    present_fx::tail_registered.store(false, std::memory_order_release);
   }
   temporal_dxgi::UninstallFactoryCallbacks();
   fg::xefg::ConfigureSourceTemporalFeed(nullptr, nullptr);

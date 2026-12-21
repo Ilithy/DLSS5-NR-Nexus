@@ -92,15 +92,50 @@ renodx-dlss5.addon64|E45EB500D373E568AB131BD1BEBAAA275795F4F4B85C02954B0D24CC14E
     return $null
 }
 
-function Get-NexusIniValue([string]$Path, [string]$Section, [string]$Key) {
+function Get-NexusIniValue([string]$Path, [string]$Section, [string]$Key, [switch]$AsList) {
     if (-not [IO.File]::Exists($Path)) { return $null }
     $active = $false
     foreach ($line in [IO.File]::ReadAllLines($Path)) {
         if ($line -match '^\s*\[([^\]]+)\]\s*$') { $active = $Matches[1] -ieq $Section; continue }
         if ($active -and $line -match ('^\s*' + [regex]::Escape($Key) + '\s*=(.*)$')) {
+            if ($AsList) {
+                # ReShade escapes literal commas in a list as ",,".
+                foreach ($entry in $Matches[1].Trim().Replace(',,', [string][char]0).Split(',')) {
+                    $entry.Replace([string][char]0, ',')
+                }
+                continue
+            }
             return $Matches[1].Trim().Replace(',,', ',')
         }
     }
+    if (-not $AsList) { return $null }
+}
+
+function Get-NexusEffectDestination([string]$Base, [string]$Ini) {
+    # The runtime defaults to the base directory. ReShade Setup normally
+    # configures the Shaders directory instead. Never write to arbitrary paths
+    # from the player's INI, or install two markers when both paths are active.
+    $paths = Get-NexusIniValue $Ini 'GENERAL' 'EffectSearchPaths' -AsList
+    if ($null -eq $paths) { $paths = '.' }
+    $standard = Join-Path $Base 'reshade-shaders/Shaders'
+    $targets = @()
+    foreach ($path in $paths) {
+        $dir = ($path.Replace('/', '\') -replace '\\\*\*$', '').TrimEnd('\')
+        if ($dir -eq '.' -or $dir -eq $Base.TrimEnd('\')) {
+            $targets += Join-Path $Base 'NR Nexus.fx'
+            if ($path.EndsWith('**')) {
+                # A recursive base search already sees a marker in Shaders.
+                $targets = @((Join-Path $Base 'NR Nexus.fx'), (Join-Path $standard 'NR Nexus.fx'))
+                break
+            }
+        } elseif ($dir -in 'reshade-shaders\Shaders', '.\reshade-shaders\Shaders', $standard) {
+            $targets += Join-Path $standard 'NR Nexus.fx'
+        }
+    }
+    $targets = @($targets | Select-Object -Unique)
+    $existing = @($targets | Where-Object { [IO.File]::Exists($_) })
+    if ($existing.Count -eq 1) { return $existing[0] }
+    if (-not $existing.Count -and $targets.Count) { return $targets[0] }
     return $null
 }
 
@@ -124,7 +159,8 @@ function Get-NexusGamePlan([string]$Exe, [string]$HostDll, [string]$PackageRoot,
     }
     $ini = Get-NexusFullPath (Join-Path $base 'ReShade.ini')
     $disabled = Get-NexusIniValue $ini 'ADDON' 'DisabledAddons'
-    if ($disabled -match '(?i)(?:^|,)\s*NR Nexus\s*(?:,|$)|@renodx-dlss5\.addon64(?:,|$)') {
+    $addonName = 'renodx-dlss5.addon64'
+    if ($disabled -match '(?:^|,)\s*NR Nexus\s*(?:,|$)' -or $disabled -match ('@' + [regex]::Escape($addonName) + '(?:,|$)')) {
         throw "NR Nexus is disabled in $ini. Enable the add-on in ReShade before installing."
     }
     $addonDir = $base
@@ -138,20 +174,30 @@ function Get-NexusGamePlan([string]$Exe, [string]$HostDll, [string]$PackageRoot,
     $manifest = ConvertFrom-Json -InputObject (Get-Content -LiteralPath $manifestPath -Raw)
     $items = @()
     $seen = @{}
+    $effectNotice = ''
     foreach ($entry in $manifest) {
         $relative = [string]$entry.path
-        if ($relative -notmatch '^(renodx-dlss5\.addon64|NR-Nexus/[A-Za-z0-9_. /-]+)$' -or
+        if (($relative -cne 'NR Nexus.fx' -and $relative -ne $addonName -and $relative -notmatch '^NR-Nexus/[A-Za-z0-9_. /-]+$') -or
             @($relative.Split('/') | Where-Object { $_ -in @('', '.', '..') -or $_.EndsWith('.') -or $_.EndsWith(' ') }).Count) {
             throw "Unexpected payload path: $relative"
         }
         if ($seen.ContainsKey($relative)) { throw "Duplicate payload: $relative" }
         $seen[$relative] = $true
         $source = Get-NexusFullPath (Join-Path $PackageRoot $relative)
-        $destination = Get-NexusFullPath (Join-Path $addonDir $relative)
         if ($entry.sha256 -notmatch '^[0-9a-fA-F]{64}$' -or (Get-NexusHash $source) -ine $entry.sha256) { throw "Payload verification failed: $relative" }
+        if ($relative -ceq 'NR Nexus.fx') {
+            $effectPath = Get-NexusEffectDestination $base $ini
+            if (-not $effectPath) {
+                $effectNotice = 'NR Nexus.fx was skipped. To sort Present NR, place one copy in a ReShade effect search path.'
+                continue
+            }
+            $destination = Get-NexusFullPath $effectPath
+        } else {
+            $destination = Get-NexusFullPath (Join-Path $addonDir $relative)
+        }
         $items += [pscustomobject]@{path=$destination; source=$source; relative=$relative; hash=[string]$entry.sha256; ini=$false}
     }
-    if (-not $seen.ContainsKey('renodx-dlss5.addon64') -or -not $seen.ContainsKey('NR-Nexus/VERSION.txt')) { throw 'Incomplete Nexus payload.' }
+    if (-not $seen.ContainsKey($addonName) -or -not $seen.ContainsKey('NR-Nexus/VERSION.txt')) { throw 'Incomplete Nexus payload.' }
     if (-not [IO.File]::Exists($ini)) {
         $bytes = [Text.Encoding]::UTF8.GetBytes("[ADDON]" + [Environment]::NewLine)
         $sha = [Security.Cryptography.SHA256]::Create()
@@ -160,7 +206,7 @@ function Get-NexusGamePlan([string]$Exe, [string]$HostDll, [string]$PackageRoot,
     } else {
         $items += [pscustomobject]@{path=$ini; source=$null; hash=(Get-NexusHash $ini); ini=$true}
     }
-    return [pscustomobject]@{exe=$Exe; config=$ini; addonDir=$addonDir; items=@($items)}
+    return [pscustomobject]@{exe=$Exe; config=$ini; addonDir=$addonDir; items=@($items); effectNotice=$effectNotice}
 }
 
 function Save-NexusJson([string]$Path, $Data) {

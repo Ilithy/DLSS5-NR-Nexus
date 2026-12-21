@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <utility>
 
 namespace renodx::addons::dlss5::temporal_backend {
 
@@ -18,14 +19,14 @@ inline constexpr uint32_t VIDEO_FRONTEND_ABI_VERSION = 6;
 inline constexpr wchar_t INDEPENDENT_FFX_DX12_DLL[] = L"nexus-ffx-dx12.dll";
 inline constexpr GUID VIDEO_OUTPUT_DXGI{0x674d7c35, 0x24b7, 0x4238, {0x8b, 0x41, 0x9d, 0x62, 0x7d, 0x2a, 0xb7, 0x78}};
 
-inline HRESULT ReadVideoOutputMarker(UINT* size, void* data) noexcept {
+template <typename T>
+inline HRESULT ReadVideoProperty(UINT* size, void* data, const T& value) noexcept {
   if (size == nullptr) return E_INVALIDARG;
-  constexpr UINT active = 1;
   const auto capacity = *size;
-  *size = sizeof(active);
+  *size = sizeof(value);
   if (data == nullptr) return S_OK;
-  if (capacity < sizeof(active)) return DXGI_ERROR_MORE_DATA;
-  std::memcpy(data, &active, sizeof(active));
+  if (capacity < sizeof(value)) return DXGI_ERROR_MORE_DATA;
+  std::memcpy(data, &value, sizeof(value));
   return S_OK;
 }
 
@@ -175,6 +176,53 @@ inline bool SupportsResizeBufferCount(IDXGISwapChain4* chain, UINT requested) no
 struct ApplicationFrameIdentityDxgi {
   uint64_t buffer_generation = 0, application_attempt = 0;
   bool operator==(const ApplicationFrameIdentityDxgi&) const = default;
+};
+
+// Optional on a v6 frontend. The host owns the current full application
+// image in PRESENT state. The frontend owns all recording and retirement.
+inline constexpr GUID VIDEO_HOST_COLOR_DXGI{0xa96eae00, 0xe97f, 0x4a81, {0x8a, 0x74, 0x0f, 0xcb, 0xfa, 0xb1, 0x58, 0x60}};
+struct VideoHostColorDxgi {
+  IUnknown* queue = nullptr;
+  HRESULT (*run)(IDXGISwapChain4*, ApplicationFrameIdentityDxgi, IUnknown*) noexcept = nullptr;
+};
+
+inline void CopyVideoColor(ID3D12GraphicsCommandList* list, ID3D12Resource* from, ID3D12Resource* to) noexcept {
+  D3D12_RESOURCE_BARRIER barriers[] {
+      {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+       .Transition = {from, 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE}},
+      {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+       .Transition = {to, 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST}}};
+  list->ResourceBarrier(2, barriers);
+  list->CopyResource(to, from);
+  for (auto& barrier : barriers) std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+  list->ResourceBarrier(2, barriers);
+}
+
+// Once Record has run, even a discarded list must not run the models again
+// on the host's later FX or GUI. Only the completed handoff carries an edit.
+struct VideoHostRecording {
+  ApplicationFrameIdentityDxgi source;
+  VideoEdit edit;
+  uint64_t signal = 0;
+  uint32_t slot = 0;
+
+  HRESULT Execute(VideoOutputDx12* video, VideoFrameDx12 frame, bool* executed, const auto& write_back) noexcept {
+    source = {frame.buffer_generation, frame.application_attempt};
+    slot = frame.slot;
+    frame.edit = &edit;
+    const auto recorded = video->Record(frame);
+    *executed = frame.prefix->submitted;
+    if (FAILED(recorded)) return recorded;
+    write_back(frame);
+    if (const auto result = frame.commands->Close(); FAILED(result)) {
+      video->Submitted(nullptr, 0);
+      return result;
+    }
+    ID3D12CommandList* lists[]{frame.commands};
+    frame.queue->ExecuteCommandLists(1, lists);
+    *executed = true;
+    return S_OK;
+  }
 };
 
 // Owners set this on private command lists whose recordings never change

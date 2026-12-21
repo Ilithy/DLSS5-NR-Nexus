@@ -113,6 +113,9 @@ try {
     & $taskCmake @taskBuildArguments
     if ($LASTEXITCODE -ne 0) { throw "dlss5 build failed: $LASTEXITCODE" }
     if (-not $ForTest) {
+        # A clean ReShade installation searches the base directory for effects.
+        & $taskCmake -E copy_if_different (Join-Path $taskRoot 'distribution/NR Nexus.fx') (Join-Path $taskBuild "$Configuration/NR Nexus.fx")
+        if ($LASTEXITCODE -ne 0) { throw "NR Nexus.fx deployment failed: $LASTEXITCODE" }
         # The optional VFX wheel may be prepared after an otherwise up-to-date build.
         $taskVfxLock = Get-Content -LiteralPath (Join-Path $taskRoot 'host/nvidia-vfg-lock.json') -Raw | ConvertFrom-Json
         $taskVsr = $taskVfxLock.videoSuperResolution

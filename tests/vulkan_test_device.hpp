@@ -36,6 +36,7 @@ struct ProviderRequirements {
   bool amd_upscaler = false;
   uint32_t minimum_api = VK_API_VERSION_1_2;
   int32_t (*xess_features)(VkInstance, VkPhysicalDevice, void**) = nullptr;
+  bool graphics = false;
 };
 
 class VulkanContext {
@@ -140,7 +141,7 @@ class VulkanContext {
     InstanceProc<PFN_vkGetPhysicalDeviceQueueFamilyProperties>("vkGetPhysicalDeviceQueueFamilyProperties")(
         physical, &family_count, families.data());
     for (uint32_t i = 0; i < family_count; ++i) {
-      if (families[i].queueCount != 0
+      if (families[i].queueCount != 0 && (!provider.graphics || (families[i].queueFlags & VK_QUEUE_GRAPHICS_BIT))
           && (families[i].queueFlags & (VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT))
                  == (VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT)) {
         queue_family = i;
@@ -324,6 +325,9 @@ class Device final : public DeviceApiStubs {
     info.tiling = VK_IMAGE_TILING_OPTIMAL;
     info.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT
         | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    if ((desc.usage & reshade::api::resource_usage::render_target) != reshade::api::resource_usage::undefined) {
+      info.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    }
     info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     VkImage image = VK_NULL_HANDLE;
@@ -642,6 +646,11 @@ class CommandList final : public CommandListApiStubs {
         global_barrier.dstAccessMask |= new_access;
         continue;
       }
+      if ((old_layout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+           || ImageLayout(resources[i]) == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
+          && old_layout != ImageLayout(resources[i])) {
+        throw std::runtime_error("Vulkan host color-attachment layout mismatch");
+      }
       barriers.push_back({VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr,
           old_access, new_access, old_layout, new_layout, VK_QUEUE_FAMILY_IGNORED,
           VK_QUEUE_FAMILY_IGNORED, NativeHandle<VkImage>(resources[i].handle),
@@ -723,6 +732,11 @@ class CommandList final : public CommandListApiStubs {
     if (usage == resource_usage::general) {
       return {VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT};
+    }
+    if (usage == resource_usage::render_target) {
+      return {VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+              VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+              VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT};
     }
     if ((usage & resource_usage::unordered_access) != resource_usage::undefined) {
       return {VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,

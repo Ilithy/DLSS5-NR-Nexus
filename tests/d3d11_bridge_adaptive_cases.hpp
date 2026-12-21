@@ -33,6 +33,7 @@ struct Device final : nr::test::vk::DeviceApiStubs {
 struct Queue final : reshade::api::command_queue {
   Device* device = nullptr;
   ID3D11DeviceContext* native = nullptr;
+  reshade::api::command_list* immediate = nullptr;
   uint64_t get_native() const override { return reinterpret_cast<uintptr_t>(native); }
   void get_private_data(const uint8_t[16], uint64_t*) const override { throw std::logic_error("queue data"); }
   void set_private_data(const uint8_t[16], uint64_t) override { throw std::logic_error("queue data"); }
@@ -40,7 +41,7 @@ struct Queue final : reshade::api::command_queue {
   reshade::api::command_queue_type get_type() const override { return reshade::api::command_queue_type::graphics; }
   void wait_idle() const override { throw std::logic_error("queue wait"); }
   void flush_immediate_command_list() const override { throw std::logic_error("unexpected queue submission"); }
-  reshade::api::command_list* get_immediate_command_list() override { return nullptr; }
+  reshade::api::command_list* get_immediate_command_list() override { return immediate; }
   void begin_debug_event(const char*, const float[4]) override { throw std::logic_error("queue event"); }
   void end_debug_event() override { throw std::logic_error("queue event"); }
   void insert_debug_marker(const char*, const float[4]) override { throw std::logic_error("queue event"); }

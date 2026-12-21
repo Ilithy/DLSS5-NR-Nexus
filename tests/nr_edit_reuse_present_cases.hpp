@@ -191,6 +191,63 @@ struct Swapchain final : reshade::api::swapchain {
   reshade::api::color_space get_color_space() const override { return reshade::api::color_space::scrgb; }
 };
 
+struct PresentFxRuntime final : OutputRuntimeFixture {
+  PresentFaceDevice* const host_device;
+  reshade::api::effect_technique marker{0xF001};
+  bool effects = true;
+  bool selected = false;
+
+  explicit PresentFxRuntime(Swapchain* chain) : OutputRuntimeFixture(false), host_device(&chain->device) {
+    bound_native = chain->get_native();
+    bound_queue = &chain->queue;
+    window = chain->window;
+    buffers = {chain->get_back_buffer(0), chain->get_back_buffer(1)};
+    current_buffer = chain->get_current_back_buffer_index();
+    native::live_effect_runtimes.push_back(this);
+    native::effect_runtime_generations.emplace(this, 1);
+  }
+  ~PresentFxRuntime() {
+    native::ObserveOrdinaryPresentEffects(this, false);
+    native::CancelDx12HostColor(nullptr, this);
+    native::effect_runtime_generations.erase(this);
+    std::erase(native::live_effect_runtimes, this);
+  }
+  reshade::api::device* get_device() override { return host_device; }
+  uint32_t get_back_buffer_count() const override { return static_cast<uint32_t>(buffers.size()); }
+  bool get_effects_state() const override { return effects; }
+  reshade::api::effect_technique find_technique(const char* effect, const char* name) override {
+    if (effect == nullptr || name == nullptr || std::strcmp(effect, "NR Nexus.fx") != 0
+        || std::strcmp(name, "NRNexus_Present") != 0) return {};
+    return marker;
+  }
+  bool get_technique_state(reshade::api::effect_technique technique) const override {
+    return selected && technique.handle == marker.handle;
+  }
+};
+
+struct PresentFxCommands final : nr::test::vk::CommandListApiStubs {
+  Gpu* gpu = nullptr;
+  ID3D12Resource* target = nullptr;
+  uint32_t transitions = 0;
+  bool submitted = false;
+  bool ordered = true;
+
+  void barrier(uint32_t count, const reshade::api::resource* resources, const reshade::api::resource_usage* before,
+               const reshade::api::resource_usage* after) override {
+    using Usage = reshade::api::resource_usage;
+    const bool enter = transitions == 0;
+    ordered &= count == 1 && resources[0].handle == reinterpret_cast<uintptr_t>(target)
+        && before[0] == (enter ? Usage::render_target : Usage::present)
+        && after[0] == (enter ? Usage::present : Usage::render_target)
+        && (enter ? !submitted : submitted);
+    ++transitions;
+    if (ordered && gpu != nullptr) {
+      gpu->Transition(target, enter ? D3D12_RESOURCE_STATE_RENDER_TARGET : PRESENT,
+                      enter ? PRESENT : D3D12_RESOURCE_STATE_RENDER_TARGET);
+    }
+  }
+};
+
 NVSDK_NGX_Result NVSDK_CONV CreateSr(ID3D12GraphicsCommandList*, NVSDK_NGX_Feature feature,
                                    NVSDK_NGX_Parameter*, NVSDK_NGX_Handle** handle) {
   Check(feature == native::kFeatureDlss, "Present x2 registers a game SR feature");
@@ -744,7 +801,7 @@ int RunNrEditReusePresentContracts(const char* project_id_path, bool diagnostic_
 
     event();  // Register the real swapchain inventory before the game's first producer.
     {
-      OutputRuntimeFixture host(false);
+      PresentFxRuntime host(&output);
       const auto key = reinterpret_cast<uintptr_t>(&output);
       addon::output_framerate::RegisterPresentOutput(key,
           reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(gpu.device.Get())),
@@ -752,13 +809,6 @@ int RunNrEditReusePresentContracts(const char* project_id_path, bool diagnostic_
           output.BackbufferIdentities());
       Check(static_cast<bool>(addon::output_framerate::MatchPresentOutput(key, output.get_current_back_buffer().handle)),
             "the WARP host fixture runs the same output registration as ReShade");
-      host.bound_native = output.get_native();
-      host.bound_queue = &output.queue;
-      host.window = output.window;
-      host.buffers = {output.get_back_buffer(0), output.get_back_buffer(1)};
-      host.current_buffer = output.get_current_back_buffer_index();
-      native::live_effect_runtimes.push_back(&host);
-      native::effect_runtime_generations.emplace(&host, 1);
       const auto attempt = native::BeginOrdinaryPresentAttempt(&output.queue, &output);
       Check(static_cast<bool>(attempt), "native DX12 swapchain has a real ordinary Present attempt");
       host.current_buffer ^= 1;
@@ -779,8 +829,64 @@ int RunNrEditReusePresentContracts(const char* project_id_path, bool diagnostic_
                 && native::dx12_host_color_turns.back().attempt == attempt
                 && native::dx12_host_color_turns.back().backbuffer == output.get_current_back_buffer(),
             "ordinary native host retains precisely the current output color attempt");
-      native::CancelDx12HostColor(&output);
+      PresentFxCommands commands;
+      output.queue.immediate = &commands;
+      const reshade::api::resource_view rtv{output.get_current_back_buffer().handle};
+      const auto callbacks = native::present_frames_seen.load();
+      native::OnHostPresentTail(&output.queue, &output, nullptr, nullptr, 0, nullptr);
+      ++native::effect_runtime_generations.at(&host);
+      native::OnOrdinaryBeginEffects(&host, &commands, rtv, {});
+      native::OnHostOverlayWithPresentColor(&host);
+      Check(native::dx12_host_color_turns.empty() && native::present_frames_seen.load() == callbacks
+                && commands.transitions == 0,
+            "a replaced runtime cannot reopen the old Present at effects or overlay");
+      native::ObserveOrdinaryPresentEffects(&host, false);
       native::OnFinishPresent(&output.queue, &output);
+
+      host.selected = true;
+      Check(native::BeginOrdinaryPresentAttempt(&output.queue, &output)
+                && native::ResolveDx12HostColorTurn(&output.queue, &output, false),
+            "fresh runtime can wait for a selected technique");
+      native::OnHostPresentTail(&output.queue, &output, nullptr, nullptr, 0, nullptr);
+      native::OnOrdinaryBeginEffects(&host, &commands, rtv, {});
+      host.effects = false;
+      native::OnOrdinaryRenderTechnique(&host, host.marker, &commands, rtv, {});
+      Check(commands.transitions == 0 && native::dx12_host_color_turns.size() == 1,
+            "global effects disable revokes the marker before its callback");
+      native::OnFinishPresent(&output.queue, &output);
+      native::ObserveOrdinaryPresentEffects(&host, false);
+      host.effects = true;
+      native::OnOrdinaryRenderTechnique(&host, host.marker, &commands, rtv, {});
+      native::OnHostOverlayWithPresentColor(&host);
+      Check(commands.transitions == 0 && native::present_frames_seen.load() == callbacks,
+            "a late callback cannot recover the finished attempt");
+      {
+        namespace companion = addon::temporal_backend::client;
+        const auto frontend = std::make_shared<companion::Module>();
+        frontend->owns_frontend12 = +[](const IDXGISwapChain4*) noexcept { return true; };
+        std::shared_ptr<companion::Module> previous;
+        {
+          std::unique_lock lock(companion::modules.mutex);
+          previous = std::exchange(companion::modules.current, frontend);
+        }
+        native::enabled = false;
+        const auto auxiliary = native::BeginOrdinaryPresentAttempt(&output.queue, &output);
+        Check(auxiliary && native::ResolveDx12HostColorTurn(&output.queue, &output, false),
+              "independent FG retains its source-only turn when NR is off");
+        native::OnHostPresentTail(&output.queue, &output, nullptr, nullptr, 0, nullptr);
+        native::OnOrdinaryBeginEffects(&host, &commands, rtv, {});
+        native::OnOrdinaryRenderTechnique(&host, host.marker, &commands, rtv, {});
+        Check(native::dx12_host_color_turns.size() == 1 && commands.transitions == 0,
+              "marker leaves the source-only FG turn and host list alone");
+        native::OnHostOverlayWithPresentColor(&host);
+        Check(native::dx12_host_color_turns.empty() && commands.transitions == 0 && model_calls == 0,
+              "overlay consumes the source-only FG turn without NR");
+        native::ObserveOrdinaryPresentEffects(&host, false);
+        native::OnFinishPresent(&output.queue, &output);
+        native::enabled = true;
+        std::unique_lock lock(companion::modules.mutex);
+        companion::modules.current = std::move(previous);
+      }
 
       namespace rate = addon::output_framerate;
       const bool observations = addon::fg::native_options::internal::decisions_ready.exchange(true);
@@ -816,10 +922,14 @@ int RunNrEditReusePresentContracts(const char* project_id_path, bool diagnostic_
       native::color_strength.store(previous_strength);
       rate::ObserveNativePresent(selected, true, rate::NowNs(), true, next.binding, std::nullopt,
           {.call = next.serial, .first_backbuffer = native_buffer, .sdk_thread = writer + 1});
+      native::OnOrdinaryBeginEffects(&host, &commands, rtv, {});
+      native::OnOrdinaryRenderTechnique(&host, host.marker, &commands, rtv, {});
       native::OnHostOverlayWithPresentColor(&host);
       Check(native::dx12_host_color_turns.empty() && addon::nr_decline_counts[index].load() == skips + 1
-                && native::present_frames_seen.load() == worker_callbacks + 1,
-            "the next HANDLED decision cannot reopen the already claimed worker callback");
+                && native::present_frames_seen.load() == worker_callbacks + 1 && commands.transitions == 0,
+            "neither a marker nor the next HANDLED decision can reopen the claimed worker callback");
+      native::ObserveOrdinaryPresentEffects(&host, false);
+      output.queue.immediate = nullptr;
       native::OnFinishPresent(&output.queue, &output);
 
       for (uint32_t i = 0; i < 3; ++i) {
@@ -850,6 +960,7 @@ int RunNrEditReusePresentContracts(const char* project_id_path, bool diagnostic_
                 && native::dx12_host_color_turns.back().attempt == forward_attempt
                 && addon::nr_decline_counts[index].load() == skips + 2,
             "a later SDK FORWARD still receives exactly one ordinary host colour attempt");
+      native::OnHostPresentTail(&output.queue, &output, nullptr, nullptr, 0, nullptr);
       native::OnHostOverlayWithPresentColor(&host);
       Check(native::dx12_host_color_turns.empty() && addon::nr_decline_counts[index].load() == skips + 2
                 && native::present_frames_seen.load() == ordinary_callbacks + 1,
@@ -893,6 +1004,7 @@ int RunNrEditReusePresentContracts(const char* project_id_path, bool diagnostic_
         source.stock_host_turn = 1;
         const auto before = native::present_frames_seen.load();
         native::OnPresent(&output.queue, &output, nullptr, nullptr, rect != nullptr ? 1 : 0, rect);
+        native::OnHostPresentTail(&output.queue, &output, nullptr, nullptr, rect != nullptr ? 1 : 0, rect);
         const auto current = native::CurrentOrdinaryPresentAttempt(&output);
         Check(static_cast<bool>(current) && (native::ordinary_present_attempts.at(&output).stock_host_turn != 0) == late,
               "the current public event retains only certified full stock geometry");
@@ -921,8 +1033,6 @@ int RunNrEditReusePresentContracts(const char* project_id_path, bool diagnostic_
       }
       rate::ReleaseXeFGOutput(receiver->output_identity);
       std::cout << "PRESENT_STOCK_XEFG_OFF after_public_producers=1 full_plain=1 full_present1=1 local_scroll_held=1\n";
-      native::effect_runtime_generations.erase(&host);
-      native::live_effect_runtimes.pop_back();
       addon::output_framerate::DestroyPresentOutput(key);
     }
     create_source();
@@ -2147,6 +2257,104 @@ int RunNrEditReusePresentContracts(const char* project_id_path, bool diagnostic_
       const auto native_device = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(gpu.device.Get()));
       addon::output_framerate::RegisterPresentOutput(swapchain_key, native_device,
           reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(output.swapchain.Get())), back_buffers);
+      {
+        // The stock host keeps the application target in RENDER_TARGET across techniques.
+        // Each synthetic effect samples its input and then writes a distinct image. A later
+        // sample therefore identifies exactly which effect saw NR, including the final reader.
+        constexpr auto target_state = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        constexpr std::array<Pixel, 3> inputs{GAME_PIXEL, OVERWRITE_PIXEL, Pixel{0x3800, 0x3900, 0x3400, 0x3600}};
+        PresentFxRuntime host(&output);
+        Check(native::present_fx::tail_registered.load(), "device initialization registers the late Present callback");
+        for (const int position : {-1, 0, 1, 2}) {
+          const auto selected = static_cast<size_t>((std::max)(0, position));
+          host.selected = position >= 0;
+          host.current_buffer = output.get_current_back_buffer_index();
+          PresentFxCommands commands;
+          commands.gpu = &gpu;
+          commands.target = back();
+          output.queue.immediate = &commands;
+          const auto before_fx = stats();
+          record();
+          submit();
+          retire_game_producer();
+          event();
+          Check(native::dx12_host_color_turns.size() == 1 && stats().calls == before_fx.calls,
+                "one ordinary DX12 turn waits for the host after public Present");
+          reopen();
+          gpu.Transition(back(), PRESENT, target_state);
+          output.queue.flush = [&] {
+            if (commands.submitted) return;
+            commands.ordered &= commands.transitions == 1 && model_calls == before_fx.calls;
+            submit();
+            reopen();
+            commands.submitted = true;
+          };
+          const reshade::api::resource_view rtv{output.get_current_back_buffer().handle};
+          const reshade::api::resource_view unrelated{output.get_back_buffer(host.current_buffer ^ 1).handle};
+          PresentFxCommands other;
+          PresentFaceQueue foreign_queue;
+          native::OnOrdinaryBeginEffects(&host, &commands, rtv, {});
+          native::OnOrdinaryRenderTechnique(&host, host.marker, &commands, rtv, {});
+          native::OnHostPresentTail(&foreign_queue, &output, nullptr, nullptr, 0, nullptr);
+          Check(!commands.submitted && commands.transitions == 0 && native::dx12_host_color_turns.size() == 1
+                    && native::dx12_host_color_turns.back().wait_for_tail,
+                "a manual effect before the last public producer cannot consume the same backbuffer");
+          native::OnHostPresentTail(&output.queue, &output, nullptr, nullptr, 0, nullptr);
+          host.bound_queue = &foreign_queue;
+          native::OnOrdinaryBeginEffects(&host, &commands, rtv, {});
+          host.bound_queue = &output.queue;
+          native::OnOrdinaryBeginEffects(&host, &other, rtv, {});
+          native::OnOrdinaryBeginEffects(&host, &commands, unrelated, {});
+          Check(!commands.submitted && commands.transitions == 0 && other.transitions == 0
+                    && native::dx12_host_color_turns.size() == 1,
+                "manual effects on another queue, list or RTV leave this application turn pending");
+          native::OnOrdinaryBeginEffects(&host, &commands, rtv, {});
+          Check(commands.submitted == !host.selected, "only the default runs before the first technique");
+          std::array<stages::Snapshot, inputs.size()> sampled;
+          for (size_t index = 0; index < inputs.size(); ++index) {
+            if (host.selected && index == selected) {
+              native::OnOrdinaryRenderTechnique(&host, host.marker, &commands, unrelated, {});
+              native::OnOrdinaryRenderTechnique(&host, host.marker, &other, rtv, {});
+              Check(!commands.submitted && native::dx12_host_color_turns.size() == 1,
+                    "an unrelated marker cannot consume this source");
+              native::OnOrdinaryRenderTechnique(&host, host.marker, &commands, rtv, {});
+            }
+            Check(commands.submitted == (index >= selected), "the selected FX boundary submits prior host writes");
+            sampled[index] = stages::Capture(gpu, back(), target_state);
+            if (index + 1 != inputs.size()) {
+              upload(back(), inputs[index + 1], target_state);
+              native::OnOrdinaryRenderTechnique(&host, {index + 1}, &commands, rtv, {});
+            }
+          }
+          native::OnOrdinaryRenderTechnique(&host, host.marker, &commands, rtv, {});
+          gpu.Transition(back(), target_state, PRESENT);
+          submit();
+          output.queue.flush = {};
+          output.queue.immediate = nullptr;
+          native::OnHostOverlayWithPresentColor(&host);
+          Check(native::ordinary_present_attempts.at(&output).effects_may_have_written == host.selected,
+                "only the marker handoff closes scene estimation, not the later duplicate callbacks");
+          native::ObserveOrdinaryPresentEffects(&host, false);
+          native::OnFinishPresent(&output.queue, &output);
+          const auto after = stats();
+          Check(commands.ordered && commands.transitions == 2 && native::dx12_host_color_turns.empty()
+                    && after.calls == before_fx.calls + 1 && after.outputs == before_fx.outputs + 1,
+                "one RT/PRESENT/RT handoff and one model delivery despite repeated marker and overlay");
+          for (size_t index = 0; index < inputs.size(); ++index) {
+            const auto bytes = sampled[index].Pixels();
+            for (size_t offset = 0; offset < bytes.size(); offset += sizeof(Pixel)) {
+              Pixel pixel;
+              std::memcpy(pixel.data(), bytes.data() + offset, sizeof(pixel));
+              Check(pixel[3] == inputs[index][3] && (pixel != inputs[index]) == (index == selected),
+                    "only the first GPU reader after NR sees edited RGB and its source alpha");
+            }
+          }
+          reopen();
+          swap();
+        }
+        std::cout << "PRESENT_FX_ORDER evidence=WARP+MOCK positions=default,first,middle,last"
+                     " handoffs=4 writes=4 readers=12 invalid_events=held sdk_output=held nr_off=overlay\n";
+      }
       substitutions.Atomic(&native::nr_adaptive_enabled);
       substitutions.Atomic(&native::nr_adaptive_selected_levels);
       substitutions.Atomic(&native::nr_adaptive_limited_residency);

@@ -28234,6 +28234,8 @@ inline std::atomic_bool temporal_callbacks_active{true};
 
 namespace video {
 
+inline bool RunHostColor(reshade::api::command_queue* queue, reshade::api::swapchain* swapchain) noexcept;
+
 inline bool Attached(IDXGISwapChain* chain) noexcept {
   if (chain == nullptr) return false;
   UINT marker = 0, bytes = sizeof(marker);
@@ -28249,6 +28251,7 @@ inline bool OwnsNr() noexcept {
 
 }  // namespace video
 
+#include "present_fx.hpp"
 #include "present_path.hpp"
 #include "sr/video_nr.hpp"
 #include "sr/video_color.hpp"
@@ -29703,18 +29706,22 @@ inline void ServiceD3D12DeviceMaintenance() {
   screenshot::ConsumeDeferredDeviceAbort();
 }
 
+inline void OnHostPresentTail(reshade::api::command_queue*, reshade::api::swapchain*,
+                              const reshade::api::rect*, const reshade::api::rect*, uint32_t,
+                              const reshade::api::rect*);
+
 inline void OnInitDevice(reshade::api::device* device) {
   const bool d3d12_device =
       device != nullptr && device->get_api() == reshade::api::device_api::d3d12;
   if (device != nullptr && !bridge_creating_device
-      && !dx11_present_color_registered.load(std::memory_order_acquire)) {
-    std::scoped_lock lock(dx11_present_color_registration_mutex);
+      && !present_fx::tail_registered.load(std::memory_order_acquire)) {
+    std::scoped_lock lock(present_fx::tail_registration_mutex);
     if (temporal_callbacks_active.load(std::memory_order_acquire)
-        && !dx11_present_color_registered.load(std::memory_order_relaxed)) {
+        && !present_fx::tail_registered.load(std::memory_order_relaxed)) {
       // Initial add-ons register their color producers before the first device.
       // Append to the Present list here, before any app Present or ReShade FX.
-      reshade::register_event<reshade::addon_event::present>(OnDx11PresentColor);
-      dx11_present_color_registered.store(true, std::memory_order_release);
+      reshade::register_event<reshade::addon_event::present>(OnHostPresentTail);
+      present_fx::tail_registered.store(true, std::memory_order_release);
     }
   }
   if (device != nullptr && !bridge_creating_device && hooks_enabled.load(std::memory_order_relaxed)) {
@@ -33008,6 +33015,8 @@ inline void OnInitEffectRuntime(reshade::api::effect_runtime* runtime) {
   monitor_observation_epoch.fetch_add(1);
 }
 
+inline void CancelDx12HostColor(reshade::api::swapchain* swapchain, reshade::api::effect_runtime* runtime = nullptr);
+
 inline void OnDestroyEffectRuntime(reshade::api::effect_runtime* runtime) {
   ObserveOrdinaryPresentEffects(runtime, false);
   host_gui_dx11::Forget(runtime);
@@ -33016,6 +33025,7 @@ inline void OnDestroyEffectRuntime(reshade::api::effect_runtime* runtime) {
   std::erase(live_effect_runtimes, runtime);
   effect_runtime_generations.erase(runtime);
   CancelLateBridgePresent(nullptr, runtime);
+  CancelDx12HostColor(nullptr, runtime);
 #if defined(NR_NEXUS_DEV_CONTROL)
   if (live_effect_runtimes.empty()) dev_control_pipe::Stop();
 #endif
@@ -33119,7 +33129,8 @@ inline void ServiceDisabledNr() {
   ngx_serial::retirement_armed.store(false, std::memory_order_release);
 }
 
-inline void RunHostPresentColor(reshade::api::command_queue* queue, reshade::api::swapchain* swapchain, bool fg_fallback) {
+inline void RunHostPresentColor(reshade::api::command_queue* queue, reshade::api::swapchain* swapchain,
+                                bool fg_fallback, OrdinaryPresentColorTurn phase = OrdinaryPresentColorTurn::PRESENT) {
   std::optional<fg::xefg::ScopedSourceTemporalColor> temporal_color;
   if (queue != nullptr && swapchain != nullptr && queue->get_device() != nullptr
       && queue->get_device()->get_api() == reshade::api::device_api::d3d12
@@ -33129,7 +33140,7 @@ inline void RunHostPresentColor(reshade::api::command_queue* queue, reshade::api
     temporal_color.emplace(reinterpret_cast<IDXGISwapChain*>(swapchain->get_native()), output);
   }
   RecordStandaloneD3DSource(queue, swapchain, StandaloneSourceTurn::BEFORE_NR);
-  RunPresentPath(queue, swapchain, fg_fallback);
+  RunPresentPath(queue, swapchain, fg_fallback, phase);
   RecordStandaloneD3DSource(queue, swapchain);
 }
 
@@ -33143,15 +33154,19 @@ struct Dx12HostColorTurn {
   reshade::api::resource backbuffer;
   uint32_t index;
   bool auto_fallback;
+  reshade::api::effect_technique marker = {};
+  bool wait_for_tail = present_fx::tail_registered.load(std::memory_order_acquire);
 };
 inline thread_local std::vector<Dx12HostColorTurn> dx12_host_color_turns;
 
-inline void CancelDx12HostColor(reshade::api::swapchain* swapchain) {
-  std::erase_if(dx12_host_color_turns, [swapchain](const auto& turn) { return turn.swapchain == swapchain; });
+inline void CancelDx12HostColor(reshade::api::swapchain* swapchain, reshade::api::effect_runtime* runtime) {
+  std::erase_if(dx12_host_color_turns, [swapchain, runtime](const auto& turn) {
+    return turn.swapchain == swapchain || (runtime != nullptr && runtime == turn.runtime);
+  });
 }
 
 // Native output refreshes the pre-FG contract without another colour pass;
-// ordinary output retains its turn through the matching host overlay.
+// ordinary output retains its turn until the matching effects boundary.
 inline bool ResolveDx12HostColorTurn(reshade::api::command_queue* queue, reshade::api::swapchain* swapchain,
     bool auto_fallback, bool implicit_full_update = true) {
   if (queue == nullptr || swapchain == nullptr || queue->get_device() == nullptr
@@ -33187,13 +33202,13 @@ inline bool ResolveDx12HostColorTurn(reshade::api::command_queue* queue, reshade
     }
   }
   if (native_base_only ? fg::xefg::Enabled(output) : OtherFgOwnsTemporalOutput(output)) return false;
-  // A stock SDK-Off turn also stays live through the matching overlay.
+  // A stock SDK-Off turn also stays live until the host renders effects.
   // Writing in the public Present event would leave later scene producers free to replace it.
   Microsoft::WRL::ComPtr<IDXGISwapChain1> chain;
   if (FAILED(reinterpret_cast<IUnknown*>(native)->QueryInterface(IID_PPV_ARGS(&chain)))) return false;
   // An ordinary DX12 Present can have host or add-on producers even without
   // Nexus frame generation. On a matching direct-color runtime, give them
-  // the same pre-overlay handoff as a Nexus frontend.
+  // the same effects boundary as a Nexus frontend.
   if (!enabled.load(std::memory_order_relaxed) || (!PresentHookServes(false) && !auto_fallback)) {
     std::shared_ptr<temporal_backend::client::Module> module;
     {
@@ -33211,43 +33226,100 @@ inline bool ResolveDx12HostColorTurn(reshade::api::command_queue* queue, reshade
   // copies it back after the overlay. Keep those chains on the previous path.
   if (desc.Format == DXGI_FORMAT_B8G8R8X8_UNORM || desc.Format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB
       || desc.Format == DXGI_FORMAT_B8G8R8X8_TYPELESS) return false;
-  const auto index = swapchain->get_current_back_buffer_index();
-  std::scoped_lock lock(overlay_listener_mutex);
-  for (auto* runtime : live_effect_runtimes) {
-    if (runtime->get_hwnd() != window || runtime->get_native() != native || runtime->get_command_queue() != queue
-        || runtime->get_current_back_buffer_index() != index || runtime->get_current_back_buffer() != color) continue;
-    const auto generation = effect_runtime_generations.find(runtime);
-    if (generation == effect_runtime_generations.end()) continue;
-    dx12_host_color_turns.push_back({queue, swapchain, runtime, attempt, generation->second, native, color, index, auto_fallback});
-    return true;
+  const auto match = present_fx::FindRuntime(queue, swapchain);
+  if (match.runtime == nullptr || match.runtime->get_hwnd() != window) return false;
+  dx12_host_color_turns.push_back({queue, swapchain, match.runtime, attempt, match.generation, native,
+                                   color, swapchain->get_current_back_buffer_index(), auto_fallback});
+  return true;
+}
+
+inline void OnHostPresentTail(reshade::api::command_queue* queue, reshade::api::swapchain* swapchain,
+                              const reshade::api::rect* source, const reshade::api::rect* destination,
+                              uint32_t dirty_rect_count, const reshade::api::rect* dirty_rects) {
+  OnDx11PresentColor(queue, swapchain, source, destination, dirty_rect_count, dirty_rects);
+  if (late_bridge_presents.empty() && dx12_host_color_turns.empty()) return;
+  const auto attempt = CurrentOrdinaryPresentAttempt(swapchain);
+  const auto arm = [&](auto& turns) {
+    for (auto& turn : turns) {
+      if (turn.queue == queue && turn.swapchain == swapchain && turn.attempt == attempt) turn.wait_for_tail = false;
+    }
+  };
+  arm(late_bridge_presents);
+  arm(dx12_host_color_turns);
+}
+
+inline void RunHostEffectsColor(reshade::api::effect_runtime* runtime, const present_fx::Event* event) {
+  if (runtime == nullptr || shutting_down.load(std::memory_order_acquire)) return;
+  if (!late_bridge_presents.empty()) OnLateBridgeOverlay(runtime, event);
+  const auto found = std::find_if(dx12_host_color_turns.rbegin(), dx12_host_color_turns.rend(),
+      [runtime](const auto& turn) { return turn.runtime == runtime; });
+  if (found == dx12_host_color_turns.rend() || found->wait_for_tail) return;
+  if (event != nullptr) {
+    // An independent frontend can own a source-only turn when NR is off.
+    // Its final color capture belongs at the overlay, regardless of this FX.
+    if (!enabled.load(std::memory_order_relaxed) || (!PresentHookServes(false) && !found->auto_fallback)
+        || !event->Selected(runtime, found->queue, found->backbuffer, found->marker)) return;
   }
-  return false;
+  const auto turn = *found;
+  dx12_host_color_turns.erase(std::next(found).base());
+  if (!present_fx::IsCurrent(runtime, turn.runtime_generation)
+      || CurrentOrdinaryPresentAttempt(turn.swapchain) != turn.attempt
+      || runtime->get_native() != turn.native_swapchain || runtime->get_command_queue() != turn.queue
+      || runtime->get_device() != turn.queue->get_device() || turn.swapchain->get_native() != turn.native_swapchain
+      || runtime->get_back_buffer_count() == 0 || turn.swapchain->get_back_buffer_count() == 0
+      || runtime->get_current_back_buffer_index() != turn.index
+      || turn.swapchain->get_current_back_buffer_index() != turn.index
+      || runtime->get_current_back_buffer() != turn.backbuffer
+      || turn.swapchain->get_current_back_buffer() != turn.backbuffer) return;
+
+  if (event == nullptr || event->technique.handle != 0) {
+    RuntimeLock lock(runtime_mutex);
+    const auto owner = ordinary_present_attempts.find(turn.swapchain);
+    if (owner == ordinary_present_attempts.end() || owner->second.attempt != turn.attempt) return;
+    owner->second.effects_may_have_written = event != nullptr || ordinary_present_effects_started.contains(runtime);
+  }
+
+  // ReShade owns an open RTV here. Submit the preceding effects and give
+  // the private NR list its usual PRESENT contract on this same queue.
+  struct RestoreTarget {
+    reshade::api::command_list* commands;
+    reshade::api::resource color;
+    ~RestoreTarget() {
+      if (commands != nullptr) commands->barrier(color, reshade::api::resource_usage::present,
+                                                 reshade::api::resource_usage::render_target);
+    }
+  } restore{event != nullptr ? event->commands : nullptr, turn.backbuffer};
+  if (restore.commands != nullptr) {
+    restore.commands->barrier(turn.backbuffer, reshade::api::resource_usage::render_target,
+                              reshade::api::resource_usage::present);
+    turn.queue->flush_immediate_command_list();
+  }
+  RunHostPresentColor(turn.queue, turn.swapchain, turn.auto_fallback, OrdinaryPresentColorTurn::HOST_EFFECTS);
+}
+
+inline void OnOrdinaryBeginEffects(reshade::api::effect_runtime* runtime, reshade::api::command_list* commands,
+                                   reshade::api::resource_view rtv, reshade::api::resource_view) {
+  GuardHook([&] {
+    ObserveOrdinaryPresentEffects(runtime, true);
+    const present_fx::Event event{commands, rtv};
+    RunHostEffectsColor(runtime, &event);
+  });
+}
+
+inline void OnOrdinaryRenderTechnique(reshade::api::effect_runtime* runtime, reshade::api::effect_technique technique,
+                                      reshade::api::command_list* commands, reshade::api::resource_view rtv,
+                                      reshade::api::resource_view) {
+  if (technique.handle == 0 || (late_bridge_presents.empty() && dx12_host_color_turns.empty())) return;
+  GuardHook([&] {
+    const present_fx::Event event{commands, rtv, technique};
+    RunHostEffectsColor(runtime, &event);
+  });
 }
 
 inline void OnHostOverlayWithPresentColor(reshade::api::effect_runtime* runtime) {
-  GuardHook([&] {
-    if (runtime == nullptr || shutting_down.load(std::memory_order_acquire)) return;
-    // Both APIs finish the scene before the standalone frontend takes its
-    // clean base for host UI composition.
-    if (!late_bridge_presents.empty()) OnLateBridgeOverlay(runtime);
-    const auto found = std::find_if(dx12_host_color_turns.rbegin(), dx12_host_color_turns.rend(),
-        [runtime](const auto& turn) { return turn.runtime == runtime; });
-    if (found == dx12_host_color_turns.rend()) return;
-    const auto turn = *found;
-    dx12_host_color_turns.erase(std::next(found).base());
-    {
-      std::scoped_lock lock(overlay_listener_mutex);
-      const auto generation = effect_runtime_generations.find(runtime);
-      if (generation == effect_runtime_generations.end() || generation->second != turn.runtime_generation) return;
-    }
-    if (CurrentOrdinaryPresentAttempt(turn.swapchain) != turn.attempt
-        || runtime->get_native() != turn.native_swapchain || runtime->get_command_queue() != turn.queue
-        || runtime->get_current_back_buffer_index() != turn.index
-        || runtime->get_current_back_buffer() != turn.backbuffer) return;
-    // Scene producers are done, but the clean base and ImGui have not been
-    // recorded. NR must write the same application buffer at this boundary.
-    RunHostPresentColor(turn.queue, turn.swapchain, turn.auto_fallback);
-  });
+  // Loading, no techniques or globally disabled effects can skip begin.
+  // An already consumed turn cannot run again or include the host UI.
+  GuardHook([&] { RunHostEffectsColor(runtime, nullptr); });
   OnHostGuiOverlay(runtime);
 }
 
@@ -33612,7 +33684,7 @@ inline void OnPresent(
                           || EffectiveNativeDlaaEnabled());
   bool after_producers = false;
   if (observe_dx11_temporal && swapchain != nullptr && temporal_device == swapchain->get_device()
-      && dx11_present_color_registered.load(std::memory_order_acquire)
+      && present_fx::tail_registered.load(std::memory_order_acquire)
       && swapchain->get_back_buffer_count() != 0) {
     GuardHook([&] {
       std::shared_ptr<temporal_backend::client::Module> module;
@@ -40783,6 +40855,7 @@ inline profile_ui::FirstInstallEvidence first_install_evidence = profile_ui::Fir
 // closed. Key readers only queue an action; no JSON/file work is added to hooks.
 inline void OnProfilePresent(reshade::api::effect_runtime* runtime) {
   CancelLateBridgePresent(nullptr, runtime);
+  CancelDx12HostColor(nullptr, runtime);
   if (shutting_down.load()) return;
   {
     std::unique_lock lock(overlay_listener_mutex);
@@ -43540,6 +43613,7 @@ inline void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize) 
     depth_section.emplace();
   }
   CancelLateBridgePresent(swapchain);
+  CancelDx12HostColor(swapchain);
 #if defined(NR_NEXUS_DEV_CONTROL)
   native_ui_alpha_observation::EndScope("swapchain_lifecycle_changed");
 #endif
@@ -44157,6 +44231,7 @@ inline void RegisterReShadeCallbacks() {
   reshade::register_event<reshade::addon_event::present>(internal::OnPresent);
   reshade::register_event<reshade::addon_event::finish_present>(internal::OnFinishPresent);
   reshade::register_event<reshade::addon_event::reshade_begin_effects>(internal::OnOrdinaryBeginEffects);
+  reshade::register_event<reshade::addon_event::reshade_render_technique>(internal::OnOrdinaryRenderTechnique);
   reshade::register_event<reshade::addon_event::init_effect_runtime>(internal::OnInitEffectRuntime);
   reshade::register_event<reshade::addon_event::init_effect_runtime>(internal::OnUpdateInit);
   reshade::register_event<reshade::addon_event::reshade_present>(internal::OnUpdatePresent);

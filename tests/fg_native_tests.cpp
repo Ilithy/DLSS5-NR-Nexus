@@ -5408,12 +5408,18 @@ struct PresentFaceDevice final : nr::test::vk::DeviceApiStubs {
   ID3D12Device* native = nullptr;
   uint64_t get_native() const override { return reinterpret_cast<uintptr_t>(native); }
   reshade::api::device_api get_api() const override { return reshade::api::device_api::d3d12; }
+  reshade::api::resource get_resource_from_view(reshade::api::resource_view view) const override {
+    // The DX12 fixture uses the address of the viewed texture as its synthetic RTV.
+    return {view.handle};
+  }
 };
 
 struct PresentFaceQueue final : reshade::api::command_queue {
   PresentFaceDevice* device = nullptr;
   ID3D12CommandQueue* native = nullptr;
   bool allow_submit = false;
+  reshade::api::command_list* immediate = nullptr;
+  std::function<void()> flush;
   uint64_t get_native() const override { return reinterpret_cast<uintptr_t>(native); }
   void get_private_data(const uint8_t[16], uint64_t*) const override { throw std::logic_error("unexpected queue data"); }
   void set_private_data(const uint8_t[16], uint64_t) override { throw std::logic_error("unexpected queue data"); }
@@ -5422,9 +5428,12 @@ struct PresentFaceQueue final : reshade::api::command_queue {
   void wait_idle() const override { throw std::logic_error("unexpected queue wait"); }
   void flush_immediate_command_list() const override {
     if (!allow_submit) throw std::logic_error("face probe must not submit NR");
-    // This fixture has no additional ReShade immediate-list commands.
+    if (flush) flush();
   }
-  reshade::api::command_list* get_immediate_command_list() override { throw std::logic_error("face probe must not record NR"); }
+  reshade::api::command_list* get_immediate_command_list() override {
+    if (immediate == nullptr) throw std::logic_error("face probe must not record NR");
+    return immediate;
+  }
   void begin_debug_event(const char*, const float[4]) override { throw std::logic_error("unexpected queue event"); }
   void end_debug_event() override { throw std::logic_error("unexpected queue event"); }
   void insert_debug_marker(const char*, const float[4]) override { throw std::logic_error("unexpected queue event"); }
@@ -6161,6 +6170,150 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
       Check(SUCCEEDED(producer_list->Reset(producer_allocator.Get(), nullptr)) && SUCCEEDED(producer_list->Close()),
             "DX12 producer retirement");
       guide_queue::intermediate.store({});
+      {
+        namespace backend = renodx::addons::dlss5::temporal_backend;
+        auto color = gpu.Texture();
+        auto readback = gpu.CreateTextureTransfer(color.Get());
+        PresentRingFaceProbe face(&gpu, color.Get(), nullptr, PresentRingFaceProbe::Mode::NATIVE_ROUTE);
+        const auto owner = reinterpret_cast<uintptr_t>(&face);
+        const auto target = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(color.Get()));
+        // ReShade matches the raw resource face, while the private SR reader uses COM identity.
+        rate::RegisterPresentOutput(owner, reinterpret_cast<uintptr_t>(capture.device_identity), owner,
+            std::array{reinterpret_cast<uintptr_t>(color.Get()), target});
+        auto& direct = native::present_streams[&face];
+        direct.application_output = rate::MatchPresentOutput(owner, target);
+        direct.temporal_fg_owner = true;
+        direct.temporal_fg_ui.installed_engine = renodx::addons::dlss5::ui::independent_fg_panel::Engine::INTEL_XEFG;
+        direct.temporal_frontend = owner;
+        direct.standalone_dx12_queue = gpu.queue;
+        direct.standalone_dx12_buffer_generation = 1;
+        direct.standalone_dx12_guide_frontend = std::make_shared<guide_queue::GuideFrontend>(owner, 1);
+        direct.temporal_source_new = true;
+        direct.temporal_epoch = 7;
+        direct.temporal_source.pair.current.region = {.width = 8, .height = 8};
+        direct.standalone_source = {.frontend = owner, .application_color = target, .buffer_generation = 1,
+                                    .source_epoch = 7, .complete_scene = true};
+        const auto* handle = reinterpret_cast<const NVSDK_NGX_Handle*>(&face);
+        auto& sr = native::features[handle];
+        sr.source_generation = 17;
+        native::standalone_xefg_frontend.store(owner);
+        const auto was_enabled = native::enabled.exchange(true);
+        const auto previous_hook = native::hook_point.exchange(native::kHookPresent);
+        auto companion = std::make_shared<backend::client::Module>();
+        const auto previous_module = std::exchange(backend::client::modules.current, companion);
+        struct Probe {
+          d3d12_test::TextureTransfer* readback;
+          backend::FrameDx12 observed;
+          unsigned records;
+          bool reject;
+        };
+        static Probe probe;
+        companion->create = +[](const backend::CreateDx12*, void** output) noexcept {
+          *output = &probe;
+          return backend::Result::READY;
+        };
+        companion->record_shared_guides = +[](void*, const backend::FrameDx12* frame, backend::AmdFlowRefinement,
+            backend::OutputDx12* output, backend::MotionSourceDx12* origin, backend::AmdFlowReceiptDx12*,
+            backend::StandaloneDepthPrefixDx12*, backend::DepthPolicy) noexcept {
+          probe.observed = *frame;
+          ++probe.records;
+          if (probe.reject) return backend::Result::INVALID_INPUT;
+          const D3D12_TEXTURE_COPY_LOCATION from{.pResource = frame->color, .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+          const D3D12_TEXTURE_COPY_LOCATION to{.pResource = probe.readback->readback.Get(),
+              .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, .PlacedFootprint = probe.readback->footprint};
+          native::Transition(frame->commands, frame->color, frame->color_state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+          frame->commands->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+          native::Transition(frame->commands, frame->color, D3D12_RESOURCE_STATE_COPY_SOURCE, frame->color_state);
+          *origin = frame->native_motion ? backend::MotionSourceDx12::NATIVE : backend::MotionSourceDx12::AMD_ESTIMATED;
+          *output = {.result = backend::Result::READY, .motion = frame->native_motion, .depth = frame->native_depth,
+                     .source_generation = frame->source_generation, .source_sequence = frame->source_sequence};
+          return output->result;
+        };
+        companion->commit = +[](void*, const backend::SubmittedDx12*) noexcept {};
+        companion->destroy = +[](void*) noexcept {};
+        const auto check_direct = [&](bool have_motion, bool have_depth, bool reject_early = false) {
+          const auto sequence = ++sr.sr_sequence;
+          direct.temporal_source.pair.current.source.sequence = direct.standalone_source.source_sequence = sequence;
+          auto& set = native::present_guide_sets[0];
+          set.device_identity = capture.device_identity;
+          set.source_handle = handle;
+          set.output = direct.application_output;
+          set.serial = sequence;
+          set.captured_ns = direct.application_time_ns = native::SteadyNowNs();
+          set.sr_configuration = native::configuration_generation.load();
+          set.sr_sequence = sequence;
+          set.sr_source = {.handle = owner, .generation = sr.source_generation, .resource = target};
+          set.contract.input_width = set.contract.input_height = 8;
+          set.dx12_full_sr_output = set.dx12_guide_read_required = set.observes_scene_writes = true;
+          set.motion = have_motion ? motion.Get() : nullptr;
+          set.depth = have_depth ? depth.Get() : nullptr;
+          set.marker = &set;
+          Check(SUCCEEDED(producer_list->Reset(producer_allocator.Get(), nullptr)), "DX12 direct SR reset");
+          set.sr_recording = submission::ObserveRecording(producer_list.Get());
+          submission::SetRecordingOwner(producer_list.Get(), submission::RecordingOwner::kBorrowedGame);
+          submission::TrackUse(producer_list.Get(), set.marker, submission::UseKind::kIndependentGuide);
+          native::RegisterPresentGuideRead(&set, producer_list.Get(), direct, target);
+          Check(set.dx12_guide_read && SUCCEEDED(producer_list->Close()), "DX12 direct SR private reader");
+          // A clone can exist even when the reader could not snapshot that component.
+          set.depth = depth.Get();
+          const auto before = static_cast<uint8_t>(42 + sequence);
+          gpu.Write(color.Get(), before);
+          submit();
+          gpu.queue->ExecuteCommandLists(1, batch);
+          const auto attempt = native::BeginOrdinaryPresentAttempt(&face.queue, &face);
+          Check(attempt && native::SelectStandaloneNativeGuides(direct, color.Get(), gpu.queue.Get(), false, false) == &set,
+                "DX12 direct SR has a selected private reader");
+          auto& event = native::ordinary_present_attempts.at(&face);
+          Check(event.output == direct.application_output && event.pre_effects_full_color && event.event_access.allowed
+                    && event.backbuffer == target && native::EffectiveIndependentFgEnabled(),
+                "DX12 XeFG source has the ordinary pre-effects owner");
+          probe = {.readback = &readback, .reject = reject_early};
+          unsigned flushes = 0;
+          face.queue.flush = [&]() { ++flushes; };
+          native::RecordStandaloneD3DSource(&face.queue, &face, native::StandaloneSourceTurn::EARLY_GUIDES);
+          face.queue.flush = {};
+          gpu.Write(color.Get(), 219);
+          submit();
+          if (reject_early) {
+            Check(probe.records == 1 && !direct.standalone_guides.HasGuides(7, sequence),
+                  "DX12 failed early estimate leaves the source without a receipt");
+            event.effects_may_have_written = true;
+            probe.reject = false;
+            native::RecordStandaloneD3DSource(&face.queue, &face, native::StandaloneSourceTurn::NORMAL);
+            Check(probe.records == 1 && !direct.standalone_guides.HasGuides(7, sequence),
+                  "DX12 XeFG cannot retry the failed estimate using a preceding effect's color");
+          } else if (have_motion && have_depth) {
+            Check(flushes == 0 && probe.records == 0 && !direct.standalone_guides.HasGuides(7, sequence),
+                  "DX12 complete native pair keeps the deferred XeFG path");
+          } else {
+            Check(flushes == 1, "DX12 partial native XeFG guides drain prior writes before estimation");
+            Check(probe.records == 1, "DX12 partial native XeFG guides record one estimate");
+            Check(probe.observed.color == color.Get() && probe.observed.native_motion == set.dx12_guide_read->motion.Get()
+                && probe.observed.native_depth == set.dx12_guide_read->depth.Get(), "DX12 XeFG estimates from the private reader");
+            Check(direct.standalone_guides.HasGuides(7, sequence), "DX12 early guides retain the source identity");
+            Check(std::ranges::all_of(gpu.ReadTexture(readback), [before](uint8_t pixel) { return pixel == before; }),
+                "DX12 partial native XeFG guides sample the application color before a preceding effect");
+          }
+          native::EndOrdinaryPresentAttempt(attempt);
+          Check(SUCCEEDED(producer_list->Reset(producer_allocator.Get(), nullptr)) && SUCCEEDED(producer_list->Close()),
+                "DX12 direct SR retires its replayable recording after the private read");
+          prune();
+          set = {};
+        };
+        check_direct(true, true);
+        check_direct(true, false);
+        check_direct(false, true);
+        check_direct(true, false, true);
+        probe = {};
+        direct.RetireDx12GuideFrontend();
+        native::present_streams.erase(&face);
+        native::features.erase(handle);
+        rate::DestroyPresentOutput(owner);
+        backend::client::modules.current = previous_module;
+        native::enabled.store(was_enabled);
+        native::hook_point.store(previous_hook);
+        std::cout << "PASS DX12 partial native XeFG estimation precedes FX while the native pair stays deferred\n";
+      }
       native::independent_fg_enabled.store(saved_fg);
       native::temporal_guide_estimation_enabled.store(saved_estimation);
       native::independent_dxgi_backend.store(saved_engine);

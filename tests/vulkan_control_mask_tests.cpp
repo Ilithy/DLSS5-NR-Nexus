@@ -28,6 +28,9 @@
 #include <utility>
 #include <vector>
 #include "vulkan_test_device.hpp"
+#define NR_NEXUS_TEST_OUTPUT_RUNTIME_ONLY
+#include "adaptive_ui_cases.hpp"
+#undef NR_NEXUS_TEST_OUTPUT_RUNTIME_ONLY
 
 extern "C" __declspec(dllexport) bool ReShadeRegisterAddon(void*, uint32_t) {
   return true;
@@ -1100,6 +1103,7 @@ VKAPI_ATTR VkResult VKAPI_CALL RejectGuideReturn(
 struct PresentImmediateQueue final : reshade::api::command_queue {
   vk_test::VulkanContext* context;
   vk_test::CommandList* list;
+  mutable uint32_t flushes = 0;
 
   PresentImmediateQueue(vk_test::VulkanContext* context, vk_test::CommandList* list) : context(context), list(list) {}
   uint64_t get_native() const override { return vk_test::ApiHandle(context->queue); }
@@ -1119,6 +1123,7 @@ struct PresentImmediateQueue final : reshade::api::command_queue {
     vk_test::Require(addon::vk::HookedNativeSubmit<0>(context->queue, 1, &submit, VK_NULL_HANDLE),
                      "production native host Present submission");
     wait_idle();
+    ++flushes;
   }
   void begin_debug_event(const char*, const float[4]) override {}
   void end_debug_event() override {}
@@ -1127,6 +1132,181 @@ struct PresentImmediateQueue final : reshade::api::command_queue {
   bool signal(reshade::api::fence, uint64_t) override { return false; }
   uint64_t get_timestamp_frequency() const override { return 0; }
 };
+
+void RunPresentFxMarker() {
+  using namespace reshade::api;
+  namespace backend = renodx::addons::dlss5::temporal_backend;
+  vk_test::VulkanContext context(true, {}, {.graphics = true});
+  vk_test::Device device(&context);
+  vk_test::CommandList list(&context, &device);
+  PresentImmediateQueue queue(&context, &list);
+  VkPhysicalDeviceProperties gpu{};
+  context.InstanceProc<PFN_vkGetPhysicalDeviceProperties>("vkGetPhysicalDeviceProperties")(context.physical, &gpu);
+  std::cout << "Vulkan Present FX GPU=" << gpu.deviceName << " driver=0x" << std::hex << gpu.driverVersion << std::dec
+            << " queue_family=" << context.queue_family << " format=RGBA8_UNORM host=mock NGX=mock\n";
+  struct Host final : OutputRuntimeFixture, swapchain {
+    Host() : OutputRuntimeFixture(false) {}
+    bool marker_enabled = true;
+    effect_technique marker{37};
+    uint64_t get_native() const override { return reinterpret_cast<uintptr_t>(this); }
+    void get_private_data(const uint8_t[16], uint64_t*) const override {}
+    void set_private_data(const uint8_t[16], uint64_t) override {}
+    reshade::api::device* get_device() override { return bound_queue->get_device(); }
+    void* get_hwnd() const override { return nullptr; }
+    resource get_back_buffer(uint32_t index) override { return buffers.at(index); }
+    uint32_t get_back_buffer_count() const override { return 1; }
+    uint32_t get_current_back_buffer_index() const override { return 0; }
+    bool check_color_space_support(color_space) const override { return true; }
+    color_space get_color_space() const override { return color_space::srgb; }
+    bool get_effects_state() const override { return true; }
+    effect_technique find_technique(const char* effect, const char* name) override {
+      return effect && name && std::string_view(effect) == "NR Nexus.fx" && std::string_view(name) == "NRNexus_Present"
+          ? marker : effect_technique{};
+    }
+    bool get_technique_state(effect_technique candidate) const override {
+      return candidate.handle == marker.handle && marker_enabled;
+    }
+  } host;
+  host.bound_queue = &queue;
+  constexpr VkExtent2D extent{32, 24};
+  const auto sampled = resource_usage::shader_resource;
+  const auto clear = resource_usage::copy_dest;
+  const auto attachment = resource_usage::render_target;
+  const auto copy = resource_usage::copy_source;
+  auto& image = host.buffers[0];
+  resource_view rtv{};
+  Check(device.create_resource({extent.width, extent.height, 1, 1, format::r8g8b8a8_unorm, 1,
+            memory_heap::gpu_only, attachment | copy | clear | sampled}, nullptr, resource_usage::undefined, &image)
+            && device.create_resource_view(image, attachment, resource_view_desc(format::r8g8b8a8_unorm), &rtv),
+        "create Vulkan marker target");
+  auto wsi = std::make_shared<addon::vk::NativeWsiDevice>();
+  wsi->dispatch.submit = context.DeviceProc<PFN_vkQueueSubmit>("vkQueueSubmit");
+  addon::vk::native_wsi_queues.emplace(context.queue, wsi);
+  RecoveryMock mock{.context = &context, .command_list = &list, .game_output = device.NativeImage(image)};
+  recovery_mock = &mock;
+  auto owner = std::make_shared<addon::vk::PresentWindow>();
+  owner->device = {.instance = context.instance, .physical = context.physical, .device = context.device,
+      .instance_proc = context.InstanceProc<PFN_vkGetInstanceProcAddr>("vkGetInstanceProcAddr"),
+      .device_proc = context.InstanceProc<PFN_vkGetDeviceProcAddr>("vkGetDeviceProcAddr"),
+      .game_queue = context.queue, .queue_family = context.queue_family};
+  owner->identity = {context.device, vk_test::NativeHandle<VkSwapchainKHR>(host.get_native()), 1};
+  owner->module = std::make_shared<backend::client::Module>();
+  // A proxy can return its offscreen image to shader-read without a display.
+  owner->proxy = &host;
+  owner->sdk.destroy = +[](void*) noexcept {};
+  owner->extent = extent;
+  owner->format = VK_FORMAT_R8G8B8A8_UNORM;
+  owner->usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+  owner->nr_capable = true;
+  // Exercise FG intake on the proxy without initializing a real generator.
+  owner->estimator_unavailable = true;
+  auto& slot = owner->images.emplace_back();
+  slot.image = mock.game_output;
+  const VkSemaphoreCreateInfo semaphore{.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+  vk_test::Require(context.DeviceProc<PFN_vkCreateSemaphore>("vkCreateSemaphore")(
+      context.device, &semaphore, nullptr, &slot.delivered), "create WSI delivery semaphore");
+  addon::hooks_enabled = false;
+  addon::enabled = true;
+  addon::stack_passes = 2;
+  addon::hook_point = addon::kHookPresent;
+  addon::present_guides = addon::kPresentGuidesNever;
+  addon::temporal_guide_estimation_enabled = true;
+  addon::control_mask_enabled = false;
+  addon::look_mode = false;
+  addon::vk::extension_state = 1;
+  addon::vk::runtime = {.create = CreateRecoveryFeature, .evaluate = EvaluateRecoveryFeature,
+      .release = ReleaseRecoveryFeature, .shutdown = [](VkDevice) { return NVSDK_NGX_Result_Success; },
+      .device = context.device};
+  addon::live_effect_runtimes.push_back(&host);
+  addon::effect_runtime_generations.emplace(&host, 1);
+
+  auto pixel = CreateHostBuffer(context, 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+  void* rgba = nullptr;
+  vk_test::Require(context.DeviceProc<PFN_vkMapMemory>("vkMapMemory")(
+      context.device, pixel.memory, 0, pixel.size, 0, &rgba), "map Vulkan marker sample");
+  enum class Mode { DEFAULT, MARKER, ACQUIRE_CHANGED, RUNTIME_REPLACED, DISABLED_DURING_RELOAD };
+  const auto render = [&](Mode mode, bool request_fg = false) {
+    const bool marker = mode != Mode::DEFAULT;
+    const bool stale = mode == Mode::ACQUIRE_CHANGED || mode == Mode::RUNTIME_REPLACED;
+    addon::independent_fg_enabled = request_fg;
+    host.marker_enabled = marker;
+    mock.evaluates.clear();
+    const auto before = queue.flushes;
+    const auto prior = (slot.acquire_id == 0 ? resource_usage::undefined : sampled);
+    addon::vk::HostPresentScope scope{.queue = context.queue};
+    scope.targets.push_back({.owner = owner, .acquire = ++slot.acquire_id});
+    auto& frame = scope.targets.front().frame;
+    addon::vk::host_present_scope = &scope;
+    Begin(context);
+    addon::vk::OnResetCommandList(&list);
+    const float scene[]{.10f, .30f, .55f, 1.f};
+    list.barrier(1, &image, &prior, &clear);
+    list.clear_unordered_access_view_float(rtv, scene, 0, nullptr);
+    list.barrier(1, &image, &clear, &sampled);
+    addon::vk::OnPresentBeforeEffects(&queue, &host, nullptr, nullptr, 0, nullptr);
+    Check(frame.fg_requested == request_fg, "proxy observed the selected FG request");
+    Check(frame.source.color == slot.image && frame.pending_nr.has_value() == marker,
+          "only an enabled marker defers the current acquired image");
+    if (marker) {
+      Check(queue.flushes == before && mock.evaluates.empty(), "no NR before the marker");
+      list.barrier(1, &image, &sampled, &attachment);
+      const auto previous = host.marker;
+      ++host.marker.handle;
+      host.marker_enabled = mode != Mode::DISABLED_DURING_RELOAD;
+      addon::vk::OnPresentBeginEffects(&host, &list, rtv, {});
+      if (host.marker_enabled) {
+        addon::vk::OnPresentTechnique(&host, previous, &list, rtv, {});
+        addon::vk::OnPresentTechnique(&host, host.marker, &list, {1}, {});
+        Check(queue.flushes == before && frame.pending_nr.has_value(), "old technique and unrelated RTV leave marker intact");
+      } else {
+        Check(queue.flushes == before + 1, "disabled marker after reload falls back before the first effect");
+      }
+      if (mode == Mode::ACQUIRE_CHANGED) {
+        ++slot.acquire_id;
+      } else if (mode == Mode::RUNTIME_REPLACED) {
+        ++addon::effect_runtime_generations.at(&host);
+      }
+    }
+    addon::vk::OnPresentTechnique(&host, host.marker, &list, rtv, {});
+    addon::vk::OnPresentTechnique(&host, host.marker, &list, rtv, {});
+    addon::vk::host_present_scope = nullptr;
+    Check(queue.flushes == before + (stale ? 0 : 1) && frame.nr_edited == !mock.evaluates.empty(),
+          "one submission per matching acquisition and no deferred write during warmup or after acquire change");
+    Check(frame.source.layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, "FG retains its original source layout");
+    if (!stale) {
+      Begin(context);
+    }
+    const auto current = (marker ? attachment : sampled);
+    list.barrier(1, &image, &current, &copy);
+    const VkBufferImageCopy first{.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {1, 1, 1}};
+    context.DeviceProc<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer")(context.command_buffer,
+        slot.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, pixel.buffer, 1, &first);
+    list.barrier(1, &image, &copy, &sampled);
+    SubmitAndWait(context);
+    return std::pair{mock.evaluates.size(), *static_cast<const uint32_t*>(rgba)};
+  };
+  const auto original = render(Mode::MARKER);
+  Check(original.first == 0, "first Vulkan model creation leaves the marker target unchanged");
+  auto mature = render(Mode::MARKER);
+  for (uint32_t i = 0; i < 3 && mature.first != 2; ++i) {
+    mature = render(Mode::MARKER);
+  }
+  Check(mature.first == 2 && mature.second != original.second, "two Present passes write actual marker pixels");
+  Check(render(Mode::ACQUIRE_CHANGED) == original, "acquisition change cancels the deferred write");
+  Check(render(Mode::RUNTIME_REPLACED) == original, "runtime replacement cancels the deferred write");
+  Check(render(Mode::DISABLED_DURING_RELOAD) == mature, "reload fallback returns the same corrected pixel");
+  Check(render(Mode::DEFAULT) == mature, "disabled marker restores default pre-effects NR");
+  Check(render(Mode::MARKER, true) == mature && render(Mode::DEFAULT, true) == mature,
+        "FG request preserves the marker and default NR results");
+  context.DeviceProc<PFN_vkUnmapMemory>("vkUnmapMemory")(context.device, pixel.memory);
+  DestroyBuffer(context, &pixel);
+  addon::effect_runtime_generations.erase(&host);
+  addon::live_effect_runtimes.clear();
+  addon::vk::ForgetCommandList(&list);
+  addon::vk::native_wsi_queues.erase(context.queue);
+  std::cout << "PASS Vulkan Present FX evidence=NATIVE_GPU+MOCK marker=2 default=2 stale=0 duplicate=0 fg_request=off,on"
+            << " scene_rgba=" << std::hex << original.second << " corrected_rgba=" << mature.second << std::dec << '\n';
+}
 
 void RunPresentGuideReturnFailure(const wchar_t* module_path) {
   using namespace reshade::api;
@@ -2165,6 +2345,8 @@ int wmain(int argc, wchar_t** argv) {
       RunEvaluateRecovery(false, true);
     } else if (argc == 2 && std::wstring_view(argv[1]) == L"--foveated-upscaled-monitor") {
       RunEvaluateRecovery(false, true, true);
+    } else if (argc == 2 && std::wstring_view(argv[1]) == L"--present-fx") {
+      RunPresentFxMarker();
     } else if (argc == 3 && std::wstring_view(argv[1]) == L"--present-guide-return-failure") {
       RunPresentGuideReturnFailure(argv[2]);
     } else if (argc > 1 && (std::wstring_view(argv[1]) == L"--sr-runtime-vk"

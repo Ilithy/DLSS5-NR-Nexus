@@ -570,7 +570,7 @@ inline void RetirePresentWindows(VkDevice device, VkSwapchainKHR swapchain = VK_
 
 inline bool RecordPresentNr(PresentWindow* window, reshade::api::command_queue* queue,
     const vulkan_backend::Source& source, vulkan_backend::Guides guides, const stage_plan::Plan& plan,
-    bool native_motion, vulkan_backend::DepthSource produced_depth, bool use_depth_plane, bool before_effects,
+    bool native_motion, vulkan_backend::DepthSource produced_depth, bool use_depth_plane, bool before_host_flush,
     temporal_backend::MotionSourceDx12 estimated_source,
     const temporal_backend::AmdAnalysisUse& amd_analysis, bool guides_submitted,
     std::shared_ptr<look::ColorDelivery>* output_look_delivery) {
@@ -622,7 +622,10 @@ inline bool RecordPresentNr(PresentWindow* window, reshade::api::command_queue* 
     }
   }
   const auto native_image = resource{reinterpret_cast<uint64_t>(source.color)};
-  const auto read = window->proxy != nullptr ? resource_usage::shader_resource : resource_usage::present;
+  // The host keeps its current back buffer in color-attachment layout between
+  // techniques, including a proxy image that normally returns in shader-read.
+  const auto read = (source.layout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL ? resource_usage::render_target
+      : source.layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL ? resource_usage::shader_resource : resource_usage::present);
   const resource target = window->color->image;
   const resource images[]{native_image, target};
   const resource_usage before[]{read, window->color_initialized ? resource_usage::unordered_access : resource_usage::undefined};
@@ -711,7 +714,7 @@ inline bool RecordPresentNr(PresentWindow* window, reshade::api::command_queue* 
     command->barrier(2, images, input, write_back);
     command->copy_texture_region(target, 0, nullptr, native_image, 0, nullptr);
     command->barrier(2, images, write_back, input);
-    if (before_effects) {
+    if (before_host_flush) {
       // The ReShade input binary was signaled before our NR write. The
       // host's first real consumer can be a transfer rather than a shader.
       const auto barrier = reinterpret_cast<PFN_vkCmdPipelineBarrier>(
@@ -1101,6 +1104,13 @@ inline void CollectDisabledVulkanDlaa(PresentWindow* window, VkQueue queue) {
 }
 
 struct PreparedPresent {
+  struct NrRequest {
+    stage_plan::Plan plan;
+    bool use_guides = false, use_depth_plane = false;
+    uint64_t configuration = 0, runtime_generation = 0;
+    reshade::api::effect_technique marker{};
+  };
+
   std::shared_ptr<look::ColorDelivery> look_delivery;
   vulkan_backend::Source source;
   vulkan_backend::EstimateReceipt guides;
@@ -1108,15 +1118,31 @@ struct PreparedPresent {
   float frame_ms = 0.f;
   bool nr_edited = false, waits_consumed = false, nvof_requested = false, fg_requested = false;
   std::optional<PresentDlaaWrite> dlaa;
+  std::optional<NrRequest> pending_nr;
+
+  void RecordNr(PresentWindow* window, reshade::api::command_queue* queue,
+      VkImageLayout layout, bool before_host_flush) {
+    const auto request = *pending_nr;
+    pending_nr.reset();
+    // FG still consumes the original image in its final WSI layout. Only the
+    // NR recorder borrows the intermediate layout at the selected technique.
+    auto color = source;
+    color.layout = layout;
+    nr_edited = RecordPresentNr(window, queue, color, request.use_guides ? guides.guides : vulkan_backend::Guides{},
+        request.plan, request.use_guides && guides.native_motion, guides.depth.source, request.use_depth_plane,
+        before_host_flush, guides.motion_source, guides.amd_analysis, request.use_guides && guides.guides_submitted,
+        &look_delivery);
+  }
 };
 
 inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue native_queue,
     reshade::api::command_queue* host_queue, const VkPresentInfoKHR& request,
-    bool before_effects = false, bool dlaa_color_access = false) {
+    reshade::api::swapchain* effects_output = nullptr, bool dlaa_color_access = false) {
   using namespace reshade::api;
   PreparedPresent prepared;
   auto& slot = window->images[request.pImageIndices[0]];
-  bool edited = false;
+  const bool before_effects = effects_output != nullptr;
+  const auto configuration = configuration_generation.load(std::memory_order_relaxed);
   const bool active = temporal_callbacks_active.load(std::memory_order_acquire);
   const bool allow_estimation = TemporalGuideEstimationEnabled();
   const bool fg = active && window->Output().fg
@@ -1416,22 +1442,28 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
           }
         }
       }
-      if (nr && !video_nr && (!require_native || (receipt.native_motion && receipt.guides.motion_ready))) {
-        present_frames_seen.fetch_add(1, std::memory_order_relaxed);
-        GuardHook([&] {
-          edited = RecordPresentNr(window, host_queue, source, nr_guides ? receipt.guides : vulkan_backend::Guides{},
-                                    plan, nr_guides && receipt.native_motion, receipt.depth.source, optional_guides || require_native,
-                                    before_effects, receipt.motion_source, receipt.amd_analysis,
-                                    nr_guides && receipt.guides_submitted, &prepared.look_delivery);
-        });
-      }
       prepared.source = source;
       prepared.guides = receipt;
       prepared.frame_ms = frame_ms;
-      prepared.nr_edited = edited;
       prepared.waits_consumed = waits_consumed;
       prepared.nvof_requested = static_cast<bool>(nvof);
       prepared.fg_requested = fg;
+      if (nr && !video_nr && (!require_native || (receipt.native_motion && receipt.guides.motion_ready))) {
+        present_frames_seen.fetch_add(1, std::memory_order_relaxed);
+        auto& pending = prepared.pending_nr.emplace(PreparedPresent::NrRequest{
+            .plan = plan, .use_guides = nr_guides, .use_depth_plane = optional_guides || require_native,
+            .configuration = configuration});
+        if (before_effects) {
+          const auto match = present_fx::FindRuntime(host_queue, effects_output);
+          pending.marker = present_fx::EnabledMarker(match.runtime);
+          if (pending.marker.handle != 0) {
+            pending.runtime_generation = match.generation;
+          }
+        }
+        if (pending.marker.handle == 0) {
+          GuardHook([&] { prepared.RecordNr(window, host_queue, source.layout, before_effects); });
+        }
+      }
     }
   }
   return prepared;
@@ -1601,7 +1633,7 @@ inline void OnPresentBeforeEffects(reshade::api::command_queue* queue, reshade::
           && target.index < output->get_back_buffer_count()
           && output->get_back_buffer(target.index).handle == reinterpret_cast<uint64_t>(target.owner->images[target.index].image)
           && reinterpret_cast<VkDevice>(queue->get_device()->get_native()) == target.owner->device.device;
-      target.frame = PrepareTemporalFrame(target.owner.get(), scoped->queue, queue, acquired, true, dlaa_access);
+      target.frame = PrepareTemporalFrame(target.owner.get(), scoped->queue, queue, acquired, output, dlaa_access);
       if (immediate != nullptr && target.frame.status == VK_SUCCESS) {
         // The stock host owns the successor binary. Its real final flush
         // acquires this same-queue color handoff, even with no enabled FX.
@@ -1614,6 +1646,46 @@ inline void OnPresentBeforeEffects(reshade::api::command_queue* queue, reshade::
     });
     return;
   }
+}
+
+inline void OnPresentEffects(reshade::api::effect_runtime* effects, const present_fx::Event& event) noexcept {
+  auto* scoped = host_present_scope;
+  if (scoped == nullptr || effects == nullptr) return;
+  for (auto& target : scoped->targets) {
+    auto& frame = target.frame;
+    auto& pending = frame.pending_nr;
+    if (!pending || (event.technique.handle != 0 && pending->marker.handle != event.technique.handle)) continue;
+    GuardHook([&] {
+      auto& owner = *target.owner;
+      const auto& image = owner.images[target.index];
+      if (image.acquire_id != target.acquire || image.presented_acquire == target.acquire
+          || frame.source.color != image.image || frame.source.source_epoch != owner.source_epoch
+          || frame.source.source_sequence != owner.timeline.pair.current.source.sequence
+          || !temporal_callbacks_active.load(std::memory_order_acquire) || !enabled.load(std::memory_order_relaxed)
+          || pending->configuration != configuration_generation.load() || NrYieldsToForeign()
+          || (owner.Output().video && video::OwnsNr()) || !present_fx::IsCurrent(effects, pending->runtime_generation)) return;
+      auto* queue = effects->get_command_queue();
+      if (queue == nullptr || reinterpret_cast<VkQueue>(queue->get_native()) != scoped->queue
+          || queue->get_device() != effects->get_device()
+          || reinterpret_cast<VkDevice>(queue->get_device()->get_native()) != owner.device.device
+          || reinterpret_cast<VkSwapchainKHR>(effects->get_native()) != owner.identity.native
+          || effects->get_current_back_buffer_index() != target.index || target.index >= effects->get_back_buffer_count()
+          || effects->get_current_back_buffer().handle != reinterpret_cast<uint64_t>(image.image)
+          || !event.Selected(effects, queue, {reinterpret_cast<uint64_t>(image.image)}, pending->marker)) return;
+      frame.RecordNr(&owner, queue, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, true);
+    });
+  }
+}
+
+inline void OnPresentBeginEffects(reshade::api::effect_runtime* effects, reshade::api::command_list* commands,
+    reshade::api::resource_view rtv, reshade::api::resource_view) noexcept {
+  OnPresentEffects(effects, {.commands = commands, .rtv = rtv});
+}
+
+inline void OnPresentTechnique(reshade::api::effect_runtime* effects, reshade::api::effect_technique technique,
+    reshade::api::command_list* commands, reshade::api::resource_view rtv, reshade::api::resource_view) noexcept {
+  if (technique.handle == 0) return;
+  OnPresentEffects(effects, {.commands = commands, .rtv = rtv, .technique = technique});
 }
 
 inline VkResult PresentTemporalFrame(PresentWindow* window, VkQueue native_queue,

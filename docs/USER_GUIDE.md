@@ -138,7 +138,7 @@ You can adjust these controls while playing.
 
 | Control | What to try |
 | --- | --- |
-| **VSR quality** | Start at the default **2**. Deblurring 4K can cost more GPU time than upscaling 1080p to 4K. Try **1** if the frame rate drops. The four settings select standard levels 1–4 for upscaling and Deblur levels 12–15 at the same size. |
+| **VSR quality** | Start at the default **2**. Same-resolution 4K deblur has a high GPU cost. On RTX 5090 D, quality 2 / 50% development measurements were about 2.82 ms for 4K deblur versus 0.61 ms for 1080p-to-4K upscaling (different inputs, model time only). Try **1** or disable deblur if GPU headroom is limited. The four settings select standard levels 1–4 for upscaling and Deblur levels 12–15 at the same size. |
 | **VSR strength** | Starts at **50%**. Raise it for sharper outlines or lower it if fine textures shimmer, text looks too sharp or film grain stands out. At **0%** the model still runs. To reduce GPU load, lower VSR quality. |
 | **NR passes before VSR** | Set all NR passes to **Present**. The default **0** runs VSR first. With two passes, **1** runs NR → VSR → NR, and **2** runs VSR last. Values up to **4** are saved and capped at the current pass count. |
 
@@ -203,7 +203,7 @@ In compatible games, the NVIDIA **Alt+R** overlay and FrameView can show an esti
 
 On a G-SYNC display, turn on G-SYNC and V-Sync in the NVIDIA driver. Set a frame cap slightly below the display refresh rate: try 116 FPS at 120 Hz. Use one frame limiter. The Nexus **Frame generation** tab can override these driver settings for the current game.
 
-1. **No built-in upscaling.** For a DX11 game, first check the [official Luma game list](https://github.com/Filoppi/Luma-Framework/wiki/Mods-List). If a compatible Luma mod gives that game DLSS, enable it and try the next setup. Otherwise, in **Quality**, enable **NVIDIA optical flow estimation** and turn on NR with **Hook point** set to **Present**. Use **NVIDIA RTX VSR** to upscale a lower-resolution game image, or choose **Deblur only** to keep its size. In **Frame generation**, set **FG input** to **Nexus FG**, set **FG engine** to **NVIDIA DLSS MFG**, and choose **NVIDIA VFG** as the model. Optical flow is for NR here, not for VFG.
+1. **No built-in upscaling.** For a DX11 game, first check the [official Luma game list](https://github.com/Filoppi/Luma-Framework/wiki/Mods-List). If a compatible Luma mod gives that game DLSS, enable it and try the next setup. Otherwise, in **Quality**, enable **NVIDIA optical flow estimation** and turn on NR with **Hook point** set to **Present**. Use **NVIDIA RTX VSR** to upscale a lower-resolution game image; enable **Deblur only** selectively because 4K deblur is GPU-intensive. In **Frame generation**, set **FG input** to **Nexus FG**, set **FG engine** to **NVIDIA DLSS MFG**, and choose **NVIDIA VFG** as the model. Optical flow is for NR here, not for VFG.
 2. **Upscaling, but no built-in frame generation.** If the game uses a supported FSR or XeSS mode, leave it selected in the game and enable **DLSS Super Resolution** in Nexus. If the game already runs DLSS, keep it. In **Quality**, turn on NR and set **Hook point** to **Present**. In **Frame generation**, select **Nexus FG** for **FG input**, **NVIDIA DLSS MFG** for **FG engine**, and **XeSS-FG** for the model.
 3. **Compatible built-in frame generation (DX12).** Enable frame generation in the game. In Nexus, turn on NR and set **Hook point** to **Present**. In **Frame generation**, pick the matching game option under **FG input** (for example, **DLSS-G**), set **FG engine** to **NVIDIA DLSS MFG**, and choose **XeSS-FG** as the model. Leave optical flow estimation off if the game provides the inputs.
 
@@ -974,7 +974,7 @@ Nexus 适配了 DX11 下特定的 FSR 3.1.2 和 3.1.4 SDK 接口。Vulkan 下的
 
 | 选项 | 调整建议 |
 | --- | --- |
-| **VSR 画质** | 默认 **2 档**。4K 原分辨率去模糊可能比 1080p 放大到 4K 更耗 GPU，掉帧时可先试 **1 档**。四档在放大时对应标准超分 1–4，在同分辨率下对应 Deblur 去模糊 12–15。 |
+| **VSR 画质** | 默认 **2 档**。4K 原分辨率去模糊开销较高。RTX 5090 D 开发候选测试中，2 档／50% 的 4K 去模糊约 2.82 ms，1080p 放大至 4K 约 0.61 ms（不同输入，仅模型耗时）。GPU 余量不足时可先试 **1 档**或关闭去模糊。四档在放大时对应标准超分 1–4，在同分辨率下对应 Deblur 去模糊 12–15。 |
 | **VSR 强度** | 默认 **50%**。想让轮廓更清晰可调高。细纹闪烁、文字过锐或颗粒明显时可调低。设为 **0%** 时模型仍会运行。要降低 GPU 负载，请调低 VSR 画质档位。 |
 | **VSR 前的 NR 次数** | 将所有 NR 层设为 **Present**。默认 **0** 表示先执行 VSR。以两层为例，选 **1** 时依次运行 NR → VSR → NR，选 **2** 时最后执行 VSR。最多可设为 **4**，保存的值超过实际层数时按当前层数执行。 |
 
@@ -1039,7 +1039,7 @@ VFG 只用相邻两张颜色帧生成插帧，无需开启光流或深度估算�
 
 显示器支持 G-SYNC 时，在 NVIDIA 驱动中开启 G-SYNC 和垂直同步，帧率上限设在刷新率稍下方，例如 120 Hz 屏幕可先试 116 FPS。只开启一处限帧。也可在 Nexus 的「补帧」页为当前游戏单独调整这三项驱动设置。
 
-1. **游戏没有原生超分。** DX11 游戏先查 [Luma 官方游戏列表](https://github.com/Filoppi/Luma-Framework/wiki/Mods-List)。如果有能为该游戏提供 DLSS 的兼容插件，先开启 DLSS，再按下一种方案设置。没有的话，在「画质」开启 **NVIDIA 光流估算**和 **NR**，把「介入点」选成**呈现（Present）**。开启 **NVIDIA RTX VSR** 可放大低分辨率画面；只想减轻模糊就选**仅去模糊**。到「补帧」把「补帧输入」选成 **Nexus FG**，「补帧引擎」选成 **NVIDIA DLSS MFG**，「模型」选成 **NVIDIA VFG**。这里的光流供 NR 使用，VFG 本身不需要光流。
+1. **游戏没有原生超分。** DX11 游戏先查 [Luma 官方游戏列表](https://github.com/Filoppi/Luma-Framework/wiki/Mods-List)。如果有能为该游戏提供 DLSS 的兼容插件，先开启 DLSS，再按下一种方案设置。没有的话，在「画质」开启 **NVIDIA 光流估算**和 **NR**，把「介入点」选成**呈现（Present）**。开启 **NVIDIA RTX VSR** 可放大低分辨率画面；按需选择**仅去模糊**，注意 4K 去模糊开销较高。到「补帧」把「补帧输入」选成 **Nexus FG**，「补帧引擎」选成 **NVIDIA DLSS MFG**，「模型」选成 **NVIDIA VFG**。这里的光流供 NR 使用，VFG 本身不需要光流。
 2. **游戏有超分，但没有自带补帧。** 游戏使用支持的 FSR 或 XeSS 时，保留游戏里的选项，在 Nexus 开启 **DLSS 超分**。如果已在使用 DLSS，就继续沿用。在「画质」开启 **NR**，把「介入点」选成**呈现（Present）**。到「补帧」把「补帧输入」选成 **Nexus FG**，「补帧引擎」选成 **NVIDIA DLSS MFG**，「模型」选成 **XeSS-FG**。
 3. **游戏有兼容的原生补帧（DX12）。** 先在游戏内开启补帧。在 Nexus 开启 **NR**，把「介入点」选成**呈现（Present）**。到「补帧」，在「补帧输入」选择与游戏对应的选项（例如 **DLSS-G**），把「补帧引擎」选成 **NVIDIA DLSS MFG**，「模型」选成 **XeSS-FG**。直接使用游戏提供的输入，无需光流估算。
 

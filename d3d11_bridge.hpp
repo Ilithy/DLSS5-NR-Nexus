@@ -2686,7 +2686,7 @@ inline bool RunBridge(ID3D11DeviceContext* context,
         // Present NR edits this base frame; it does not replace its media source.
         temporal_media::mf::CopyEditedColor(ctx, output, set->output11);
 #if defined(NR_NEXUS_DEV_CONTROL)
-        if (present->temporal_fg_consumer && temporal_backend::xefg_stage_timing::Enabled()) {
+        if ((present->temporal_fg_consumer || late_composed) && temporal_backend::xefg_stage_timing::Enabled()) {
           TraceLoggingWrite(temporal_backend::xefg_stage_timing::Provider(), "StandaloneXeFGNrCopy11", TraceLoggingLevel(5),
               TraceLoggingUInt64(present->temporal_source_generation, "Epoch"),
               TraceLoggingUInt64(present->temporal_source_sequence, "Sequence"),
@@ -2697,6 +2697,7 @@ inline bool RunBridge(ID3D11DeviceContext* context,
               TraceLoggingUInt64(reinterpret_cast<uintptr_t>(set->depth12), "TwinDepth"),
               TraceLoggingUInt64(reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(output)), "ApplicationColor"),
               TraceLoggingBool(completed, "Completed"), TraceLoggingBool(bridge_recording.output_ready, "OutputReady"),
+              TraceLoggingBool(bridge_recording.direct_hdr_commit, "DirectHdrCommit"),
               TraceLoggingUInt32(bridge_recording.model_pass_mask, "PassMask"));
         }
 #endif

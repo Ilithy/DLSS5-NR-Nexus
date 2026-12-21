@@ -285,6 +285,10 @@ native颜色记录包含Backbuffer、HUDLess、UI及UIAlpha的身份。XeFG区�
 `observation.json` 保存 `Client.fg_execution_observation('status')` 的完整 JSON 回执，包含 `state.pid` 和 `state.edit_reuse.fg_observation`。工具核对进程身份后关联提交；溢出、缺字段和无法唯一关联的结果保留为未知。SDK 区间末次启用状态与完整区间的状态覆盖分别记录，缺状态样本时不估算整窗 SDK 帧率或倍率。
 `NRGpuTimers=1` 的 DEV 版在 `NRNexusXeFGGpu` 提供者启用时记录 `Dx11NrBridgeGpuStages`。该事件来自已完成的单次命令列表读回，保存同帧来源、桥返回围栏及值、GPU 时钟校准，以及整个 NR 链和各遍 Evaluate 的原始时戳。用 `SourceGeneration / SourceSequence` 关联同窗 `Dx11ApplicationPresent`，用桥返回围栏值和实际等待对象核对 DXGI 侧。Evaluate 区间含驱动调度和该遍标记之间的工作，实际颜色写回与扫描另取凭据。
 
+核对 DX11 Present NR 共享纹理时，用 `build-filtered-reader.ps1` 构建读取器，执行 `read-vfg-etl.exe <etl> <pid> <新建的输出.xml>`。普通 HDR 路径在提交 DX11 回写后发出 `StandaloneXeFGNrCopy11`，其中 `DirectHdrCommit` 表示最后一次编码直接写入桥的共享输出。结合 `Completed`、`OutputReady`、`PassMask` 核对，并在原始 ETL 中按桥返回围栏关联 GPU 时戳。视频处理路径在 `Dx11ApplicationPresent` 中用 `SharedVideoOutput` 标记视频处理直接写入当前帧槽的共享纹理，用 `SharedVideoHandoff` 标记后续特效写回该槽后直接交给消费者。需要再复制到物理窗口时，只有前者为真。事件反映录制及交接方式，GPU 完成和实际显示仍分别检查。
+
+在 `StandaloneVfgDx12Work` 中，`WorkerBeginQpc` 到 `InputReadyQpc` 表示工作线程开始到观察到输入围栏完成，包含等待、唤醒与通知开销。`InputReadyQpc` 到 `BoundAtQpc` 为输入绑定区间。零值表示未观测到。按源帧去重，避免对多次插帧或与其他线程重叠的区间重复计时。
+
 `NRGpuTimers=1` 也发布 DX12 独立 XeFG 的 `Dx12NrPresentGpuStages`。用 `SourceGeneration / SourceSequence` 关联 `StandaloneXeFGDx12NrWrite.Epoch / Sequence`；GPU Begin/End 及 `TotalUs / EvaluateUs / EvaluationMask` 来自同一已完成的 NR 列表。GPU 时钟跨度含期间调度，并非所有 kernel 的独占 GPU 时间。
 
 如果专门调查原游戏 Reflex API，可在未接管 Reflex 时（包括保留游戏原生补帧且 Nexus 选择自身输入的对照）同时开启 DEV 提供者 `NRNexusXeFGGpu` 和 `NRNexusGameReflexObservationControl`（`{170EC09D-DE31-4F42-85F1-8B8579381706}`，级别 5）后观察 `slReflexSleep`。`NativeFgReflexObservationAttached` 记录实际钩子安装数和时间；安装前的调用不可观察。用 `NativeFgReflexGameSleep.FrameToken` 关联游戏标记；仅出现 `OriginalSleepBeginQpc / OriginalSleepEndQpc` 的记录才代表本次直接透传，返回结果及 CPU 调用耗时与物理基础帧扫描分别计算。`NativeFgReflexGameOptions` 只记录观察后实际经过的设置。 对实际 pre-FG 链另有最多两次 `NativeFgReflexDriverSleepStatus`，从同一游戏命令列表的 D3D12 设备只读当前 NVAPI sleep 状态；只在 `NvapiResult=0` 时解释返回字段，与游戏 Ping8 和实际扫描各自独立。既有低延迟转接行为保持原流向。被动观察会使 Sleep 与 SetOptions 竞争同一把锁；常规 GPU/出屏性能采集不要开启这个观察提供者。专门对照请分别重启两臂，避免同一已安装 detour 的进程混用。

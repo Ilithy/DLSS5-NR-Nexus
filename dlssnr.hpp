@@ -16368,6 +16368,7 @@ struct NrRecording {
 #if defined(NR_NEXUS_DEV_CONTROL)
   uint64_t inline_restore_serial = 0;
   uint64_t sr_marker_request = 0;
+  bool direct_hdr_commit = false;
 #endif
 };
 
@@ -20239,6 +20240,9 @@ inline bool RecordInline(
           0.f, present, hdr_capture.get(), estimated_confidence_slot);
       command_list->Dispatch((width + 15) / 16, (height + 15) / 16, 1);
       UavBarrier(command_list, res.decoded);
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (recording != nullptr) recording->direct_hdr_commit = res.decoded == output;
+#endif
       if (edit_group.valid && edit_group.terminal && executed + 1 == static_cast<int32_t>(requested_stack)) {
         RecordTerminalEditReuse(device, command_list, &feature.slots[0], &edit_group, &res,
                                 output_rest, edit_reuse_sequence, true);

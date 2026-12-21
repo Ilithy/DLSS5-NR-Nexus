@@ -1613,6 +1613,8 @@ class Frontend final : public IDXGISwapChain4 {
     uint64_t late_flush_begin_qpc = 0;
     uint64_t late_flush_end_qpc = 0;
     uint64_t ready_wait_enqueued_qpc = 0;
+    bool shared_video_output = false;
+    bool shared_video_handoff = false;
     uint64_t prepare_begin_qpc = 0;
     uint64_t prepare_end_qpc = 0;
   };
@@ -2028,6 +2030,12 @@ class Frontend final : public IDXGISwapChain4 {
       const bool video_submitted = video != nullptr && !shared_handoff;
       auto* producer_fence = video_submitted ? completed12.Get() : ready12.Get();
       const auto producer_value = video_submitted ? copy.completed : ready_value;
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (timing != nullptr) {
+        timing->shared_video_output = shared_output;
+        timing->shared_video_handoff = shared_handoff;
+      }
+#endif
       WindowFrameDx12 input{.final_color = complete_base,
           .color_state = (destination != nullptr ? D3D12_RESOURCE_STATE_PRESENT : D3D12_RESOURCE_STATE_COMMON),
           .producer_fence = producer_fence,
@@ -2347,6 +2355,8 @@ class Frontend final : public IDXGISwapChain4 {
         TraceLoggingUInt64(timing.late_flush_begin_qpc, "LateFlushBeginQpc"),
         TraceLoggingUInt64(timing.late_flush_end_qpc, "LateFlushEndQpc"),
         TraceLoggingUInt64(timing.ready_wait_enqueued_qpc, "ReadyWaitEnqueuedQpc"),
+        TraceLoggingBool(timing.shared_video_output, "SharedVideoOutput"),
+        TraceLoggingBool(timing.shared_video_handoff, "SharedVideoHandoff"),
         TraceLoggingUInt64(timing.prepare_begin_qpc, "PrepareBeginQpc"),
         TraceLoggingUInt64(timing.prepare_end_qpc, "PrepareEndQpc"),
         TraceLoggingUInt64(timing.owner_enter.qpc, "OwnerEnterQpc"),

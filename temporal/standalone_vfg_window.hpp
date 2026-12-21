@@ -1705,6 +1705,7 @@ inline void RunGeneratorWorker(Worker& worker) {
             TraceLoggingBool(images->packed_on_copy_queue, "InputPackedOnCopyQueue"),
             TraceLoggingUInt64(batch.input_value, "InputFenceValue"), TraceLoggingUInt32(phase, "Phase"),
             TraceLoggingUInt64(worker_begin, "WorkerBeginQpc"), TraceLoggingUInt64(bound_at, "BoundAtQpc"),
+            TraceLoggingUInt64(batch.input_ready_qpc.load(std::memory_order_relaxed), "InputReadyQpc"),
             TraceLoggingUInt64(work.submit_begin, "SubmitBeginQpc"), TraceLoggingUInt64(work.submit_end, "SubmitEndQpc"),
             TraceLoggingUInt64(work.cuda_observed, "CudaObservedQpc"),
             TraceLoggingUInt64(work.output_readable, "OutputReadableQpc"),

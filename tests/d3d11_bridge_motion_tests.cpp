@@ -1827,6 +1827,7 @@ int main(int argc, char** argv) {
         Check(capture != std::ranges::end(native::present_guide_sets) && capture->output == identity
                   && capture->sr_source.resource == buffer && capture->native_motion_source
                       == reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(guide.Get()))
+                  && capture->depth11 && native::SharedPartialDx11Capture(&*capture, application.get_color_space()) == 0
                   && capture->sr_context == renodx::utils::directx::NativeIdentity(raw_context)
                   && capture->contract.has_jitter == has_jitter_y
                   && (!has_jitter_y || (capture->contract.jitter_x == jitter_x && capture->contract.jitter_y == jitter_y)),
@@ -1906,6 +1907,9 @@ int main(int argc, char** argv) {
       stream.temporal_fg_ui.installed_engine = fg_panel::Engine::INTEL_XEFG;
       stream.standalone_source.complete_scene = true;
       stream.temporal_game_reset = false;
+      sr.Set(NVSDK_NGX_Parameter_Jitter_Offset_X, .25f);
+      sr.Set(NVSDK_NGX_Parameter_Jitter_Offset_Y, jitter_y);
+      sr.Set(NVSDK_NGX_Parameter_Reset, 0);
       {
         namespace backend = renodx::addons::dlss5::temporal_backend;
         ComPtr<IDXGISwapChain4> frontend;
@@ -1990,17 +1994,103 @@ int main(int argc, char** argv) {
                   && estimated.motion != nullptr && estimated.motion != delivery.guides.motion
                   && estimated.motion == trial.standalone_guides.guides.motion,
             "standalone FG receives the pre-effects motion estimate and the edited scene color");
-        native::temporal_guide_estimation_enabled.store(false);
         std::cout << "PASS standalone DX11 pre-effects motion with composed NR color\n";
         native::present_streams.erase(frontend.Get());
+
+        // Stub the snapshot and missing guide. Present still selects the current
+        // SR capture and transports its available guide on the Bridge queue.
+        static backend::Dx11PreEffectsSource scene{.frontend = frontend.Get(), .application_color = backbuffer,
+            .queue = native::bridge.queue, .color = twins.color12, .producer_fence = source.producer_fence,
+            .producer_value = source.producer_value, .buffer_generation = source.buffer_generation,
+            .color_space = DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709};
+        static backend::OutputDx12 substitute{.motion = scene_motion.Get(), .depth = twins.depth12};
+        auto reader = std::make_shared<companion::Module>();
+        reader->owns_frontend11 = +[](const IDXGISwapChain4* chain) noexcept { return chain == scene.frontend; };
+        reader->capture_pre_effects11 = +[](IDXGISwapChain4*) noexcept { return false; };
+        reader->capture_pre_effects_with_reader11 = +[](IDXGISwapChain4*, backend::Dx11PreEffectsReader read,
+                                                       void* request) noexcept {
+          read(scene, request);
+          return true;
+        };
+        reader->create = +[](const backend::CreateDx12*, void** result) noexcept {
+          *result = &substitute;
+          return backend::Result::READY;
+        };
+        reader->destroy = +[](void*) noexcept {};
+        reader->commit = +[](void*, const backend::SubmittedDx12*) noexcept {};
+        reader->record_shared_guides = +[](void*, const backend::FrameDx12* frame, backend::AmdFlowRefinement,
+            backend::OutputDx12* result, backend::MotionSourceDx12* origin, backend::AmdFlowReceiptDx12*,
+            backend::StandaloneDepthPrefixDx12*, backend::DepthPolicy) noexcept {
+          *origin = (frame->native_motion ? backend::MotionSourceDx12::NATIVE : backend::MotionSourceDx12::AMD_ESTIMATED);
+          *result = {.result = backend::Result::READY,
+              .motion = (frame->native_motion ? frame->native_motion : substitute.motion),
+              .depth = (frame->native_depth ? frame->native_depth : substitute.depth), .source_color = frame->color,
+              .source_generation = frame->source_generation, .source_sequence = frame->source_sequence,
+              .motion_ready = true, .depth_ready = frame->native_depth || frame->want_estimated_depth};
+          return result->result;
+        };
+        {
+          std::unique_lock lock(companion::modules.mutex);
+          reader.swap(companion::modules.current);
+        }
+        constexpr auto engine = static_cast<uint32_t>(fg_panel::Engine::INTEL_XEFG);
+        Check(SUCCEEDED(frontend->SetPrivateData(native::kIndependentFrontendEngine, sizeof(engine), &engine)),
+            "register the standalone DX11 frontend for the pre-effects reader");
+        for (const bool native_motion : {true, false}) {
+          auto partial = sr;
+          partial.Set(native_motion ? NVSDK_NGX_Parameter_Depth : NVSDK_NGX_Parameter_MotionVectors,
+                      static_cast<ID3D11Resource*>(nullptr));
+          Check(NVSDK_NGX_SUCCEED(native::Ngx11Evaluate(0, "partial DX11 SR fixture", context.Get(), sr_handle,
+                    &partial, [] { return NVSDK_NGX_Result_Success; })), "the game SR supplies one current guide");
+          scene.application_attempt = ++source.application_attempt;
+          native::Dx11PreEffectsFallback fallback;
+          native::ObserveTemporalApplication(&application.queue, &application, 0, &fallback, true);
+          const auto* capture = native::SelectStandaloneNativeGuides(stream, backbuffer,
+              renodx::utils::directx::NativeIdentity(raw_context), true);
+          const auto& early = stream.standalone_dx11_early;
+          const auto& mixed = stream.standalone_guides;
+          Check(capture && early.shared_with_nr && early.partial_capture == capture->serial
+                    && native::SharedPartialDx11Capture(capture, reshade::api::color_space::srgb) == 0
+                    && mixed.HasGuides(fallback.generation, fallback.sequence) && mixed.guides.motion_ready
+                    && mixed.guides.depth_ready && mixed.guides.source_color == scene.color
+                    && mixed.guides.source_color != source.shared_color && mixed.native_pair_capture == 0,
+              "the shared HDR guide producer reads the pre-effects scene for this partial capture");
+          WaitForGpu(mixed.fence.Get(), mixed.value);
+          if (native_motion) {
+            Check(mixed.motion_source == backend::MotionSourceDx12::NATIVE && mixed.guides.motion
+                      && mixed.native_motion_source == reinterpret_cast<uintptr_t>(
+                          renodx::utils::directx::NativeIdentity(guide.Get()))
+                      && mixed.depth_binding == companion::DepthBindingDx12::FIXED_PLANE && !mixed.native_depth,
+                "the partial scene retains native motion and uses the configured depth plane");
+            const auto motion = Read12(mixed.guides.motion, sizeof(velocities[0]));
+            Check(std::memcmp(motion.data(), velocities.data(), sizeof(velocities[0])) == 0,
+                "the pre-effects reader receives the original two motion components");
+          } else {
+            Check(mixed.motion_source == backend::MotionSourceDx12::AMD_ESTIMATED
+                      && mixed.guides.motion == scene_motion.Get()
+                      && mixed.depth_binding == companion::DepthBindingDx12::NATIVE
+                      && mixed.native_depth_source == reinterpret_cast<uintptr_t>(
+                          renodx::utils::directx::NativeIdentity(present_depth.Get())),
+                "the partial scene estimates motion while retaining the original SR depth");
+          }
+        }
+        stream.standalone_submission.RetireCompleted(&stream.standalone_guides);
+        stream.standalone_dx11_early = {};
+        Check(SUCCEEDED(frontend->SetPrivateData(native::kIndependentFrontendEngine, 0, nullptr)),
+            "release the fixture's independent frontend registration");
+        {
+          std::unique_lock lock(companion::modules.mutex);
+          reader.swap(companion::modules.current);
+        }
+        scene = {};
+        substitute = {};
+        native::temporal_guide_estimation_enabled.store(false);
         native::standalone_xefg_frontend.store(previous_frontend);
+        std::cout << "PASS standalone DX11 mixed guides use the pre-effects scene\n";
       }
       const auto intermediate = make_texture(adaptive_output_width, adaptive_output_height, DXGI_FORMAT_R16G16B16A16_FLOAT,
           D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET, output_pixels.data(), adaptive_output_width * 8);
       sr.Set(NVSDK_NGX_Parameter_Output, static_cast<ID3D11Resource*>(intermediate.Get()));
-      sr.Set(NVSDK_NGX_Parameter_Jitter_Offset_X, .25f);
-      sr.Set(NVSDK_NGX_Parameter_Jitter_Offset_Y, jitter_y);
-      sr.Set(NVSDK_NGX_Parameter_Reset, 0);
       const auto select = [&] {
         stream.application_time_ns = native::SteadyNowNs();
         return native::SelectStandaloneNativeGuides(stream, backbuffer, renodx::utils::directx::NativeIdentity(raw_context), true);

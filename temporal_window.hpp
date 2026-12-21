@@ -68,6 +68,7 @@ struct PreEffectsXeFGDx11Attempt {
   uintptr_t application_color = 0;
   uint64_t epoch = 0, sequence = 0;
   bool share_with_nr = false;
+  uint64_t partial_capture = 0;
 };
 
 inline uintptr_t StandaloneDepthIdentity(uint64_t resource) {
@@ -319,6 +320,15 @@ inline void RememberOrderedDx11GuideSource(PresentStream& stream, const PresentG
   }
 }
 
+// A direct SR capture can supply just motion or just depth. Complete it
+// from the same scene before the HDR effects change the application color.
+inline uint64_t SharedPartialDx11Capture(const PresentGuideSet* guides, reshade::api::color_space space) {
+  if (guides == nullptr || guides->standalone_only || !guides->dx11_full_sr_output || guides->dx11_ordered_sr_output
+      || (space != reshade::api::color_space::hdr10_pq && space != reshade::api::color_space::scrgb)
+      || (guides->motion11 == nullptr) == (guides->depth11 == nullptr)) return 0;
+  return guides->serial;
+}
+
 inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSource& captured, void* raw) noexcept {
   const auto& request = *static_cast<const PreEffectsXeFGDx11Attempt*>(raw);
   GuardHook([&] {
@@ -360,6 +370,8 @@ inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSourc
         || stream.standalone_guides.HasGuides(request.epoch, request.sequence)) return;
     auto* native_guides = SelectStandaloneNativeGuides(stream, captured.application_color,
         renodx::utils::directx::NativeIdentity(bridge.context_native), true, !fg_guides);
+    if (request.partial_capture != 0
+        && (!share_with_nr || native_guides == nullptr || native_guides->serial != request.partial_capture)) return;
     if (!fg_guides && video::GuideMode() == kPresentGuidesRequired
         && (native_guides == nullptr || native_guides->motion11 == nullptr)) return;
     const bool native_only = !TemporalGuideEstimationEnabled();
@@ -370,6 +382,7 @@ inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSourc
         && CanEstimateStandaloneFrame(stream, renodx::utils::directx::NativeIdentity(bridge.device11_base), true));
     if (request.share_with_nr && !share_with_nr && !virtual_view) return;
     stream.standalone_dx11_early = {.output = request.output, .shared_with_nr = share_with_nr,
+        .partial_capture = request.partial_capture,
         .color_space = captured.color_space, .source_epoch = request.epoch, .source_sequence = request.sequence,
         .buffer_generation = captured.buffer_generation, .application_attempt = captured.application_attempt,
         .application_color = application_color, .color = captured.color,
@@ -423,8 +436,8 @@ inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSourc
         && native_guides->dx11_full_sr_output && native_guides->contract.has_jitter
         && native_guides->native_motion_source != 0 && native_guides->native_depth_source != 0;
     if (native_only && !captured_pair) return;
-    if (virtual_view || captured_pair) {
-      // The completed game SR recording owns these two cloned inputs. Use
+    if (virtual_view || captured_pair || request.partial_capture != 0) {
+      // The completed game SR recording owns the available cloned inputs. Use
       // its own geometry, not the camera observer's separate DSV viewport.
       if (native_guides != nullptr && native_guides->dx11_full_sr_output
           && native_guides->contract.input_width != 0 && native_guides->contract.input_height != 0
@@ -474,10 +487,10 @@ inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSourc
                 stream.standalone_guides.StampNativePair(native_guides->serial,
                     native_guides->native_motion_source, native_guides->native_depth_source, request.epoch, request.sequence,
                     {contract.jitter_x, contract.jitter_y});
-                if (xefg) {
-                  PublishStandaloneStreamlineCamera(stream, StandaloneStreamlineCamera11(stream, native_guides),
-                      stream.standalone_guides, native_guides, request.epoch, request.sequence);
-                }
+              }
+              if (xefg && (captured_pair || request.partial_capture != 0)) {
+                PublishStandaloneStreamlineCamera(stream, StandaloneStreamlineCamera11(stream, native_guides),
+                    stream.standalone_guides, native_guides, request.epoch, request.sequence);
               }
               RememberOrderedDx11GuideSource(stream, native_guides, request.epoch, request.sequence);
             } else if (FAILED(status)) {
@@ -1220,8 +1233,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
       if (nr_present && !video_guides && dx11_pre_effects != nullptr && bridge.queue != nullptr
           && present_guides.load(std::memory_order_relaxed) == kPresentGuidesOptional
           && bridge_state.load(std::memory_order_acquire) == BridgeState::kUp) {
-        // Native guides retain priority. If this device has any native
-        // capture, leave selection and estimation with the usual Bridge path.
+        // A neutral estimate cannot take priority over native guides.
         share_with_nr = device != nullptr && std::ranges::none_of(present_guide_sets, [device](const auto& guides) {
           return guides.d3d11 && (!guides.dx11_ordered_sr_output || !guides.standalone_only) && guides.device_identity == device
                  && (guides.motion11 != nullptr || guides.depth11 != nullptr);
@@ -1230,18 +1242,22 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
       const auto application_color = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(
           reinterpret_cast<IUnknown*>(color.handle)));
       const bool xefg = fg_guides && stream.temporal_frontend == standalone_xefg_frontend.load(std::memory_order_acquire);
-      auto* ordered_native = (nr_present && bridge.context_native != nullptr
+      const auto* native_guides = (nr_present && bridge.context_native != nullptr
           ? SelectStandaloneNativeGuides(stream, reinterpret_cast<IUnknown*>(color.handle),
                renodx::utils::directx::NativeIdentity(bridge.context_native), true, !fg_guides) : nullptr);
       const bool video_reader = video_guides && (fg_guides || (TemporalGuideEstimationEnabled()
-          && video::GuideMode() == kPresentGuidesOptional) || (ordered_native && ordered_native->motion11 != nullptr));
-      if (ordered_native != nullptr && !ordered_native->dx11_ordered_sr_output) ordered_native = nullptr;
-      if (ordered_native != nullptr) share_with_nr = false;
+          && video::GuideMode() == kPresentGuidesOptional) || (native_guides && native_guides->motion11 != nullptr));
+      const auto partial_capture = native_guides != nullptr && fg_guides && !video_guides
+          && dx11_pre_effects != nullptr && TemporalGuideEstimationEnabled()
+          ? SharedPartialDx11Capture(native_guides, space) : 0;
+      const bool ordered_native = native_guides != nullptr && native_guides->dx11_ordered_sr_output;
+      share_with_nr = !ordered_native && (share_with_nr || partial_capture != 0);
       if (application_color != 0
-          && (!nr_present || video_reader || share_with_nr || ordered_native != nullptr
+          && (!nr_present || video_reader || share_with_nr || ordered_native
               || (xefg && CanEstimateStandaloneFrame(stream, device, true)))) {
         early_xefg = {.logical = swapchain, .output = output, .application_color = application_color,
-                      .epoch = stream.temporal_epoch, .sequence = sequence, .share_with_nr = share_with_nr};
+                      .epoch = stream.temporal_epoch, .sequence = sequence, .share_with_nr = share_with_nr,
+                      .partial_capture = partial_capture};
       }
     }
     if (video_guides && !fg_guides) capture_pre_effects = early_xefg.logical != nullptr;

@@ -945,6 +945,7 @@ struct PresentStream {
   struct EarlyDx11Guides {
     output_framerate::OutputIdentity output;
     bool shared_with_nr = false;
+    uint64_t partial_capture = 0;
     uint64_t reset_capture = 0;
     DXGI_COLOR_SPACE_TYPE color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
     uint64_t source_epoch = 0, source_sequence = 0;
@@ -8994,7 +8995,9 @@ inline void RunPresentPath(
         && early.reset_capture == guides->serial) target.temporal_reset = true;
     const bool captured_pair = target.temporal_native_current && guides != nullptr && guides->serial != 0
         && stream.standalone_guides.native_pair_capture == guides->serial;
-    const bool native_color_turn = (early.shared_with_nr || captured_pair) && early.output == output
+    const bool shared_guides = early.shared_with_nr && (early.partial_capture == 0
+        || (target.temporal_native_current && early.partial_capture == target.guide_serial));
+    const bool native_color_turn = (shared_guides || captured_pair) && early.output == output
         && early.source_epoch == target.temporal_source_generation && early.source_sequence == target.temporal_source_sequence
         && early.application_color == reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(back11));
     const bool dlaa_color_turn = monitor_attempt && stream.dlaa.owner_attempt == monitor_attempt.serial

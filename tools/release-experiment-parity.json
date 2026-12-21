@@ -1307,9 +1307,10 @@
         {
           "suite": "bridge-motion", "name": "ordinary-present-watchdog", "log": "warp-ordinary-present-watchdog", "existingTrace": true,
           "receipt": "^PASS case=ordinary-present-watchdog evidence=WARP\\+MOCK dev={dev} contract=strict_pair async_pending_next_frame=NOT_APPLICABLE$",
-          "scenarios": ["native-dx11-inline", "pre-effects-motion"],
+          "scenarios": ["native-dx11-inline", "pre-effects-motion", "pre-effects-mixed-guides"],
           "expect": {
             "pre-effects-motion": "^PASS standalone DX11 pre-effects motion with composed NR color$",
+            "pre-effects-mixed-guides": "^PASS standalone DX11 mixed guides use the pre-effects scene$",
             "native-dx11-inline": "^PASS standalone DX11 native pair Upscaled, Render, NR off, stale rejection and SR recreation$"
           }
         },
@@ -1555,7 +1556,7 @@
       "state": "ready",
       "intent": [],
       "commands": [],
-      "producer": "Ordinary D3D11 Present with Optional guides and full HDR Present with or without a standalone frontend record the matched runtime, Present attempt, backbuffer and guide selection. Standalone guide capture stays before effects.",
+      "producer": "Ordinary D3D11 Present with Optional guides and full HDR Present with or without a standalone frontend record the matched runtime, Present attempt, backbuffer and guide selection. Standalone guide capture stays before effects, retaining the native input and capture serial when only motion or depth is supplied.",
       "consumer": "OnHostOverlayWithPresentColor consumes the same ticket via OnLateBridgeOverlay after public color producers and effects, before host UI capture and drawing. A manual effects call cannot consume it.",
       "success": "Current composed color and the same actual native or neutral guides reach the complete NR group; the one copyback survives to the original Present.",
       "refusal": "Missing required guides, guided indirect backbuffers, active or unverified external SDK ownership, ambiguous runtimes and revoked Present, guide or configuration generations cannot authorize a late edit.",

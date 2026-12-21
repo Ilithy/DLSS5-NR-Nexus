@@ -227,6 +227,7 @@ inline const std::vector<FieldRule>& FieldRules() {
       {.key = "NRColorStrength", .label = "Color", .group = "Model", .minimum = 0, .maximum = 1, .category = FieldRule::QUALITY, .pass = 1},
       {.key = "NRChromaClamp", .label = "Chroma clamp", .group = "HDR", .minimum = 0.25, .maximum = 2, .category = FieldRule::COMPATIBILITY},
       {.key = "NRTransferMode", .label = "Neural transfer", .group = "HDR", .minimum = 0, .maximum = 1, .category = FieldRule::COMPATIBILITY},
+      {.key = "NRHdrBrightnessProtection", .label = "HDR brightness protection", .group = "HDR", .minimum = 0, .maximum = 1, .category = FieldRule::COMPATIBILITY},
       {.key = "NRStyleHighlightGuard", .label = "Style highlight guard (stops)", .group = "HDR", .minimum = 0, .maximum = 2, .category = FieldRule::COMPATIBILITY},
       {.key = "NRDisplayPedestal", .label = "Dark pedestal removal", .group = "HDR", .minimum = 0, .maximum = 2, .category = FieldRule::COMPATIBILITY},
       {.key = "NRNeuralFloorGuard", .label = "Near-black colour guard", .group = "HDR", .minimum = 0, .maximum = 1, .category = FieldRule::COMPATIBILITY},

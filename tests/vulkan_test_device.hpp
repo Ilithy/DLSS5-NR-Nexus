@@ -270,6 +270,7 @@ inline VkFormat ToVkFormat(reshade::api::format value) {
   using reshade::api::format;
   switch (value) {
     case format::r8g8b8a8_unorm: return VK_FORMAT_R8G8B8A8_UNORM;
+    case format::r10g10b10a2_unorm: return VK_FORMAT_A2B10G10R10_UNORM_PACK32;
     case format::r16_float: return VK_FORMAT_R16_SFLOAT;
     case format::r16g16_float: return VK_FORMAT_R16G16_SFLOAT;
     case format::r16g16b16a16_float: return VK_FORMAT_R16G16B16A16_SFLOAT;

@@ -804,8 +804,8 @@ Change these for wrong encoding, HDR brightness or motion direction. Usually kee
 | --- | --- | --- |
 | HDR mode | **Auto**; Classic (manual), Anchored (manual), Display (fixed) | Source preparation and transfer back to HDR. Auto is the normal starting point. |
 | Proxy anchor | **4 nits**; **0.5–32** | Shown for Anchored/Display; calibrated absolute HDR. Relative HDR uses its source's scaling path. |
-| Source encoding | **Auto (format evidence)**; SDR / relative, Linear, PQ / 10,000 nits | Override incorrectly declared source formats. |
-| Linear unit | **0**; **0–10000 nits** | Nits per linear 1.0; zero keeps relative units, positive declares calibrated units. |
+| Source encoding | **Auto** · SDR / relative, Linear, PQ / 10,000 nits | Override an incorrect source declaration. In development builds, Vulkan Present Auto recognizes declared HDR10 (PQ, BT.2020) and scRGB even with HDR brightness protection off. |
+| Linear unit | **0** · **0–10000 nits** | Nits per linear unit. At **0**, Auto uses known units such as 80 nits for scRGB. Uncalibrated linear sources use relative scaling. Enter a positive value to specify the unit manually. |
 | Primaries | **Auto**; BT.709, BT.2020, AP1 (ACEScg) | Advisory label only; this setting does not perform gamut conversion. |
 | PQ calibration | **1**; **0.005–16** | PQ source gain. Existing migrated configurations can retain a different value. |
 | Paper white | **203 nits**; **80–1000** | PQ HDR bridge anchor; ignored by SDR. |
@@ -815,7 +815,8 @@ Change these for wrong encoding, HDR brightness or motion direction. Usually kee
 | Color | **1**; **0–1** | Fraction of the neural change on float HDR. Separate from the result Colour control. |
 | Chroma clamp | **1 stop**; **0.25–2** | Bounds chroma transfer around the luma gain. |
 | Neural transfer | **Bounded ratio**; Consistent (curve-aware) | Display-codec HDR transfer. Both feed the same model input; Consistent compensates for the proxy curve. |
-| Style highlight guard | **0**; **0–2 stops** | Bounds Natural/Cinematic highlight darkening. Zero retains previous math; 2 disables the additional bound. |
+| HDR brightness protection (development builds) | **1** · **0–1** | Each pass at the same processing location uses the HDR image from before the first pass to protect highlights and near-black tones and limit cumulative brightness shifts. Lower it for stronger lighting changes. Set it to **0** to disable this protection. SDR is unaffected. |
+| Style highlight guard | **0** · **0–2 stops** | Separately limits how much Natural and Cinematic can darken highlights on the Display codec. **0** and **2** leave this extra limit off. |
 | Near-black colour guard | **On** | Divisor-family HDR transfer; prevents near-black neural colour noise from being amplified. |
 | Brightness source | **Auto**; v1 (frame meter), v2 (game exposure) | Relative HDR only. Auto uses game exposure when usable evidence exists, otherwise frame metering. |
 | Normalization | **Stable**; Off (raw per-frame), Slew | Relative autoscaled sources; calibrated absolute sources use fixed units. |
@@ -1653,8 +1654,8 @@ GPU A/B 每组收集 16 有效样本，开始／重建后 1 秒稳定期、10 �
 | --- | --- | --- |
 | HDR 模式 | **Auto**；Classic（手动）、Anchored（手动）、Display（固定） | HDR 输入准备及传回流程，通常从 Auto 开始。 |
 | 代理锚点 | **4 nits**；**0.5–32** | Anchored／Display 显示，用于绝对校准 HDR；相对 HDR 用对应来源缩放路径。 |
-| 来源编码 | **Auto（格式证据）**；SDR／相对、Linear、PQ／10000 nits | 覆盖错误格式声明。 |
-| 线性单位 | **0**；**0–10000 nits** | 线性值 1.0 对应 nits；0 保持相对单位，正值声明绝对校准单位。 |
+| 来源编码 | **Auto**，SDR／相对、Linear、PQ／10000 nits | 来源声明有误时可手动选择。开发版的 Vulkan Present 在 Auto 下能识别声明的 HDR10（PQ、BT.2020）与 scRGB，关闭 HDR 亮度保护后仍会识别。 |
+| 线性单位 | **0**，**0–10000 nits** | 线性值 1.0 对应的亮度。设为 **0** 时，Auto 优先使用已知单位，如 scRGB 的 80 nit，未校准的线性来源使用相对缩放。设为正值可手动指定。 |
 | 原色 | **Auto**；BT.709、BT.2020、AP1（ACEScg） | 仅提示标签，不执行色域转换。 |
 | PQ 校准 | **1**；**0.005–16** | PQ 来源增益，旧迁移配置可能保留不同值。 |
 | 纸白 | **203 nits**；**80–1000** | PQ HDR 桥接锚点，SDR 忽略。 |
@@ -1664,7 +1665,8 @@ GPU A/B 每组收集 16 有效样本，开始／重建后 1 秒稳定期、10 �
 | 颜色强度（Color） | **1**；**0–1** | 浮点 HDR 的神经改变量比例，与结果 Colour 控件不同。 |
 | 色度限制 | **1 档**；**0.25–2** | 限制亮度增益两侧的色度传递。 |
 | 神经传递 | **Bounded ratio**；Consistent（曲线感知） | Display 编解码 HDR 传递；模型输入相同，Consistent 补偿代理曲线。 |
-| 风格高光保护 | **0**；**0–2 档** | 限制 Natural／Cinematic 压暗高光；0 保留旧计算，2 取消额外限制。 |
+| HDR 亮度保护（开发版） | **1**，**0–1** | 同一处理位置的各个 Pass 都以第一遍之前的 HDR 原图为准，保护高光和近黑细节，限制多遍叠加带来的亮度偏移。想保留更强的光照变化可以调低，设为 **0** 关闭此项。SDR 不受影响。 |
+| 风格高光保护 | **0**，**0–2 档** | 使用 Display 编解码时，可另行限制 Natural／Cinematic 风格压暗高光的幅度。**0** 和 **2** 都不加这层限制。 |
 | 近黑颜色保护 | **开** | 除数类 HDR 传递，防止近黑模型色噪被放大。 |
 | 亮度来源 | **Auto**；v1（帧计量）、v2（游戏曝光） | 仅相对 HDR，Auto 有可用证据时用游戏曝光，否则帧计量。 |
 | 归一化 | **Stable／稳定**；Off（逐帧原值）、Slew | 相对自动缩放来源；绝对校准来源用固定单位。 |

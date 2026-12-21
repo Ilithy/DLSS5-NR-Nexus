@@ -5,6 +5,8 @@
 
 #pragma once
 
+#include <DirectXPackedVector.h>
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -361,19 +363,22 @@ int RunFoveatedStage(FoveatedTestColor color = FoveatedTestColor::SDR) {
     }
     enum class Phase : uint32_t {
       UNIFORM, SPATIAL, SAME_GRID_POSITION, CUSTOM_LAYOUT, STOCK_AREA,
-      LIFT, PEDESTAL, RESTORE, CREATE_REFUSAL, FEED_V2, ABS_AUTO_BASE, ABS_AUTO,
+      LIFT, PEDESTAL, PROTECTED_LIFT, PROTECTED_PEDESTAL, RESTORE, CREATE_REFUSAL, FEED_V2, ABS_AUTO_BASE, ABS_AUTO,
     };
     std::array<bool, static_cast<size_t>(Phase::ABS_AUTO) + 1u> published_history{};
     std::vector<uint8_t> absolute_auto_reference;
     uint16_t lowest_unrestored_dark = UINT16_MAX;
     uint16_t highest_restored_dark = 0u;
+    uint16_t highest_protected_dark = 0u;
     for (const auto phase : {Phase::UNIFORM, Phase::SPATIAL, Phase::SAME_GRID_POSITION, Phase::CUSTOM_LAYOUT,
-             Phase::STOCK_AREA, Phase::LIFT, Phase::PEDESTAL, Phase::RESTORE, Phase::CREATE_REFUSAL,
+             Phase::STOCK_AREA, Phase::LIFT, Phase::PEDESTAL, Phase::PROTECTED_LIFT, Phase::PROTECTED_PEDESTAL,
+             Phase::RESTORE, Phase::CREATE_REFUSAL,
              Phase::FEED_V2, Phase::ABS_AUTO_BASE, Phase::ABS_AUTO}) {
       const bool layout_change = phase == Phase::SAME_GRID_POSITION || phase == Phase::CUSTOM_LAYOUT || phase == Phase::STOCK_AREA;
       if (hdr && layout_change) continue;
-      const bool compare_dark = phase == Phase::LIFT || phase == Phase::PEDESTAL;
-      const bool force_pedestal = phase == Phase::PEDESTAL;
+      const bool protected_dark = phase == Phase::PROTECTED_LIFT || phase == Phase::PROTECTED_PEDESTAL;
+      const bool compare_dark = protected_dark || phase == Phase::LIFT || phase == Phase::PEDESTAL;
+      const bool force_pedestal = phase == Phase::PEDESTAL || phase == Phase::PROTECTED_PEDESTAL;
       const bool refusing_feed = phase == Phase::FEED_V2;
       const bool absolute_auto = phase == Phase::ABS_AUTO;
       const bool absolute_auto_base = phase == Phase::ABS_AUTO_BASE;
@@ -386,6 +391,9 @@ int RunFoveatedStage(FoveatedTestColor color = FoveatedTestColor::SDR) {
       native::codec_mode.store(absolute_v6 && !absolute_auto_codec ? 3u : hdr ? 2u : 0u);
       substitute_hdr_shadow_lift = compare_dark;
       if (relative_v6) {
+        // Isolate the legacy pedestal, then repeat with the same simulated
+        // model lift and protection active at both resolve and commit.
+        native::hdr_brightness_protection.store(compare_dark && !protected_dark ? 0.f : 1.f);
         native::display_pedestal.store(force_pedestal ? 1u : 0u);
       }
       native::feed_mode.store(refusing_feed ? 2u : 0u);
@@ -547,7 +555,12 @@ int RunFoveatedStage(FoveatedTestColor color = FoveatedTestColor::SDR) {
                 Check(observed[channel] > 0u && observed[channel] < 0x7C00u,
                       "pedestal comparison preserves positive finite dark light");
                 if (eval.reset != 0) continue;
-                if (force_pedestal) {
+                if (protected_dark) {
+                  using DirectX::PackedVector::XMConvertHalfToFloat;
+                  const float ratio = XMConvertHalfToFloat(observed[channel]) / XMConvertHalfToFloat(RELATIVE_DARK_PIXEL[channel]);
+                  Check(ratio >= .749f && ratio <= 1.335f, "relative HDR protection bounds lift and pedestal together");
+                  highest_protected_dark = std::max(highest_protected_dark, observed[channel]);
+                } else if (force_pedestal) {
                   highest_restored_dark = std::max(highest_restored_dark, observed[channel]);
                 } else {
                   lowest_unrestored_dark = std::min(lowest_unrestored_dark, observed[channel]);
@@ -608,11 +621,15 @@ int RunFoveatedStage(FoveatedTestColor color = FoveatedTestColor::SDR) {
     if (relative_v6) {
       Check(published(Phase::FEED_V2), "the Feed v2 case keeps valid ordinary history");
       std::cout << "foveated relative V6 shadow; source-half=" << RELATIVE_DARK_PIXEL[0]
-                << " uncorrected-min=" << lowest_unrestored_dark << " corrected-max=" << highest_restored_dark << '\n';
+                << " uncorrected-min=" << lowest_unrestored_dark << " corrected-max=" << highest_restored_dark
+                << " protected-max=" << highest_protected_dark << '\n';
       Check(published(Phase::LIFT) && published(Phase::PEDESTAL)
                 && lowest_unrestored_dark > RELATIVE_DARK_PIXEL[0] + 64u && highest_restored_dark != 0u
                 && highest_restored_dark + 64u < lowest_unrestored_dark,
             "real unshaped reduction darkens the same lifted final output without dropping compact history");
+      Check(published(Phase::PROTECTED_LIFT) && published(Phase::PROTECTED_PEDESTAL)
+                && highest_protected_dark > 0u && highest_protected_dark < lowest_unrestored_dark,
+            "relative HDR protection suppresses the same lift with and without the optional pedestal");
     }
     const auto& fallback_owner = native::features.at(source_handle);
     if (!absolute_v6) {

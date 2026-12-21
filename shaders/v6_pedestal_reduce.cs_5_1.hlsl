@@ -23,7 +23,8 @@ void main(uint3 group_id : SV_GroupID, uint3 group_thread : SV_GroupThreadID) {
         // Pass 0's codec set [work0, P, N, norm_scale]: the resolve of the
         // UNSHAPED model output - NR's own lift - against the untouched work0.
         const float3 untouched_rgb = Original.Load(int3(pixel, 0)).rgb;
-        sum_final += Luminance(ResolvePixel(pixel, untouched_rgb));
+        const float3 unshaped = ResolvePixel(pixel, untouched_rgb, untouched_rgb, HdrBrightnessStrength);
+        sum_final += Luminance(unshaped);
         const float untouched = Luminance(max(untouched_rgb, 0.0));
 #else
         sum_final += Luminance(Original.Load(int3(pixel, 0)).rgb);

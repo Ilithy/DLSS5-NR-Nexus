@@ -1,3 +1,4 @@
+#define NR_V6_AUTOSCALE
 #include "v6_common.hlsli"
 
 // One workgroup samples a fixed 64x36 lattice from the current linear source

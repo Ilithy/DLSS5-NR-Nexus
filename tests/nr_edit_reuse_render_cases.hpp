@@ -148,8 +148,11 @@ NVSDK_NGX_Result NVSDK_CONV EvaluateStampedModel(ID3D12GraphicsCommandList* list
   // model's encoded output makes a one-texel history-address error visible.
   std::vector<ColorPixel> pixels(RENDER_SIZE * RENDER_SIZE);
   for (size_t pixel = 0; pixel < pixels.size(); ++pixel) {
-    const uint16_t stamp = (pixel % RENDER_SIZE < EDIT_EDGE ? 0x3900 : 0x3b00);  // FP16 .625 / .875.
-    pixels[pixel] = {stamp, stamp, stamp, 0x3c00};
+    // Use opposite red edits so the HDR luminance limit cannot collapse
+    // two bright grays into nearly the same red at the motion boundary.
+    pixels[pixel] = (pixel % RENDER_SIZE < EDIT_EDGE
+        ? ColorPixel{0x3400, 0x3900, 0x3900, 0x3c00}
+        : ColorPixel{0x3b00, 0x3b00, 0x3b00, 0x3c00});
   }
   auto transfer = model_gpu->CreateTextureTransfer(output);
   model_gpu->Transition(output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);

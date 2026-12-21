@@ -2,10 +2,11 @@
 // SPDX-License-Identifier: MIT
 
 #include "codec_math.hlsli"
+#include "hdr_brightness.hlsli"
 #include "look_accumulation.hlsli"
 
 Texture2D<float4> Proxy : register(t0);
-Texture2D<float4> Neural : register(t1);
+Texture2D<float4> NeuralOrScale : register(t1);
 Texture2D<float2> Motion : register(t2);
 Texture2D<float> Depth : register(t3);
 Texture2D<float4> Original : register(t4);
@@ -36,6 +37,9 @@ cbuffer ReuseConstants : register(b0) {
   uint HistoryVersion2;
   uint HistoryVersion3;
   uint SelectionIntersection;  // History3: 1 initializes the output grid, 2 only clears invalid pixels.
+  float HdrBrightnessStrength;
+  float HdrWhite;
+  float FrameDivisor;
 };
 
 // Matches edit_reuse::ColorDomain.
@@ -136,7 +140,7 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
   const bool linear_color = ColorDomain == kLinearTerminal;
   const float3 reference = (linear_color ? encoded.rgb : SrgbDecode(encoded.rgb));
   if (Phase == 0u) {
-    const float3 result = Neural.Load(int3(pixel, 0)).rgb;
+    const float3 result = NeuralOrScale.Load(int3(pixel, 0)).rgb;
     const float3 neural = (linear_color ? result : SrgbDecode(result));
     const float3 log_reference = log2(max(reference, kEditFloor));
     const float3 edit = log2(max(neural, kEditFloor)) - log_reference;
@@ -187,7 +191,13 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
   const float3 applied = reference * exp2(edit);
   valid = valid && (has_edit || ColorDomain == kLayerProxy)
       && (!linear_color || (all(isfinite(applied)) && all(applied <= 65504.0)));
-  const float3 neural = (valid && has_edit ? (linear_color ? applied : SrgbEncode(applied)) : encoded.rgb);
+  float3 neural = (valid && has_edit ? (linear_color ? applied : SrgbEncode(applied)) : encoded.rgb);
+  // Terminal reuse skips resolve and commit. The anchor was already protected
+  // on capture, so only constrain edits outside the current source's bounds.
+  if (linear_color && valid && has_edit && HdrBrightnessStrength > 0.0) {
+    const float divisor = FrameDivisor > 0.0 ? FrameDivisor : max(NeuralOrScale.Load(int3(0, 0, 0)).r, 1e-8);
+    neural = LimitTransportedHdrEdit(reference, applied, HdrWhite, divisor, HdrBrightnessStrength);
+  }
   Target[pixel] = float4(neural, encoded.a);
   Validity.Store(index * 4u, valid ? 1u : 0u);
 }

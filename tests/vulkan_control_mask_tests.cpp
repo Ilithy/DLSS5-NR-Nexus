@@ -1133,9 +1133,14 @@ struct PresentImmediateQueue final : reshade::api::command_queue {
   uint64_t get_timestamp_frequency() const override { return 0; }
 };
 
-void RunPresentFxMarker() {
+void RunPresentFxMarker(VkColorSpaceKHR space) {
   using namespace reshade::api;
   namespace backend = renodx::addons::dlss5::temporal_backend;
+  const bool linear = space == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT;
+  const bool pq = space == VK_COLOR_SPACE_HDR10_ST2084_EXT;
+  const auto native_format = (linear ? VK_FORMAT_R16G16B16A16_SFLOAT
+      : pq ? VK_FORMAT_A2B10G10R10_UNORM_PACK32 : VK_FORMAT_R8G8B8A8_UNORM);
+  const auto target_format = addon::vk::PresentViewFormat(native_format);
   vk_test::VulkanContext context(true, {}, {.graphics = true});
   vk_test::Device device(&context);
   vk_test::CommandList list(&context, &device);
@@ -1143,7 +1148,8 @@ void RunPresentFxMarker() {
   VkPhysicalDeviceProperties gpu{};
   context.InstanceProc<PFN_vkGetPhysicalDeviceProperties>("vkGetPhysicalDeviceProperties")(context.physical, &gpu);
   std::cout << "Vulkan Present FX GPU=" << gpu.deviceName << " driver=0x" << std::hex << gpu.driverVersion << std::dec
-            << " queue_family=" << context.queue_family << " format=RGBA8_UNORM host=mock NGX=mock\n";
+            << " queue_family=" << context.queue_family << " format=" << (linear ? "scRGB" : pq ? "HDR10" : "RGBA8_UNORM")
+            << " host=mock NGX=mock\n";
   struct Host final : OutputRuntimeFixture, swapchain {
     Host() : OutputRuntimeFixture(false) {}
     bool marker_enabled = true;
@@ -1157,7 +1163,8 @@ void RunPresentFxMarker() {
     uint32_t get_back_buffer_count() const override { return 1; }
     uint32_t get_current_back_buffer_index() const override { return 0; }
     bool check_color_space_support(color_space) const override { return true; }
-    color_space get_color_space() const override { return color_space::srgb; }
+    color_space declared = color_space::srgb;
+    color_space get_color_space() const override { return declared; }
     bool get_effects_state() const override { return true; }
     effect_technique find_technique(const char* effect, const char* name) override {
       return effect && name && std::string_view(effect) == "NR Nexus.fx" && std::string_view(name) == "NRNexus_Present"
@@ -1168,6 +1175,7 @@ void RunPresentFxMarker() {
     }
   } host;
   host.bound_queue = &queue;
+  host.declared = (linear ? color_space::scrgb : pq ? color_space::hdr10_pq : color_space::srgb);
   constexpr VkExtent2D extent{32, 24};
   const auto sampled = resource_usage::shader_resource;
   const auto clear = resource_usage::copy_dest;
@@ -1175,9 +1183,9 @@ void RunPresentFxMarker() {
   const auto copy = resource_usage::copy_source;
   auto& image = host.buffers[0];
   resource_view rtv{};
-  Check(device.create_resource({extent.width, extent.height, 1, 1, format::r8g8b8a8_unorm, 1,
+  Check(device.create_resource({extent.width, extent.height, 1, 1, target_format, 1,
             memory_heap::gpu_only, attachment | copy | clear | sampled}, nullptr, resource_usage::undefined, &image)
-            && device.create_resource_view(image, attachment, resource_view_desc(format::r8g8b8a8_unorm), &rtv),
+            && device.create_resource_view(image, attachment, resource_view_desc(target_format), &rtv),
         "create Vulkan marker target");
   auto wsi = std::make_shared<addon::vk::NativeWsiDevice>();
   wsi->dispatch.submit = context.DeviceProc<PFN_vkQueueSubmit>("vkQueueSubmit");
@@ -1195,7 +1203,8 @@ void RunPresentFxMarker() {
   owner->proxy = &host;
   owner->sdk.destroy = +[](void*) noexcept {};
   owner->extent = extent;
-  owner->format = VK_FORMAT_R8G8B8A8_UNORM;
+  owner->format = native_format;
+  owner->color_space = space;
   owner->usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
   owner->nr_capable = true;
   // Exercise FG intake on the proxy without initializing a real generator.
@@ -1220,7 +1229,18 @@ void RunPresentFxMarker() {
   addon::live_effect_runtimes.push_back(&host);
   addon::effect_runtime_generations.emplace(&host, 1);
 
-  auto pixel = CreateHostBuffer(context, 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+  float scene[]{.10f, .30f, .55f, 1.f};
+  if (linear || pq) {
+    addon::source_encoding = 0;
+    addon::linear_unit_nits = 0.f;
+    addon::codec_mode = 2;
+    addon::present_white_nits = 200.f;
+    addon::hdr_brightness_protection = 1.f;
+    mock.present_test_red = .25f;
+    std::fill_n(scene, 3, linear ? .5f : 429.f / 1023.f);  // 40 nits.
+  }
+  const size_t pixel_bytes = (linear ? 8 : 4);
+  auto pixel = CreateHostBuffer(context, pixel_bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
   void* rgba = nullptr;
   vk_test::Require(context.DeviceProc<PFN_vkMapMemory>("vkMapMemory")(
       context.device, pixel.memory, 0, pixel.size, 0, &rgba), "map Vulkan marker sample");
@@ -1239,7 +1259,6 @@ void RunPresentFxMarker() {
     addon::vk::host_present_scope = &scope;
     Begin(context);
     addon::vk::OnResetCommandList(&list);
-    const float scene[]{.10f, .30f, .55f, 1.f};
     list.barrier(1, &image, &prior, &clear);
     list.clear_unordered_access_view_float(rtv, scene, 0, nullptr);
     list.barrier(1, &image, &clear, &sampled);
@@ -1283,7 +1302,9 @@ void RunPresentFxMarker() {
         slot.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, pixel.buffer, 1, &first);
     list.barrier(1, &image, &copy, &sampled);
     SubmitAndWait(context);
-    return std::pair{mock.evaluates.size(), *static_cast<const uint32_t*>(rgba)};
+    uint64_t sample = 0;
+    std::memcpy(&sample, rgba, pixel_bytes);
+    return std::pair{mock.evaluates.size(), sample};
   };
   const auto original = render(Mode::MARKER);
   Check(original.first == 0, "first Vulkan model creation leaves the marker target unchanged");
@@ -1298,12 +1319,40 @@ void RunPresentFxMarker() {
   Check(render(Mode::DEFAULT) == mature, "disabled marker restores default pre-effects NR");
   Check(render(Mode::MARKER, true) == mature && render(Mode::DEFAULT, true) == mature,
         "FG request preserves the marker and default NR results");
+  if (linear || pq) {
+    // A stale acquisition gives the unprocessed packed pixel through the same
+    // clear and copy. Use the declared color space, with no manual linear unit.
+    const auto& units = addon::vk::features.at(owner->nr_key).worksets.front().units;
+    Check(units.absolute && units.unit_nits == (linear ? 80.f : 10000.f)
+              && addon::V6EncodingConstant(units) == (linear ? 1u : 4u),
+          "Present Auto forwards the declared scRGB unit or HDR10 primaries to the real codec");
+    std::fill_n(scene, 3, linear ? 5.f : 668.f / 1023.f);  // Approximately 400 nits.
+    const auto highlight = render(Mode::ACQUIRE_CHANGED);
+    const auto kept = render(Mode::DEFAULT);
+    addon::hdr_brightness_protection = 0.f;
+    const auto edited = render(Mode::MARKER, true);
+    addon::hdr_brightness_protection = 1.f;
+    Check(highlight.first == 0 && kept.first == 2 && kept.second == highlight.second
+              && edited.first == 2 && edited.second != kept.second && render(Mode::MARKER, true) == kept,
+          "Vulkan Present protects the full HDR highlight with both passes active and permits edits at zero protection");
+    std::cout << "Vulkan Present HDR Auto " << (linear ? "scRGB" : "HDR10") << " passes=2 source=" << std::hex
+              << highlight.second << " protected=" << kept.second << " off=" << edited.second << std::dec << '\n';
+  }
   context.DeviceProc<PFN_vkUnmapMemory>("vkUnmapMemory")(context.device, pixel.memory);
   DestroyBuffer(context, &pixel);
   addon::effect_runtime_generations.erase(&host);
   addon::live_effect_runtimes.clear();
   addon::vk::ForgetCommandList(&list);
   addon::vk::native_wsi_queues.erase(context.queue);
+  owner.reset();
+  {
+    renodx::addons::dlss5::RuntimeLock lock(addon::runtime_mutex);
+    addon::vk::ShutdownNr(context.device);
+    addon::vk::OnDestroyGameDevice();
+  }
+  recovery_mock = nullptr;
+  device.destroy_resource_view(rtv);
+  device.destroy_resource(image);
   std::cout << "PASS Vulkan Present FX evidence=NATIVE_GPU+MOCK marker=2 default=2 stale=0 duplicate=0 fg_request=off,on"
             << " scene_rgba=" << std::hex << original.second << " corrected_rgba=" << mature.second << std::dec << '\n';
 }
@@ -1680,7 +1729,7 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
   };
 
   const void* const expected_pixel = (hdr_zero_prefix ? static_cast<const void*>(hdr_color.data()) : sdr_color.data());
-  const float game_clear[] = {
+  float game_clear[] = {
       (hdr_zero_prefix ? 0.25f : sdr_color[0] / 255.f),
       (hdr_zero_prefix ? 0.5f : sdr_color[1] / 255.f),
       (hdr_zero_prefix ? 0.75f : sdr_color[2] / 255.f), sdr_color[3] / 255.f};
@@ -1933,6 +1982,56 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
             "HDR recovery prefix restores its sampled layout during the rebuild frame");
       Check(submitted_frame() == NrDeclineReason::kCount && !unchanged_output(), "HDR recovery resumes edited output");
       expect_evaluates({{third, 1}}, "the rebuilt HDR second pass receives Reset");
+
+      const auto pq = addon::vk::FrameSourceUnits(2, VK_COLOR_SPACE_HDR10_ST2084_EXT);
+      const auto scrgb = addon::vk::FrameSourceUnits(1, VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT);
+      Check(addon::V6EncodingConstant(pq) == 4u && pq.absolute && pq.unit_nits == 10000.f
+                && addon::V6EncodingConstant(scrgb) == 1u && scrgb.absolute && scrgb.unit_nits == 80.f
+                && !addon::vk::FrameSourceUnits(1, VK_COLOR_SPACE_MAX_ENUM_KHR).absolute,
+            "only a declared Vulkan HDR swapchain supplies absolute PQ primaries or scRGB units");
+      addon::linear_unit_nits = 125.f;
+      Check(addon::vk::FrameSourceUnits(1, VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT).unit_nits == 125.f,
+            "an explicit linear source unit overrides the swapchain default");
+      addon::source_encoding = 1u;
+      Check(addon::V6EncodingConstant(addon::vk::FrameSourceUnits(2, VK_COLOR_SPACE_HDR10_ST2084_EXT)) == 3u,
+            "a manual source encoding takes precedence over Vulkan Auto");
+      addon::source_encoding = 0u;
+
+      // Reuse the two mature handles. Auto on absolute scRGB selects the divisor codec.
+      // Both model calls now stamp the same dark edit, independent of the game clear.
+      addon::codec_mode = 2u;
+      addon::linear_unit_nits = 80.f;
+      addon::diffuse_white_nits = 200.f;
+      addon::transfer_strength = 1.f;
+      addon::color_strength = 1.f;
+      mock.present_test_red = .25f;
+      game_clear[3] = .5f;
+      const auto measure = [&](float nits, float protection) {
+        using DirectX::PackedVector::XMConvertHalfToFloat;
+        std::fill_n(game_clear, 3, nits / 80.f);
+        addon::hdr_brightness_protection = protection;
+        Check(submitted_frame() == NrDeclineReason::kCount && original_is_sampled()
+                  && mock.evaluates.size() == 2 && mock.evaluates[0].handle == first && mock.evaluates[1].handle == third,
+            "Vulkan HDR brightness uses both recovered passes and keeps the original sampled");
+        std::array<uint16_t, 4> rgba{};
+        std::memcpy(rgba.data(), pixels, sizeof(rgba));
+        for (size_t offset = pixel_size; offset < output_size; offset += pixel_size) {
+          Check(std::memcmp(pixels + offset, rgba.data(), pixel_size) == 0, "uniform Vulkan HDR writeback");
+        }
+        Check(XMConvertHalfToFloat(rgba[3]) == .5f, "Vulkan HDR brightness preserves source alpha");
+        return 80.f * (.212639f * XMConvertHalfToFloat(rgba[0]) + .715169f * XMConvertHalfToFloat(rgba[1])
+                       + .072192f * XMConvertHalfToFloat(rgba[2]));
+      };
+      const float legacy_mid = measure(40.f, 0.f);
+      const float legacy_white = measure(200.f, 0.f);
+      const float protected_mid = measure(40.f, 1.f);
+      const float protected_white = measure(200.f, 1.f);
+      std::cout << "Vulkan HDR brightness scRGB passes=2 input_nits=40,200 off_nits=" << legacy_mid << ',' << legacy_white
+                << " on_nits=" << protected_mid << ',' << protected_white << '\n';
+      Check(legacy_mid > 0.f && legacy_mid < 20.f && legacy_white > 0.f && legacy_white < 100.f,
+          "unprotected Vulkan edits darken both source levels");
+      Check(protected_mid > .72f * 40.f && protected_mid < .95f * 40.f && std::abs(protected_white - 200.f) < 1.f,
+          "Vulkan protects paper white and bounds two edits against the original midtone without bypassing them");
       cleanup();
       Check(addon::stage_source_api.load() == capability::Api::UNKNOWN && !addon::stage_source_rr.load(),
             "Vulkan shutdown and device destruction retract the current Vulkan source observation");
@@ -2346,7 +2445,9 @@ int wmain(int argc, wchar_t** argv) {
     } else if (argc == 2 && std::wstring_view(argv[1]) == L"--foveated-upscaled-monitor") {
       RunEvaluateRecovery(false, true, true);
     } else if (argc == 2 && std::wstring_view(argv[1]) == L"--present-fx") {
-      RunPresentFxMarker();
+      RunPresentFxMarker(VK_COLOR_SPACE_SRGB_NONLINEAR_KHR);
+      RunPresentFxMarker(VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT);
+      RunPresentFxMarker(VK_COLOR_SPACE_HDR10_ST2084_EXT);
     } else if (argc == 3 && std::wstring_view(argv[1]) == L"--present-guide-return-failure") {
       RunPresentGuideReturnFailure(argv[2]);
     } else if (argc > 1 && (std::wstring_view(argv[1]) == L"--sr-runtime-vk"

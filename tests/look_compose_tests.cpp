@@ -675,8 +675,6 @@ int wmain(int argc, wchar_t** argv) {
     auto old_raw = flat_half(.995f, .4f);
     auto cur_base = flat_half(.85f, .4f);
     auto raw_unorm = Upload(gpu, kWidth, kHeight, unorm_format, std::vector<uint32_t>(kPixels, raw_word));
-    srv(32, old_base.Get()); srv(33, old_base.Get()); srv(34, old_raw.Get()); srv(35, old_base.Get());
-    srv(36, cur_base.Get()); srv(37, cur_base.Get()); srv(38, raw_unorm.Get()); srv(39, cur_base.Get());
     WriteWords(gpu, validity.Get(), std::vector<uint32_t>(kPixels, 1u));
     gpu.Submit();
     const auto range_controls = [&](uint32_t flags, UINT prior, look::ChainOutputRange range) {
@@ -687,6 +685,33 @@ int wmain(int argc, wchar_t** argv) {
       d.c.halo_bright = static_cast<float>(range);
       return d;
     };
+    // Transport a known prior edit onto an unchanged current frame. Both arms
+    // read the same history, so only the chain exit can change the result.
+    for (const float base : {0.f, 1.f / 4096.f, .25f, .375f, 1.f, 2.f}) {
+      const float edit = (base >= .375f ? -.125f : .125f);
+      auto clean = flat_half(base, .5f);
+      auto edited = flat_half(base + edit, .5f);
+      srv(32, clean.Get()); srv(33, clean.Get()); srv(34, edited.Get()); srv(35, clean.Get());
+      for (UINT slot = 36; slot < 40; ++slot) srv(slot, clean.Get());
+      const auto prior = range_controls(kFlags, 0, look::ChainOutputRange::FLOAT16);
+      dispatch(gpu.list.Get(), prior, 32, b.Get(), a.Get(), 22, 24, true);
+      for (const float strength : {0.f, 1.f}) {
+        auto current = range_controls(kFlags | kTransportOnly, prior.a.write_version, look::ChainOutputRange::FLOAT16);
+        look::SetChainHdrBrightness(current.c, strength, 1.f, 1.f);
+        dispatch(gpu.list.Get(), current, 36, a.Get(), b.Get(), 22, 24, true);
+        const float observed = color();
+        if (strength == 0.f) {
+          Equal(observed, base + edit, .0005f, "unprotected HDR chain transports the prior edit");
+        } else if (base == .25f || base == .375f) {
+          Check((observed - base) * edit > 0.f && observed >= base * .75f && observed <= base * (4.f / 3.f),
+                "protected HDR midtone retains a bounded edit in the original direction");
+        } else {
+          Equal(observed, base, 0.f, "HDR chain preserves black, near-black and highlights despite history");
+        }
+      }
+    }
+    srv(32, old_base.Get()); srv(33, old_base.Get()); srv(34, old_raw.Get()); srv(35, old_base.Get());
+    srv(36, cur_base.Get()); srv(37, cur_base.Get()); srv(38, raw_unorm.Get()); srv(39, cur_base.Get());
     const auto range_seed = range_controls(kFlags, 0, look::ChainOutputRange::FLOAT16);
     dispatch(gpu.list.Get(), range_seed, 32, b.Get(), a.Get(), 22, 24, true);
     const uint32_t range_options = kFlags | kTransportOnly;

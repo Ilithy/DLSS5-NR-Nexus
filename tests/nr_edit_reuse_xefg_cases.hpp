@@ -567,8 +567,23 @@ int Run(SpatialCase spatial = SpatialCase::OFF) {
             continue;
           }
           auto light = linear_709(source_pq[pixel]);
+          // The reference patch peaks at 114 nits. Its 200-nit Display proxy
+          // is below the shoulder, so only the paper-white roll-off and the
+          // remaining upward budget affect this single positive edit.
+          double mix = 1.0;
+          if (native::hdr_brightness_protection.load() == 1.f) {
+            constexpr std::array<double, 3> luma{.212639, .715169, .072192};
+            const double t = (std::ranges::max(light) * 10000.0 - 100.0) / 100.0;
+            const double weight = 1.0 - t * t * (3.0 - 2.0 * t);
+            double original = 0.0, increase = 0.0;
+            for (size_t c = 0; c < light.size(); ++c) {
+              original += luma[c] * light[c];
+              increase += luma[c] * light[c] * (gains[c] - 1.0);
+            }
+            mix = weight / (1.0 + 3.0 * increase / original);
+          }
           for (uint32_t channel = 0; channel < 3; ++channel) {
-            light[channel] *= gains[channel];
+            light[channel] *= 1.0 + mix * (gains[channel] - 1.0);
           }
           const std::array<double, 3> target{.6274040 * light[0] + .3292820 * light[1] + .0433136 * light[2],
               .0690970 * light[0] + .9195400 * light[1] + .0113612 * light[2],
@@ -834,6 +849,10 @@ int Run(SpatialCase spatial = SpatialCase::OFF) {
       Check(reset.evaluates == 1 && reset.reuses == 0 && reset.reset == 1, "explicit Reset interrupts XeFG reuse cadence");
       anchor.reset();
       if (pq) {
+        native::hdr_brightness_protection = 0.f;
+        check_pq_output(frame(true), false);
+        check_pq_output(frame(false), true);
+        native::hdr_brightness_protection = 1.f;
         for (const auto change : {Change::MOTION, Change::DEPTH, Change::COLOR}) {
           Check(frame(true).evaluates == 1, "refresh PQ anchor before rejection case");
           const auto rejected = frame(false, true, change);

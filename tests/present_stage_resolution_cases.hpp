@@ -4,6 +4,8 @@
  */
 #pragma once
 
+#include <DirectXPackedVector.h>
+
 // Reuse the native model, readback and submission fixtures; only NVIDIA NR is substituted.
 namespace present_stage_resolution_cases {
 namespace addon = renodx::addons::dlss5;
@@ -45,9 +47,10 @@ NVSDK_NGX_Result NVSDK_CONV Evaluate(ID3D12GraphicsCommandList* list, const NVSD
   return pair::Evaluate(list, handle, parameters, callback);
 }
 
-int Run(bool hardware) {
+int Run(bool hardware, bool brightness_only = false) {
+  const char* const name = (brightness_only ? "hdr-brightness-protection" : "present-stage-resolution");
   try {
-    {
+    if (!brightness_only) {
       namespace policy = addon::internal::present_frame_policy;
       constexpr uintptr_t kBackbuffer = 0x100, kQueue = 0x200;
       const addon::output_framerate::OutputIdentity output{.swapchain = 0x300, .generation = 7};
@@ -192,9 +195,14 @@ int Run(bool hardware) {
     gpu.Submit();
     pair::CopyObservation copy_observation(gpu);
     pair::production_stage_extent = 16;
+    if (brightness_only) {
+      // Keep the scRGB midtone off the model proxy's shoulder, even after a positive first edit.
+      native::proxy_anchor_nits.store(32.f);
+    }
     uint32_t cases = 0;
     for (const auto format : {DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
                              DXGI_FORMAT_R10G10B10A2_UNORM}) {
+      if (brightness_only && format == DXGI_FORMAT_R8G8B8A8_UNORM) continue;
       auto frame = texture(format);
       auto& stream = native::present_streams[frame.Get()];
       native::FeatureState contract;
@@ -208,6 +216,8 @@ int Run(bool hardware) {
       target.workset_key = reinterpret_cast<const ID3D12Resource*>(&stream);
       target.independent_resolution_pair = true;
       const bool hdr = format != DXGI_FORMAT_R8G8B8A8_UNORM;
+      static constexpr std::array NITS{0.f, .05f, 12.f, 200.f, 800.f};
+      static constexpr std::array SIGNED_SCRGB{-1.f, 6.f, 2.f};
       const auto write_frame = [&](uint8_t sdr) {
         if (!hdr) {
           gpu.Write(frame.Get(), sdr);
@@ -228,10 +238,33 @@ int Run(bool hardware) {
         const bool linear = format == DXGI_FORMAT_R16G16B16A16_FLOAT;
         for (uint32_t y = 0; y < 16; ++y) {
           for (uint32_t x = 0; x < 16; ++x) {
-            std::memcpy(mapped + footprint.Offset + y * footprint.Footprint.RowPitch
-                    + x * (linear ? sizeof(scrgb) : sizeof(pq)),
-                linear ? static_cast<const void*>(scrgb) : static_cast<const void*>(&pq),
-                linear ? sizeof(scrgb) : sizeof(pq));
+            auto* pixel = mapped + footprint.Offset + y * footprint.Footprint.RowPitch
+                + x * (linear ? sizeof(scrgb) : sizeof(pq));
+            if (!brightness_only) {
+              std::memcpy(pixel, linear ? static_cast<const void*>(scrgb) : static_cast<const void*>(&pq),
+                  linear ? sizeof(scrgb) : sizeof(pq));
+              continue;
+            }
+            // D65 neutral steps plus signed scRGB or saturated BT.2020 primaries, all with nonopaque alpha.
+            const float nits = NITS[x % NITS.size()];
+            if (linear) {
+              using DirectX::PackedVector::XMConvertFloatToHalf;
+              const auto gray = XMConvertFloatToHalf(nits / 80.f);
+              std::array rgba{gray, gray, gray, XMConvertFloatToHalf(.5f)};
+              if (x == NITS.size()) {
+                for (size_t c = 0; c < 3; ++c) {
+                  rgba[c] = XMConvertFloatToHalf(SIGNED_SCRGB[c]);
+                }
+              }
+              std::memcpy(pixel, rgba.data(), sizeof(scrgb));
+            } else {
+              const bool primary = x >= NITS.size() && x < NITS.size() + 3;
+              const float pq_code = addon::screenshot::internal::LinearNitsToPq(primary ? NITS[4] : nits);
+              const auto code = static_cast<uint32_t>(std::lround(pq_code * 1023.f));
+              const uint32_t rgb = (primary ? (code << (10 * (x - NITS.size()))) : (code | (code << 10) | (code << 20)));
+              const uint32_t packed = rgb | (2u << 30);
+              std::memcpy(pixel, &packed, sizeof(packed));
+            }
           }
         }
         upload->Unmap(0, nullptr);
@@ -250,7 +283,7 @@ int Run(bool hardware) {
             ? native::codec::SourceUnits{native::codec::Encoding::Pq, true, 10000.f, true}
             : native::codec::SourceUnits{native::codec::Encoding::Linear, true, 80.f, false});
         target.hdr_codec_mode = 3;
-        target.hdr_white_nits = 80.f;
+        target.hdr_white_nits = (brightness_only ? NITS[3] : 80.f);
       }
       // Freeze the same encoding/curve contract as RunPresentPath, after
       // selecting the actual swapchain units rather than the SDR defaults.
@@ -296,8 +329,20 @@ int Run(bool hardware) {
       native::hook_point.store(native::kHookUpscaled);
       Check(!native::PresentResolutionPairAllowed(target), "non-Present hook cannot enable pair");
       native::hook_point.store(native::kHookPresent);
-      const uint32_t scenarios = (hdr ? 1u : 4u);
-      for (uint32_t scenario = 0; scenario < scenarios; ++scenario) {
+      const uint32_t scenarios = (brightness_only ? 2u : (hdr ? 1u : 4u));
+      for (uint32_t index = 0; index < scenarios; ++index) {
+        if (brightness_only) {
+          // Use the Present white for the Auto divisor. Forced Display owns a separate proxy anchor.
+          native::codec_mode.store(index == 0 ? 3u : 2u);
+          native::SnapshotPresentRestoreConfiguration(&target);
+          const bool display = native::FrameDisplayCodec(target, target.hdr_codec_mode);
+          Check(display == (index == 0) && (target.hdr_curve == 1u) == display,
+              "absolute HDR selects Display when forced and the divisor family in Auto");
+          target.divisor = (display ? 0.f : native::codec::PresentDivisor(target.units, target.hdr_white_nits,
+              native::paper_white_scale.load(), native::pq_calibration.load()));
+        }
+        // Scenario 3 is the unscaled two-model chain. No reconstruction mixes adjacent test steps.
+        const uint32_t scenario = (brightness_only ? 3u : index);
         native::preset.store(1);
         native::pass_preset[0].store(scenario == 2 ? 1u : 2u);
         native::pass_resolution_mode[0].store(scenario >= 2 ? 0u : 2u);
@@ -362,9 +407,125 @@ int Run(bool hardware) {
           }
           Check(steady == 2, "Present bounded warmup reaches steady dual pass");
           Check(tail_reset_seen, "new or resized Present tail resets History");
-          // Keep the tail markers near the HDR10 proxy. Larger arbitrary
-          // stamps can both hit the existing +2-stop Display resolve bound.
-          pair::stamps = {0x3400, 0x3200};
+          if (brightness_only) {
+            namespace shot = addon::screenshot::internal;
+            struct Measurement {
+              float first_mid;
+              float final_mid;
+              float highlight;
+            };
+            const auto read_row = [](const Snapshot& snapshot) {
+              std::array<float, 16 * 4> row{};
+              const auto pixels = snapshot.Pixels();
+              Check(snapshot.width == 16 && shot::DecodeDiagnosticRow(pixels.data(), 16, snapshot.format, row.data()),
+                  "decode HDR brightness readback");
+              for (const auto channel : row) {
+                Check(std::isfinite(channel), "finite HDR brightness readback");
+              }
+              return row;
+            };
+            const auto luma709 = [](const float* rgb) {
+              return .212639f * rgb[0] + .715169f * rgb[1] + .072192f * rgb[2];
+            };
+            const bool pq = target.hdr_mode == 2;
+            const bool display = target.hdr_curve == 1u;
+            const char* const codec = (display ? "Display" : "AutoDivisor");
+            std::vector<uint8_t> first_input;
+            const auto measure = [&](float strength, uint16_t first, uint16_t second) {
+              native::hdr_brightness_protection.store(strength);
+              native::SnapshotPresentRestoreConfiguration(&target);
+              pair::stamps = {first, second};
+              Check(record() && pair::evaluations.size() == 2, "HDR brightness submits both edits");
+              const auto& work = native::worksets.at(key);
+              const auto intermediate = Capture(gpu, work.work_a, work.work_a_state);
+              const auto delivered = Capture(gpu, frame.Get(), D3D12_RESOURCE_STATE_COMMON);
+              gpu.Submit();
+              const auto input = pair::evaluations[0].input.Pixels();
+              if (first_input.empty()) {
+                first_input = input;
+              }
+              Check(input == first_input, "protection leaves the first model input unchanged");
+              const auto pass_one = read_row(intermediate);
+              const auto rgba = read_row(delivered);
+              std::array<float, NITS.size()> nits{};
+              for (size_t x = 0; x < nits.size(); ++x) {
+                const auto* rgb = rgba.data() + 4 * x;
+                Check(rgb[3] == (pq ? 2.f / 3.f : .5f), "HDR brightness preserves alpha");
+                nits[x] = (pq ? (.2627f * shot::PqToNits(rgb[0]) + .6780f * shot::PqToNits(rgb[1])
+                                    + .0593f * shot::PqToNits(rgb[2]))
+                              : (80.f * luma709(rgb)));
+              }
+              const float mid_one = luma709(pass_one.data() + 2 * 4) * target.units.unit_nits;
+              std::cout << name << " format=" << format << " codec=" << codec << " strength=" << strength
+                        << " stamps=" << first << ',' << second << " first_mid_nits=" << mid_one
+                        << " final_nits=" << nits[0] << ',' << nits[1] << ',' << nits[2] << ',' << nits[3]
+                        << ',' << nits[4] << '\n';
+              if (strength == 1.f) {
+                Check(rgba[0] == 0.f && rgba[1] == 0.f && rgba[2] == 0.f, "protected black stays exactly black");
+                Check(std::abs(nits[1] - NITS[1]) < .002f, "protected near-black stays close to 0.05 nit");
+                Check(std::abs(nits[3] - NITS[3]) < 2.f && std::abs(nits[4] - NITS[4]) < 8.f,
+                    "protected paper white and highlight stay within one percent");
+                // Allow for FP16 storage and rounding the input and output to 10-bit PQ.
+                Check(mid_one >= .74f * NITS[2] && mid_one <= 1.35f * NITS[2]
+                          && nits[2] >= .74f * NITS[2] && nits[2] <= 1.35f * NITS[2],
+                    "both edits stay bounded against the pre-chain midtone, without compounding");
+                if (pq) {
+                  // In BT.709 linear each BT.2020 primary needs two negative components.
+                  // Losing either one leaks light into another channel on the return to PQ.
+                  for (size_t primary = 0; primary < 3; ++primary) {
+                    const size_t pixel = 4 * (NITS.size() + primary);
+                    Check(rgba[pixel + 3] == 2.f / 3.f, "BT.2020 primary preserves alpha");
+                    for (size_t c = 0; c < 3; ++c) {
+                      const float channel = shot::PqToNits(rgba[pixel + c]);
+                      if (c == primary) {
+                        Check(std::abs(channel - NITS[4]) < 8.f, "protected PQ primary retains its peak");
+                      } else {
+                        Check(pass_one[pixel + c] < 0.f && channel < 1.f,
+                            "protected PQ primary retains signed linear channels without cross-channel leakage");
+                      }
+                    }
+                  }
+                } else {
+                  const auto* signed_rgb = rgba.data() + 4 * NITS.size();
+                  Check(signed_rgb[0] < 0.f && signed_rgb[1] > 1.f && signed_rgb[2] > 0.f && signed_rgb[3] == .5f,
+                      "scRGB retains negative channels, extended range and alpha");
+                  Check(std::abs(luma709(signed_rgb) / luma709(SIGNED_SCRGB.data()) - 1.f) < .01f,
+                      "scRGB protects highlight luminance with a negative channel");
+                }
+              }
+              return Measurement{.first_mid = mid_one, .final_mid = nits[2], .highlight = nits[4]};
+            };
+            // The divisor codec treats an empty model output as identity. Stamp FP16 1/64 instead.
+            const uint16_t dark = (display ? 0u : 0x2400u);
+            constexpr uint16_t LIGHT = 0x3c00;  // FP16 1 in the model domain.
+            const auto dim = measure(1.f, dark, dark);
+            const auto lift = measure(1.f, LIGHT, LIGHT);
+            const auto reverse = measure(1.f, dark, LIGHT);
+            Check(dim.first_mid < .95f * NITS[2] && dim.final_mid < .95f * NITS[2]
+                      && lift.first_mid > 1.05f * NITS[2] && lift.final_mid > 1.05f * NITS[2],
+                "protected midtones still respond to both edit directions");
+            Check(reverse.first_mid == dim.first_mid && reverse.final_mid > dim.final_mid + .05f * NITS[2],
+                "changing only Pass 2 changes the protected output");
+            const auto legacy_dim = measure(0.f, dark, dark);
+            const auto legacy_lift = measure(0.f, LIGHT, LIGHT);
+            Check(legacy_dim.final_mid < .5f * NITS[2] && legacy_dim.highlight < (display ? .5f : .65f) * NITS[4]
+                      && legacy_lift.final_mid > 1.8f * NITS[2],
+                "disabling protection restores large cumulative edits");
+            const auto half_dim = measure(.5f, dark, dark);
+            const auto half_lift = measure(.5f, LIGHT, LIGHT);
+            constexpr float MARGIN = .05f * NITS[2];
+            Check(legacy_dim.final_mid + MARGIN < half_dim.final_mid && half_dim.final_mid + MARGIN < dim.final_mid
+                      && lift.final_mid + MARGIN < half_lift.final_mid && half_lift.final_mid + MARGIN < legacy_lift.final_mid,
+                "half protection yields intermediate midtones for both darkening and brightening");
+            std::cout << "HDR_BRIGHTNESS format=" << (pq ? "PQ10" : "scRGB") << " codec=" << codec
+                      << " passes=2 strength=0,0.5,1 reference=original midtones=bidirectional reverse=responsive"
+                         " black=exact shadows=protected highlights=protected gamut=preserved alpha=exact\n";
+            ++cases;
+            continue;
+          }
+          // Straddle the HDR10 proxy (~0.14). Two positive edits can reach
+          // the same PQ code after the first pass uses the available lift.
+          pair::stamps = {0x3400, static_cast<uint16_t>(target.hdr_mode == 2 ? 0x3000 : 0x3200)};
           record(); gpu.Submit();
           const float low = mean(pair::evaluations[1].input);
           const auto low_input = pair::evaluations[1].input.Pixels();
@@ -569,7 +730,7 @@ int Run(bool hardware) {
       native::DrainRetiredResources(true);
     }
 
-    if (!hardware) {
+    if (!hardware && !brightness_only) {
       // Follow the ordinary Present producer's full B into the same mock
       // reader, after the real producer queue submitted the color write.
       namespace policy = addon::internal::present_frame_policy;
@@ -716,11 +877,11 @@ int Run(bool hardware) {
         Check(message->Severity > D3D12_MESSAGE_SEVERITY_ERROR, message->pDescription);
       }
     }
-    std::cout << "PASS present-stage-resolution cases=" << cases << " hardware=" << hardware
+    std::cout << "PASS " << name << " cases=" << cases << " hardware=" << hardware
         << " actual-production-ring NVIDIA-NR=substituted no-game-display-performance-claim\n";
     return 0;
   } catch (const std::exception& error) {
-    std::cerr << "FAIL present-stage-resolution: " << error.what() << '\n';
+    std::cerr << "FAIL " << name << ": " << error.what() << '\n';
     return 1;
   }
 }

@@ -29,8 +29,7 @@ PUSH_CONSTANTS(CodecConstants) {
   // 1 = apply the commit's dark-pedestal removal (NRPedestalRestore on);
   // 0 = diagnose without it.
   float PedestalGate;
-  // Normalization governor (v6.1.2), consumed by v6_autoscale ONLY; every
-  // other program leaves all four at 0.  SlewStops bounds how far the
+  // Normalization governor, consumed by v6_autoscale. SlewStops bounds how far the
   // committed divisor may move in one frame, in log2 stops (0 = governor
   // off, the v6.1.0 behavior where the per-frame candidate IS the applied
   // divisor); under GovernorMode 2 it is the RISING (attack) bound only.
@@ -41,8 +40,12 @@ PUSH_CONSTANTS(CodecConstants) {
   float SnapNow;
   // Chroma bound of the bounded log-space transfer, in stops (both signs).
   float ChromaClampStops;
+#ifdef NR_V6_AUTOSCALE
   // GovernorMode 2 only: the FALLING (release) bound for this frame, stops.
   float ReleaseStops;
+#else
+  float HdrBrightnessStrength;
+#endif
   // 0/1 = the v6.1.0/v6.1.2 step-gated estimator with a symmetric limit;
   // 2 = Stable (v6.3): continuous estimator, attack/release limits and a
   // hysteresis hold.  See v6_autoscale.
@@ -67,8 +70,9 @@ PUSH_CONSTANTS(CodecConstants) {
   uint DarkGateMode;
   // Dword 26: the final commit has this source's estimated confidence.
   uint EstimatedVisibility;
+  // Diffuse white in the linear working surface. Zero selects the GPU scale.
+  float HdrWhite;
 #ifdef NR_NEXUS_FOVEATED_V6
-  uint SpatialConstantPad;
   FoveatedAxis SpatialX;
   FoveatedAxis SpatialY;
 #endif
@@ -128,6 +132,7 @@ float DisplayCurveInverse(float u) {
 }
 
 #include "codec_math.hlsli"
+#include "hdr_brightness.hlsli"
 
 #include "v6_color.hlsli"
 
@@ -299,11 +304,8 @@ float3 SampleNeuralLinearBilinear(uint2 tex_size, uint2 pixel) {
 // One pixel of the v6 resolve, in linear source units.  Users: v6_resolve,
 // and v6_pedestal_reduce built with MEASURE_UNSHAPED (the pedestal measuring
 // NR's own lift while the look shapes).
-float3 ResolvePixel(uint2 pixel, float3 original) {
-  // A game's non-finite pixel (Inf or NaN in its colour) passes through as
-  // the game made it: any gain turns Inf into NaN (Inf - Inf in the lerp),
-  // at every strength (rc11, DATA-09).
-  if (any((asuint(original) & 0x7F800000u) == 0x7F800000u)) return original;
+float3 ResolveFinitePixel(uint2 pixel, float3 original, float3 source, float protection) {
+  const float divisor = Divisor > 0.0 ? Divisor : max(OutputOriginal.Load(int3(0, 0, 0)).r, 1e-8);
   const float3 proxy = SampleProxyLinearBilinear(max(ProxySize, uint2(1, 1)), pixel);
   const float3 neural = SampleNeuralLinearBilinear(max(NeuralSize, uint2(1, 1)), pixel);
   float3 result;
@@ -372,15 +374,18 @@ float3 ResolvePixel(uint2 pixel, float3 original) {
     // Divisor family: UpgradeToneMap compares in proxy units (the encode
     // divided by Divisor); scale the neural result back to source units
     // immediately so the work surface keeps a single unit system.
-    const float divisor = Divisor > 0.0
-        ? Divisor
-        : max(OutputOriginal.Load(int3(0, 0, 0)).r, 1e-8);
     const float3 upgraded = UpgradeToneMap(max(original, 0.0) / divisor, proxy, neural) * divisor;
     const float original_y = max(Luminance(original), 0.0);
     const float upgraded_y = Luminance(upgraded);
     const float ratio = original_y == 0.0 ? 1.0 : clamp(upgraded_y / original_y, 0.0, 4.0);
     const float3 luminance_only = original * ratio;
     result = lerp(luminance_only, upgraded, ColorStrength);
+    // An unchanged proxy cannot reconstruct signed HDR channels that were
+    // clipped on input. Keep the actual pass input for a neutral edit.
+    if (protection > 0.0 && (TransferStrength == 0.0 || all(neural == proxy))) result = original;
+  }
+  if (protection > 0.0) {
+    result = ProtectHdrBrightness(source, original, result, HdrWhite, divisor, protection);
   }
   // The work surfaces are R16G16B16A16_FLOAT (kWorkingFormat): a channel
   // past 65504 is clipped on the write, per channel, which bends a bright
@@ -389,5 +394,13 @@ float3 ResolvePixel(uint2 pixel, float3 original) {
   // this is the identity.
   const float peak = max(result.x, max(result.y, result.z));
   if (peak > 65504.0) result *= 65504.0 / peak;
+  return result;
+}
+
+float3 ResolvePixel(uint2 pixel, float3 original, float3 source, float protection) {
+  // Keep the game's Inf/NaN untouched. A gain or lerp can turn Inf into NaN.
+  float3 result = original;
+  [branch]
+  if (FiniteHdr(original)) result = ResolveFinitePixel(pixel, original, source, protection);
   return result;
 }

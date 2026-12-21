@@ -135,6 +135,7 @@ struct UpscaledReplayHdrPolicy {
   float paper_white_scale = 1.f;
   float proxy_anchor_nits = 203.f;
   float chroma_clamp_stops = 0.f;
+  float brightness_protection = 0.f;
   float norm_slew_stops = 0.f, norm_attack_stops = 0.f, norm_release_stops = 0.f;
   uint32_t codec_mode = 0, feed_mode = 1, governor_mode = 0, transfer_mode = 0;
   bool force_pedestal = false;
@@ -3257,6 +3258,7 @@ inline bool WriteUpscaledReplayFrame(const std::filesystem::path& directory, Rep
     meta << "source_unit_nits=" << hdr.source_unit_nits << "\nhdr_model_divisor=" << hdr.model_divisor
          << "\nhdr_paper_white_scale=" << hdr.paper_white_scale << "\nhdr_proxy_anchor_nits=" << hdr.proxy_anchor_nits
          << "\nhdr_chroma_clamp_stops=" << hdr.chroma_clamp_stops
+         << "\nhdr_brightness_protection=" << hdr.brightness_protection
          << "\nhdr_norm_slew_stops=" << hdr.norm_slew_stops << "\nhdr_norm_attack_stops=" << hdr.norm_attack_stops
          << "\nhdr_norm_release_stops=" << hdr.norm_release_stops << "\nhdr_codec_mode=" << hdr.codec_mode
          << "\nhdr_feed_mode=" << hdr.feed_mode << "\nhdr_governor_mode=" << hdr.governor_mode

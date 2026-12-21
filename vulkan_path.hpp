@@ -2872,6 +2872,7 @@ inline capability::Input UpscaledExecutionInput(bool ray_reconstruction) {
 
 struct PresentGuideEvidence {
   enum class Depth { UNAVAILABLE, NATIVE, ESTIMATED };
+  VkColorSpaceKHR color_space = VK_COLOR_SPACE_MAX_ENUM_KHR;
   reshade::api::resource_view visibility{};
   uint32_t width = 0, height = 0;
   Depth depth = Depth::UNAVAILABLE;
@@ -2883,6 +2884,21 @@ struct PresentGuideEvidence {
   look::AccumulationMotion look_origin = look::AccumulationMotion::NONE;
   std::shared_ptr<look::ColorDelivery>* look_delivery = nullptr;
 };
+
+// An intermediate FP16 image can be exposure-relative. A swapchain declared
+// as scRGB has a known unit, and HDR10 uses BT.2020 primaries even in Auto.
+inline codec::SourceUnits FrameSourceUnits(uint8_t hdr_mode, VkColorSpaceKHR color_space) {
+  const uint32_t encoding = source_encoding.load(std::memory_order_relaxed);
+  auto units = InterpretSourceUnits(hdr_mode, encoding);
+  if (encoding == 0u) {
+    if (color_space == VK_COLOR_SPACE_HDR10_ST2084_EXT) {
+      units = {codec::Encoding::Pq, true, 10000.f, true};
+    } else if (color_space == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT && !units.absolute) {
+      units = {codec::Encoding::Linear, true, 80.f, false};
+    }
+  }
+  return units;
+}
 
 #if defined(NR_NEXUS_DEV_CONTROL)
 #include "sr/dev_output_marker_vk.hpp"
@@ -3048,7 +3064,9 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
 
   // Share D3D12's content inference: 10-bit UNORM is PQ only when the
   // game's create contract says HDR; SDR 10-bit surfaces stay SDR.
-  if ((feature.create_flags & NVSDK_NGX_DLSS_Feature_Flags_IsHDR) != 0) {
+  if (present_guides.color_space == VK_COLOR_SPACE_HDR10_ST2084_EXT) {
+    hdr_mode = 2u;
+  } else if ((feature.create_flags & NVSDK_NGX_DLSS_Feature_Flags_IsHDR) != 0) {
     hdr_mode = output_desc.texture.format == format::r10g10b10a2_unorm
                     || output_desc.texture.format == format::b10g10r10a2_unorm
                    ? 2u
@@ -3211,7 +3229,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
   const auto model_size = (spatial ? compact : adaptive_resolution::Sizes::value_type{width, height});
   const uint32_t model_flags = (spatial ? feature.create_flags
       & ~(NVSDK_NGX_DLSS_Feature_Flags_MVJittered | NVSDK_NGX_DLSS_Feature_Flags_MVLowRes) : feature.create_flags);
-  const codec::SourceUnits current_units = InterpretSourceUnits(static_cast<uint8_t>(hdr_mode));
+  const auto current_units = FrameSourceUnits(static_cast<uint8_t>(hdr_mode), present_guides.color_space);
   auto workset = std::find_if(feature.worksets.begin(), feature.worksets.end(),
                               [&](const Workset& w) {
                                 return w.output == out.Image && w.width == width
@@ -3724,6 +3742,10 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     cmd->push_descriptors(shader_stage::all_compute, codec_layout, 0,
                           {{}, 4, 0, static_cast<uint32_t>(storage.size()),
                            descriptor_type::texture_unordered_access_view, storage.begin()});
+    if (program == kResolveV6) {
+      cmd->push_descriptors(shader_stage::all_compute, codec_layout, 0,
+                            {{}, 7, 0, 1, descriptor_type::texture_shader_resource_view, &views[kWork0]});
+    }
     if (program == kLegacyDecode || program == kSpatialDecode || program == kCommit || program == kCommitExposure) {
       // A dynamically disabled branch still statically refers to binding 6.
       // Reuse a legal sampled view when there is no current visibility field.
@@ -3803,6 +3825,9 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
   // dispatch of the frame.
   const float frame_divisor = hdr_mode != 0 ? FrameCodecDivisor(*workset) : 0.f;
   const uint32_t v6_encoding = V6EncodingConstant(workset->units);
+  const bool sdr_present = present_guides.color_space == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+  const auto brightness = (hdr_mode == 0 || sdr_present ? HdrBrightness{}
+      : FrameHdrBrightness(workset->units, input.vulkan_present_route ? present_white_nits.load() : 0.f));
   const float v6_dark_gate = V6DarkGate(workset->units);
   const float v6_pedestal_cap = codec::BlackPedestalCap(workset->units);
   // t3 of the pass sets and t2 of the commit set: the divisor texel on
@@ -4237,8 +4262,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
         mapping.reset();
       }
     }
-    const float white = (workset->units.absolute && workset->units.unit_nits > 0.f
-        ? diffuse_white_nits.load(std::memory_order_relaxed) / workset->units.unit_nits : 1.f);
+    const float white = (brightness.white > 0.f ? brightness.white : 1.f);
     std::optional<look::AccumulationCandidate> candidate;
     if (mapping) {
       uint64_t edit_definition = look_definition;
@@ -4283,7 +4307,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     if (look_bands) {
       for (const Surface band : {kBandA, kBandB, kBandMaxA, kBandMaxB}) transition(band, resource_usage::unordered_access);
     }
-    const resource_view look_sampled[]{views[ref], views[kProxy],
+    const resource_view look_sampled[]{views[ref], endpoint && hdr_mode != 0 ? scale_view : views[kProxy],
         views[endpoint ? kChainRaw : kNeural], views[ref], motion_view};
     const resource_view extra_sampled[]{visibility.handle != 0 ? visibility : views[kOriginal],
         mask_bound && candidate ? views[kControlMask] : views[kOriginal]};
@@ -4321,6 +4345,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
       compose.darken = std::bit_cast<float>(output_x);
       compose.max_brighten = std::bit_cast<float>(output_y);
       compose.mid_radius = (hdr_mode != 0 ? v6_encoding : 0u);
+      look::SetChainHdrBrightness(compose, brightness.strength, brightness.white, frame_divisor);
       auto range = look::ChainOutputRange::UNORM;
       switch (output_desc.texture.format) {
         case format::r16g16b16a16_float: range = look::ChainOutputRange::FLOAT16; break;
@@ -4509,7 +4534,8 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     // Physical chain history is published only after the full color delivery.
     const bool mask_bound = pass_control_mask_eligible;
     look_definition = LookEditDefinition(look_definition, look_settings, slot,
-        mask_bound ? ControlMaskIdentity(mask_parameters) : 0u, final_transfer, final_color, model_size.width, model_size.height);
+        mask_bound ? ControlMaskIdentity(mask_parameters) : 0u, final_transfer, final_color,
+        model_size.width, model_size.height, brightness);
     any_look_shaped |= look_shape;
     const resource_view neural_view = dispatch_look(pass, ref, look_settings, look_shape, look_bands, mask_bound, false, chain_exit);
 
@@ -4539,7 +4565,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
       const V6CodecConstants resolve = MakeV6Constants(
           *workset, width, height, width, height, 0, 0, width, height, width, height,
           frame_divisor, v6_pedestal_cap, final_transfer, final_color, v6_encoding,
-          v6_dark_gate, chroma_clamp_stops.load(std::memory_order_relaxed));
+          v6_dark_gate, chroma_clamp_stops.load(std::memory_order_relaxed), brightness);
       dispatch(kResolveV6, resolve_views, {views[write]}, &resolve, 28, groups_x, groups_y);
     }
     if (!to_output) transition(write, resource_usage::shader_resource);
@@ -4560,7 +4586,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     V6CodecConstants commit = MakeV6Constants(
         *workset, width, height, width, height, chain_exit ? 0 : output_x, chain_exit ? 0 : output_y, width, height, width, height,
         frame_divisor, v6_pedestal_cap, final_transfer, final_color, v6_encoding, v6_dark_gate,
-        0.f);
+        0.f, brightness);
     commit.estimated_visibility = (visibility.handle != 0 ? 1u : 0u);
     const resource_view commit_views[4] = {views[final_surface], views[kWork0], scale_view,
                                            views[kWork0]};

@@ -301,6 +301,14 @@ inline Constants MakeComposeConstants(Constants c, AccumulationDispatch a = {}) 
   return c;
 }
 
+// Chain exit consumes a completed edit, so these per-layer grading controls
+// are free. A relative source reads the current frame's scale from t1.
+inline void SetChainHdrBrightness(Constants& c, float strength, float white, float divisor) {
+  c.max_darken = strength;
+  c.colour = white;
+  c.hue = divisor;
+}
+
 // Builds and serializes the look root signature.  `serialize` is the
 // caller's D3D12SerializeRootSignature (the addon resolves it at runtime).
 inline HRESULT SerializeRootSignature(

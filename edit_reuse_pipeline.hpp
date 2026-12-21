@@ -13,7 +13,7 @@ namespace renodx::addons::dlss5::edit_reuse {
 
 inline constexpr uint32_t kHistoryRootBase = 7;
 inline constexpr uint32_t kReuseRootConstants = 6;
-inline constexpr uint32_t kReuseConstantCount = 22;
+inline constexpr uint32_t kReuseConstantCount = 25;
 
 inline HRESULT SerializeRootSignature(PFN_D3D12_SERIALIZE_ROOT_SIGNATURE serialize, ID3DBlob** blob, ID3DBlob** errors) {
   D3D12_DESCRIPTOR_RANGE ranges[3]{};

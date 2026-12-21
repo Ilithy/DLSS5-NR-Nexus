@@ -8,6 +8,11 @@
 #include "look_accumulation.hlsli"
 #if defined(NR_LOOK_CHAIN_EXIT)
 #include "v6_color.hlsli"
+#include "hdr_brightness.hlsli"
+// look::SetChainHdrBrightness packs the chain-only controls.
+#define ChainHdrStrength MaxDarken
+#define ChainHdrWhite ColourGain
+#define ChainHdrDivisor HueGain
 #endif
 
 VK_BINDING(16) Texture2D<float> EstimatedConfidence : register(t6);
@@ -461,10 +466,15 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint3 group_id : SV_GroupID,
 #if defined(NR_LOOK_CHAIN_EXIT)
       const float3 applied = result.amplitude * result.support;
       const float white = hdr ? HdrGuideWhite : 1.0;
-      const float3 linear_color = current.proxy_linear + applied * white;
       // Keep Raw exactly when the update applies the same edit. Re-encoding
       // the already quantized Raw is unnecessary and can change its bits.
       if (any(applied != current.delta)) {
+        float3 linear_color = current.proxy_linear + applied * white;
+        if (hdr && ChainHdrStrength > 0.0) {
+          const float divisor = ChainHdrDivisor > 0.0 ? ChainHdrDivisor : max(Proxy.Load(int3(0, 0, 0)).r, 1e-8);
+          linear_color = LimitTransportedHdrEdit(current.proxy_linear, linear_color,
+                                                 ChainHdrWhite, divisor, ChainHdrStrength);
+        }
         const float3 candidate = EncodeChainColor(linear_color);
         bool in_range = false;
         switch ((uint)HaloBright) {

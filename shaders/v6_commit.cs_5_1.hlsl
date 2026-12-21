@@ -75,6 +75,13 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
       if (Encoding != 4u && any(result < 0.0)) capture_clip_flags = 1.0;
 #endif
       if (Encoding != 4u) result = max(result, 0.0);
+      // A block correction can otherwise erase an already protected dark
+      // pixel adjacent to a lifted one. Do not reshape the resolved edit.
+      if (HdrBrightnessStrength > 0.0) {
+        const float divisor = Divisor > 0.0 ? Divisor : max(Neural.Load(int3(0, 0, 0)).r, 1e-8);
+        result = ProtectHdrBrightness(Proxy.Load(int3(pixel, 0)).rgb, value.rgb, result,
+                                      HdrWhite, divisor, HdrBrightnessStrength);
+      }
     }
   }
 #ifdef DLSS5_HDR_CAPTURE

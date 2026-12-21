@@ -72,11 +72,15 @@ struct Inputs {
   ID3D12Resource* decoded = nullptr;
   DXGI_FORMAT depth_view_format = DXGI_FORMAT_R32_FLOAT;
   ColorDomain color_domain = ColorDomain::MODEL_PROXY;
+  float hdr_brightness_strength = 0.f;
+  float hdr_white = 0.f;
+  float frame_divisor = 0.f;
+  ID3D12Resource* norm_scale = nullptr;
 };
 
 struct Binding {
   Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap;
-  std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, 6> resources;
+  std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, 7> resources;
   ID3D12Resource* borrowed_original = nullptr;  // Identity only.
   uint64_t borrowed_original_epoch = 0;
 };
@@ -194,11 +198,16 @@ inline bool Record(ID3D12Device* device, ID3D12GraphicsCommandList* list,
       || state->width != inputs.width || state->height != inputs.height
       || state->output_width != output_width || state->output_height != output_height
       || state->motion_width != inputs.motion_width || state->motion_height != inputs.motion_height) return false;
-  const std::array<ID3D12Resource*, 6> resources{
-      inputs.proxy, inputs.neural, inputs.motion, inputs.depth, inputs.original, inputs.decoded};
+  const bool gpu_scale = inputs.color_domain == ColorDomain::LINEAR_TERMINAL
+      && inputs.hdr_brightness_strength > 0.f && !(inputs.frame_divisor > 0.f);
+  const std::array<ID3D12Resource*, 7> resources{
+      inputs.proxy, inputs.neural, inputs.motion, inputs.depth, inputs.original, inputs.decoded,
+      (gpu_scale ? inputs.norm_scale : nullptr)};
   constexpr size_t kOriginal = 4;
   const bool borrow_original = inputs.borrowed_original_epoch != 0;
-  for (const auto* resource : resources) if (resource == nullptr) return false;
+  for (size_t index = 0; index < resources.size(); ++index) {
+    if (resources[index] == nullptr && (index != 6 || gpu_scale)) return false;
+  }
   Binding* binding = nullptr;
   for (auto& entry : state->bindings) {
     bool same = entry.borrowed_original_epoch == inputs.borrowed_original_epoch;
@@ -235,25 +244,26 @@ inline bool Record(ID3D12Device* device, ID3D12GraphicsCommandList* list,
       binding->resources[index] = (borrow_original && index == kOriginal ? nullptr : resources[index]);
     }
     auto cpu = binding->heap->GetCPUDescriptorHandleForHeapStart();
-    // t0 proxy, t1 neural, t2 motion, t3 depth, t4 original.
-    constexpr std::array<uint32_t, 5> active_srvs{
+    // CAPTURE reads the completed color at t1. Only relative linear APPLY
+    // needs this slot for the current frame's normalization texel.
+    const std::array<uint32_t, 5> active_srvs{
         (1u << 0) | (1u << 1) | (1u << 3),  // CAPTURE
-        (1u << 0) | (1u << 2) | (1u << 3),  // APPLY
+        (1u << 0) | (gpu_scale ? 1u << 1 : 0u) | (1u << 2) | (1u << 3),  // APPLY
         1u << 2,                           // MOTION
         1u << 2,                           // SNAPSHOT_MOTION
         1u << 4};                          // SELECT_ORIGINAL
     for (uint32_t phase_index = 0; phase_index < active_srvs.size(); ++phase_index) {
+      const auto binding_phase = static_cast<Phase>(phase_index);
       for (uint32_t index = 0; index < 5; ++index) {
-        const auto resource_desc = resources[index]->GetDesc();
+        auto* resource = (binding_phase == Phase::APPLY && index == 1 && gpu_scale ? inputs.norm_scale : resources[index]);
         const D3D12_SHADER_RESOURCE_VIEW_DESC view{
-            .Format = (index == 3 ? inputs.depth_view_format : resource_desc.Format),
+            .Format = (index == 3 ? inputs.depth_view_format : resource->GetDesc().Format),
             .ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D, .Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
             .Texture2D = {.MipLevels = 1}};
-        device->CreateShaderResourceView((active_srvs[phase_index] & (1u << index)) != 0 ? resources[index] : nullptr,
+        device->CreateShaderResourceView((active_srvs[phase_index] & (1u << index)) != 0 ? resource : nullptr,
                                          &view, cpu);
         cpu.ptr += stride;
       }
-      const auto binding_phase = static_cast<Phase>(phase_index);
       auto* target = (binding_phase == Phase::SELECT_ORIGINAL ? inputs.decoded : inputs.neural);
       const D3D12_UNORDERED_ACCESS_VIEW_DESC target_view{.Format = target->GetDesc().Format,
           .ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D};
@@ -295,6 +305,9 @@ inline bool Record(ID3D12Device* device, ID3D12GraphicsCommandList* list,
       output_width, output_height,
       std::bit_cast<uint32_t>(inputs.anchor_raster_delta_x), std::bit_cast<uint32_t>(inputs.anchor_raster_delta_y),
       static_cast<uint32_t>(inputs.color_domain)};
+  constants[22] = std::bit_cast<uint32_t>(inputs.hdr_brightness_strength);
+  constants[23] = std::bit_cast<uint32_t>(inputs.hdr_white);
+  constants[24] = std::bit_cast<uint32_t>(inputs.frame_divisor);
   for (uint32_t pass = 0; pass < 4; ++pass) {
     auto* buffer = state->validity.Get();  // Unused root descriptors still need a valid binding.
     if (pass < selection_history.size() && selection_history[pass].version != 0 && selection_history[pass].buffer != nullptr) {
@@ -305,7 +318,7 @@ inline bool Record(ID3D12Device* device, ID3D12GraphicsCommandList* list,
     if (pass == 3 && intersection.buffer != nullptr) {
       buffer = intersection.buffer;
       submission::TrackUse(list, buffer);
-      constants.back() = (intersection.first ? 1u : 2u);
+      constants[21] = (intersection.first ? 1u : 2u);
     }
     list->SetComputeRootUnorderedAccessView(kHistoryRootBase + pass, buffer->GetGPUVirtualAddress());
   }

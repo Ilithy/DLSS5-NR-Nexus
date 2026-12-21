@@ -1350,6 +1350,42 @@
       ]
     },
     {
+      "id": "hdr-brightness-protection",
+      "state": "ready",
+      "intent": ["NRHdrBrightnessProtection"],
+      "commands": [],
+      "producer": "The HDR codec keeps the untouched linear frame, its white level and the current proxy scale.",
+      "consumer": "Each pass bounds its own edit against that frame. Pedestal correction and transported edits respect the same reference.",
+      "success": "Black, diffuse white, highlights and alpha survive two opposing or cumulative edits while midtones respond in both directions.",
+      "refusal": "An SDR source or zero strength leaves the previous transfer unchanged.",
+      "fallback": "Relative HDR uses the current GPU normalization scale when no absolute nit reference exists.",
+      "sources": [
+        ["dlssnr.hpp", "inline HdrBrightness FrameHdrBrightness("],
+        ["shaders/hdr_brightness.hlsli", "float3 ProtectHdrBrightness("],
+        ["shaders/v6_resolve.cs_5_1.hlsl", "UneditedHdr.Load("],
+        ["shaders/v6_commit.cs_5_1.hlsl", "result = ProtectHdrBrightness("],
+        ["shaders/look_compose.cs_5_1.hlsl", "linear_color = LimitTransportedHdrEdit("],
+        ["shaders/edit_reuse.cs_5_1.hlsl", "neural = LimitTransportedHdrEdit("],
+        ["vulkan_path.hpp", "if (program == kResolveV6) {"]
+      ],
+      "cases": [
+        {
+          "suite": "fg-native",
+          "name": "hdr-brightness-protection",
+          "log": "hdr-brightness-protection",
+          "existingTrace": true,
+          "receipt": "^PASS hdr-brightness-protection cases=4 hardware=0 actual-production-ring NVIDIA-NR=substituted no-game-display-performance-claim$",
+          "scenarios": ["scrgb-display", "scrgb-auto-divisor", "pq10-display", "pq10-auto-divisor"],
+          "expect": {
+            "scrgb-display": "^(?<trace>HDR_BRIGHTNESS format=scRGB codec=Display passes=2 strength=0,0\\.5,1 reference=original midtones=bidirectional reverse=responsive black=exact shadows=protected highlights=protected gamut=preserved alpha=exact)$",
+            "scrgb-auto-divisor": "^(?<trace>HDR_BRIGHTNESS format=scRGB codec=AutoDivisor passes=2 strength=0,0\\.5,1 reference=original midtones=bidirectional reverse=responsive black=exact shadows=protected highlights=protected gamut=preserved alpha=exact)$",
+            "pq10-display": "^(?<trace>HDR_BRIGHTNESS format=PQ10 codec=Display passes=2 strength=0,0\\.5,1 reference=original midtones=bidirectional reverse=responsive black=exact shadows=protected highlights=protected gamut=preserved alpha=exact)$",
+            "pq10-auto-divisor": "^(?<trace>HDR_BRIGHTNESS format=PQ10 codec=AutoDivisor passes=2 strength=0,0\\.5,1 reference=original midtones=bidirectional reverse=responsive black=exact shadows=protected highlights=protected gamut=preserved alpha=exact)$"
+          }
+        }
+      ]
+    },
+    {
       "id": "nr-edit-accumulation",
       "state": "ready",
       "intent": [

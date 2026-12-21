@@ -1564,6 +1564,8 @@ int main(int argc, char** argv) {
   if (argc == 2 && std::strcmp(argv[1], "--native-prefg-resolution-hardware") == 0) return native_prefg_resolution_cases::Run(true);
   if (argc == 2 && std::strcmp(argv[1], "--present-stage-resolution") == 0) return present_stage_resolution_cases::Run(false);
   if (argc == 2 && std::strcmp(argv[1], "--present-stage-resolution-hardware") == 0) return present_stage_resolution_cases::Run(true);
+  if (argc == 2 && std::strcmp(argv[1], "--hdr-brightness-protection") == 0) return present_stage_resolution_cases::Run(false, true);
+  if (argc == 2 && std::strcmp(argv[1], "--hdr-brightness-protection-hardware") == 0) return present_stage_resolution_cases::Run(true, true);
   if (argc == 2 && std::strcmp(argv[1], "--render-stage-resolution") == 0) return same_stage_resolution_cases::Run(false, false, true);
   if (argc == 2 && std::strcmp(argv[1], "--render-stage-resolution-hardware") == 0) return same_stage_resolution_cases::Run(true, false, true);
   if (argc == 2 && std::strcmp(argv[1], "--same-stage-model-pair") == 0) return same_stage_resolution_cases::Run(true, true);

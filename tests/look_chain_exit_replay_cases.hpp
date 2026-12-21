@@ -127,6 +127,8 @@ std::vector<Frame> Read(const fs::path& input) {
           .paper_white_scale = scalar("hdr_paper_white_scale"),
           .proxy_anchor_nits = scalar("hdr_proxy_anchor_nits"),
           .chroma_clamp_stops = scalar("hdr_chroma_clamp_stops"),
+          .brightness_protection = (fields.contains("hdr_brightness_protection")
+              ? scalar("hdr_brightness_protection") : 0.f),
           .norm_slew_stops = scalar("hdr_norm_slew_stops"),
           .norm_attack_stops = scalar("hdr_norm_attack_stops"),
           .norm_release_stops = scalar("hdr_norm_release_stops"),
@@ -140,6 +142,7 @@ std::vector<Frame> Read(const fs::path& input) {
           && (f.hdr.source_unit_nits == 0.f ? f.hdr.model_divisor == 0.f : f.hdr.model_divisor > 0.f)
           && f.hdr.paper_white_scale > 0.f && f.hdr.proxy_anchor_nits > 0.f && f.reference_white_nits > 0.f
           && f.hdr.chroma_clamp_stops >= 0.f && f.hdr.norm_slew_stops >= 0.f
+          && f.hdr.brightness_protection >= 0.f && f.hdr.brightness_protection <= 1.f
           && f.hdr.norm_attack_stops >= 0.f && f.hdr.norm_release_stops >= 0.f
           && f.hdr.codec_mode <= 3u && f.hdr.feed_mode <= 2u && f.hdr.governor_mode <= 3u
           && f.hdr.transfer_mode <= 1u && f.feed <= 2u,
@@ -314,6 +317,7 @@ int Run(const char* project_id_path, const char* manifest_path, const char* outp
       native::proxy_anchor_nits = hdr.proxy_anchor_nits;
       native::diffuse_white_nits = first.reference_white_nits;
       native::chroma_clamp_stops = hdr.chroma_clamp_stops;
+      native::hdr_brightness_protection = hdr.brightness_protection;
       native::norm_slew_stops = hdr.norm_slew_stops;
       native::norm_attack_stops = hdr.norm_attack_stops;
       native::norm_release_stops = hdr.norm_release_stops;

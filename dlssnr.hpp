@@ -1482,6 +1482,7 @@ struct PresentTarget {
   float hdr_dark_gate = 0.f;
   float hdr_pedestal_cap = 0.f;
   float hdr_white_nits = 0.f;
+  float hdr_brightness_strength = 1.f;
   const char* hdr_white_source = "unknown";
   std::array<float, kMaxNrPasses> pass_transfer_strength{};
   reshade::api::color_space hdr_color_space = reshade::api::color_space::unknown;
@@ -2480,6 +2481,7 @@ inline constexpr float kChromaClampStops = 1.f;
 // correction g(m_P)/g(m_N) (harness: 0.004).  The default stays 0 until an
 // in-game A/B with readback; both modes feed the model an identical proxy.
 inline constexpr uint32_t kTransferMode = 0;
+inline constexpr float kHdrBrightnessProtection = 1.f;
 // Style highlight guard (v8.0.1, the CONTROL Resonant field report): the
 // Natural/Cinematic DLSSNR styles carry a filmic tone look that darkens
 // bright regions (measured -0.44 stops on a near-white field area, read as
@@ -3926,6 +3928,7 @@ inline std::atomic<float> color_strength = defaults::kColorStrength;
 // v9 Phase 6 bounded log-space transfer (see defaults).
 inline std::atomic<float> chroma_clamp_stops = defaults::kChromaClampStops;
 inline std::atomic<uint32_t> transfer_mode = defaults::kTransferMode;
+inline std::atomic<float> hdr_brightness_protection = defaults::kHdrBrightnessProtection;
 // Style highlight guard bound (see defaults), stops.
 inline std::atomic<float> style_highlight_guard = defaults::kStyleHighlightGuard;
 inline std::atomic<uint32_t> display_pedestal = defaults::kDisplayPedestal;
@@ -9139,9 +9142,9 @@ inline uint8_t FrameHdrMode(DXGI_FORMAT format, uint32_t create_flags) {
 // user declares an scRGB-style absolute unit via NRLinearUnitNits (>0).
 // NRSourcePrimaries is accepted and logged only - wide-gamut primaries ride
 // through the linear path untouched.
-inline codec::SourceUnits InterpretSourceUnits(uint8_t hdr_mode) {
+inline codec::SourceUnits InterpretSourceUnits(uint8_t hdr_mode,
+    uint32_t override_encoding = source_encoding.load(std::memory_order_relaxed)) {
   codec::SourceUnits units;
-  const uint32_t override_encoding = source_encoding.load();
   uint8_t encoding_choice = 0;
   if (override_encoding != 0u) {
     encoding_choice = static_cast<uint8_t>(override_encoding);
@@ -9167,10 +9170,10 @@ inline codec::SourceUnits InterpretSourceUnits(uint8_t hdr_mode) {
       units.encoding = codec::Encoding::Linear;
       break;
   }
-  if (units.encoding == codec::Encoding::Linear
-      && linear_unit_nits.load() > 0.f) {
+  if (const float unit = linear_unit_nits.load(std::memory_order_relaxed);
+      units.encoding == codec::Encoding::Linear && unit > 0.f) {
     units.absolute = true;
-    units.unit_nits = linear_unit_nits.load();
+    units.unit_nits = unit;
   }
   return units;
 }
@@ -10136,8 +10139,10 @@ inline FinalResources* EnsureWorkset(
   if (resources.chain_output != nullptr) {
     srv.Format = codec_format;
     const auto bind_chain_set = [&](uint32_t set, ID3D12Resource* base, ID3D12Resource* raw) {
-      ID3D12Resource* const inputs[] = {base, base, raw, base};
+      const bool relative = resources.hdr_mode != 0 && !resources.units.absolute;
+      ID3D12Resource* const inputs[] = {base, relative ? resources.norm_scale : base, raw, base};
       for (uint32_t index = 0; index < kCodecSrvSetStride; ++index) {
+        srv.Format = (relative && index == 1 ? DXGI_FORMAT_R32G32B32A32_FLOAT : codec_format);
         resources.bound_sources[set + index] = inputs[index];
         device->CreateShaderResourceView(inputs[index], &srv,
             DescriptorHeapSlot(heap_start, set + index, resources.descriptor_size));
@@ -11069,6 +11074,7 @@ inline void SnapshotPresentRestoreConfiguration(PresentTarget* target) {
   std::shared_lock policy_lock(hdr_pedestal_policy_state.mutex);
   target->hdr_pedestal.configuration = hdr_pedestal_policy_state.configuration;
   target->hdr_pedestal.legacy_mode = display_pedestal.load();
+  target->hdr_brightness_strength = hdr_brightness_protection.load(std::memory_order_relaxed);
   target->hdr_codec_mode = codec_mode.load();
   target->hdr_curve = (FrameDisplayCodec(*target, target->hdr_codec_mode)
       ? 1u : (neural_floor_guard.load() ? 2u : 0u));
@@ -11230,7 +11236,7 @@ inline void LogFrameContract(
     const FeatureState& current,
     const FinalResources& res,
     float frame_divisor,
-    FeedSource feed,
+    FeedSource feed, float brightness_strength,
     const char* path, const PresentTarget* present = nullptr) {
   static std::mutex contract_mutex;
   struct ContractCache {
@@ -11354,6 +11360,7 @@ inline void LogFrameContract(
                   ? "consistent" : "ratio")
           << " guard="
           << style_highlight_guard.load(std::memory_order_relaxed)
+          << " hdr_protection=" << brightness_strength
           << " governor="
           << (!governed ? "n/a"
               : norm_governor.load(std::memory_order_relaxed) == 0u ? "off"
@@ -11501,6 +11508,23 @@ inline void BindCodec(
   command_list->SetComputeRoot32BitConstants(2, 24, &constants, 0);
 }
 
+struct HdrBrightness {
+  float strength = 0.f;
+  float white = 0.f;
+};
+
+// Reference white belongs to the source. The model divisor can include a
+// separate calibration or a small proxy anchor. Relative sources have no
+// nit scale, so the shader uses the same frame's GPU normalization texel.
+inline HdrBrightness FrameHdrBrightness(const codec::SourceUnits& units, float white_nits = 0.f,
+    float strength = hdr_brightness_protection.load(std::memory_order_relaxed)) {
+  if (units.encoding == codec::Encoding::Sdr) return {};
+  if (!(white_nits > 0.f)) white_nits = diffuse_white_nits.load(std::memory_order_relaxed);
+  return {
+      .strength = strength,
+      .white = (units.absolute && units.unit_nits > 0.f ? white_nits / units.unit_nits : 0.f)};
+}
+
 // The v6 codec constant buffer, mirroring `cbuffer CodecConstants` in
 // v6_common.hlsli field for field.  Hoisted out of BindCodecV6 so a dispatch
 // that needs a field the shared bind does not thread - today only the
@@ -11528,7 +11552,7 @@ struct V6CodecConstants {
   float slew_stops;
   float snap_now;
   float chroma_clamp_stops;
-  float release_stops;
+  float hdr_brightness_strength;  // Autoscale replaces this dword with ReleaseStops.
   uint32_t governor_mode;
   uint32_t transfer_mode;
   // dword 24 (see the v6 cbuffer): 0 = the previous math bit for bit.
@@ -11537,11 +11561,13 @@ struct V6CodecConstants {
   uint32_t dark_gate_mode;
   // Dword 26 is set only for the commit that has the current estimate.
   uint32_t estimated_visibility;
-  uint32_t padding;
+  float hdr_white;
 };
 static_assert(
     sizeof(V6CodecConstants) == 28 * sizeof(uint32_t),
-    "the codec root signature declares 28 32-bit constants (27 used + pad)");
+    "the codec root signature declares 28 32-bit constants");
+static_assert(offsetof(V6CodecConstants, hdr_brightness_strength) == 21 * sizeof(uint32_t));
+static_assert(offsetof(V6CodecConstants, hdr_white) == 27 * sizeof(uint32_t));
 static_assert(offsetof(V6CodecConstants, dark_gate_mode) == 25 * sizeof(uint32_t));
 static_assert(offsetof(V6CodecConstants, estimated_visibility) == 26 * sizeof(uint32_t));
 
@@ -11554,7 +11580,8 @@ inline V6CodecConstants MakeV6Constants(
     uint32_t source_height, uint32_t source_base_x, uint32_t source_base_y,
     uint32_t proxy_width, uint32_t proxy_height, uint32_t neural_width,
     uint32_t neural_height, float divisor, float pedestal_cap, float transfer_strength,
-    float color_strength, uint32_t encoding, float dark_gate, float chroma_clamp_stops) {
+    float color_strength, uint32_t encoding, float dark_gate, float chroma_clamp_stops,
+    HdrBrightness brightness = {}) {
   return V6CodecConstants{
       width,
       height,
@@ -11580,12 +11607,12 @@ inline V6CodecConstants MakeV6Constants(
       0.f,
       0.f,
       chroma_clamp_stops,
-      0.f,
+      brightness.strength,
       0u,
       transfer_mode.load(std::memory_order_relaxed),
       style_highlight_guard.load(std::memory_order_relaxed),
       display_pedestal.load(std::memory_order_relaxed),
-      0u, 0u};
+      0u, brightness.white};
 }
 
 // v6-family bind: same root signature and table layout as BindCodec, but the
@@ -11615,7 +11642,7 @@ inline void BindCodecV6(
     float color_strength,
     uint32_t encoding,
     float dark_gate,
-    float chroma_clamp_stops, const PresentTarget* present = nullptr,
+    float chroma_clamp_stops, HdrBrightness brightness = {}, const PresentTarget* present = nullptr,
     const HdrCommitCapture* capture = nullptr,
     uint32_t estimated_confidence_slot = kEstimatedConfidenceRingSize,
     const std::array<foveated_nr::FoveatedAxis, 2>* spatial_axes = nullptr) {
@@ -11635,8 +11662,12 @@ inline void BindCodecV6(
         3, DescriptorHeapSlot(heap_start,
             (estimated_visibility ? kDescriptorTemporalConfidence + estimated_confidence_slot
                                   : kDescriptorControlMaskDepthNullSrv), resources.descriptor_size));
+    // Resolve reads the untouched full-resolution scene even when t0 now
+    // points to a previous pass and t3 holds a relative exposure scale.
+    const bool resolve = pipeline == codec_pipeline.resolve_v6 || pipeline == codec_pipeline.foveated_hdr_resolve;
     command_list->SetComputeRootDescriptorTable(
-        4, DescriptorHeapSlot(heap_start, kDescriptorControlMaskMotionNullSrv, resources.descriptor_size));
+        4, DescriptorHeapSlot(heap_start, (resolve ? kDescriptorMeterSet : kDescriptorControlMaskMotionNullSrv),
+                              resources.descriptor_size));
     command_list->SetComputeRootDescriptorTable(
         5, DescriptorHeapSlot(heap_start, kDescriptorControlMaskDepthProofNullCbv, resources.descriptor_size));
   }
@@ -11650,7 +11681,7 @@ inline void BindCodecV6(
   V6CodecConstants constants = MakeV6Constants(
       resources, width, height, source_width, source_height, source_base_x, source_base_y,
       proxy_width, proxy_height, neural_width, neural_height, divisor, pedestal_cap,
-      transfer_strength, color_strength, encoding, dark_gate, chroma_clamp_stops);
+      transfer_strength, color_strength, encoding, dark_gate, chroma_clamp_stops, brightness);
   if (present != nullptr && resources.hdr_mode != 0) {
     constants.pedestal_gate = present->hdr_pedestal.effective_gate;
     constants.dark_gate_mode = present->hdr_pedestal.effective_mode;
@@ -12673,7 +12704,7 @@ inline uint64_t ControlMaskIdentity(const ControlMaskParameters& mask) {
 
 inline uint64_t LookEditDefinition(
     uint64_t previous, const look::Settings& look_settings, const NrFeatureSlot& slot, uint64_t mask_identity,
-    float transfer, float color, uint32_t width, uint32_t height) {
+    float transfer, float color, uint32_t width, uint32_t height, HdrBrightness brightness) {
   uint64_t definition = previous;
   auto add = [&](uint32_t v) { definition = (definition ^ v) * 1099511628211ull; };
   const float parameters[] = {look_settings.strength, look_settings.brighten, look_settings.darken,
@@ -12692,6 +12723,10 @@ inline uint64_t LookEditDefinition(
   add(static_cast<uint32_t>(mask_identity >> 32));
   add(std::bit_cast<uint32_t>(transfer));
   add(std::bit_cast<uint32_t>(color));
+  if (brightness.strength > 0.f) {
+    add(std::bit_cast<uint32_t>(brightness.strength));
+    add(std::bit_cast<uint32_t>(brightness.white));
+  }
   return definition;
 }
 // Where a pass's resolve reads P and N: its SRV set and their extents.
@@ -12845,7 +12880,8 @@ inline void RetireLookLattice(NrFeatureSlot& slot, const FinalResources& res) {
 inline bool RecordD3D12LookChainExit(
     ID3D12GraphicsCommandList* list, ID3D12Device* device, FinalResources& res,
     const LookChain& chain, const EvaluationContract& frame, NrFeatureSlot* slots,
-    stage_plan::Group group, uint64_t edit_definition, uint32_t encoding, uint32_t confidence_slot,
+    stage_plan::Group group, uint64_t edit_definition, uint32_t encoding, HdrBrightness brightness,
+    float frame_divisor, uint32_t confidence_slot,
     ID3D12Resource* raw, D3D12_RESOURCE_STATES raw_state, ID3D12Resource* source = nullptr,
     D3D12_GPU_VIRTUAL_ADDRESS reuse_validity = 0) {
   if (chain.chain_passes == 0 || res.chain_output == nullptr || chain.suspended
@@ -12902,6 +12938,7 @@ inline bool RecordD3D12LookChainExit(
       .nr_width = res.width, .nr_height = res.height, .full_width = res.width, .full_height = res.height,
       .reference_linear = res.hdr_mode != 0, .estimated_confidence = confidence}), prepared.dispatch);
   constants.mid_radius = (res.hdr_mode != 0 ? encoding : 0u);
+  look::SetChainHdrBrightness(constants, brightness.strength, brightness.white, frame_divisor);
   auto range = look::ChainOutputRange::UNORM;
   switch (res.chain_output->GetDesc().Format) {
     case DXGI_FORMAT_R16G16B16A16_FLOAT: range = look::ChainOutputRange::FLOAT16; break;
@@ -14390,7 +14427,7 @@ inline adaptive_resolution::Frame FreezeAdaptiveFrame(
     }
     for (const float value : {linear_unit_nits.load(), motion_scale_x_multiplier.load(), motion_scale_y_multiplier.load(),
              paper_white_scale.load(), proxy_anchor_nits.load(), diffuse_white_nits.load(), chroma_clamp_stops.load(),
-             style_highlight_guard.load()}) {
+             style_highlight_guard.load(), hdr_brightness_protection.load()}) {
       append_float(value);
     }
   }
@@ -16015,6 +16052,7 @@ __declspec(noinline) inline void SetPresentCaptureMeta(
        << "\nhdr_statistics_source=" << (present.hdr_statistics_unshaped ? "unshaped_NR_reference" : "resolved_linear")
        << "\nchroma_clamp=" << chroma_clamp_stops.load(std::memory_order_relaxed)
        << "\nstyle_guard=" << style_highlight_guard.load(std::memory_order_relaxed)
+       << "\nhdr_brightness_protection=" << present.hdr_brightness_strength
        << "\nplanes=work0:f32-rgba,proxy[:p<pass>]:f32-rgba,"
           "neural[:p<pass>]:f32-rgba,work_final[:p<pass>]:f32-rgba"
           "(post-transfer,pre-pedestal)\n";
@@ -16099,6 +16137,7 @@ __declspec(noinline) inline void SetPresentCaptureMeta(
              << feature.create_flags << '|' << frame.create_flags << '|' << v6_pedestal_cap << '|' << v6_dark_gate
              << '|' << frame.motion_width << '|' << frame.motion_height << '|' << frame.motion_scale_x << '|' << frame.motion_scale_y
              << '|' << chroma_clamp_stops.load() << '|' << style_highlight_guard.load() << '|' << transfer_mode.load()
+             << '|' << present.hdr_brightness_strength
              << '|' << motion_scale_x_multiplier.load() << '|' << motion_scale_y_multiplier.load()
              << '|' << configuration_generation.load();
     for (uint32_t result_pass = 0; result_pass < requested_stack; ++result_pass) {
@@ -16621,7 +16660,8 @@ inline EditReuseRecording PrepareEditReuseRecording(
     const FinalResources& res, const EvaluationContract& frame, ID3D12Resource* original,
     DXGI_FORMAT depth_format, uint32_t work_width, uint32_t work_height, uint64_t sequence,
     const std::array<uint64_t, 40>& contract, bool color_uses_guide_raster, uint64_t borrowed_original_epoch = 0,
-    edit_reuse::ColorDomain color_domain = edit_reuse::ColorDomain::MODEL_PROXY) {
+    edit_reuse::ColorDomain color_domain = edit_reuse::ColorDomain::MODEL_PROXY,
+    HdrBrightness brightness = {}, float frame_divisor = 0.f) {
   auto& cache = slot->edit_reuse;
   if (cache == nullptr) {
     cache = std::make_shared<edit_reuse::State>();
@@ -16643,6 +16683,12 @@ inline EditReuseRecording PrepareEditReuseRecording(
       .motion = frame.motion, .depth = frame.depth,
       .original = original, .borrowed_original_epoch = borrowed_original_epoch, .decoded = res.decoded,
       .depth_view_format = ControlMaskDepthViewFormat(depth_format), .color_domain = color_domain}};
+  if (terminal_color && brightness.strength > 0.f) {
+    recorded.inputs.hdr_brightness_strength = brightness.strength;
+    recorded.inputs.hdr_white = brightness.white;
+    recorded.inputs.frame_divisor = frame_divisor;
+    recorded.inputs.norm_scale = (res.units.absolute ? nullptr : res.norm_scale);
+  }
   if (!edit_reuse::Record(device, list, cache.get(), recorded.inputs, edit_reuse::Phase::PREPARE)) {
     ++edit_reuse_fallbacks;
     RetireEditReuse(slot, sequence);
@@ -16721,7 +16767,8 @@ inline EditReuseGroup PrepareEditReuseGroup(
     ID3D12Device* device, ID3D12GraphicsCommandList* list, FeatureState* feature,
     const FinalResources& res, const FinalResources* second_workset,
     const EvaluationContract& frame, const LookChain& look_chain, ID3D12Resource* original, DXGI_FORMAT depth_format,
-    uint32_t passes, uint64_t sequence, uint64_t reset_epoch, uint32_t encoding, bool guide_raster, bool layer_history) {
+    uint32_t passes, uint64_t sequence, uint64_t reset_epoch, uint32_t encoding, HdrBrightness brightness,
+    float frame_divisor, bool guide_raster, bool layer_history) {
   EditReuseGroup group;
   const bool skipped = feature->slots[0].edit_reuse != nullptr && feature->slots[0].edit_reuse->reused;
   const auto slots = std::span{feature->slots, passes};
@@ -16736,7 +16783,7 @@ inline EditReuseGroup PrepareEditReuseGroup(
   };
   // Each layer's grid and live Look affect the next layer and the terminal edit.
   constexpr size_t look_words = sizeof(look::Constants) / sizeof(uint32_t);
-  constexpr size_t blend_words = 2;
+  constexpr size_t blend_words = 4;
   constexpr size_t grid_words = 2;
   constexpr size_t layer_words = blend_words + grid_words + look_words;
   std::array<uint32_t, layer_words * kMaxNrPasses> effects{};
@@ -16745,8 +16792,10 @@ inline EditReuseGroup PrepareEditReuseGroup(
     auto inputs = std::span{effects}.subspan(pass * layer_words, layer_words);
     inputs[0] = std::bit_cast<uint32_t>(PassTransferStrength(pass));
     inputs[1] = std::bit_cast<uint32_t>(PassColorStrength(pass));
-    inputs[2] = pass_res.input_width;
-    inputs[3] = pass_res.input_height;
+    inputs[2] = std::bit_cast<uint32_t>(brightness.strength);
+    inputs[3] = std::bit_cast<uint32_t>(brightness.white);
+    inputs[4] = pass_res.input_width;
+    inputs[5] = pass_res.input_height;
     const uint32_t live_look = look_chain.wanted & pass_res.look_surfaces;
     const bool transport = (live_look & kLookSurfaceTransport) != 0;
     if ((live_look & kLookSurfaceOutput) == 0 || !look::Dispatched(look_chain.settings[pass], transport)) continue;
@@ -16792,7 +16841,8 @@ inline EditReuseGroup PrepareEditReuseGroup(
     auto& layer = group.layers[pass];
     layer = PrepareEditReuseRecording(device, list, &slot, pass_res, frame, original, depth_format,
         anchor_width, anchor_height, sequence, contract, guide_raster, 0,
-        group.terminal ? edit_reuse::ColorDomain::LINEAR_TERMINAL : edit_reuse::ColorDomain::LAYER_PROXY);
+        group.terminal ? edit_reuse::ColorDomain::LINEAR_TERMINAL : edit_reuse::ColorDomain::LAYER_PROXY,
+        brightness, frame_divisor);
     group.valid &= layer.cache != nullptr;
     group.reuse &= layer.cache != nullptr && layer.cache->valid && !layer.cache->reused;
   }
@@ -18765,6 +18815,9 @@ inline bool RecordInline(
   // (V6EncodingConstant), the 1-nit dark gate expressed in source units, and
   // the calibrated pedestal cap.
   const float v6_dark_gate = (present != nullptr ? present->hdr_dark_gate : V6DarkGate(res.units));
+  const auto brightness = res.hdr_mode == 0 ? HdrBrightness{}
+      : present != nullptr ? FrameHdrBrightness(res.units, present->hdr_white_nits, present->hdr_brightness_strength)
+                           : FrameHdrBrightness(res.units);
   const float v6_pedestal_cap = (present != nullptr ? present->hdr_pedestal_cap : codec::BlackPedestalCap(res.units));
   const float frame_divisor = res.hdr_mode == 0 ? 1.f
       : present != nullptr && present->divisor > 0.f ? present->divisor
@@ -18815,6 +18868,7 @@ inline bool RecordInline(
             .paper_white_scale = paper_white_scale.load(std::memory_order_relaxed),
             .proxy_anchor_nits = proxy_anchor_nits.load(std::memory_order_relaxed),
             .chroma_clamp_stops = v6_chroma_clamp,
+            .brightness_protection = brightness.strength,
             .norm_slew_stops = norm_slew_stops.load(std::memory_order_relaxed),
             .norm_attack_stops = norm_attack_stops.load(std::memory_order_relaxed),
             .norm_release_stops = norm_release_stops.load(std::memory_order_relaxed),
@@ -18828,7 +18882,7 @@ inline bool RecordInline(
          {exposure_bound ? frame.exposure : nullptr}, {}}});
   }
 #endif
-  LogFrameContract(game_parameters, current, res, frame_divisor, frame.feed, path_name, present);
+  LogFrameContract(game_parameters, current, res, frame_divisor, frame.feed, brightness.strength, path_name, present);
   if (recording != nullptr) recording->prepared = true;
   if (capture_this_eval || capture_service_role) {
     SetPresentCaptureMeta(path_name, res, *present, look_chain.wanted,
@@ -18915,7 +18969,7 @@ inline bool RecordInline(
         0.f,
         v6_encoding,
         v6_dark_gate,
-        0.f, present);
+        0.f, {}, present);
     command_list->Dispatch((width + 15) / 16, (height + 15) / 16, 1);
     UavBarrier(command_list, res.work0);
     Transition(
@@ -18967,7 +19021,7 @@ inline bool RecordInline(
   EditReuseGroup edit_group;
   if (edit_reuse_route_eligible && same_stage_stack) {
     edit_group = PrepareEditReuseGroup(device, command_list, &feature, res, second_workset, frame, look_chain, output,
-        depth_desc.Format, requested_stack, edit_reuse_sequence, chain_reset_epoch, v6_encoding, false,
+        depth_desc.Format, requested_stack, edit_reuse_sequence, chain_reset_epoch, v6_encoding, brightness, frame_divisor, false,
         edit_group_decision.anchors == edit_reuse_policy::Anchors::PER_LAYER);
   } else if (edit_reuse_route_eligible) {
     std::array<uint64_t, 3> route_contract{};
@@ -19219,7 +19273,7 @@ inline bool RecordInline(
           pass_color,
           v6_encoding,
           v6_dark_gate,
-          0.f, present, nullptr, kEstimatedConfidenceRingSize, (spatial_active ? &spatial_axes : nullptr));
+          0.f, {}, present, nullptr, kEstimatedConfidenceRingSize, (spatial_active ? &spatial_axes : nullptr));
     } else {
       BindCodec(
           command_list,
@@ -19723,7 +19777,7 @@ inline bool RecordInline(
     }
     if (!edit.reused || !edit_reuse_adaptive_route || !look_chain.suspended) {
       look_edit_definition = LookEditDefinition(look_edit_definition, look_chain.settings[pass], feature.slots[pass],
-          bound_look_mask, pass_transfer, pass_color, res.input_width, res.input_height);
+          bound_look_mask, pass_transfer, pass_color, res.input_width, res.input_height, brightness);
       route = RunLookStage(
           command_list, device, res, feature.slots[pass], pass, look_chain, *accumulation_frame, look_edit_definition, group.begin, edit.reused
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -19797,7 +19851,8 @@ inline bool RecordInline(
           pass_color,
           v6_encoding,
           v6_dark_gate,
-          v6_chroma_clamp, present, nullptr, kEstimatedConfidenceRingSize, (spatial_active ? &spatial_axes : nullptr));
+          v6_chroma_clamp, brightness, present, nullptr, kEstimatedConfidenceRingSize,
+          (spatial_active ? &spatial_axes : nullptr));
     } else {
       BindCodec(
           command_list,
@@ -20051,7 +20106,7 @@ inline bool RecordInline(
             final_pass_color,
             v6_encoding,
             v6_dark_gate,
-            v6_chroma_clamp, present, nullptr, kEstimatedConfidenceRingSize,
+            v6_chroma_clamp, brightness, present, nullptr, kEstimatedConfidenceRingSize,
             (measure_unshaped && spatial_active ? &spatial_axes : nullptr));
         command_list->Dispatch((width + 31) / 32, (height + 31) / 32, 1);
         UavBarrier(command_list, res.block_mean);
@@ -20237,7 +20292,7 @@ inline bool RecordInline(
           final_pass_color,
           v6_encoding,
           v6_dark_gate,
-          0.f, present, hdr_capture.get(), estimated_confidence_slot);
+          0.f, brightness, present, hdr_capture.get(), estimated_confidence_slot);
       command_list->Dispatch((width + 15) / 16, (height + 15) / 16, 1);
       UavBarrier(command_list, res.decoded);
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -20366,7 +20421,7 @@ inline bool RecordInline(
       const bool composed_chain = executed + 1 == static_cast<int32_t>(requested_stack)
            && (model_evaluated || reuse_validity != 0) && !edit_reuse_delivery_failed && NVSDK_NGX_SUCCEED(stack_failure)
           && RecordD3D12LookChainExit(command_list, device, res, look_chain, one_step_look_frame,
-              feature.slots, group, look_edit_definition, v6_encoding, estimated_confidence_slot,
+              feature.slots, group, look_edit_definition, v6_encoding, brightness, frame_divisor, estimated_confidence_slot,
               res.decoded, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, chain_base, reuse_validity);
       auto* final_encoded = (composed_chain ? res.chain_output : res.decoded);
       Transition(
@@ -20426,7 +20481,8 @@ inline bool RecordInline(
       auto* final_state = stack_states[executed & 1];
       if (executed + 1 == static_cast<int32_t>(requested_stack) && model_evaluated && NVSDK_NGX_SUCCEED(stack_failure)
           && RecordD3D12LookChainExit(command_list, device, res, look_chain, one_step_look_frame,
-              feature.slots, group, look_edit_definition, 0u, estimated_confidence_slot, final_surface, *final_state, chain_base)) {
+              feature.slots, group, look_edit_definition, 0u, {}, frame_divisor, estimated_confidence_slot,
+              final_surface, *final_state, chain_base)) {
         final_surface = res.chain_output;
         final_state = &res.chain_output_state;
       }
@@ -21779,6 +21835,7 @@ inline bool RecordInlinePreSR(
   const float frame_diffuse_white = diffuse_white_nits.load();
   // v6 constant snapshots (HDR worksets); see ProcessInline.
   const uint32_t v6_encoding = V6EncodingConstant(res.units);
+  const auto brightness = (res.hdr_mode != 0 ? FrameHdrBrightness(res.units) : HdrBrightness{});
   const float v6_dark_gate = V6DarkGate(res.units);
   const float v6_pedestal_cap = codec::BlackPedestalCap(res.units);
   const float frame_divisor =
@@ -21786,7 +21843,7 @@ inline bool RecordInlinePreSR(
   // v9 Phase 6 transfer snapshots and catastrophic gate (see ProcessInline).
   const float v6_chroma_clamp = chroma_clamp_stops.load(std::memory_order_relaxed);
   const FeedSource feed = FrameFeed(&feature, current, res, exposure);
-  LogFrameContract(game_parameters, current, res, frame_divisor, feed, "preSR");
+  LogFrameContract(game_parameters, current, res, frame_divisor, feed, brightness.strength, "preSR");
   // Exact zero-transfer bypass (handoff rule 3): an HDR frame with every
   // pass at zero strength records nothing at all - the game's evaluate runs
   // on its own color, bit-identical to no-addon.
@@ -22012,7 +22069,7 @@ inline bool RecordInlinePreSR(
     if (look_chain.suspended) look_chain.chain_passes = 0;
     if (decision.anchors != edit_reuse_policy::Anchors::NONE) {
       edit_group = PrepareEditReuseGroup(device, command_list, &feature, res, second_workset, frame, look_chain, color,
-          depth_desc.Format, requested_stack, edit_sequence, chain_reset_epoch, v6_encoding, true,
+          depth_desc.Format, requested_stack, edit_sequence, chain_reset_epoch, v6_encoding, brightness, frame_divisor, true,
           decision.anchors == edit_reuse_policy::Anchors::PER_LAYER);
     } else {
       RetireStackEditReuse(feature.slots, edit_sequence);
@@ -22430,7 +22487,7 @@ inline bool RecordInlinePreSR(
     const auto benchmark_detail_before = (benchmark_frame == nullptr ? 0 : look_stability_passes.load());
 #endif
     look_edit_definition = LookEditDefinition(look_edit_definition, look_chain.settings[pass], feature.slots[pass],
-        bound_look_mask, PassTransferStrength(pass), PassColorStrength(pass), res.input_width, res.input_height);
+        bound_look_mask, pass_transfer, pass_color, res.input_width, res.input_height, brightness);
     const LookRoute route = RunLookStage(
         command_list, device, res, feature.slots[pass], pass, look_chain, one_step_look_frame, look_edit_definition, group.begin, edit.reused
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -22483,7 +22540,7 @@ inline bool RecordInlinePreSR(
           pass_color,
           v6_encoding,
           v6_dark_gate,
-          v6_chroma_clamp);
+          v6_chroma_clamp, brightness);
     } else {
       BindCodec(
           command_list,
@@ -22667,7 +22724,7 @@ inline bool RecordInlinePreSR(
           final_pass_color,
           v6_encoding,
           v6_dark_gate,
-          v6_chroma_clamp);
+          v6_chroma_clamp, brightness);
       command_list->Dispatch((width + 31) / 32, (height + 31) / 32, 1);
       UavBarrier(command_list, res.block_mean);
     }
@@ -22700,7 +22757,7 @@ inline bool RecordInlinePreSR(
         final_pass_color,
         v6_encoding,
         v6_dark_gate,
-        0.f);
+        0.f, brightness);
     command_list->Dispatch((width + 15) / 16, (height + 15) / 16, 1);
     UavBarrier(command_list, res.decoded);
     if (timers_active) {
@@ -22783,7 +22840,7 @@ inline bool RecordInlinePreSR(
   const auto reuse_validity = (validity != nullptr ? validity->GetGPUVirtualAddress() : 0);
   if (complete_stack && (model_evaluated || reuse_validity != 0)
       && RecordD3D12LookChainExit(command_list, device, res, look_chain,
-          one_step_look_frame, feature.slots, group, look_edit_definition, v6_encoding,
+          one_step_look_frame, feature.slots, group, look_edit_definition, v6_encoding, brightness, frame_divisor,
           kEstimatedConfidenceRingSize, final_surface, *final_state, color, reuse_validity)) {
     final_surface = res.chain_output;
     final_state = &res.chain_output_state;
@@ -34394,6 +34451,7 @@ struct Setting {
   }
 
   bool AcceptsValue(float value) const noexcept {
+    if (f == &hdr_brightness_protection) return value >= 0.f && value <= 1.f;
     if (spatial_field != nullptr) {
       const auto range = foveated_nr::RangeFor(ReadFoveatedLayout(), spatial_field);
       return value >= static_cast<float>(range.minimum) && value <= static_cast<float>(range.maximum);
@@ -35123,6 +35181,10 @@ inline constexpr Setting kSetChromaClamp{
     SettingEffect::kNone};
 inline constexpr Setting kSetTransferMode{
     "NRTransferMode", &transfer_mode, defaults::kTransferMode, SettingEffect::kNone};
+// Each protected result can become the next pass's input.
+inline constexpr Setting kSetHdrBrightnessProtection{
+    "NRHdrBrightnessProtection", &hdr_brightness_protection, defaults::kHdrBrightnessProtection,
+    SettingEffect::kHistory};
 // Resolve-side like the transfer mode: applies on the next frame, no
 // history reset, and 0 is the previous math bit for bit.
 inline constexpr Setting kSetStyleHighlightGuard{
@@ -35260,6 +35322,7 @@ inline constexpr const Setting* kFixesSettings[] = {
     &kSetLinearUnitNits,  &kSetSourcePrimaries,  &kSetPqCalibration,
     &kSetDiffuseWhite,    &kSetPaperWhiteScale,  &kSetTransferStrength,
     &kSetColorStrength,   &kSetChromaClamp,      &kSetTransferMode,
+    &kSetHdrBrightnessProtection,
     &kSetStyleHighlightGuard, &kSetDisplayPedestal, &kSetNeuralFloorGuard,
     &kSetFeedMode,        &kSetNormGovernor,     &kSetNormAttack,
     &kSetNormRelease,     &kSetNormCutAware,     &kSetNormSlew,
@@ -39147,15 +39210,14 @@ inline void DrawSectionHdrDetails(const ui::PanelText& text) {
         "PQ / 10,000 nits"};
     ChoiceSetting(text, kSetSourceEncoding, text.Pick("Source Encoding", "Encoding"),
                   kSourceEncodings,
-                  text.modern ? "What the game's image is.  Auto reads it from the"
-                                " image format; override only an engine that"
-                                " declares its format wrongly."
+                  text.modern ? "Auto uses the image format and available color space information."
+                                " Set the encoding manually if the game reports it incorrectly."
                               : nullptr);
     SliderSetting(
         text, kSetLinearUnitNits, text.Pick("Linear Unit (nits)", "Linear unit (nits)"),
         0.f, 10000.f, "%.0f",
-        "Nits per 1.0 of a linear source: 0 keeps it relative (GPU autoscale); a"
-        " positive value marks it calibrated/absolute.");
+        "Enter a positive value to set nits per linear unit. At 0, Auto uses a known scale such as scRGB"
+        " when available. Otherwise the GPU determines the scale.");
     constexpr const char* kSourcePrimaries[] = {
         "Auto", "BT.709", "BT.2020", "AP1 (ACEScg)"};
     ChoiceSetting(
@@ -39225,6 +39287,10 @@ inline void DrawSectionHdrDetails(const ui::PanelText& text) {
       "  Consistent also undoes the curve's gain change, damped where the"
       " curve is too flat to invert.  The model sees the same input either"
       " way.");
+  SliderSetting(
+      text, kSetHdrBrightnessProtection, "HDR brightness protection", 0.f, 1.f, "%.2f",
+      "Uses the original HDR image before each group's first pass. Limits shifts in highlights and near-black tones"
+      " and cumulative brightness changes across passes. 0 turns protection off. SDR is unaffected.");
   SliderSetting(
       text, kSetStyleHighlightGuard, "Style highlight guard (stops)", 0.f, 2.f,
       "%.2f",
@@ -42278,6 +42344,9 @@ inline void LoadConfiguration() {
       nullptr, kConfigSection, "NRChromaClamp", saved_chroma_clamp);
   configuration::Get(
       nullptr, kConfigSection, "NRTransferMode", saved_transfer_mode);
+  float saved_hdr_brightness_protection = defaults::kHdrBrightnessProtection;
+  configuration::Get(
+      nullptr, kConfigSection, "NRHdrBrightnessProtection", saved_hdr_brightness_protection);
   float saved_style_guard = defaults::kStyleHighlightGuard;
   configuration::Get(
       nullptr, kConfigSection, "NRStyleHighlightGuard", saved_style_guard);
@@ -43248,6 +43317,8 @@ inline void LoadConfiguration() {
       "NRChromaClamp");
   transfer_mode = SanitizeEnumKey(
       saved_transfer_mode, defaults::kTransferMode, 0u, 1u, "NRTransferMode");
+  hdr_brightness_protection = SanitizeFloatKey(
+      saved_hdr_brightness_protection, defaults::kHdrBrightnessProtection, 0.f, 1.f, "NRHdrBrightnessProtection");
   style_highlight_guard = SanitizeFloatKey(
       saved_style_guard, defaults::kStyleHighlightGuard, 0.f, 2.f,
       "NRStyleHighlightGuard");

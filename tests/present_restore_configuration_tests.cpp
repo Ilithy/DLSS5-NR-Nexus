@@ -273,7 +273,8 @@ int main(int argc, char** argv) {
           || test_case == "save-fail-version" || test_case == "reset") {
         addon += "NRPresentRestoreScope=0\r\nNRPresentRestoreScopeConfigVersion=1\r\n";
         if (test_case == "reset") {
-          addon += "UnregisteredPersistentKnob=42\r\nNREditAccumulationMode=0\r\nNRPass2EditAccumulationMode=3\r\n";
+          addon += "UnregisteredPersistentKnob=42\r\nNREditAccumulationMode=0\r\nNRPass2EditAccumulationMode=3\r\n"
+                   "NRHdrBrightnessProtection=0\r\n";
         }
       } else if (test_case == "scope1" || test_case == "online-update") {
         addon += "NRPresentRestoreScope=1\r\nNRPresentRestoreScopeConfigVersion=1\r\n";
@@ -1021,6 +1022,24 @@ int main(int argc, char** argv) {
           Check(document.settings.contains(rule.key) == expected, (std::string("Scope capture: ") + rule.key).c_str());
         }
       }
+      {
+        const auto& protection = runtime::kSetHdrBrightnessProtection;
+        Check(protection.Get() == 1.f && adapter::DefaultsDocument(2).settings.value(protection.key, -1.f) == 1.f,
+              "Missing HDR brightness protection and Advanced reset both use full protection.");
+        Check(!protection.AcceptsValue(-0.1f) && !protection.AcceptsValue(1.1f),
+              "Typed HDR protection values outside the slider range are rejected.");
+        const auto before_history = runtime::history_reset_epoch.load();
+        const auto before_generation = runtime::configuration_generation.load();
+        protection.Commit(0.f);
+        Check(protection.Get() == 0.f && runtime::history_reset_epoch.load() == before_history + 1
+                  && runtime::configuration_generation.load() == before_generation,
+              "Disabling HDR protection resets history without recreating NR.");
+        Check(apply({{protection.key, 0.375f}}), "Full presets can apply fractional HDR protection.");
+        runtime::LoadConfiguration();
+        Check(capture().settings.value(protection.key, -1.f) == 0.375f,
+              "HDR protection survives INI reload and Full preset capture.");
+        protection.Commit(protection.fallback);
+      }
       const auto stage_original = capture();
       const Json invalid_stages{{"NRPasses", 4u}, {"NRPass2Stage", 2u}, {"NRPass3Stage", 0u}, {"NRPass4Stage", 3u}};
       const auto invalid_stage_bytes = Bytes();
@@ -1071,7 +1090,7 @@ int main(int argc, char** argv) {
               ("Explicit Quality classification: " + key).c_str());
       }
       Check(presets::FindRule("NRStyle")->category == Category::QUALITY, "Style remains Quality.");
-      for (const auto key : {"NRPresentEncoding", "NRCodecMode", "NRPresentHdrPedestalPolicy", "NRDepthMode",
+      for (const auto key : {"NRPresentEncoding", "NRCodecMode", "NRPresentHdrPedestalPolicy", "NRHdrBrightnessProtection", "NRDepthMode",
                              "NRMVecScaleX", "NRMVecScaleY", "NRPresentGuides", "NRPresentFrames",
                              "NRPresentFgSource", "NRPresentUICorrection", "NROutputRect"}) {
         Check(presets::FindRule(key)->category == Category::COMPATIBILITY,
@@ -1871,6 +1890,7 @@ int main(int argc, char** argv) {
         Check(Read("NRIntensity") == "0.75" && Read("NRDisplayPedestal") == "2", "migration preserves unrelated tuning");
       }
     } else if (test_case == "reset") {
+      Check(runtime::hdr_brightness_protection.load() == 0.f, "INI can disable HDR brightness protection.");
       Check(Configuration().scope == scope::Scope::FINAL_PRESENT_ONLY
                 && runtime::present_sdr_restore_policy.load() == 0
                 && runtime::debug_bypass_sdr_restore.load() && runtime::debug_bypass_hdr_pedestal.load(),
@@ -1904,6 +1924,8 @@ int main(int argc, char** argv) {
             "reset publishes explicit scope1");
       Check(Read("NRPresentSdrRestorePolicy") == "1" && Read("NRPresentHdrPedestalPolicy") == "1",
             "reset persists SDR Off and HDR Off");
+      Check(WasWritten("NRHdrBrightnessProtection") && runtime::hdr_brightness_protection.load() == 1.f,
+            "Factory reset restores and saves full HDR brightness protection.");
       Check(Read("NRDebugBypassSdrRestore") == "0" && Read("NRDebugBypassHdrPedestal") == "0",
             "reset persists false restore bypass flags");
       Check(Read("ConfigVersion") == std::to_string(runtime::kConfigVersion), "reset preserves current schema");

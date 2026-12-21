@@ -704,6 +704,7 @@ inline bool RecordPresentNr(PresentWindow* window, reshade::api::command_queue* 
     else if (estimated_source == MotionSource::NV_ESTIMATED) look_origin = look::AccumulationMotion::NVIDIA;
   }
   const auto result = ProcessNr(buffer, window->nr_key, &parameters, capability, command, {
+      .color_space = window->color_space,
       .visibility = (estimated_visibility ? resource_view{reinterpret_cast<uint64_t>(guides.confidence_view)} : resource_view{}),
       .width = guides.extent.width, .height = guides.extent.height, .depth = mask_depth,
       .depth_frame = mask_depth_frame, .accepted_depth_frame = window->control_mask_depth_frame,

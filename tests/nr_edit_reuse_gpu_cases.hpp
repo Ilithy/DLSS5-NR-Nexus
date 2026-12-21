@@ -224,6 +224,57 @@ int Run() {
     const auto validity_before = read_buffer(state.validity.Get());
     Check(std::all_of(validity_before.begin(), validity_before.end(), [](uint8_t value) { return value == 0xA5; }),
           "refresh leaves validity untouched until APPLY overwrites every pixel");
+    {
+      // Replay one completed linear edit against two different frame scales
+      // on the same command list. Both descriptor sets must remain intact.
+      auto source = gpu.Texture(2, 1, DXGI_FORMAT_R16G16B16A16_FLOAT);
+      auto target = uav_texture(2, 1, DXGI_FORMAT_R16G16B16A16_FLOAT);
+      auto low_white = gpu.Texture(1, 1, DXGI_FORMAT_R32G32B32A32_FLOAT);
+      auto high_white = gpu.Texture(1, 1, DXGI_FORMAT_R32G32B32A32_FLOAT);
+      constexpr float light = .5f, dark = 1.f / 256.f, gain = 1.125f;
+      const auto gray_pair = [](float left, float right, float alpha) {
+        const auto l = DirectX::PackedVector::XMConvertFloatToHalf(left);
+        const auto r = DirectX::PackedVector::XMConvertFloatToHalf(right);
+        const auto a = DirectX::PackedVector::XMConvertFloatToHalf(alpha);
+        return std::array{l, l, l, a, r, r, r, a};
+      };
+      upload(source.Get(), gray_pair(light, dark, .375f), D3D12_RESOURCE_STATE_COMMON, NATIVE_INPUT_STATE, 16);
+      upload(target.Get(), gray_pair(light * gain, dark * gain, .875f), D3D12_RESOURCE_STATE_COMMON, NATIVE_INPUT_STATE, 16);
+      upload(low_white.Get(), std::array<float, 4>{.5f}, D3D12_RESOURCE_STATE_COMMON, NATIVE_INPUT_STATE, 16);
+      upload(high_white.Get(), std::array<float, 4>{8.f}, D3D12_RESOURCE_STATE_COMMON, NATIVE_INPUT_STATE, 16);
+      reuse::State terminal;
+      reuse::Inputs linear{.width = 2, .height = 1, .motion_width = guide_width, .motion_height = guide_height,
+          .proxy = source.Get(), .neural = target.Get(), .motion = motion.Get(), .depth = depth.Get(),
+          .original = source.Get(), .decoded = target.Get(), .color_domain = reuse::ColorDomain::LINEAR_TERMINAL,
+          .hdr_brightness_strength = 1.f, .norm_scale = low_white.Get()};
+      Check(reuse::Record(gpu.device.Get(), gpu.list.Get(), &terminal, linear, reuse::Phase::CAPTURE),
+            "capture the completed linear edit before terminal reuse");
+      gpu.Transition(target.Get(), NATIVE_INPUT_STATE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+      const auto replay = [&] {
+        Check(reuse::Record(gpu.device.Get(), gpu.list.Get(), &terminal, linear, reuse::Phase::APPLY_AND_SNAPSHOT_MOTION),
+              "apply the terminal edit with current HDR bounds");
+        return stage_execution_cases::Capture(gpu, target.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+      };
+      const auto highlights = replay();
+      linear.norm_scale = high_white.Get();
+      const auto shadows = replay();
+      linear.norm_scale = nullptr;
+      linear.hdr_white = .5f;
+      linear.frame_divisor = 8.f;
+      const auto absolute = replay();
+      linear.hdr_brightness_strength = 0.f;
+      const auto disabled = replay();
+      submit_commands("linear terminal HDR reuse");
+      const auto verify = [&](const stage_execution_cases::Snapshot& snapshot, float left, float right) {
+        const auto expected = gray_pair(left, right, .375f);
+        Check(std::memcmp(snapshot.Pixels().data(), expected.data(), sizeof(expected)) == 0,
+              "terminal HDR reuse preserves in-range edits and source alpha, limiting only the protected pixel");
+      };
+      verify(highlights, light, dark * gain);
+      verify(shadows, light * gain, dark);
+      verify(absolute, light, dark * gain);
+      verify(disabled, light * gain, dark * gain);
+    }
     for (size_t pixel = 0; pixel < motion_values.size() / 2; ++pixel) motion_values[pixel * 2] = -.5f;
     const auto apply = [&] {
       gpu.Transition(neural.Get(), NATIVE_INPUT_STATE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -3671,7 +3722,8 @@ int Run() {
       // invalidate that cache even when the parent has no Look surfaces.
       tail_look.accumulation_mode = 0;
       tail_look.mode = true;
-      tail_look.strength = .5f;
+      // Keep the two edits distinguishable after the shared HDR soft limit.
+      tail_look.strength = .25f;
       same_stage_resolution_cases::stamps = split_stamps[0];
       const auto reuses = native::edit_reuse_reuses.load();
       pair_frame("split spatial refresh", 1, 2);
@@ -3689,7 +3741,7 @@ int Run() {
       const auto before_look_change = pair_frame("split spatial next refresh", 0, 2);
       Check(slots[0].edit_reuse == terminal_anchor && terminal_anchor->anchor_generation == terminal_generation + 1,
             "the next full refresh advances the Upscaled terminal anchor once");
-      tail_look.strength = 1.5f;
+      tail_look.strength = 1.75f;
       pair_calls.clear();
       const auto changed_calls = frame(0, false);
       const auto changed_output = stage_execution_cases::Capture(
@@ -3704,6 +3756,11 @@ int Run() {
             "changing only the split tail Look refreshes both models before reuse");
       Check(std::abs(after_red - before_red) > .05f,
             "the new spatial tail Look reaches the full-resolution SR output");
+      native::hdr_brightness_protection = 0.f;
+      const auto unprotected = pair_frame("split spatial HDR protection off", 0, 2);
+      Check(read_red(unprotected, center) > after_red && native::edit_reuse_reuses.load() == reuses + 1,
+            "changing HDR protection refreshes a terminal edit before the next reuse");
+      native::hdr_brightness_protection = 1.f;
       std::cout << "PASS Upscaled split spatial Look: stable terminal reuse and tail Look refresh; evidence=WARP+MOCK\n";
     }
 

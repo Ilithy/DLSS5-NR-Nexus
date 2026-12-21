@@ -54,6 +54,7 @@ try {
     $composeObject = Join-Path $OutputDirectory 'look_compose_tests.obj'
     $composeDependencies = Join-Path $OutputDirectory 'compose-dependencies.json'
     foreach ($p in @($composeSource, $composeShader, $selectorShader, (Join-Path $root 'shaders/look_common.hlsli'),
+            (Join-Path $root 'shaders/hdr_brightness.hlsli'), (Join-Path $root 'shaders/v6_color.hlsli'),
             (Join-Path $root 'shaders/codec_math.hlsli'), (Join-Path $root 'shaders/vk_binding.hlsli'))) {
         $hashes[$p] = (Get-FileHash -LiteralPath $p).Hash
     }

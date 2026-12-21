@@ -1145,8 +1145,4 @@ if ($Suite -contains 'ui' -and -not $BuildOnly -and $UiPreview -ne 'None') {
     throw
 } finally {
     $env:NR_NEXUS_TEST_RETENTION = $previousRetention
-    if ($testWorkspaceStarted) {
-        try { Invoke-TestWorkspaceMaintenanceIfDue }
-        catch { Write-Warning "Historical test maintenance could not run: $($_.Exception.Message)" }
-    }
 }

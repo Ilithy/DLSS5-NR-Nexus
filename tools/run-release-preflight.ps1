@@ -728,8 +728,4 @@ try {
     $summary['finishedUtc'] = [DateTimeOffset]::UtcNow.ToString('o')
     $summary | ConvertTo-Json -Depth 8 | Set-Content (Join-Path $OutputDirectory 'result.json') -Encoding utf8
     Complete-TestOutput $OutputDirectory -Outcome $(if ($outcome -eq 'Passed') { 'Passed' } else { 'Failed' })
-    if ($Mode -ne 'CandidateAcceptance') {
-        try { Invoke-TestWorkspaceMaintenanceIfDue }
-        catch { Write-Warning "Historical test maintenance could not run: $($_.Exception.Message)" }
-    }
 }

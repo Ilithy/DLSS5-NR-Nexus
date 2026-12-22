@@ -151,7 +151,7 @@ namespace NexusSetup
                 var g=known.FirstOrDefault(x=>IsUnder(d.FileName,x.Root))??new GameEntry{Name=Path.GetFileNameWithoutExtension(d.FileName),Store=T("Selected file","手选文件"),Root=Path.GetDirectoryName(d.FileName),Id=d.FileName};
                 var preferred=GameSelection.Choices(g); var matches=preferred.Where(x=>String.Equals(x.Exe,d.FileName,StringComparison.OrdinalIgnoreCase)).ToList();
                 if(matches.Count==0 && preferred.Count!=0 && !String.Equals(d.FileName,g.Id,StringComparison.OrdinalIgnoreCase)) {
-                    MessageBox.Show(this,T("Select a listed rendering mode for this game, not a launcher.","请为这个游戏选择列出的渲染模式，而不是启动器。")); 
+                    MessageBox.Show(this,T("Select a listed rendering mode for this game, not a launcher.","请为这个游戏选择列出的渲染模式，而不是启动器。"));
                 } else if(preferred.Count==0 || matches.Count==0)g.Launches.Insert(0,new LaunchEntry{Exe=d.FileName,Label=Path.GetFileName(d.FileName),Mode=""});
                 if(!known.Contains(g))known.Add(g);search.Clear();Filter();games.SelectedItem=g;SelectGame();
             }

@@ -162,7 +162,7 @@ try {
         -not (Compare-Object $taskExpected $taskNames -CaseSensitive)) 'Complete ZIP whitelist mismatch.'
     $taskEffectText = Read-ZipText 'reshade-shaders/Shaders/NR Nexus.fx'
     Assert-Test ($taskEffectText -ceq [IO.File]::ReadAllText((Join-Path $taskRoot 'distribution/NR Nexus.fx')) -and
-        $taskEffectText -cmatch '\btechnique\s+NRNexus_Present\b' -and $taskEffectText -cmatch '\bui_label\s*=\s*"NR Nexus"' -and
+        $taskEffectText -cmatch '\btechnique\s+NRNexus_Present\b' -and $taskEffectText -cmatch '\bui_label\s*=\s*"NR Nexus \(Drag to Set NR Position\)"' -and
         $taskEffectText -cmatch '>\s*\{\s*\}\s*$' -and
         $taskEffectText -cnotmatch '(?m)#\s*include|^\s*pass\b') 'Invalid Present NR ordering marker.'
     $taskBinaries = @($taskNames | Where-Object { $_ -match '(?i)\.(addon64|dll|exe|pdb|lib|exp|ini|bin|fatbin|onnx|safetensors)$' })

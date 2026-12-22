@@ -477,9 +477,9 @@ New defaults initialize missing values and migrate the exact old `0.7 / 0.9` def
 
 **ReShade effect order (development builds).** On compatible direct outputs, ordinary Present NR runs before the first ReShade effect by default. Independent frame generation keeps the same order.
 
-1. Enable NR and select **Present** in the add-on. For the default order, leave **NR Nexus** unchecked in ReShade's **Home** effects list. The default also works without `NR Nexus.fx`.
-2. To choose a position, [install the marker](#en-install), reload effects, drag **NR Nexus** to the desired position on **Home**, then check it. Effects above it feed NR. Effects below it receive the result of the entire Present group. Unchecking the marker restores the default order and leaves NR enabled.
-3. Keep effects that share data together. For example, try **iMMERSE Launchpad → MXAO → NR Nexus → HDR adjustments → Lilium HDR Analysis**. Leave Launchpad above effects that use its normals or motion. Nexus keeps its own depth and motion sources.
+1. Enable NR and select **Present** in the add-on. For the default order, leave **NR Nexus (Drag to Set NR Position)** unchecked in ReShade's **Home** effects list. The default also works without `NR Nexus.fx`.
+2. To choose a position, [install the marker](#en-install), reload effects, drag the marker to the desired position on **Home**, then check it. Effects above it feed NR. Effects below it receive the result of the entire Present group. Unchecking the marker restores the default order and leaves NR enabled.
+3. Keep effects that share data together. For example, try **iMMERSE Launchpad → MXAO → the NR marker → HDR adjustments → Lilium HDR Analysis**. Leave Launchpad above effects that use its normals or motion. Nexus keeps its own depth and motion sources.
 
 The marker only moves NR in the ordinary ReShade list. Game shaders and other add-ons such as RenoDX and Luma keep their own callbacks. If another add-on runs the whole list early and then replaces the image, an analyzer in that list will miss the final edit. For HDR tuning, keep Lilium after all the color effects you want to measure.
 
@@ -1320,9 +1320,9 @@ F6 立即提示开关操作，随后状态更新为正在检查、正常运行�
 
 **调整 ReShade 特效顺序（开发版）。** 在兼容的直接输出上，普通 Present NR 默认在第一个 ReShade 特效之前执行。开关独立补帧保持同一顺序。
 
-1. 在插件中开启 NR 并选择 **Present**。要用默认顺序，保持 ReShade **主页**特效列表里的 **NR Nexus** 未勾选即可。没有 `NR Nexus.fx` 也能使用默认顺序。
-2. 需要自选位置时，[安装标记文件](#zh-install)并重新加载特效，在**主页**先将 **NR Nexus** 拖到需要的位置，再勾选。排在它上方的效果先处理画面，排在下方的效果读取整组 Present NR 的输出。取消勾选会恢复默认顺序，NR 仍然开启。
-3. 建议把共享数据的效果放在一起。例如 **iMMERSE Launchpad → MXAO → NR Nexus → HDR 调整 → Lilium HDR Analysis**。Launchpad 要放在使用其法线或运动数据的效果上方。Nexus 继续使用自己的深度和运动来源。
+1. 在插件中开启 NR 并选择 **Present**。要用默认顺序，保持 ReShade **主页**特效列表里的 **NR Nexus (Drag to Set NR Position)** 未勾选即可。没有 `NR Nexus.fx` 也能使用默认顺序。
+2. 需要自选位置时，[安装标记文件](#zh-install)并重新加载特效，在**主页**先将该标记拖到需要的位置，再勾选。排在它上方的效果先处理画面，排在下方的效果读取整组 Present NR 的输出。取消勾选会恢复默认顺序，NR 仍然开启。
+3. 建议把共享数据的效果放在一起。例如 **iMMERSE Launchpad → MXAO → NR 位置标记 → HDR 调整 → Lilium HDR Analysis**。Launchpad 要放在使用其法线或运动数据的效果上方。Nexus 继续使用自己的深度和运动来源。
 
 这个标记只调整普通 ReShade 列表中的 NR 位置。游戏着色器和 RenoDX、Luma 等插件的回调保持原有顺序。如果其他插件提前执行完整特效列表，又替换了画面，列表里的分析器就看不到后续处理。调节 HDR 时，建议把 Lilium 放在所有要测量的颜色效果之后。
 

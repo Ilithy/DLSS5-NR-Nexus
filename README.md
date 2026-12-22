@@ -88,13 +88,17 @@ The interface offers **15 languages and seven themes**, with automatic ReShade l
 2. Close the game and select it in RHI. If it needs ReShade, click **Install** on the **ReShade** card; RHI installs the full Add-on build for the game's graphics API. Under **Neural Rendering**, choose **NR Nexus** as the **Method**, set **NR Nexus Version** to **Latest**, and click **Install**.
 3. To update, leave **Latest** selected and enable **Automatic updates → Components** in RHI settings. To switch versions yourself, choose the desired release in **NR Nexus Version**; a specific version stays pinned until you switch back to **Latest**. [RHI setup and troubleshooting](docs/USER_GUIDE.md#en-install)
 
+RHI 2.9.7.1 does not install `NR Nexus.fx`. An RHI-only installation uses the default Present NR effect order. To set a custom order, follow the optional manual step below. For Vulkan games installed through RHI, skip the ZIP's Vulkan scripts.
+
 **Alternative: install manually**
 
 1. Close the game and back up your current add-ons, settings and ReShade DLL. Download and extract the [Windows x64 main ZIP](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest#release-assets). The package includes a source-built, full Add-on ReShade 6.9.1; its startup banner may say `UNOFFICIAL`.
 2. **DX11 / DX12:** Put `renodx-dlss5.addon64` and the entire `NR-Nexus/` folder together in ReShade's active Add-on directory (usually beside the actual game EXE, or the configured `AddonPath`). On a clean install, put `dxgi.dll` beside the EXE. To update an older or non-Add-on ReShade, replace only the ReShade DLL the game loads, keeping its existing name. Leave OptiScaler and the game's own DLLs in place.
-3. **Vulkan x64:** Run `Vulkan/Install.cmd` from the extracted ZIP and select the actual Vulkan game EXE. If needed, first install the Vulkan layer with the [official full Add-on ReShade installer](https://reshade.me/). Use `Vulkan/Uninstall.cmd` to undo the selected game's installation. The root `dxgi.dll` is not a Vulkan layer. [Vulkan upgrade and restore instructions](docs/USER_GUIDE.md#en-install)
+3. **Vulkan x64:** Double-click `Vulkan/Install.cmd` in the extracted ZIP, select the game's Vulkan EXE, and confirm. For Baldur's Gate 3, select `bg3.exe`, not the launcher or the DX11 EXE.
 
-**Optional effect ordering.** RHI 2.9.7.1 does not copy `NR Nexus.fx`. If you want to [reorder Present NR](docs/USER_GUIDE.md#en-present), copy that file from the ZIP's `reshade-shaders/Shaders/` folder to one of ReShade's **Effect search paths**. Manual installs can use that folder directly if it is already in the search paths. Keep only one copy.
+   **Only if the script reports a missing compatible ReShade Vulkan layer:** Run the [official ReShade installer with full Add-on support](https://reshade.me/), select that same EXE, and choose **Vulkan**. Then run `Vulkan/Install.cmd` again. Do not use the root `dxgi.dll` for Vulkan. To remove Nexus later, run `Vulkan/Uninstall.cmd`; it leaves ReShade installed. [Vulkan upgrade and restore instructions](docs/USER_GUIDE.md#en-install)
+
+4. **Optional: [set a custom effect order](docs/USER_GUIDE.md#en-present).** Copy the ZIP's `reshade-shaders/` folder as-is next to the game EXE, merging it with any existing folder. Keep one copy of `NR Nexus.fx` in `reshade-shaders/Shaders/`. If it does not appear in ReShade, add that `Shaders` folder under **Settings → Effect search paths** and reload effects. Leave the marker unchecked for the default order.
 
 Use full Add-on ReShade only in single-player games that permit mods. Keep one active NR add-on per game. After either install method, start the game, press **Home** to open ReShade, select **Add-ons → NR Nexus**, and press **F11** to check NR and frame generation.
 
@@ -385,13 +389,17 @@ NR Nexus 通过 [ReShade](https://reshade.me/) 为兼容游戏提供 NVIDIA DLSS
 2. 退出游戏后，在 RHI 选中游戏。尚未安装 ReShade 时，在 **ReShade** 卡片点**安装**，RHI 会按游戏的图形 API 安装完整 Add-on 版。在**神经渲染**中将**方案**设为 **NR Nexus**，**NR Nexus Version** 选择 **Latest**，点击**安装**。
 3. 更新时保持 **Latest**，在 RHI 设置中开启**自动更新 → 组件**。也可在 **NR Nexus Version** 手动选择新版；选定具体版本后会锁定，切回 **Latest** 才会跟随最新正式版。[RHI 安装与排查](docs/USER_GUIDE.md#zh-install)
 
+RHI 2.9.7.1 不会安装 `NR Nexus.fx`。仅通过 RHI 安装时，暂不支持自定义 Present NR 在 ReShade 特效中的顺序，默认顺序照常生效。Vulkan 游戏使用 RHI 安装时，无需运行主包里的 Vulkan 脚本。
+
 **次选：手动安装**
 
 1. 退出游戏并备份当前插件、配置和 ReShade DLL，下载并解压 [Windows x64 主包](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest#release-assets)。主包附带从上游源码构建的 ReShade 6.9.1 完整 Add-on 版，启动时可能显示 `UNOFFICIAL`。
 2. **DX11／DX12：** 将 `renodx-dlss5.addon64` 和整个 `NR-Nexus/` 一起放进 ReShade 的插件目录（通常在游戏实际 EXE 旁；配置了 `AddonPath` 时以该路径为准）。首次安装将 `dxgi.dll` 放在游戏 EXE 旁。更新旧版或未启用完整 Add-on 支持的 ReShade 时，只替换实际加载的 ReShade DLL，并保留其原文件名。保留 OptiScaler 和游戏自带的 DLL。
-3. **Vulkan x64：** 运行主包的 `Vulkan/Install.cmd`，选择实际 Vulkan 游戏 EXE。若还没有兼容的 Vulkan 层，先用 [ReShade 官方完整 Add-on 安装器](https://reshade.me/)选择 Vulkan 安装。使用 `Vulkan/Uninstall.cmd` 撤销该游戏的安装。主包根目录的 `dxgi.dll` 不是 Vulkan 层。[Vulkan 升级与恢复](docs/USER_GUIDE.md#zh-install)
+3. **Vulkan x64：** 双击解压后主包里的 `Vulkan/Install.cmd`，选游戏的 Vulkan 版 EXE 后确认。例如《博德之门 3》选 `bg3.exe`，不要选启动器或 DX11 版。
 
-**可选特效排序。** RHI 2.9.7.1 不复制 `NR Nexus.fx`。若要[调整 Present NR 的位置](docs/USER_GUIDE.md#zh-present)，从主包的 `reshade-shaders/Shaders/` 将该文件复制到 ReShade 的任一**特效搜索路径**。手动安装且该目录已加入搜索路径时可直接使用。搜索路径内只保留一份。
+   **只有脚本提示缺少兼容的 ReShade Vulkan 层时**，才需要运行 [ReShade 官方完整 Add-on 安装器](https://reshade.me/)，选同一个 EXE，图形 API 选 **Vulkan**。装好后重新运行 `Vulkan/Install.cmd`。Vulkan 不使用主包根目录的 `dxgi.dll`。 要卸载 Nexus，运行 `Vulkan/Uninstall.cmd`，ReShade 会保留。[Vulkan 升级与恢复](docs/USER_GUIDE.md#zh-install)
+
+4. **可选：[自定义特效顺序](docs/USER_GUIDE.md#zh-present)。** 将主包的 `reshade-shaders/` 文件夹原样复制到游戏 EXE 所在目录，已有同名文件夹就合并。`NR Nexus.fx` 留在 `reshade-shaders/Shaders/` 里，只保留一份。如果列表里没出现该特效，在 ReShade 的**设置 → 特效搜索路径**加入这个 `Shaders` 文件夹，再重新加载特效。 使用默认顺序时，不用勾选。
 
 完整 Add-on ReShade 仅用于允许模组的单机游戏，同一游戏只保留一套生效的 NR 插件。任选一种方式安装后，启动游戏，按 **Home** 打开 ReShade，进入 **Add-ons → NR Nexus**，按 **F11** 核对 NR 与补帧状态。
 

@@ -199,7 +199,7 @@ The package includes `dxgi.dll` at its root, an x64 full add-on build compiled f
 the upstream BSD-3-Clause license. This is a project-built binary rather than an official prebuilt release; its `UNOFFICIAL` label is normal. `tools/setup-bundled-reshade.ps1` uses the
 pinned inputs in `host/reshade-build.lock.json`. The archive includes the
 source and build identity in `licenses/ReShade/SOURCE.json` and the exact
-upstream runtime notices under `licenses/ReShade/Runtime/`. The package preserves the same source-built host bytes as `Vulkan/ReShade64.dll` and the original upstream x64 layer manifest `Vulkan/ReShade64.json`; its locked source path and SHA-256 are recorded in the same source receipt. The main package
+upstream runtime notices under `licenses/ReShade/Runtime/`. The archive preserves the original upstream x64 layer manifest as `Vulkan/ReShade64.json`; the same source receipt records its locked source path and SHA-256. The manual Vulkan installer uses the root `dxgi.dll` only to compare bytes against an already installed host, not to install the Vulkan layer. The main package
 includes the redistributable NVIDIA DLSS SR DLL and the community-modified
 NR DLL. The latter is copied unchanged from the release attachment pinned in
 `host/dlssnr-runtime-lock.json`; it remains subject to its applicable terms and

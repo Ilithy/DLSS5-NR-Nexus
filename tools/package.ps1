@@ -260,7 +260,6 @@ if ($taskVulkanManifestHash -cne $taskReShadeNoticeLock.vulkanManifest.sha256 -o
     $taskReShadeReceipt.vulkanManifest.sourcePath -cne $taskReShadeNoticeLock.vulkanManifest.file) {
     throw 'Vulkan manifest differs from its pinned ReShade source receipt.'
 }
-$taskFiles['Vulkan/ReShade64.dll'] = $taskReShadeDll
 $taskFiles['Vulkan/ReShade64.json'] = $taskVulkanManifest
 foreach ($taskVulkanEntry in @('Install.cmd','Uninstall.cmd','Manage.ps1','GameFiles.ps1','Layer.ps1','FindLayer.ps1')) {
     $taskFiles["Vulkan/$taskVulkanEntry"] = [IO.File]::ReadAllBytes((Join-Path $taskRoot "distribution/vulkan/$taskVulkanEntry"))
@@ -389,7 +388,7 @@ $taskVulkanPayload = @($taskFiles.Keys | Where-Object { $_ -cin 'renodx-dlss5.ad
 })
 $taskFiles['Vulkan/PAYLOAD.json'] = [Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $taskVulkanPayload -Depth 4) + "`n")
 # Keep the compatibility table used by the Vulkan scripts; the standalone Manager is archived.
-$taskFiles['Installer/Compatibility.ini'] = [IO.File]::ReadAllBytes(
+$taskFiles['Vulkan/Compatibility.ini'] = [IO.File]::ReadAllBytes(
     (Join-Path $taskRoot 'distribution/installer/data/Compatibility.ini'))
 
 [IO.Directory]::CreateDirectory($taskOutput) | Out-Null

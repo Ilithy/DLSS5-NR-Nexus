@@ -63,7 +63,7 @@ if ($request -eq 'List') {
     })}
 }
 $exe = Assert-NexusGameExe $GameExe
-$compatibility = Join-Path $packageRoot 'Installer/Compatibility.ini'
+$compatibility = Join-Path $PSScriptRoot 'Compatibility.ini'
 if ($Action -eq 'Install' -and (Get-NexusIniValue $compatibility ([IO.Path]::GetFileName($exe)) 'Banned') -eq '1') {
     throw "ReShade upstream explicitly does not support installation in this game: $exe (Compatibility.ini Banned=1)."
 }

@@ -43,8 +43,9 @@ function Test-NexusReShadeHost {
         } else {
             # A receipt identifies matching package bytes; it does not independently
             # authenticate a package. Do not promote unverified bytes to KnownCompatible.
-            $receiptPath = Join-Path (Split-Path -Parent $PackageVulkan) 'licenses/ReShade/SOURCE.json'
-            $packageDll = Join-Path $PackageVulkan 'ReShade64.dll'
+            $packageRoot = Split-Path -Parent $PackageVulkan
+            $receiptPath = Join-Path $packageRoot 'licenses/ReShade/SOURCE.json'
+            $packageDll = Join-Path $packageRoot 'dxgi.dll'
             if ([IO.File]::Exists($receiptPath) -and [IO.File]::Exists($packageDll)) {
                 try {
                     $receipt = Get-Content -LiteralPath $receiptPath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop

@@ -184,14 +184,14 @@ function New-ReducedPackage([string]$Name,[bool]$Upgrade=$false) {
     [void](New-Directory $dir)
     $vulkan = New-Directory (Join-Path $dir 'Vulkan')
     foreach ($file in @(Get-ChildItem -LiteralPath (Join-Path $package 'Vulkan') -File |
-        Where-Object {$_.Name -ne 'PAYLOAD.json'})) {
+        Where-Object {$_.Name -ne 'PAYLOAD.json' -and (-not $WorkingEngine -or $_.Name -ne 'ReShade64.dll')})) {
         Copy-Item -LiteralPath $file.FullName -Destination $vulkan
     }
     if ($WorkingEngine) {
         foreach ($file in @('Manage.ps1','GameFiles.ps1','Layer.ps1','FindLayer.ps1')) {
             Copy-Item -LiteralPath (Join-Path $repo "distribution/vulkan/$file") -Destination $vulkan -Force
         }
-        Write-Text (Join-Path $dir 'Installer/Compatibility.ini') "[cs2.exe]`r`nBanned=1"
+        Write-Text (Join-Path $vulkan 'Compatibility.ini') "[cs2.exe]`r`nBanned=1"
     }
     Add-FixtureDiscovery $vulkan
     Copy-Item -LiteralPath (Join-Path $package 'dxgi.dll') -Destination (Join-Path $dir 'dxgi.dll')
@@ -386,6 +386,29 @@ try {
     if ($StructuredOnly -and -not $WorkingEngine) { throw "-StructuredOnly requires -WorkingEngine." }
     $script:fixturePackage = New-ReducedPackage 'package-fixture'
     $upgradePackage = New-ReducedPackage 'package-upgrade' $true
+
+    if ($WorkingEngine) {
+        $receiptFixture = Join-Path $root 'package-receipt'
+        Register-FixtureRoot $receiptFixture
+        $receiptVulkan = New-Directory (Join-Path $receiptFixture 'Vulkan')
+        . (Join-Path $script:fixturePackage 'Vulkan/Layer.ps1')
+        $borrowed = Join-Path $receiptFixture 'borrowed/ReShade64.dll'
+        $packageDll = Join-Path $receiptFixture 'dxgi.dll'
+        Write-Text $borrowed 'synthetic unrecognized host'
+        Write-Text $packageDll 'synthetic unrecognized host'
+        $receipt = @{
+            schema='nr-nexus-reshade-source/1'; repository='https://github.com/crosire/reshade'
+            sourceTag='v6.9.1'; sourceRevision='564c6c1b0c5fe5861ce3adc3ce8573ef9ecd492a'
+            dll='dxgi.dll'; architecture='x64'; fullAddonLevel=2; dllBytes=(Get-Item -LiteralPath $borrowed).Length
+            fileVersion=[Diagnostics.FileVersionInfo]::GetVersionInfo($borrowed).FileVersion; dllSha256=(Get-Hash $borrowed)
+        }
+        Write-Text (Join-Path $receiptFixture 'licenses/ReShade/SOURCE.json') ($receipt | ConvertTo-Json)
+        $identity = Test-NexusReShadeHost -HostDll $borrowed -PackageVulkan $receiptVulkan
+        Assert-InstallerTest ($identity.Status -ceq 'PackageConsistent' -and -not $identity.Compatible) 'Matching root DLL did not provide receipt-only evidence'
+        Write-Text $packageDll 'different package file'
+        $identity = Test-NexusReShadeHost -HostDll $borrowed -PackageVulkan $receiptVulkan
+        Assert-InstallerTest ($identity.Status -ceq 'Unknown' -and -not $identity.Compatible) 'Mismatching root DLL retained receipt-only evidence'
+    }
 
     if (-not $StructuredOnly) {
     $scenario = New-Scenario 'cmd-wrapper'
@@ -694,7 +717,9 @@ try {
         Copy-Item -LiteralPath $exeSource -Destination $banned
         $game.exe = $banned
         $blocked = Invoke-Structured Plan DX Install '' Conflict
-        Assert-InstallerTest ($blocked.reason -match 'Banned=1') 'Upstream banned executable was accepted'
+        Assert-InstallerTest ($blocked.reason -match 'Banned=1') 'DirectX plan accepted an upstream banned executable'
+        $blocked = Invoke-Structured Plan Vulkan Install '' Conflict
+        Assert-InstallerTest ($blocked.reason -match 'Banned=1') 'Vulkan plan accepted an upstream banned executable'
     }
     if ($WorkingEngine) {
         $scenario = New-Scenario 'scoped-interrupted-recovery'

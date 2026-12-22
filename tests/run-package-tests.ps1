@@ -147,8 +147,8 @@ try {
         'licenses/NVIDIA-DLSS/LICENSE.txt')
     $taskExpected += @($taskCompanionName, 'NR-Nexus/DEPENDENCIES.json', 'dxgi.dll', 'reshade-shaders/Shaders/NR Nexus.fx', 'licenses/ReShade/SOURCE.json')
     $taskVulkanEntries = @('Install.cmd','Uninstall.cmd','Manage.ps1','GameFiles.ps1','Layer.ps1','FindLayer.ps1')
-    $taskExpected += @('Installer/Compatibility.ini')
-    $taskExpected += @('Vulkan/ReShade64.dll','Vulkan/ReShade64.json','Vulkan/PAYLOAD.json') + @($taskVulkanEntries | ForEach-Object { "Vulkan/$_" })
+    $taskExpected += @('Vulkan/Compatibility.ini')
+    $taskExpected += @('Vulkan/ReShade64.json','Vulkan/PAYLOAD.json') + @($taskVulkanEntries | ForEach-Object { "Vulkan/$_" })
     $taskExpected += @($taskReShadeNotices.notices | ForEach-Object { "licenses/ReShade/Runtime/$($_.name)" })
     $taskExpected += @($taskTemporalLock.redistributables | ForEach-Object package)
     $taskExpected += @($taskTemporalLock.licenses | ForEach-Object package)
@@ -166,12 +166,12 @@ try {
         $taskEffectText -cmatch '>\s*\{\s*\}\s*$' -and
         $taskEffectText -cnotmatch '(?m)#\s*include|^\s*pass\b') 'Invalid Present NR ordering marker.'
     $taskBinaries = @($taskNames | Where-Object { $_ -match '(?i)\.(addon64|dll|exe|pdb|lib|exp|ini|bin|fatbin|onnx|safetensors)$' })
-    $taskExpectedBinaries = @('Installer/Compatibility.ini', 'renodx-dlss5.addon64', 'dxgi.dll', 'Vulkan/ReShade64.dll', 'NR-Nexus/nvngx_dlssnr.dll', $taskCompanionName) + @($taskTemporalLock.redistributables | ForEach-Object package)
+    $taskExpectedBinaries = @('Vulkan/Compatibility.ini', 'renodx-dlss5.addon64', 'dxgi.dll', 'NR-Nexus/nvngx_dlssnr.dll', $taskCompanionName) + @($taskTemporalLock.redistributables | ForEach-Object package)
     $taskExpectedBinaries += @($taskXeFgExpected.Keys | Where-Object { $_ -cmatch '\.(dll|fatbin)$' })
     $taskExpectedBinaries += @($taskVfgExpected.Keys | Where-Object { $_ -clike '*.dll' })
     Assert-Test ($taskBinaries.Count -eq $taskExpectedBinaries.Count -and
         -not (Compare-Object $taskBinaries $taskExpectedBinaries -CaseSensitive)) 'Unexpected binary/config/model in ZIP.'
-    $compatibilityStream = $taskZip.GetEntry('Installer/Compatibility.ini').Open()
+    $compatibilityStream = $taskZip.GetEntry('Vulkan/Compatibility.ini').Open()
     try {
         Assert-Test ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($compatibilityStream)) -ceq
             (Get-FileHash -LiteralPath (Join-Path $taskRoot 'distribution/installer/data/Compatibility.ini')).Hash) 'Vulkan installer compatibility table mismatch.'
@@ -183,12 +183,11 @@ try {
     Assert-Test ($taskReShadeHash -ceq $taskReShadeReceipt.dllSha256 -and
         $taskReShadeHash -ceq (Get-FileHash -LiteralPath (Join-Path $ReShadePackageDirectory 'dxgi.dll')).Hash -and
         $taskReShadeReceipt.fullAddonLevel -eq 2) 'Archived ReShade differs from the verified full add-on source build.'
-    foreach ($taskVulkanName in @('ReShade64.dll','ReShade64.json') + $taskVulkanEntries) {
+    foreach ($taskVulkanName in @('ReShade64.json') + $taskVulkanEntries) {
         $taskStream = $taskZip.GetEntry("Vulkan/$taskVulkanName").Open()
         try { $taskHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($taskStream)) }
         finally { $taskStream.Dispose() }
         $taskExpectedHash = switch ($taskVulkanName) {
-            'ReShade64.dll' { $taskReShadeHash }
             'ReShade64.json' { $taskReShadeNotices.vulkanManifest.sha256 }
             default { (Get-FileHash -LiteralPath (Join-Path $taskRoot "distribution/vulkan/$taskVulkanName")).Hash }
         }

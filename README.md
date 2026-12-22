@@ -82,26 +82,24 @@ The interface offers **15 languages and seven themes**, with automatic ReShade l
 <a id="en-install"></a>
 ### Download, install and use
 
-**[Download the latest Windows x64 main ZIP](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest#release-assets)**
+**Recommended: install and update with RHI**
 
-Choose the Windows x64 installation ZIP under **Assets** on the release page.
+1. On Windows 10 or 11 x64, download `RHI-Setup.exe` from the [official RHI Releases](https://github.com/RankFTW/RHI/releases/latest) (2.9.7.1 or newer) and run it. Install the [.NET 10 Desktop Runtime (x64)](https://dotnet.microsoft.com/download/dotnet/10.0) or Windows App Runtime 2.5 if prompted.
+2. Close the game and select it in RHI. If it needs ReShade, click **Install** on the **ReShade** card; RHI installs the full Add-on build for the game's graphics API. Under **Neural Rendering**, choose **NR Nexus** as the **Method**, set **NR Nexus Version** to **Latest**, and click **Install**.
+3. To update, leave **Latest** selected and enable **Automatic updates → Components** in RHI settings. To switch versions yourself, choose the desired release in **NR Nexus Version**; a specific version stays pinned until you switch back to **Latest**. [RHI setup and troubleshooting](docs/USER_GUIDE.md#en-install)
 
-**Requirements.** Use Windows x64. The main ZIP includes NR Nexus and a full Add-on build of ReShade 6.9.1 compiled from upstream source. The ReShade startup banner may show `UNOFFICIAL` for that build.
+**Alternative: install manually**
 
-1. Close the game and find its actual EXE, which may be in a subfolder such as `Binaries/Win64`. Back up the existing installation and settings.
-2. **DX11 or DX12.** If you have no ReShade or other DXGI loader, place the bundled ReShade 6.9.1 full Add-on DLL (`dxgi.dll`) beside the game EXE. If you already use a ReShade version older than 6.9.1, back up and replace the ReShade DLL the game actually loads with the DLL from this ZIP, keeping the installed filename. Do not overwrite OptiScaler or another loader; update only the ReShade DLL in that chain. If your full Add-on ReShade is already 6.9.1 or newer, keep it. For **Vulkan (x64)**, use [RHI](https://github.com/RankFTW/RHI) first. To install manually with a development build, extract the whole ZIP to a working directory and run `Vulkan/Install.cmd`. Select the actual Vulkan game EXE and review the proposed installation. `Vulkan/Uninstall.cmd` reverses the selected game's installation. A compatible existing ReShade layer is reused. If missing or incompatible, first install or repair it with the [official full Add-on installer](https://reshade.me/) and select Vulkan. Do not copy or rename the root `dxgi.dll` for Vulkan. [ReShade setup and naming](docs/USER_GUIDE.md#en-install)
-3. Copy the complete Nexus add-on together: `renodx-dlss5.addon64` and the whole `NR-Nexus/` folder go in ReShade’s active Add-on directory. It usually sits next to the game EXE; use `AddonPath` if configured. Keep the folder layout and bundled licenses, and leave the game’s own DLLs in place.
-   - **Optional in development builds.** To [reorder Present NR](docs/USER_GUIDE.md#en-present), the ZIP already places `NR Nexus.fx` in `reshade-shaders/Shaders/`. If **Settings → Effect search paths** does not include that folder (for example, a fresh DLL-only install may search only the game directory), add that folder to the search paths or move the file to a listed folder. Keep only one copy in the search paths.
-4. Start the game and open ReShade, usually with **Home**. Under **Add-ons → NR Nexus**, enable **Optical flow estimation** only for features that need it; NVIDIA VFG works with it off. Press **F11** to check NR and frame-generation status. [Installation troubleshooting](docs/USER_GUIDE.md#en-status)
+1. Close the game and back up your current add-ons, settings and ReShade DLL. Download and extract the [Windows x64 main ZIP](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest#release-assets). The package includes a source-built, full Add-on ReShade 6.9.1; its startup banner may say `UNOFFICIAL`.
+2. **DX11 / DX12:** Put `renodx-dlss5.addon64` and the entire `NR-Nexus/` folder together in ReShade's active Add-on directory (usually beside the actual game EXE, or the configured `AddonPath`). On a clean install, put `dxgi.dll` beside the EXE. To update an older or non-Add-on ReShade, replace only the ReShade DLL the game loads, keeping its existing name. Leave OptiScaler and the game's own DLLs in place.
+3. **Vulkan x64:** Run `Vulkan/Install.cmd` from the extracted ZIP and select the actual Vulkan game EXE. If needed, first install the Vulkan layer with the [official full Add-on ReShade installer](https://reshade.me/). Use `Vulkan/Uninstall.cmd` to undo the selected game's installation. The root `dxgi.dll` is not a Vulkan layer. [Vulkan upgrade and restore instructions](docs/USER_GUIDE.md#en-install)
+
+**Optional effect ordering.** RHI 2.9.7.1 does not copy `NR Nexus.fx`. If you want to [reorder Present NR](docs/USER_GUIDE.md#en-present), copy that file from the ZIP's `reshade-shaders/Shaders/` folder to one of ReShade's **Effect search paths**. Manual installs can use that folder directly if it is already in the search paths. Keep only one copy.
+
+Use full Add-on ReShade only in single-player games that permit mods. Keep one active NR add-on per game. After either install method, start the game, press **Home** to open ReShade, select **Add-ons → NR Nexus**, and press **F11** to check NR and frame generation.
 
 **RTSS overlay:** ReShade 6.9.0 fixed issues in the D3D11-on-D3D12 path; 6.9.1 keeps those fixes. In *The Bridge Curse* on DX12, we verified the RTSS 7.3.7 overlay worked with frame generation after upgrading to 6.9.0, and the previous startup crash did not recur. [ReShade 6.9 changelog](https://reshade.me/releases/10394-6-9)
 
-Use full Add-on ReShade only in single-player environments that permit modifications. Install a single NR add-on for the game and keep the bundled license files.
-
-**Upgrade.** Close the game, back up the current installation, and replace the add-on and the matching companion folder together. Keep existing game SR files. If your configuration has no saved value for optical-flow estimation, it starts off. Enable it for optical-flow DLAA or an FG path that requires estimated motion.
-For built-in update checks and downloads in **v0.6.4 and later**, see the [User Guide](docs/USER_GUIDE.md#en-install).
-**Uninstall:** close the game and remove the add-on or restore the previous version.
-Keep unrelated DLSS/FG files, ReShade presets, configuration and saves.
 
 #### Quick Controls
 
@@ -152,7 +150,7 @@ In principle, a community runtime that preserves the NGX interfaces and behavior
 | **DX12/DX11 Bridge** | Offers Render/Upscaled and compatible Present paths. See [Multi-Pass](docs/USER_GUIDE.md#en-multipass) for per-pass stage and working-resolution combinations. |
 | **Vulkan** | Upscaled on DLSS output runs at full output size. Compatible windows also support full-size Present. |
 | **DLSS Ray Reconstruction** | When Render is selected, NR processes the RR output at Upscaled. |
-| **Present** | Includes the game's HUD, menus and maps. In development builds, ordinary Present NR runs before ReShade effects by default. Drag [NR Nexus](docs/USER_GUIDE.md#en-present) in the effects list to change its position. |
+| **Present** | Includes the game's HUD, menus and maps. Ordinary Present NR runs before ReShade effects by default. Drag [NR Nexus](docs/USER_GUIDE.md#en-present) in the effects list to change its position. |
 | **Models A/B** | B requires the specifically recognized **310.9.16.0** runtime. An incompatible saved B choice falls back to A while retaining the saved choice. |
 
 - Independent working resolution supports selected DX11/DX12 combinations. Three or more passes in one stage still
@@ -381,25 +379,24 @@ NR Nexus 通过 [ReShade](https://reshade.me/) 为兼容游戏提供 NVIDIA DLSS
 <a id="zh-install"></a>
 ### 下载、安装与使用
 
-**[下载最新正式版 Windows x64 主包](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest#release-assets)**
+**首选：通过 RHI 安装和更新**
 
-在版本页面的 **Assets** 列表选择 Windows x64 安装 ZIP。
+1. 在 Windows 10／11 x64 打开 [RHI 官方发行页](https://github.com/RankFTW/RHI/releases/latest)，下载并运行 `RHI-Setup.exe`（2.9.7.1 或更新版本）。若提示缺少组件，按提示安装 [.NET 10 桌面运行时（x64）](https://dotnet.microsoft.com/download/dotnet/10.0)或 Windows App Runtime 2.5。
+2. 退出游戏后，在 RHI 选中游戏。尚未安装 ReShade 时，在 **ReShade** 卡片点**安装**，RHI 会按游戏的图形 API 安装完整 Add-on 版。在**神经渲染**中将**方案**设为 **NR Nexus**，**NR Nexus Version** 选择 **Latest**，点击**安装**。
+3. 更新时保持 **Latest**，在 RHI 设置中开启**自动更新 → 组件**。也可在 **NR Nexus Version** 手动选择新版；选定具体版本后会锁定，切回 **Latest** 才会跟随最新正式版。[RHI 安装与排查](docs/USER_GUIDE.md#zh-install)
 
-**运行条件。** 需要 Windows x64。主包包含 NR Nexus 和从上游源码构建的 ReShade 6.9.1 完整 Add-on 版。自编 ReShade 启动时可能显示 `UNOFFICIAL`，属正常现象。
+**次选：手动安装**
 
-1. 关闭游戏，找到实际游戏 EXE，可能在 `Binaries/Win64` 等子目录。备份已有安装及设置。
-2. **DX11／DX12。** 首次安装且没有 ReShade 或其他 DXGI 加载器时，把包内的 ReShade 6.9.1 完整 Add-on 版（`dxgi.dll`）放到游戏 EXE 旁。已有 ReShade 但低于 6.9.1 时，先备份实际加载的 ReShade DLL，再用主包里的 DLL 更新，保留原先的文件名。不要覆盖 OptiScaler 或其他加载器，只更新链路中的 ReShade DLL。已使用 6.9.1 或更新的完整 Add-on 版则无需替换。 **Vulkan（x64）** 优先使用 [RHI](https://github.com/RankFTW/RHI)。如需手动安装开发版，将完整 ZIP 解压到一个工作目录，双击 `Vulkan/Install.cmd`，选择实际的 Vulkan 游戏 EXE 并核对安装预览。卸载时使用 `Vulkan/Uninstall.cmd` 选择游戏。兼容的已有 ReShade 层会复用；如缺少或不兼容，先用 [ReShade 官方完整 Add-on 安装器](https://reshade.me/) 选择 Vulkan 安装或修复。Vulkan 无需复制或改名主包根目录的 `dxgi.dll`。[ReShade 安装及命名](docs/USER_GUIDE.md#zh-install)
-3. 安装或升级 Nexus 时整套一起复制：把 `renodx-dlss5.addon64` 和整个 `NR-Nexus/` 放进 ReShade 实际加载插件的目录，通常在游戏 EXE 旁；设了 `AddonPath` 时以该路径为准。保持包内目录结构和许可文件，不替换游戏自带 DLL。
-   - **开发版可选。** 如需[调整 Present NR 顺序](docs/USER_GUIDE.md#zh-present)，主包已将 `NR Nexus.fx` 放在 `reshade-shaders/Shaders/`。若 ReShade **设置 → 特效搜索路径**没有包含该目录（例如首次只复制 DLL 时可能只搜索游戏目录），将该目录加入搜索路径，或把文件移到所列目录之一。搜索路径内只保留一份。
-4. 启动游戏并打开 ReShade（通常按 **Home**），在 **Add-ons → NR Nexus** 只在功能需要估算运动时开启**光流估算**；NVIDIA VFG 可关闭光流使用。按 **F11** 查看 NR 与补帧状态。[安装排查](docs/USER_GUIDE.md#zh-status)
+1. 退出游戏并备份当前插件、配置和 ReShade DLL，下载并解压 [Windows x64 主包](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest#release-assets)。主包附带从上游源码构建的 ReShade 6.9.1 完整 Add-on 版，启动时可能显示 `UNOFFICIAL`。
+2. **DX11／DX12：** 将 `renodx-dlss5.addon64` 和整个 `NR-Nexus/` 一起放进 ReShade 的插件目录（通常在游戏实际 EXE 旁；配置了 `AddonPath` 时以该路径为准）。首次安装将 `dxgi.dll` 放在游戏 EXE 旁。更新旧版或未启用完整 Add-on 支持的 ReShade 时，只替换实际加载的 ReShade DLL，并保留其原文件名。保留 OptiScaler 和游戏自带的 DLL。
+3. **Vulkan x64：** 运行主包的 `Vulkan/Install.cmd`，选择实际 Vulkan 游戏 EXE。若还没有兼容的 Vulkan 层，先用 [ReShade 官方完整 Add-on 安装器](https://reshade.me/)选择 Vulkan 安装。使用 `Vulkan/Uninstall.cmd` 撤销该游戏的安装。主包根目录的 `dxgi.dll` 不是 Vulkan 层。[Vulkan 升级与恢复](docs/USER_GUIDE.md#zh-install)
+
+**可选特效排序。** RHI 2.9.7.1 不复制 `NR Nexus.fx`。若要[调整 Present NR 的位置](docs/USER_GUIDE.md#zh-present)，从主包的 `reshade-shaders/Shaders/` 将该文件复制到 ReShade 的任一**特效搜索路径**。手动安装且该目录已加入搜索路径时可直接使用。搜索路径内只保留一份。
+
+完整 Add-on ReShade 仅用于允许模组的单机游戏，同一游戏只保留一套生效的 NR 插件。任选一种方式安装后，启动游戏，按 **Home** 打开 ReShade，进入 **Add-ons → NR Nexus**，按 **F11** 核对 NR 与补帧状态。
 
 **RTSS 监控叠层：** ReShade 6.9.0 修正了 D3D11-on-D3D12 兼容问题，6.9.1 保留了这些修复。《女鬼桥》DX12 实测从旧版升级至 6.9.0 后，开启补帧时 RTSS 7.3.7 叠层可正常显示，原有启动崩溃未再出现。[ReShade 6.9 更新记录](https://reshade.me/releases/10394-6-9)
 
-完整 Add-on ReShade 仅用于允许修改的单机环境。同一游戏只保留一套生效的 NR 插件，并保留随包的 `licenses/` 文件夹。
-
-**升级。** 关闭游戏并备份当前安装，一起替换插件与同版本的整个配套文件夹。保留游戏原有 SR 文件。旧配置没有保存光流估算选项时，升级后默认关。光流 DLAA 或使用估算运动的补帧路径才需要开启。**v0.6.4 及以后版本**提供内置更新检查和下载，见[玩家指南](docs/USER_GUIDE.md#zh-install)。
-**卸载：** 关闭游戏，移除插件或恢复旧版。
-保留无关的 DLSS／FG 文件、ReShade 预设、配置和存档。
 
 #### 常用快捷键
 
@@ -450,7 +447,7 @@ NR Nexus 通过 [ReShade](https://reshade.me/) 为兼容游戏提供 NVIDIA DLSS
 | **DX12／DX11 Bridge** | 提供 Render／Upscaled 及兼容的 Present 路径；逐层阶段与工作分辨率的可选组合见[叠层指南](docs/USER_GUIDE.md#zh-multipass)。 |
 | **Vulkan** | DLSS 输出的 Upscaled 路径使用完整输出尺寸；兼容的 Vulkan 窗口也支持完整尺寸的 Present。 |
 | **DLSS Ray Reconstruction** | 选择 Render 时，NR 在 Upscaled 位置处理 RR 输出。 |
-| **Present** | 处理的画面包含游戏 HUD、菜单和地图。开发版的普通 Present NR 默认在 ReShade 特效前执行，可在特效列表拖动 [NR Nexus](docs/USER_GUIDE.md#zh-present) 调整位置。 |
+| **Present** | 处理的画面包含游戏 HUD、菜单和地图。普通 Present NR 默认在 ReShade 特效前执行，可在特效列表拖动 [NR Nexus](docs/USER_GUIDE.md#zh-present) 调整位置。 |
 | **A/B 模型** | B 需要精确识别的 **310.9.16.0** Runtime；不兼容运行时上的已保存 B 选择会回退 A，原选择保留。 |
 
 - 独立工作分辨率仅支持部分 DX11／DX12 组合；同阶段三层以上仍需相同工作尺寸。设置前参阅[叠层指南](docs/USER_GUIDE.md#zh-multipass)。

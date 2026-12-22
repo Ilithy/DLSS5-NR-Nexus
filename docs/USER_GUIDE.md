@@ -21,29 +21,32 @@ Images are reviewed offscreen previews with example states and numbers. See each
 <a id="en-install"></a>
 ### Install, upgrade and uninstall
 
-Use Windows x64 and check the [GPU and driver requirements](../README.md#en-gpu). The main ZIP includes NR Nexus and a full Add-on build of ReShade 6.9.1 compiled from upstream source. The startup banner may show `UNOFFICIAL` for that build. Use full Add-on ReShade only in single-player environments that permit modifications.
+Use Windows x64 and check the [GPU and driver requirements](../README.md#en-gpu). Use full Add-on ReShade only in single-player games that permit mods. Keep only one active NR add-on per game.
 
-#### Install ReShade and NR Nexus
+#### 1. Install and update with RHI (recommended)
 
-1. Close the game, back up existing add-ons, ReShade settings and DLLs, and download the [latest stable Windows x64 main ZIP](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest#release-assets). Find the actual game EXE; it may be under `Binaries/Win64`.
-2. **DX11 or DX12.** If you have no ReShade or other DXGI loader, place the bundled ReShade 6.9.1 full Add-on DLL (`dxgi.dll`) beside the game EXE. If you already use a ReShade version older than 6.9.1, back up and replace the ReShade DLL the game actually loads with the DLL from this ZIP, keeping the installed filename. Do not overwrite OptiScaler or another loader; update only the ReShade DLL in that chain. If your full Add-on ReShade is already 6.9.1 or newer, keep it. For **Vulkan (x64)**, use [RHI](https://github.com/RankFTW/RHI) first. To install manually with a development build, extract the entire ZIP to a working directory and double-click `Vulkan/Install.cmd`. Select the actual Vulkan game EXE (for Baldur's Gate 3, `bg3.exe` rather than the launcher or DX11 EXE), review the proposed paths and confirm. The installer reuses a verified compatible ReShade layer and preserves existing settings. If a compatible layer is absent or needs repair, first run the [official ReShade full Add-on installer](https://reshade.me/), select the actual game EXE and Vulkan, and complete its setup. The official installer uses its own ReShade binary, not the source-built DLL supplied in this ZIP. Re-run the Nexus installation afterward. Nexus does not register, overwrite or unregister shared Vulkan layers. For files matching the published NR Nexus v0.9.0, v1.7.0 or v1.8.0 archives by relative path and SHA-256, review the listed replacements and type UPGRADE to confirm the upgrade. The installer keeps the original files for restoration on uninstall. Resolve any reported conflicts with other or unrecognized components yourself; the installer does not overwrite them automatically. Start the game as usual. Use `Vulkan/Uninstall.cmd` for the selected game's installation; borrowed ReShade hosts and user edits are preserved. Vulkan installation does not require copying or renaming the root `dxgi.dll`.
-3. Copy the complete Nexus add-on together: `renodx-dlss5.addon64` and the whole `NR-Nexus/` folder go in ReShade’s active Add-on directory. It usually sits next to the game EXE; use `AddonPath` if configured. Keep the folder layout and bundled licenses, and leave the game’s own DLLs in place.
-   - **Optional in development builds.** To [reorder Present NR](#en-present), the ZIP already places `NR Nexus.fx` in `reshade-shaders/Shaders/`. If **Settings → Effect search paths** does not include that folder (for example, a fresh DLL-only install may search only the game directory), add that folder to the search paths or move the file to a listed folder. Keep only one copy in the search paths.
-4. Open **Home → Add-ons → NR Nexus**. Turn on **Optical flow estimation** for missing motion, Nexus DLAA or frame generation that needs estimates. **Version & about/Diagnostics** lists the loaded version and runtime. **F11** shows active NR and FG status. [Quick start](#en-start)
+1. On Windows 10 or 11 x64, download and run `RHI-Setup.exe` from [RHI Releases](https://github.com/RankFTW/RHI/releases/latest). Use RHI 2.9.7.1 or newer. If prompted, install the [.NET 10 Desktop Runtime (x64)](https://dotnet.microsoft.com/download/dotnet/10.0) or Windows App Runtime 2.5. In RHI's first-run ReShade setup, choose **Manage it for me** if you want RHI to install and maintain ReShade.
+2. Close the game and select it in RHI. Verify the game's graphics API in its settings if it offers both DirectX and Vulkan. If ReShade is missing, click **Install** on the **ReShade** card; RHI installs the full Add-on build for the selected API. Keep a compatible full Add-on host if you manage it yourself.
+3. In **Neural Rendering**, choose **NR Nexus** under **Method**. Leave **NR Nexus Version** on **Latest** and click **Install**. If you're replacing another NR method or an old manual copy, back it up and remove it before installing.
+4. For automatic updates, keep **Latest** and enable **Automatic updates → Components** in RHI settings. For a manual version change, exit the game and pick the desired release in **NR Nexus Version**; RHI replaces both the add-on and its companion folder. A numbered release stays pinned until you return to **Latest**. For RHI-managed removal or rollback, use the same game's RHI controls. [Official RHI guide](https://github.com/RankFTW/RHI/blob/main/docs/DETAILED_GUIDE.md)
 
-For an offline copy, open `NR-Nexus-Guide·玩家指南.html` from the extracted ZIP.
+#### 2. Install, upgrade or remove manually (alternative)
 
-If RHI manages the installation, use its controls for backup or restore and check the actual EXE and `AddonPath`. Remove duplicate NR add-ons from the active directory. [RHI guide](https://github.com/RankFTW/RHI/blob/main/docs/DETAILED_GUIDE.md)
+1. Close the game, back up existing add-ons, settings and DLLs, then download and extract the [Windows x64 main ZIP](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest#release-assets). Find the actual game EXE; it may be under `Binaries/Win64`.
+2. **DX11 / DX12.** If the game has no DXGI loader, place the bundled full Add-on ReShade 6.9.1 (`dxgi.dll`) beside the game EXE; our source-built DLL may show `UNOFFICIAL` at startup. If you have an older or limited ReShade, update the ReShade DLL the game already loads while keeping its installed name. Keep OptiScaler, unrelated loaders and the game's DLLs. Copy `renodx-dlss5.addon64` and the entire `NR-Nexus/` folder to the active ReShade Add-on directory (usually beside the game EXE; use `AddonPath` if configured). To upgrade, replace both together from the same package; to remove or roll back, remove the installed add-on or restore the matching backups. Keep unrelated mods, settings, profiles and licenses.
+3. **Vulkan x64.** Run `Vulkan/Install.cmd` from the extracted ZIP. Select the actual Vulkan game EXE (for Baldur's Gate 3, `bg3.exe` rather than the launcher or DX11 EXE), review the paths and confirm. It reuses a verified compatible ReShade layer. If there is no compatible layer or it needs repair, first run the [official full Add-on ReShade installer](https://reshade.me/), choose the game's Vulkan EXE and Vulkan, then rerun the Nexus installer. The root `dxgi.dll` is not a Vulkan layer; Nexus neither installs nor removes the shared layer. For files matching published NR Nexus v0.9.0, v1.7.0 or v1.8.0 by path and hash, the installer lists those replacements; type `UPGRADE` to let it back them up and replace them. It leaves unrecognized conflicts alone. Run `Vulkan/Uninstall.cmd` for the same game to remove managed files or restore backed-up originals; it preserves borrowed ReShade and later user edits.
+4. If you install manually, **Version & about** in Nexus can check and download the latest stable ZIP. It does not replace the installed files; exit the game and follow the steps above to upgrade. See [storage locations](#en-profile-details) before removing your profiles or library.
 
-#### Update and maintenance
+**Optional: install the effect-order marker.** RHI 2.9.7.1 does not copy `NR Nexus.fx`. If you want to [reorder Present NR](#en-present), copy that file from the main ZIP's `reshade-shaders/Shaders/` to a folder in ReShade's **Settings → Effect search paths**, or add that directory to the search paths if it is already extracted beside the game. Keep one copy, reload effects, then drag and check the marker in **Home**. Default Present NR needs no marker.
 
-- **Built-in update checks and downloads (v0.6.4 and later)**
+**After either installation:** Open **Home → Add-ons → NR Nexus**. Use **Version & about/Diagnostics** to verify the loaded version. **F11** shows active NR and frame generation. Enable **Optical flow estimation** only for features that need estimated motion. For an offline copy, open `NR-Nexus-Guide·玩家指南.html` from the main ZIP.
 
-  1. Open **Version & about** in NR Nexus. In the classic layout, it is at the bottom of the panel. In the modern layout, it is under **Advanced → Development & maintenance**. Check manually and view the current version, latest stable version, publication time (UTC) and a formatted preview of the release notes. You can also view the original Markdown or open the release page.
-  2. Automatic checks are on by default at game startup. Startup checks are skipped for 24 hours after a successful check or 1 hour after a failed check. Turning the option off affects future automatic requests. You can still check manually.
-  3. When an update is available, download the ZIP and follow its progress. The ZIP keeps its original release filename and goes into the folder the current Add-on is loaded from by default. You can choose another folder. An existing ZIP with the same name and size is reused. You can retry a failed download. If the game is forced to close, you can remove any leftover `.nr-nexus.part` files manually. After the download completes, follow the steps below to install the update manually.
-- **Upgrade.** Exit the game and back up the current add-on, companion files and settings. Update `renodx-dlss5.addon64` and the complete companion folder from the same package together. Preserve the existing game SR DLL, configuration and licenses. Keep the NVIDIA NR runtime and follow step 5 if Unified DLSS SR or Nexus DLAA needs the bundled SR DLL. Check beside the EXE, in custom `AddonPath` locations and in other tools' managed folders to avoid loading two versions. Restart and verify the loaded add-on and runtime versions.
-- **Uninstall/restore:** Close the game and remove only the NR Nexus Add-on you installed. Back up or retain the independent library and per-game profiles; see [storage locations](#en-profile-details). Remove the runtime only if you added it and no other component needs it. Restore replaced files from backup; use the corresponding restore/uninstall controls for RHI-managed files. For rollback, restore matching Add-on and configuration backups, leaving other mods' files intact.
+#### Built-in update checks for manual installations
+
+1. Open **Version & about** in NR Nexus. In the classic layout, it is at the bottom of the panel; in the modern layout, it is under **Advanced → Development & maintenance**. You can check the installed version, latest stable version, publication time (UTC) and release notes.
+2. Startup checks are on by default: they wait 24 hours after a successful check or one hour after a failed check. You can disable startup checks and still check manually.
+3. When downloading, the ZIP keeps its original name. The download goes to the active Add-on directory unless you choose another folder. A failed download can be retried; after a forced exit, you can remove leftover `.nr-nexus.part` files. Close the game before applying the downloaded ZIP.
+
 
 ![Built-in update checks and downloads](images/ui/updates.webp)
 
@@ -179,7 +182,7 @@ Use **Frame generation** as its own tab. It separates saved settings from the en
 
 **Menus and pre-rendered cutscenes.** Nexus independent frame generation can also work in these scenes when estimated optical flow can use the frames the game presents. This was observed in Mafia: Definitive Edition. Press **F11** to check whether frame generation is active in your scene.
 
-**Checking HDR brightness (development builds).** Put Lilium HDR Analysis after [Present NR](#en-present) and your brightness and black-level adjustments to measure their combined result. To inspect the input to NR, put the meter immediately above **NR Nexus**. NR can then process the meter text too. The reading describes the image at that point in the effects list, before later overlays or generated frames.
+**Checking HDR brightness.** Put Lilium HDR Analysis after [Present NR](#en-present) and your brightness and black-level adjustments to measure their combined result. To inspect the input to NR, put the meter immediately above **NR Nexus**. NR can then process the meter text too. The reading describes the image at that point in the effects list, before later overlays or generated frames.
 
 New profiles select **NVIDIA DLSS MFG** with the **XeSS-FG** model. Existing saved choices stay in effect. Choose another supported engine if DLSS MFG is unavailable; on Vulkan, the alternative is **AMD FSR**, which needs optical flow estimation. The **DLSS-G** and **XeSS-FG** models in NVIDIA DLSS MFG can use matching motion and depth from the game’s upscaler or let Nexus estimate them when needed. Independent frame generation starts off.
 
@@ -475,7 +478,7 @@ New defaults initialize missing values and migrate the exact old `0.7 / 0.9` def
 | **Upscaled** (default) | NR processes the game's DLSS output, before later game processing and HUD. Requires usable intercepted DLSS resources. |
 | **Present** | Processes the game frame after game post-processing and HUD. Check the active route in Diagnostics. |
 
-**ReShade effect order (development builds).** On compatible direct outputs, ordinary Present NR runs before the first ReShade effect by default. Independent frame generation keeps the same order.
+**ReShade effect order.** On compatible direct outputs, ordinary Present NR runs before the first ReShade effect by default. Independent frame generation keeps the same order.
 
 1. Enable NR and select **Present** in the add-on. For the default order, leave **NR Nexus (Drag to Set NR Position)** unchecked in ReShade's **Home** effects list. The default also works without `NR Nexus.fx`.
 2. To choose a position, [install the marker](#en-install), reload effects, drag the marker to the desired position on **Home**, then check it. Effects above it feed NR. Effects below it receive the result of the entire Present group. Unchecking the marker restores the default order and leaves NR enabled.
@@ -797,7 +800,7 @@ Change these for wrong encoding, HDR brightness or motion direction. Usually kee
 | --- | --- | --- |
 | HDR mode | **Auto**; Classic (manual), Anchored (manual), Display (fixed) | Source preparation and transfer back to HDR. Auto is the normal starting point. |
 | Proxy anchor | **4 nits**; **0.5–32** | Shown for Anchored/Display; calibrated absolute HDR. Relative HDR uses its source's scaling path. |
-| Source encoding | **Auto** · SDR / relative, Linear, PQ / 10,000 nits | Override an incorrect source declaration. In development builds, Vulkan Present Auto recognizes declared HDR10 (PQ, BT.2020) and scRGB even with HDR brightness protection off. |
+| Source encoding | **Auto** · SDR / relative, Linear, PQ / 10,000 nits | Override an incorrect source declaration. Vulkan Present Auto recognizes declared HDR10 (PQ, BT.2020) and scRGB even with HDR brightness protection off. |
 | Linear unit | **0** · **0–10000 nits** | Nits per linear unit. At **0**, Auto uses known units such as 80 nits for scRGB. Uncalibrated linear sources use relative scaling. Enter a positive value to specify the unit manually. |
 | Primaries | **Auto**; BT.709, BT.2020, AP1 (ACEScg) | Advisory label only; this setting does not perform gamut conversion. |
 | PQ calibration | **1**; **0.005–16** | PQ source gain. Existing migrated configurations can retain a different value. |
@@ -808,7 +811,7 @@ Change these for wrong encoding, HDR brightness or motion direction. Usually kee
 | Color | **1**; **0–1** | Fraction of the neural change on float HDR. Separate from the result Colour control. |
 | Chroma clamp | **1 stop**; **0.25–2** | Bounds chroma transfer around the luma gain. |
 | Neural transfer | **Bounded ratio**; Consistent (curve-aware) | Display-codec HDR transfer. Both feed the same model input; Consistent compensates for the proxy curve. |
-| HDR brightness protection (development builds) | **1** · **0–1** | Each pass at the same processing location uses the HDR image from before the first pass to protect highlights and near-black tones and limit cumulative brightness shifts. Lower it for stronger lighting changes. Set it to **0** to disable this protection. SDR is unaffected. |
+| HDR brightness protection | **1** · **0–1** | Each pass at the same processing location uses the HDR image from before the first pass to protect highlights and near-black tones and limit cumulative brightness shifts. Lower it for stronger lighting changes. Set it to **0** to disable this protection. SDR is unaffected. |
 | Style highlight guard | **0** · **0–2 stops** | Separately limits how much Natural and Cinematic can darken highlights on the Display codec. **0** and **2** leave this extra limit off. |
 | Near-black colour guard | **On** | Divisor-family HDR transfer; prevents near-black neural colour noise from being amplified. |
 | Brightness source | **Auto**; v1 (frame meter), v2 (game exposure) | Relative HDR only. Auto uses game exposure when usable evidence exists, otherwise frame metering. |
@@ -864,29 +867,32 @@ Full reset retains support policies EnableHooks/DX11Source/ForeignNr, exception 
 <a id="zh-install"></a>
 ### 安装、升级与卸载
 
-需要 Windows x64。请核对[显卡与驱动要求](../README.md#zh-gpu)。主包包含 NR Nexus 和从上游源码构建的 ReShade 6.9.1 完整 Add-on 版，自编版本启动时可能显示 `UNOFFICIAL`。仅用于允许修改的单机环境。
+需要 Windows x64。请核对[显卡与驱动要求](../README.md#zh-gpu)。完整 Add-on ReShade 仅用于允许模组的单机游戏。同一游戏只保留一套生效的 NR 插件。
 
-#### 安装 ReShade 和 NR Nexus
+#### 1. 通过 RHI 安装和更新（首选）
 
-1. 关闭游戏，备份已有插件、ReShade 配置和 DLL。下载 [最新正式版 Windows x64 主包](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest#release-assets)，找到游戏实际运行的 EXE，可能在 `Binaries/Win64` 等子目录。
-2. **DX11／DX12。** 首次安装且没有 ReShade 或其他 DXGI 加载器时，把包内的 ReShade 6.9.1 完整 Add-on 版（`dxgi.dll`）放到游戏 EXE 旁。已有 ReShade 但低于 6.9.1 时，先备份实际加载的 ReShade DLL，再用主包里的 DLL 更新，保留原先的文件名。不要覆盖 OptiScaler 或其他加载器，只更新链路中的 ReShade DLL。已使用 6.9.1 或更新的完整 Add-on 版则无需替换。 **Vulkan（x64）** 优先使用 [RHI](https://github.com/RankFTW/RHI)。如需手动安装开发版，将完整 ZIP 解压到一个工作目录，双击 `Vulkan/Install.cmd`。选择实际的 Vulkan 游戏 EXE（如《博德之门 3》选择 `bg3.exe`，而非启动器或 DX11 版），核对安装预览后确认。安装器复用已核实兼容的 ReShade 层并保留现有设置。缺少兼容层或需要修复时，请先运行 [ReShade 官方完整 Add-on 安装器](https://reshade.me/)，选择实际游戏 EXE 和 Vulkan，完成安装后再运行 Nexus 安装入口。官方安装器使用自带 ReShade DLL，并非此 ZIP 中的自编 DLL。Nexus 不注册、覆盖或注销共享 Vulkan 层。对于相对路径与 SHA-256 均匹配 NR Nexus v0.9.0、v1.7.0 或 v1.8.0 正式发行包的文件，请核对列出的替换文件，输入 UPGRADE 明确确认升级；安装器保留原文件，卸载时可恢复旧版本。若提示其他或无法识别的组件存在冲突，请自行处理，安装器不会自动覆盖。安装后正常启动游戏；卸载指定游戏时双击 `Vulkan/Uninstall.cmd`，保留借用的 ReShade 宿主及玩家后续改动。Vulkan 无需复制或改名根目录的 `dxgi.dll`。
-3. 安装或升级 Nexus 时整套一起复制：把 `renodx-dlss5.addon64` 和整个 `NR-Nexus/` 放进 ReShade 实际加载插件的目录，通常在游戏 EXE 旁；设了 `AddonPath` 时以该路径为准。保持包内目录结构和许可文件，不替换游戏自带 DLL。
-   - **开发版可选。** 如需[调整 Present NR 顺序](#zh-present)，主包已将 `NR Nexus.fx` 放在 `reshade-shaders/Shaders/`。若 ReShade **设置 → 特效搜索路径**没有包含该目录（例如首次只复制 DLL 时可能只搜索游戏目录），将该目录加入搜索路径，或把文件移到所列目录之一。搜索路径内只保留一份。
-4. 按 **Home → Add-ons → NR Nexus** 打开菜单。需要补足运动矢量、使用 Nexus DLAA 或依赖估算的补帧时，开启**光流估算**。到**版本与关于／诊断**核对版本及 Runtime，按 **F11** 查看 NR 和补帧状态。[快速上手](#zh-start)
+1. 在 Windows 10／11 x64 打开 [RHI 官方发行页](https://github.com/RankFTW/RHI/releases/latest)，下载并运行 `RHI-Setup.exe`，使用 2.9.7.1 或更新版本。若提示缺少组件，安装 [.NET 10 桌面运行时（x64）](https://dotnet.microsoft.com/download/dotnet/10.0)或 Windows App Runtime 2.5。RHI 首次询问 ReShade 管理方式时，选择**自动管理**，即可交给 RHI 安装和维护 ReShade。
+2. 退出游戏，在 RHI 选中游戏。如果游戏同时有 DirectX 和 Vulkan 版本，先在游戏设置中核对图形 API。尚无 ReShade 时，在 **ReShade** 卡片点**安装**，RHI 会按所选 API 安装完整 Add-on 版；若由你自行管理，则可保留已兼容的完整 Add-on 版。
+3. 打开**神经渲染**，在**方案**中选择 **NR Nexus**，将 **NR Nexus Version** 保持为 **Latest**，点击**安装**。如要替换其他 NR 方案或原有手动安装，先备份并移除旧插件。
+4. 自动更新：保持 **Latest**，在 RHI 设置开启**自动更新 → 组件**。手动换版：退出游戏，在 **NR Nexus Version** 选择目标版本，RHI 会一并替换插件和配套文件夹。手选具体版本会锁定，直到切回 **Latest**。需要卸载或回退时，用同一游戏的 RHI 管理选项。[RHI 官方指南](https://github.com/RankFTW/RHI/blob/main/docs/DETAILED_GUIDE.md)
 
-需要离线查看时，可打开主包中的 `NR-Nexus-Guide·玩家指南.html`。
+#### 2. 手动安装、升级或卸载（次选）
 
-由 RHI 管理安装时，使用其备份或恢复功能，并核对实际游戏 EXE 与 `AddonPath`。将重复的 NR 插件移出生效目录。[RHI 指南](https://github.com/RankFTW/RHI/blob/main/docs/DETAILED_GUIDE.md)
+1. 退出游戏，备份已有插件、设置和 DLL，下载并解压 [Windows x64 主包](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest#release-assets)。找到游戏实际运行的 EXE，可能在 `Binaries/Win64`。
+2. **DX11／DX12。** 游戏没有 DXGI 加载器时，将随包的 ReShade 6.9.1 完整 Add-on 版（`dxgi.dll`）放在游戏 EXE 旁；自编 DLL 启动时可能显示 `UNOFFICIAL`。如已有旧版 ReShade，或所用版本不支持完整 Add-on，只更新实际加载的 ReShade DLL，保留原文件名。保留 OptiScaler、其他加载器和游戏自带 DLL。将 `renodx-dlss5.addon64` 和整个 `NR-Nexus/` 一起复制到 ReShade 实际使用的插件目录（通常在游戏 EXE 旁；设了 `AddonPath` 时以该路径为准）。升级时一起替换两者；卸载或回退时，仅移除已安装的插件或恢复匹配的备份。保留其他模组、设置、方案和许可。
+3. **Vulkan x64。** 运行解压后主包中的 `Vulkan/Install.cmd`，选择实际的 Vulkan 游戏 EXE（如《博德之门 3》选择 `bg3.exe`，而非启动器或 DX11 版），核对路径再确认。脚本会复用已核实兼容的 ReShade 层。若没有兼容层或需修复，先运行 [ReShade 官方完整 Add-on 安装器](https://reshade.me/)，选择游戏 EXE 和 Vulkan，完成后再运行 Nexus 安装入口。根目录的 `dxgi.dll` 不是 Vulkan 层；Nexus 不会安装或移除共享层。若相对路径和哈希匹配 v0.9.0、v1.7.0 或 v1.8.0 正式包，脚本会列出拟替换的文件；输入 `UPGRADE` 后才备份并替换。脚本不会覆盖无法识别的冲突文件。需要移除或恢复时，为同一游戏运行 `Vulkan/Uninstall.cmd`，脚本会保留借用的 ReShade 和玩家后续改动。
+4. 手动安装可用 Nexus 内的**版本与关于**检查更新并下载最新正式 ZIP。它不会直接替换文件，下载后请退出游戏并按上述步骤升级。清理方案或方案库前先看[存储位置](#zh-profile-details)。
 
-#### 更新与维护
+**可选：安装特效排序标记。** RHI 2.9.7.1 不复制 `NR Nexus.fx`。如需[调整 Present NR 的位置](#zh-present)，将文件从主包的 `reshade-shaders/Shaders/` 复制到 ReShade **设置 → 特效搜索路径**所列的任一目录；若该目录已解压到游戏目录，也可将其加入搜索路径。只保留一份，重新加载特效后在**主页**拖动并勾选标记。默认顺序无需标记。
 
-- **内置更新检查和下载（v0.6.4 及以后版本）**
+**安装完成后：** 按 **Home** 打开 ReShade，进入 **Add-ons → NR Nexus**。通过**版本与关于／诊断**核对加载版本，按 **F11** 查看 NR 和补帧状态。只在功能需要估算运动时开启**光流估算**。离线指南见主包里的 `NR-Nexus-Guide·玩家指南.html`。
 
-  1. 在 NR Nexus 打开**版本与关于**，经典布局在面板底部，现代布局在**高级 → 开发与维护**。在这里手动检查新版，查看当前版本、最新正式版、发布时间（UTC）和基础排版的发布说明。也可查看原始 Markdown 或打开发行页。
-  2. 默认在游戏启动时自动检查。检查成功后 24 小时内、失败后 1 小时内，再启动时会跳过自动检查。关闭此选项只影响后续自动请求，仍可手动检查。
-  3. 有新版时，从这里下载 ZIP 并查看进度。ZIP 保留发行文件名，默认保存到当前插件所在的 Add-on 目录，也可自选文件夹。同名且大小一致的 ZIP 会直接复用，下载失败可重试。强制退出后留下的 `.nr-nexus.part` 文件可手动清理。下载完成后，按下方升级步骤手动安装。
-- **升级。** 退出游戏，备份现有插件、配套文件和设置。一起更换 `renodx-dlss5.addon64` 与同一安装包内的整个配套文件夹。保留已有游戏 SR DLL、NVIDIA NR Runtime、配置及许可。使用统一 DLSS 超分或 Nexus DLAA 时，按第 5 步核对 SR DLL。检查 EXE 旁、自定义 `AddonPath` 和其他工具管理目录，避免同时加载两个版本。重启后核对实际加载的插件和 Runtime 版本。
-- **卸载／恢复：** 关闭游戏，仅移除本次安装的 NR Nexus Add-on；独立的方案库与每游戏方案需自行备份或保留，见[存储位置](#zh-profile-details)。只有本次添加且无其他组件使用时才移除 Runtime；被替换文件用备份恢复，RHI 管理的文件优先通过对应恢复／卸载功能处理。需要回退时同时恢复匹配的插件与配置，不删除其他模组的文件。
+#### 手动安装的内置更新检查
+
+1. 打开 NR Nexus 的**版本与关于**。经典布局在面板底部，现代布局在**高级 → 开发与维护**。可查看实际加载版本、最新正式版、发布时间（UTC）和发布说明。
+2. 默认在启动时自动检查，成功后间隔 24 小时，失败后间隔 1 小时。禁用自动检查后仍可手动检查。
+3. 下载保留 ZIP 的原始名称，默认存到当前插件目录，也可另选路径。下载失败可重试；强制退出后可清理残余 `.nr-nexus.part` 文件。应用下载的 ZIP 前先退出游戏。
+
 
 ![内置更新检查与下载](images/ui/updates-zh.webp)
 
@@ -1022,7 +1028,7 @@ Nexus 适配了 DX11 下特定的 FSR 3.1.2 和 3.1.4 SDK 接口。Vulkan 下的
 
 **菜单和预渲染过场。** 在兼容的呈现路径中，独立补帧可用估算光流处理菜单和预渲染过场。《Mafia: Definitive Edition》的菜单和预渲染过场已实测可补帧；可按 **F11** 查看当前场景的补帧状态。
 
-**核对 HDR 亮度（开发版）。** 把 Lilium HDR Analysis 放在 [Present NR](#zh-present) 和亮度、黑位调整之后，可以测量这些处理叠加后的结果。要看 NR 的输入，把仪表移到 **NR Nexus** 正上方，此时 NR 也可能处理仪表文字。读数对应列表中该位置的画面，后续叠层和生成帧不在测量范围内。
+**核对 HDR 亮度。** 把 Lilium HDR Analysis 放在 [Present NR](#zh-present) 和亮度、黑位调整之后，可以测量这些处理叠加后的结果。要看 NR 的输入，把仪表移到 **NR Nexus** 正上方，此时 NR 也可能处理仪表文字。读数对应列表中该位置的画面，后续叠层和生成帧不在测量范围内。
 
 新配置默认选 **NVIDIA DLSS MFG** 的 **XeSS-FG** 模型，已保存的选择不变。DLSS MFG 不可用时请选择其他兼容引擎；Vulkan 下可选择 **AMD FSR**，需要开启光流估算。NVIDIA DLSS MFG 的 **DLSS-G** 和 **XeSS-FG** 模型可以使用游戏超分提供的同帧运动矢量和深度，缺少输入时可开启估算。独立补帧默认关闭。
 
@@ -1318,7 +1324,7 @@ F6 立即提示开关操作，随后状态更新为正在检查、正常运行�
 | **Upscaled**（默认） | 在游戏 DLSS 输出之后、后续游戏处理与 HUD 之前运行。依赖可用的被截获 DLSS 资源。 |
 | **Present** | 处理游戏后处理与 HUD 完成后的画面。实际生效的路径可在诊断页查看。 |
 
-**调整 ReShade 特效顺序（开发版）。** 在兼容的直接输出上，普通 Present NR 默认在第一个 ReShade 特效之前执行。开关独立补帧保持同一顺序。
+**调整 ReShade 特效顺序。** 在兼容的直接输出上，普通 Present NR 默认在第一个 ReShade 特效之前执行。开关独立补帧保持同一顺序。
 
 1. 在插件中开启 NR 并选择 **Present**。要用默认顺序，保持 ReShade **主页**特效列表里的 **NR Nexus (Drag to Set NR Position)** 未勾选即可。没有 `NR Nexus.fx` 也能使用默认顺序。
 2. 需要自选位置时，[安装标记文件](#zh-install)并重新加载特效，在**主页**先将该标记拖到需要的位置，再勾选。排在它上方的效果先处理画面，排在下方的效果读取整组 Present NR 的输出。取消勾选会恢复默认顺序，NR 仍然开启。
@@ -1640,7 +1646,7 @@ GPU A/B 每组收集 16 有效样本，开始／重建后 1 秒稳定期、10 �
 | --- | --- | --- |
 | HDR 模式 | **Auto**；Classic（手动）、Anchored（手动）、Display（固定） | HDR 输入准备及传回流程，通常从 Auto 开始。 |
 | 代理锚点 | **4 nits**；**0.5–32** | Anchored／Display 显示，用于绝对校准 HDR；相对 HDR 用对应来源缩放路径。 |
-| 来源编码 | **Auto**，SDR／相对、Linear、PQ／10000 nits | 来源声明有误时可手动选择。开发版的 Vulkan Present 在 Auto 下能识别声明的 HDR10（PQ、BT.2020）与 scRGB，关闭 HDR 亮度保护后仍会识别。 |
+| 来源编码 | **Auto**，SDR／相对、Linear、PQ／10000 nits | 来源声明有误时可手动选择。Vulkan Present 在 Auto 下能识别声明的 HDR10（PQ、BT.2020）与 scRGB，关闭 HDR 亮度保护后仍会识别。 |
 | 线性单位 | **0**，**0–10000 nits** | 线性值 1.0 对应的亮度。设为 **0** 时，Auto 优先使用已知单位，如 scRGB 的 80 nit，未校准的线性来源使用相对缩放。设为正值可手动指定。 |
 | 原色 | **Auto**；BT.709、BT.2020、AP1（ACEScg） | 仅提示标签，不执行色域转换。 |
 | PQ 校准 | **1**；**0.005–16** | PQ 来源增益，旧迁移配置可能保留不同值。 |
@@ -1651,7 +1657,7 @@ GPU A/B 每组收集 16 有效样本，开始／重建后 1 秒稳定期、10 �
 | 颜色强度（Color） | **1**；**0–1** | 浮点 HDR 的神经改变量比例，与结果 Colour 控件不同。 |
 | 色度限制 | **1 档**；**0.25–2** | 限制亮度增益两侧的色度传递。 |
 | 神经传递 | **Bounded ratio**；Consistent（曲线感知） | Display 编解码 HDR 传递；模型输入相同，Consistent 补偿代理曲线。 |
-| HDR 亮度保护（开发版） | **1**，**0–1** | 同一处理位置的各个 Pass 都以第一遍之前的 HDR 原图为准，保护高光和近黑细节，限制多遍叠加带来的亮度偏移。想保留更强的光照变化可以调低，设为 **0** 关闭此项。SDR 不受影响。 |
+| HDR 亮度保护 | **1**，**0–1** | 同一处理位置的各个 Pass 都以第一遍之前的 HDR 原图为准，保护高光和近黑细节，限制多遍叠加带来的亮度偏移。想保留更强的光照变化可以调低，设为 **0** 关闭此项。SDR 不受影响。 |
 | 风格高光保护 | **0**，**0–2 档** | 使用 Display 编解码时，可另行限制 Natural／Cinematic 风格压暗高光的幅度。**0** 和 **2** 都不加这层限制。 |
 | 近黑颜色保护 | **开** | 除数类 HDR 传递，防止近黑模型色噪被放大。 |
 | 亮度来源 | **Auto**；v1（帧计量）、v2（游戏曝光） | 仅相对 HDR，Auto 有可用证据时用游戏曝光，否则帧计量。 |

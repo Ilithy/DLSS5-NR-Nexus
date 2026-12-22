@@ -174,10 +174,11 @@ function Get-NexusGamePlan([string]$Exe, [string]$HostDll, [string]$PackageRoot,
     $manifest = ConvertFrom-Json -InputObject (Get-Content -LiteralPath $manifestPath -Raw)
     $items = @()
     $seen = @{}
+    $effectEntry = 'reshade-shaders/Shaders/NR Nexus.fx'
     $effectNotice = ''
     foreach ($entry in $manifest) {
         $relative = [string]$entry.path
-        if (($relative -cne 'NR Nexus.fx' -and $relative -ne $addonName -and $relative -notmatch '^NR-Nexus/[A-Za-z0-9_. /-]+$') -or
+        if (($relative -cne $effectEntry -and $relative -ne $addonName -and $relative -notmatch '^NR-Nexus/[A-Za-z0-9_. /-]+$') -or
             @($relative.Split('/') | Where-Object { $_ -in @('', '.', '..') -or $_.EndsWith('.') -or $_.EndsWith(' ') }).Count) {
             throw "Unexpected payload path: $relative"
         }
@@ -185,7 +186,7 @@ function Get-NexusGamePlan([string]$Exe, [string]$HostDll, [string]$PackageRoot,
         $seen[$relative] = $true
         $source = Get-NexusFullPath (Join-Path $PackageRoot $relative)
         if ($entry.sha256 -notmatch '^[0-9a-fA-F]{64}$' -or (Get-NexusHash $source) -ine $entry.sha256) { throw "Payload verification failed: $relative" }
-        if ($relative -ceq 'NR Nexus.fx') {
+        if ($relative -ceq $effectEntry) {
             $effectPath = Get-NexusEffectDestination $base $ini
             if (-not $effectPath) {
                 $effectNotice = 'NR Nexus.fx was skipped. To sort Present NR, place one copy in a ReShade effect search path.'

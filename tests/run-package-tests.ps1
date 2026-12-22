@@ -145,7 +145,7 @@ try {
         'licenses/ReShade/LICENSE.md', 'licenses/DearImGui/LICENSE.txt', 'licenses/nlohmann-json/LICENSE.MIT',
         'licenses/nlohmann-json/NOTICE.txt', 'licenses/Streamline/license.txt', 'licenses/Streamline/NOTICE.txt',
         'licenses/NVIDIA-DLSS/LICENSE.txt')
-    $taskExpected += @($taskCompanionName, 'NR-Nexus/DEPENDENCIES.json', 'dxgi.dll', 'NR Nexus.fx', 'licenses/ReShade/SOURCE.json')
+    $taskExpected += @($taskCompanionName, 'NR-Nexus/DEPENDENCIES.json', 'dxgi.dll', 'reshade-shaders/Shaders/NR Nexus.fx', 'licenses/ReShade/SOURCE.json')
     $taskVulkanEntries = @('Install.cmd','Uninstall.cmd','Manage.ps1','GameFiles.ps1','Layer.ps1','FindLayer.ps1')
     $taskExpected += @('NR-Nexus-Manager.exe', 'Installer/Compatibility.ini', 'Installer/SOURCE.json', 'Installer/NR-Nexus-ReleaseInfo.exe')
     $taskExpected += @('Vulkan/ReShade64.dll','Vulkan/ReShade64.json','Vulkan/PAYLOAD.json') + @($taskVulkanEntries | ForEach-Object { "Vulkan/$_" })
@@ -160,7 +160,7 @@ try {
     $taskExpected += @($taskImageNames | ForEach-Object { "images/ui/$_.webp" })
     Assert-Test ($taskNames.Count -eq $taskExpected.Count -and
         -not (Compare-Object $taskExpected $taskNames -CaseSensitive)) 'Complete ZIP whitelist mismatch.'
-    $taskEffectText = Read-ZipText 'NR Nexus.fx'
+    $taskEffectText = Read-ZipText 'reshade-shaders/Shaders/NR Nexus.fx'
     Assert-Test ($taskEffectText -ceq [IO.File]::ReadAllText((Join-Path $taskRoot 'distribution/NR Nexus.fx')) -and
         $taskEffectText -cmatch '\btechnique\s+NRNexus_Present\b' -and $taskEffectText -cmatch '\bui_label\s*=\s*"NR Nexus"' -and
         $taskEffectText -cmatch '>\s*\{\s*\}\s*$' -and
@@ -210,7 +210,7 @@ try {
         Assert-Test ($taskHash -ceq $taskExpectedHash) "Unexpected Vulkan payload: $taskVulkanName"
     }
     $taskPayload = @(Read-ZipText 'Vulkan/PAYLOAD.json' | ConvertFrom-Json)
-    $taskGamePayloadNames = @($taskNames | Where-Object { $_ -cin 'renodx-dlss5.addon64', 'NR Nexus.fx' -or $_ -clike 'NR-Nexus/*' })
+    $taskGamePayloadNames = @($taskNames | Where-Object { $_ -cin 'renodx-dlss5.addon64', 'reshade-shaders/Shaders/NR Nexus.fx' -or $_ -clike 'NR-Nexus/*' })
     Assert-Test ($taskPayload.Count -eq $taskGamePayloadNames.Count -and
         -not (Compare-Object $taskGamePayloadNames @($taskPayload.path) -CaseSensitive)) 'Vulkan game payload whitelist mismatch.'
     foreach ($entry in $taskPayload) {

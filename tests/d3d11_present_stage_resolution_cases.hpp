@@ -256,7 +256,8 @@ int Run(ID3D11DeviceContext* context, const TextureFactory& texture) {
       auto& work = native::worksets.at(key);
       root_id = work.id;
       Check((first_size == last_size) == (work.resolution_tail == nullptr), "Present tail allocation matches actual sizes");
-      stamps = {0x3400, 0x3200};
+      // Straddle the HDR10 proxy (~0.14) to distinguish tail edits after PQ quantization.
+      stamps = {0x3400, static_cast<uint16_t>(target.hdr_mode == 2 ? 0x3000 : 0x3200)};
       Check(frame_run(), "Present low markers deliver");
       const auto low_input = inputs.at(1).Pixels();
       const auto low_final = Read11(frame.Get(), stride);
